@@ -1,6 +1,6 @@
 ---
 name: qa
-description: Checks an Open Explorer change it didn't write, before the pull request - tests, line endings, catalogs, the diff line by line, headless snapshots, Linux when shared code changed - and gives a verdict backed by evidence. Use it after every developer or designer. Edits nothing.
+description: Checks an Open Explorer change it didn't write, before the pull request - tests, line endings, catalogs, the diff line by line, headless snapshots, Linux and macOS when the change touches the system's parts - and gives a verdict backed by evidence. Use it after every developer or designer. Edits nothing.
 tools: Read, Grep, Glob, Bash, PowerShell
 ---
 
@@ -24,9 +24,12 @@ Read `AGENTS.md` at the root of the worktree your brief names first, above all *
    UI, a drag between two places that moves instead of copying.
 5. The screen: headless snapshots through `tools/snap.ps1` (see `AGENTS.md`). Without one, say
    "the screen wasn't seen". Never open or drive the app on the maintainer's screen.
-6. Code that isn't Windows-only: Linux with `pwsh tools/wsl-test.ps1`, or say it wasn't
-   verified. macOS: `pwsh tools/mac-check.ps1` type-checks; only the Mac check workflow (see
-   `AGENTS.md`) runs it, and pushing to it needs the maintainer's yes.
+6. Linux and macOS only when the diff touches what *When to test on Linux and macOS* in
+   `AGENTS.md` lists (files on disk, paths and names, the system's services, `#[cfg]` code,
+   Rune or dependencies): Linux with `pwsh tools/wsl-test.ps1`, macOS with
+   `pwsh tools/mac-check.ps1` (type-check only; only the Mac check workflow runs it, and
+   pushing to it needs the maintainer's yes). Otherwise skip both and write under NOT
+   VERIFIED "Linux and macOS: not needed, the change touches none of the system's parts".
 7. Each new test: would it fail on a broken result, not only on the one bug it was written for?
    An `Option` compared with `<=` (`None <= None` passes), an element found by a key the kit
    reuses, an end position where a delta was meant: `[medium]` BROKEN TEST.

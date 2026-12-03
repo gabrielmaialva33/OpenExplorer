@@ -176,6 +176,25 @@ sense on screen (with the reason). How to add or change a command:
 Windows, Linux (Wayland and X11) and macOS all ship. Windows-only code sits behind
 `#[cfg(windows)]`; weigh Linux and macOS when changing shared code or bumping Rune.
 
+**When to test on Linux and macOS.** Not every change. Every Linux- or macOS-only bug so far
+came from the app's own code where it meets the system (letter case in names, a copy's API,
+the keyring, path separators), plus one Rune commit that didn't compile on macOS. Run
+`tools/wsl-test.ps1` and `tools/mac-check.ps1` when the change touches:
+
+- files and folders on the computer: copy, move, rename, delete, cancel, dates, permissions,
+  links, part files (`ops`, sync, a transfer's local side, Undo);
+- paths and names: joining or splitting paths, separators, letter case (`ops::IGNORES_CASE`,
+  `model::SHOWN_SEP`), drives and mounts, a test that builds a path;
+- what the system provides: the keyring, the scheduler, the tray, icons, fonts, file dialogs;
+- any `#[cfg(...)]` code, `std::os`, `libc` or the `windows` crate;
+- Rune's commit, a dependency added or its features changed, the toolchain.
+
+Anything else is checked on Windows alone: screens, text and catalogs, a cloud's or server's
+protocol, a command-line command that only calls code already there. The report says so in
+one line ("Linux and macOS not checked: the change touches none of the system's parts").
+The Mac check workflow (a real Mac) is for code that only runs on macOS, a Rune move, and
+before each release.
+
 - **Linux, real build and tests**: the WSL distro `archlinux`, through
   `pwsh tools/wsl-test.ps1 [cargo args]` (default: the app's tests). It copies the worktree as
   it is on disk, uncommitted and new files included (git inside WSL can't read a linked

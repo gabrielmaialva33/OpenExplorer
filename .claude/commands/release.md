@@ -97,6 +97,10 @@ ask for and ask again. Nothing below runs before the yes.
   notes under it:
   `cargo test -p openexplorer every_language_has_the_newest_changelog_entry` (through mbx in a
   worktree, see `AGENTS.md`).
+- Changes are tested on Linux and macOS only when they touch the system's parts, so check
+  the whole release there: `pwsh tools/wsl-test.ps1 test --workspace` and `pwsh tools/mac-check.ps1`,
+  and ask the maintainer to run the Mac check workflow on `main` (Actions), then read its
+  `tests.txt`. A failure there is fixed before the tag.
 - Regenerate the third-party licences the app shows (Options › General › About):
   `python tools/third_party_notices.py`. If `crates/app/THIRD-PARTY-NOTICES.txt` changed,
   it goes in the release commit too.
