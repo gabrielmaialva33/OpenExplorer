@@ -608,6 +608,13 @@ impl PosterStore {
         self.cache = Some(cache);
     }
 
+    /// Drops downloaded poster images and raw bytes when the batch rename window is closed and
+    /// the system asks for memory; keeps the small language flag icons and cache handle.
+    pub fn clear(&mut self) {
+        self.images.clear();
+        self.redecoding = false;
+    }
+
     pub fn flag(&self, lang: MediaLang) -> Option<&Image> {
         self.flags.get(&lang).filter(|img| img.is_ready() && img.error().is_none())
     }
@@ -2029,5 +2036,22 @@ mod tests {
         }
         // Files that name no title leave the search to the user.
         assert_eq!(detect_batch_query(&parsed(&["S01E01.mkv", "S01E02.mkv"])).0, "");
+    }
+
+    #[test]
+    fn poster_store_clear_drops_posters_and_keeps_flags() {
+        let mut store = PosterStore::default();
+        store.start(ImageCache::new(Arc::new(|| {})));
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="340" height="500"><rect width="340" height="500" fill="#123"/></svg>"##;
+        assert!(store.want("p"));
+        store.arrived("p".into(), Some(svg.to_vec()));
+        store.redecoding = true;
+
+        store.clear();
+
+        assert!(store.images.is_empty());
+        assert!(!store.redecoding);
+        assert_eq!(store.flags.len(), MediaLang::ALL.len());
+        assert!(store.cache.is_some());
     }
 }
