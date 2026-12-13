@@ -5417,7 +5417,26 @@ mod tests {
     }
 }
 ";
+    let rich_md = "# Fluxo da arquitetura
+
+Veja a referência da API em `https://exemplo.com/arquitetura/api` para os endpoints.
+
+```mermaid
+flowchart LR
+    Cliente --> API[Gateway API]
+    API --> Cache[(Cache local)]
+    API --> Banco[(Banco principal)]
+```
+
+## Serviços
+
+| Serviço | Endpoint principal | Responsável | Latência p95 | Observações técnicas |
+|---|---|---|---|---|
+| gateway-auth | https://auth.exemplo.com/v2/token | Plataforma | 18 ms | Assinatura Ed25519 verificada localmente |
+| sync-worker | https://sync.exemplo.com/v1/deltas | Arquivos | 42 ms | Lote incremental com reenvio automático |
+";
     let _ = std::fs::write(dir.join("README.md"), readme);
+    let _ = std::fs::write(dir.join("Arquitetura.md"), rich_md);
     let _ = std::fs::write(dir.join("budget.rs"), code);
     let _ = std::fs::write(dir.join("custos.csv"), "etapa;fornecedor;quantidade;preço\nFundação;Concreta;12;150,00\n");
     let notes = "Reunião de obra, 28/11\n\nPresentes: cliente, arquiteta e mestre de obras.\n\n1. Fundação: o fornecedor de concreto subiu o preço em 8%. Pedir mais dois orçamentos antes de fechar e conferir se o prazo de entrega muda com a troca.\n2. Esquadrias: medidas conferidas na planta revisada.\n\tFalta a da janela do banheiro.\n3. Próxima reunião na sexta, às 9h.\n";
@@ -6327,6 +6346,8 @@ fn main() {
                 text_preview_scene(s, "README.md");
                 s.settings.theme = settings::Theme::Dark;
             }),
+            // A Markdown file with a Mermaid diagram, a wide table and a link inside inline code.
+            ("text-preview-markdown-rich", |s| text_preview_scene(s, "Arquitetura.md")),
             // Meeting notes in the preview: numbered lines wrapped at reading width.
             ("text-preview-plain", |s| text_preview_scene(s, "notas da reunião.txt")),
             // A Rust file in the preview: coloured, numbered, full width.

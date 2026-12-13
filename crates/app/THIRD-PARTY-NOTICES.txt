@@ -1,7 +1,7 @@
 Open Explorer uses the following open-source software. Their licenses follow.
 
 ==============================================================================
-Packages (774)
+Packages (775)
 ==============================================================================
 
 ab_glyph 0.2.32  (Apache-2.0)
@@ -1021,6 +1021,8 @@ rune-kit 0.0.1  (MIT)
 rune-kit-core 0.0.1  (MIT)
     https://github.com/anomalyco/rune
 rune-media 0.0.1  (MIT)
+    https://github.com/anomalyco/rune
+rune-mermaid 0.0.1  (MIT)
     https://github.com/anomalyco/rune
 rune-motion 0.1.0  (MIT)
     https://github.com/anomalyco/rune
@@ -2307,12 +2309,12 @@ procwatch 0.1.0 (repository root), rune 0.0.1 (repository root), rune-core 0.0.1
   0.0.1 (repository root), rune-i18n 0.1.0 (repository root), rune-image 0.0.1
   (repository root), rune-justify 0.1.0 (repository root), rune-kit 0.0.1
   (repository root), rune-kit-core 0.0.1 (repository root), rune-media 0.0.1
-  (repository root), rune-motion 0.1.0 (repository root), rune-paint 0.0.1
-  (repository root), rune-present 0.0.1 (repository root), rune-preview 0.0.1
-  (repository root), rune-render 0.0.1 (repository root), rune-spell 0.0.1
-  (repository root), rune-staging 0.0.1 (repository root), rune-taffy 0.0.1
-  (repository root), rune-text 0.0.1 (repository root), rune-transfer 0.0.1
-  (repository root):
+  (repository root), rune-mermaid 0.0.1 (repository root), rune-motion 0.1.0
+  (repository root), rune-paint 0.0.1 (repository root), rune-present 0.0.1
+  (repository root), rune-preview 0.0.1 (repository root), rune-render 0.0.1
+  (repository root), rune-spell 0.0.1 (repository root), rune-staging 0.0.1
+  (repository root), rune-taffy 0.0.1 (repository root), rune-text 0.0.1
+  (repository root), rune-transfer 0.0.1 (repository root):
 MIT License
 Copyright (c) 2026 Anomaly
 

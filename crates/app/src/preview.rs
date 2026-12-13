@@ -2793,10 +2793,16 @@ mod tests {
         let dir = std::env::temp_dir().join("openexplorer-preview-timings");
         let _ = std::fs::create_dir_all(&dir);
         let section = "## Section\n\nA paragraph with *emphasis*, `code` and a [link](https://example.com), long enough to wrap once or twice at reading width in the preview.\n\n- one item\n- another item\n\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n";
-        let cases: [(&str, String); 4] = [
+        let table = format!(
+            "| ID | Description | Status | Duration |\n| ---: | :--- | :--- | ---: |\n{}",
+            (0..60_000).map(|n| format!("| {n} | Item row {n} with enough text to size | ok | {n} ms |\n")).collect::<String>()
+        );
+        let cases: [(&str, String); 6] = [
             ("big.rs", (0..100_000).map(|n| format!("    let v{n} = f({n}) + 1; // note\n")).collect()),
             ("min.json", "{\"a\":1},".repeat((preview_text::CAP / 8) as usize)),
             ("doc.md", section.repeat(preview_text::MARKDOWN_CAP / section.len())),
+            ("table.md", table),
+            ("long.md", section.repeat((3 << 20) / section.len())),
             // The most rows shown: a million empty lines (a 4 MB file of them has no preview).
             ("blank.txt", "\n".repeat(preview_text::MAX_ROWS)),
         ];
@@ -2948,25 +2954,157 @@ mod tests {
 
     /// Markdown opens at reading width; the header's button widens it, and its words say what
     /// it does next.
-    /// A click on a Markdown file's link opens it only when it's a web page's: one to an email
-    /// address, a file or another file beside it opens nothing (the test window records what
-    /// would open instead of opening it).
+    /// A click on a Markdown file's link (including URLs inside inline code) opens it only when
+    /// it's a web page's: one to an email address, a file or another file beside it opens nothing
+    /// (the test window records what would open instead of opening it).
     #[test]
     fn only_a_web_link_opens() {
-        let links = [("web", "https://example.com/notes"), ("mail", "mailto:someone@example.com"), ("program", "file:///C:/Windows/System32/calc.exe"), ("beside", "other.md")];
-        let md: String = links.iter().map(|(name, url)| format!("[{name}]({url})\n\n")).collect();
+        let links = [
+            ("web", "[web](https://example.com/notes)", "https://example.com/notes"),
+            ("mail", "[mail](mailto:someone@example.com)", ""),
+            ("program", "[program](file:///C:/Windows/System32/calc.exe)", ""),
+            ("beside", "[beside](other.md)", ""),
+            ("https://example.com/inline", "`https://example.com/inline`", "https://example.com/inline"),
+            ("http://example.com/plain", "`http://example.com/plain`", "http://example.com/plain"),
+            ("mailto:inline@example.com", "`mailto:inline@example.com`", ""),
+            ("file:///C:/Windows/System32/notepad.exe", "`file:///C:/Windows/System32/notepad.exe`", ""),
+        ];
+        let md: String = links.iter().map(|(_, line, _)| format!("{line}\n\n")).collect();
         let dir = folder("openexplorer-preview-test-links", &[("links.md".to_string(), md)]);
         let mut rt = windowed(dir, "links.md");
         hit(&mut rt, space());
         doc_ready(&mut rt);
         let mut opened = Vec::new();
-        for (name, _) in links {
-            let at = rt.elements().into_iter().find(|e| !e.exiting && e.text.as_deref() == Some(name)).unwrap_or_else(|| panic!("the {name} link shows")).rect;
-            click_at(&mut rt, at[0] + 4.0, at[1] + at[3] / 2.0);
-            opened.extend(rt.take_url_requests().into_iter().map(|url| (name, url)));
+        for (needle, _, _) in links {
+            let at = rt
+                .elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.text.as_deref().is_some_and(|t| t.trim_matches(|c| matches!(c, '\u{202f}' | '\u{2066}' | '\u{2069}' | '\u{200b}')) == needle))
+                .unwrap_or_else(|| panic!("the {needle} link shows"))
+                .rect;
+            click_at(&mut rt, at[0] + 12.0, at[1] + at[3] / 2.0);
+            opened.extend(rt.take_url_requests().into_iter().map(|url| (needle, url)));
         }
-        assert_eq!(opened, [("web", "https://example.com/notes".to_string())]);
+        assert_eq!(
+            opened,
+            [
+                ("web", "https://example.com/notes".to_string()),
+                ("https://example.com/inline", "https://example.com/inline".to_string()),
+                ("http://example.com/plain", "http://example.com/plain".to_string()),
+            ]
+        );
         assert!(is_open(&mut rt));
+    }
+
+    /// A single large Markdown table past [`preview_text::MARKDOWN_CAP`] formats row by row,
+    /// virtualises distant rows, scrolls vertically, reaches the last row on `End`, widens on
+    /// `toggle_width`, and scrolls horizontally when wider than the sheet.
+    #[test]
+    fn large_markdown_table_virtualizes_scrolls_widens_and_scrolls_wide() {
+        use std::fmt::Write;
+        const ROWS: usize = 1_500;
+        let mut table = String::from(
+            "| ID | EndpointPrincipalSemQuebraMuitoLongo | Responsavel | ObservacaoTecnicaSemQuebraMuitoLongaParaEstourarLargura | DetalheAdicionalSemQuebraMuitoLongoParaPassarLarguraTotal |\n| ---: | :--- | :--- | :--- | :--- |\n",
+        );
+        for i in 0..ROWS {
+            writeln!(
+                table,
+                "| {i} | https://servico-{i:04}.exemplo.com/api/v2/operacoes/sincronizacao/lote | Equipe-{i} | IdentificadorUnicoExtensoParaManterLarguraNaturalDaColuna-{i:04} | BlocoComplementarDeLarguraFixaSemEspacosParaGarantirOverflow-{i:04} |"
+            )
+            .unwrap();
+        }
+        assert!(table.len() > preview_text::MARKDOWN_CAP);
+
+        let dir = folder("openexplorer-preview-test-big-table", &[("table.md".to_string(), table)]);
+        let mut rt = windowed(dir, "table.md");
+        hit(&mut rt, space());
+        doc_ready(&mut rt);
+        settle(&mut rt);
+        rt.update(|s, tx| {
+            crate::poll(s, 0.0, tx);
+        });
+        frames(&mut rt);
+
+        rt.update(|s, _| assert!(doc(s).is_some_and(|d| d.formatted())));
+        let sheet = rect(&rt, "preview-doc-sheet");
+        assert_eq!(sheet[2], 640.0, "opens at reading width");
+
+        let mounted_rows = rt.elements().into_iter().filter(|e| !e.exiting && e.role == "row").count();
+        assert!((2..ROWS).contains(&mounted_rows), "virtualised rows: {mounted_rows}");
+        assert!(row_at(&rt, "r0").is_some(), "first body row mounted");
+        assert!(row_at(&rt, "r1499").is_none(), "last body row not mounted yet");
+
+        let first = row_at(&rt, "r0").unwrap();
+        assert!(first[2] > sheet[2], "wide table overflows reading width ({} > {})", first[2], sheet[2]);
+        assert!(row_at(&rt, "h-gutter").is_some(), "horizontal scrollbar gutter shows for wide table");
+
+        // Horizontal scroll shifts the wide row left.
+        let scroll = scroll_of(&mut rt);
+        let x_before = first[0];
+        rt.update(|_, tx| tx.scroll_to_x(&scroll, 240.0));
+        settle(&mut rt);
+        let x_after = row_at(&rt, "r0").unwrap()[0];
+        assert!(x_after < x_before - 100.0, "horizontal scroll moved row left: {x_before} -> {x_after}");
+
+        // Vertical scroll and Key::End reach the bottom row, Key::Home returns to top.
+        rt.wheel(640.0, 400.0, -120.0);
+        settle(&mut rt);
+        let moved_y = row_at(&rt, "r0").map(|r| r[1]);
+        assert!(moved_y.is_none_or(|y| y < first[1] - 20.0), "wheel scrolls table: {moved_y:?} from {first:?}");
+
+        hit(&mut rt, Key::End);
+        for _ in 0..4 {
+            settle(&mut rt);
+        }
+        assert_eq!(rt.scroll_at_bottom(&scroll), Some(true), "End reaches bottom");
+        let last = row_at(&rt, "r1499").expect("last row mounted at End");
+        assert!(last[1] >= sheet[1] && last[1] + last[3] <= sheet[1] + sheet[3] + 0.5, "{last:?} inside {sheet:?}");
+
+        hit(&mut rt, Key::Home);
+        for _ in 0..4 {
+            settle(&mut rt);
+        }
+        assert!(row_at(&rt, "r0").is_some(), "Home returns to top");
+
+        // Width toggle widens sheet to full width and keeps wide table scrolling horizontally.
+        let (wx, wy) = rt.find("image-preview-width").expect("the width button");
+        click_at(&mut rt, wx, wy);
+        settle(&mut rt);
+        rt.update(|s, tx| {
+            crate::poll(s, 0.0, tx);
+        });
+        frames(&mut rt);
+        let wide_sheet = rect(&rt, "preview-doc-sheet");
+        assert_eq!(wide_sheet[2], 1280.0 - 88.0, "full width");
+        let wide_row = row_at(&rt, "r0").expect("first row mounted at full width");
+        assert!(wide_row[2] > wide_sheet[2], "wide table still overflows full width");
+        assert!(row_at(&rt, "h-gutter").is_some(), "horizontal scrollbar gutter stays for wide table");
+        assert!(is_open(&mut rt));
+    }
+
+    /// A wide Mermaid flowchart fits inside the reading-width sheet without overflowing its card.
+    #[test]
+    fn mermaid_diagram_fits_inside_sheet() {
+        let md = "```mermaid\nflowchart LR\n    AlphaService[Alpha Service Node] --> BetaGateway[Beta Gateway Node] --> GammaWorker[Gamma Worker Node] --> DeltaStore[Delta Store Node]\n```\n";
+        let dir = folder("openexplorer-preview-test-mermaid", &[("flow.md".to_string(), md.to_string())]);
+        let mut rt = windowed(dir, "flow.md");
+        hit(&mut rt, space());
+        doc_ready(&mut rt);
+        settle(&mut rt);
+        let sheet = rect(&rt, "preview-doc-sheet");
+        assert_eq!(sheet[2], 640.0, "reading width");
+        let figure = rt.elements().into_iter().find(|e| !e.exiting && e.role == "figure").expect("Mermaid figure");
+        let diagram = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("diagram"))
+            .expect("Mermaid diagram drawing");
+        assert!(
+            diagram.rect[0] >= figure.rect[0] + 15.5 && diagram.rect[0] + diagram.rect[2] <= figure.rect[0] + figure.rect[2] - 15.5,
+            "Mermaid diagram {:?} fits inside padded card {:?}",
+            diagram.rect,
+            figure.rect
+        );
     }
 
     #[test]
