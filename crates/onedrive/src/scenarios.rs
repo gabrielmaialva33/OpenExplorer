@@ -766,3 +766,46 @@ fn the_quota_is_read() {
     let q = a.quota().unwrap();
     assert_eq!((q.total, q.used), (5_368_709_120, 8));
 }
+
+#[test]
+fn read_range_caches_download_url_and_renews_on_401_403_410() {
+    let (fake, a, docs, fotos) = setup(Kind::Personal);
+    let payload: Vec<u8> = (0..10_000u32).map(|i| (i * 13 % 251) as u8).collect();
+    let clip_id = fake.with(|st| st.add(&docs, "clip.mp4", false, &payload));
+    names(&a, "/Meus arquivos/Docs");
+    let p = "/Meus arquivos/Docs/clip.mp4";
+
+    // First range asks Graph for `@microsoft.graph.downloadUrl`, then fetches `/dl/`.
+    let before = fake.requests();
+    assert_eq!(a.read_range(p, 1, 100, 356, &|| true).unwrap(), &payload[100..356]);
+    assert_eq!(fake.requests() - before, 2);
+
+    // Second range in session 1 reuses the cached downloadUrl (only 1 HTTP request).
+    let before = fake.requests();
+    assert_eq!(a.read_range(p, 1, 5000, 5500, &|| true).unwrap(), &payload[5000..5500]);
+    assert_eq!(fake.requests() - before, 1);
+
+    // Expiring the cached URL with 401, 403, or 410 renews it once and succeeds.
+    for status in [401u16, 403, 410] {
+        fake.with(|st| {
+            st.dl_gen += 1;
+            st.dl_expired_status = Some(status);
+        });
+        let before = fake.requests();
+        assert_eq!(a.read_range(p, 1, 200, 300, &|| true).unwrap(), &payload[200..300], "status {status}");
+        // 1 expired /dl/, 1 Graph refresh, 1 fresh /dl/.
+        assert_eq!(fake.requests() - before, 3, "status {status}");
+    }
+
+    // Replacing the file at the same path while old downloadUrl stays valid: new stream (session 2) resolves fresh v2 bytes.
+    let payload_v2: Vec<u8> = (0..12_000u32).map(|i| (i * 29 % 251) as u8).collect();
+    fake.with(|st| {
+        st.touch(&clip_id, |i| i.parent = Some(fotos.clone()));
+        st.add(&docs, "clip.mp4", false, &payload_v2);
+    });
+    a.catch_up().unwrap();
+    assert_eq!(a.read_range(p, 2, 9500, 10_500, &|| true).unwrap(), &payload_v2[9500..10_500]);
+
+    // Cancellation before starting stops immediately.
+    assert_eq!(a.read_range(p, 2, 0, 100, &|| false).unwrap_err(), crate::CANCELLED);
+}

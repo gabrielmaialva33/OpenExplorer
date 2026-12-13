@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use openexplorer_i18n::{tn, tr};
+use openexplorer_i18n::{t, tn, tr};
 
 use crate::api::{Drive, DriveFile, FOLDER_MIME};
 use crate::{CANCELLED, Result};
@@ -326,7 +326,61 @@ impl Drive {
         Err(tr!("gdrive.what_google_refused_access", what))
     }
 
-    /// Fetches `url` into `part`: `size` bytes in `pieces` segments when known, else one stream
+    /// Reads bytes `[start, end)` of `file` (not a Google Docs export), renewing an expired token
+    /// once on 401. Stops with [`CANCELLED`] when `keep_going` turns false.
+    pub fn read_range(&self, file: &DriveFile, start: u64, end: u64, keep_going: &dyn Fn() -> bool) -> Result<Vec<u8>> {
+        let what = tr!("gdrive.download_name", name = file.name);
+        if !keep_going() {
+            return Err(CANCELLED.into());
+        }
+        if file.is_dir || file.mime == FOLDER_MIME || file.mime == SHORTCUT {
+            return Err(tr!("gdrive.what_its_not_a_file", what));
+        }
+        if file.mime.starts_with(GOOGLE) {
+            return Err(tr!("gdrive.what_this_kind_of_google", what));
+        }
+        if !file.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') || file.id.is_empty() {
+            return Err(tr!("gdrive.invalid_id_id", id = file.id));
+        }
+        let end = file.size.map_or(end, |s| end.min(s));
+        if start >= end {
+            return Ok(Vec::new());
+        }
+        let want = usize::try_from(end - start).map_err(|_| format!("{what}: range too large"))?;
+        let url = format!("{}/files/{}?alt=media&supportsAllDrives=true", self.api_url.trim_end_matches('/'), file.id);
+        for renewed in [false, true] {
+            if !keep_going() {
+                return Err(CANCELLED.into());
+            }
+            let token = self.token()?;
+            if !keep_going() {
+                return Err(CANCELLED.into());
+            }
+            let req = self
+                .downloads
+                .get(&url)
+                .header("Authorization", &format!("Bearer {token}"))
+                .header("Accept-Encoding", "identity")
+                .header("Range", &format!("bytes={start}-{}", end - 1));
+            let mut r = req.call().map_err(|e| tr!("gdrive.what_no_connection_to_google", what, error = e))?;
+            match r.status().as_u16() {
+                206 => return read_exact_range(r.into_body().into_reader(), want, &what, keep_going),
+                200 if start == 0 && file.size.is_some_and(|s| s <= end) => {
+                    return read_exact_range(r.into_body().into_reader(), want, &what, keep_going);
+                }
+                200 => return Err(tr!("gdrive.what_google_wont_let_this", what)),
+                401 if !renewed => self.forget_token(),
+                416 if file.size.is_some_and(|s| start >= s) => return Ok(Vec::new()),
+                s => {
+                    let text = r.body_mut().read_to_string().unwrap_or_default();
+                    return Err(refused(&what, s, &text));
+                }
+            }
+        }
+        Err(tr!("gdrive.what_google_refused_access", what))
+    }
+
+        /// Fetches `url` into `part`: `size` bytes in `pieces` segments when known, else one stream
     /// to its end.
     #[allow(clippy::too_many_arguments)]
     fn fetch_to(&self, url: &str, part: &Path, size: Option<u64>, pieces: usize, split: Split, got: &mut dyn FnMut(u64) -> bool, what: &str) -> Result<u64> {
@@ -531,6 +585,25 @@ impl Drive {
             failures += 1;
         }
     }
+}
+
+/// Reads `want` bytes from `body` in chunks, stopping with [`CANCELLED`] when `keep_going` turns false.
+fn read_exact_range(mut body: impl Read, want: usize, what: &str, keep_going: &dyn Fn() -> bool) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(want.min(64 << 10));
+    let mut buf = [0u8; 64 << 10];
+    while out.len() < want {
+        if !keep_going() {
+            return Err(CANCELLED.into());
+        }
+        let take = buf.len().min(want - out.len());
+        match body.read(&mut buf[..take]) {
+            Ok(0) => return Err(format!("{what}: {}", t!("common.the_connection_ended_early"))),
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("{what}: {e}")),
+        }
+    }
+    Ok(out)
 }
 
 /// What a request read on its own thread brings, in order: its status (with the body, for an
@@ -956,5 +1029,86 @@ Connection: close
         assert_eq!(f("foto.jpg", "image/jpeg"), "foto.jpg");
         assert_eq!(export_format("application/vnd.google-apps.form"), None);
         assert_eq!(part_path(Path::new(r"C:\a\b.txt"), 7), PathBuf::from(format!(r"C:\a\b.txt.{}-7.openexplorer-part", std::process::id())));
+    }
+
+    #[test]
+    fn read_range_sends_range_refreshes_401_and_cancels() {
+        let data = content(300_000);
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.local_addr().unwrap());
+        let served = data.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let fake = std::thread::spawn(move || {
+            // 1. First request returns 401 with old token.
+            let mut s = BufReader::new(server.accept().unwrap().0);
+            let (line, h) = request(&mut s);
+            assert!(line.starts_with("GET /files/vid1?alt=media"), "{line}");
+            assert_eq!(header(&h, "accept-encoding"), Some("identity"));
+            assert_eq!(header(&h, "range"), Some("bytes=1000-65535"));
+            assert_eq!(header(&h, "authorization"), Some("Bearer token"));
+            answer(&mut s, "401 Unauthorized", "", b"{}", 2, None);
+
+            // 2. Token refresh request.
+            let mut s = BufReader::new(server.accept().unwrap().0);
+            let (line, h) = request(&mut s);
+            assert!(line.starts_with("POST /token"), "{line}");
+            let len: usize = header(&h, "content-length").unwrap().parse().unwrap();
+            let mut body = vec![0u8; len];
+            s.read_exact(&mut body).unwrap();
+            let tok = br#"{"access_token":"fresh-tok","expires_in":3600}"#;
+            answer(&mut s, "200 OK", "Content-Type: application/json\r\n", tok, tok.len(), None);
+
+            // 3. Retried range request with fresh token succeeds with 206.
+            let mut s = BufReader::new(server.accept().unwrap().0);
+            let (_, h) = request(&mut s);
+            assert_eq!(header(&h, "authorization"), Some("Bearer fresh-tok"));
+            assert_eq!(header(&h, "range"), Some("bytes=1000-65535"));
+            let slice = &served[1000..65536];
+            answer(&mut s, "206 Partial Content", &format!("Content-Range: bytes 1000-65535/{}\r\n", served.len()), slice, slice.len(), None);
+
+            // 4. Server ignores Range and answers 200 OK for start > 0 -> rejected without draining.
+            let mut s = BufReader::new(server.accept().unwrap().0);
+            let _ = request(&mut s);
+            let _ = s.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 300000\r\nConnection: close\r\n\r\n");
+
+            // 5. Slow range read cancelled mid-body.
+            let mut s = BufReader::new(server.accept().unwrap().0);
+            let _ = request(&mut s);
+            let slice = &served[0..131072];
+            let head = format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-131071/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", served.len(), slice.len());
+            let _ = s.get_mut().write_all(head.as_bytes());
+            let _ = s.get_mut().write_all(&slice[..1024]);
+            let _ = s.get_mut().flush();
+            let _ = started_tx.send(());
+            std::thread::sleep(Duration::from_millis(200));
+            let _ = s.get_mut().write_all(&slice[1024..]);
+        });
+
+        let mut d = Drive::for_tests(format!("{base}/"));
+        d.token_url = format!("{base}/token");
+        let file = drive_file("vid1", "clip.mp4", Some(data.len() as u64), "video/mp4");
+        let got = d.read_range(&file, 1000, 65536, &|| true).unwrap();
+        assert_eq!(got, &data[1000..65536]);
+
+        // 200 OK when start > 0 is refused.
+        assert!(d.read_range(&file, 100, 200, &|| true).is_err());
+
+        // Google Docs export is refused.
+        let doc = drive_file("doc1", "clip.mp4", Some(1000), "application/vnd.google-apps.document");
+        assert!(d.read_range(&doc, 0, 100, &|| true).is_err());
+
+        // Cancelled before request.
+        assert_eq!(d.read_range(&file, 0, 100, &|| false).unwrap_err(), CANCELLED);
+
+        // Cancelled mid-body: wait until Step 5 has started answering so cancellation never races `accept()`.
+        let alive = AtomicBool::new(true);
+        let err = std::thread::scope(|sc| {
+            let h = sc.spawn(|| d.read_range(&file, 0, 131072, &|| alive.load(Ordering::Relaxed)));
+            started_rx.recv().unwrap();
+            alive.store(false, Ordering::Relaxed);
+            h.join().unwrap()
+        });
+        assert_eq!(err.unwrap_err(), CANCELLED);
+        fake.join().unwrap();
     }
 }

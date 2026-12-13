@@ -124,6 +124,15 @@ pub struct Account {
     forgotten: AtomicBool,
     /// [`cache::mark`] as it opened.
     mark: u64,
+    /// Pinned `(rev, size)` per path for one preview stream session.
+    pub(crate) stream_revs: Mutex<HashMap<String, StreamRev>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct StreamRev {
+    pub session: u64,
+    pub rev: String,
+    pub size: u64,
 }
 
 impl std::fmt::Debug for Account {
@@ -199,6 +208,7 @@ impl Account {
             saved_at: Mutex::new(None),
             forgotten: AtomicBool::new(false),
             mark,
+            stream_revs: Mutex::default(),
         })
     }
 

@@ -70,6 +70,7 @@ struct State {
     drop_append: bool,
     cut_download: Option<u64>,
     ranges: Vec<(String, u64)>,
+    range_spans: Vec<(String, u64, Option<u64>)>,
     tokens: u64,
     /// The next call to this route is done, but its answer never leaves (the connection drops).
     lose_answer: Option<String>,
@@ -376,6 +377,10 @@ impl Fake {
         self.st().ranges.clone()
     }
 
+    pub fn range_spans(&self) -> Vec<(String, u64, Option<u64>)> {
+        self.st().range_spans.clone()
+    }
+
     /// Each answer waits `ms` milliseconds, as a round trip to Dropbox would.
     pub fn delay(&self, ms: u64) {
         self.st().delay = Duration::from_millis(ms);
@@ -514,6 +519,16 @@ fn replay(conn: &TcpStream, req: &Request) {
     let _ = s.write_all(head.as_bytes());
     let _ = s.write_all(&req.body);
     let _ = s.read_to_end(&mut Vec::new());
+}
+
+fn parse_range(header: Option<&str>) -> (u64, Option<u64>) {
+    let Some(r) = header.and_then(|h| h.strip_prefix("bytes=")) else {
+        return (0, None);
+    };
+    let (a, b) = r.split_once('-').unwrap_or((r, ""));
+    let from = a.parse::<u64>().unwrap_or(0);
+    let to = (!b.is_empty()).then(|| b.parse::<u64>().ok()).flatten();
+    (from, to)
 }
 
 fn serve(state: &Arc<(Mutex<State>, Condvar)>, mut conn: TcpStream) {
@@ -774,8 +789,9 @@ fn serve(state: &Arc<(Mutex<State>, Condvar)>, mut conn: TcpStream) {
         },
         "files/download" => {
             let p = s("path");
-            let from = req.headers.get("range").and_then(|r| r.trim_start_matches("bytes=").trim_end_matches('-').parse::<u64>().ok()).unwrap_or(0);
+            let (from, to_incl) = parse_range(req.headers.get("range").map(String::as_str));
             st.ranges.push((p.clone(), from));
+            st.range_spans.push((p.clone(), from, to_incl));
             let found = match p.strip_prefix("rev:") {
                 Some(rev) => st.revs.get(rev).map(|(d, data)| (d.to_lowercase(), Node { display: d.clone(), dir: false, data: data.clone(), rev: rev.to_string() })),
                 None => st.nodes.get(&p.to_lowercase()).filter(|n| !n.dir).map(|n| (p.to_lowercase(), n.clone())),
@@ -785,10 +801,12 @@ fn serve(state: &Arc<(Mutex<State>, Condvar)>, mut conn: TcpStream) {
                 Some((l, n)) => {
                     let m = meta(&l, &n);
                     let header = crate::api::header_json(&m.to_string());
-                    let data = n.data[from as usize..].to_vec();
+                    let start = (from as usize).min(n.data.len());
+                    let end = to_incl.map_or(n.data.len(), |e| (e as usize).saturating_add(1).min(n.data.len())).max(start);
+                    let data = n.data[start..end].to_vec();
                     if let Some(cut) = st.cut_download.take() {
                         drop(st);
-                        let status = if from > 0 { "206 Partial Content" } else { "200 OK" };
+                        let status = if req.headers.contains_key("range") { "206 Partial Content" } else { "200 OK" };
                         let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nDropbox-API-Result: {header}\r\nConnection: close\r\n\r\n", data.len());
                         let _ = conn.write_all(head.as_bytes());
                         let _ = conn.write_all(&data[..cut as usize]);
@@ -796,7 +814,7 @@ fn serve(state: &Arc<(Mutex<State>, Condvar)>, mut conn: TcpStream) {
                         let _ = conn.shutdown(std::net::Shutdown::Both);
                         return;
                     }
-                    (if from > 0 { 206 } else { 200 }, vec![("Dropbox-API-Result".into(), header)], data)
+                    (if req.headers.contains_key("range") { 206 } else { 200 }, vec![("Dropbox-API-Result".into(), header)], data)
                 }
             }
         }

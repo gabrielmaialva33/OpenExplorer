@@ -22,14 +22,14 @@
 //! stepping away stops it.
 
 use std::cell::Cell;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use openexplorer_i18n::{t, tr};
-use rune::{Align, Cursor, El, Image, ImageCache, ImageLimits, Key, KeyEvent, MediaStream, Mods, Player, PlayerState, SurfaceFit, Tx, Waker, col, el, icon, row, text};
+use rune::{Align, ByteStream, Cursor, El, Image, ImageCache, ImageLimits, Key, KeyEvent, MediaStream, Mods, Player, PlayerState, SurfaceFit, Tx, Waker, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, ImageZoom, Kit, Preview, Slider, Spinner, image_zoom};
 
 use crate::layout::PICKER_PANE;
@@ -42,6 +42,11 @@ use crate::{Msg, State, icons, ui};
 /// PDF anywhere: past it, the preview says it's too large instead. A text file's is
 /// [`preview_text::CAP`].
 pub const CAP: u64 = 64 << 20;
+
+/// Block size fetched on demand and cached for remote media streaming (`512 KiB`).
+const STREAM_BLOCK: u64 = 512 << 10;
+/// Maximum cached blocks per open remote media stream (`24 × 512 KiB = 12 MiB`).
+const STREAM_CACHE_BLOCKS: usize = 24;
 
 /// Width of Rune's zoom bar under the image (`image_zoom::Preview`), which it centres on its own:
 /// 2 pt of padding each side, three 24 pt icon buttons (−, +, close), the level's 68 pt, a 1 pt
@@ -451,16 +456,235 @@ fn start_pdf(s: &mut State, e: Entry, loc: Location, seq: u64) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MediaPlan {
+    Local,
+    Stream(u64),
+    Buffered,
+    TooLarge,
+}
+
+fn is_google_doc(e: &Entry) -> bool {
+    e.mime.as_deref().is_some_and(|m| m.starts_with("application/vnd.google-apps."))
+}
+
+/// Decides how video or audio file `e` in `loc` is opened: local path, on-demand range stream
+/// (when over [`CAP`], sized, and supported by the provider), buffered into memory up to [`CAP`],
+/// or refused as too large.
+fn media_plan(e: &Entry, loc: &Location) -> MediaPlan {
+    if matches!(loc, Location::Local(_) | Location::Found(_)) {
+        return MediaPlan::Local;
+    }
+    let streamable = match loc {
+        Location::Drive { .. } | Location::DriveSearch(_) => !is_google_doc(e),
+        Location::Server { server, .. } => server.supports_stream(),
+        Location::Local(_) | Location::Found(_) | Location::Mock(_) | Location::Computer => false,
+    };
+    match e.size {
+        Some(len) if len > CAP && streamable => MediaPlan::Stream(len),
+        Some(len) if len > CAP => MediaPlan::TooLarge,
+        _ => MediaPlan::Buffered,
+    }
+}
+
+#[cfg(test)]
+type RangeReader = Arc<dyn Fn(u64, u64, &dyn Fn() -> bool) -> Result<Vec<u8>, String> + Send + Sync>;
+
+#[derive(Clone)]
+enum MediaRangeSource {
+    Drive { drive: Arc<openexplorer_gdrive::Drive>, file: openexplorer_gdrive::DriveFile },
+    Server { pool: Arc<openexplorer_remote::Pool>, server: openexplorer_remote::Server, path: String },
+    #[cfg(test)]
+    Custom(RangeReader),
+}
+
+struct BlockCache {
+    entries: Vec<(u64, Arc<[u8]>)>,
+    max_blocks: usize,
+}
+
+impl BlockCache {
+    fn new(max_blocks: usize) -> Self {
+        Self { entries: Vec::with_capacity(max_blocks), max_blocks }
+    }
+
+    fn get(&mut self, block: u64) -> Option<Arc<[u8]>> {
+        let pos = self.entries.iter().position(|(idx, _)| *idx == block)?;
+        let item = self.entries.remove(pos);
+        let bytes = item.1.clone();
+        self.entries.push(item);
+        Some(bytes)
+    }
+
+    fn put(&mut self, block: u64, bytes: Arc<[u8]>) {
+        if self.max_blocks == 0 {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|(idx, _)| *idx == block) {
+            self.entries.remove(pos);
+        } else if self.entries.len() >= self.max_blocks {
+            self.entries.remove(0);
+        }
+        self.entries.push((block, bytes));
+    }
+}
+
+/// On-demand range-backed [`ByteStream`] for cloud and server media files over [`CAP`], with a
+/// bounded block LRU cache and immediate cancellation when `latest != seq`.
+struct RemoteMediaStream {
+    source: MediaRangeSource,
+    len: u64,
+    mime: String,
+    ext: String,
+    latest: Arc<AtomicU64>,
+    seq: u64,
+    block_size: u64,
+    cache: Mutex<BlockCache>,
+}
+
+impl std::fmt::Debug for RemoteMediaStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let cached = self.cache.lock().map(|c| c.entries.len()).unwrap_or(0);
+        f.debug_struct("RemoteMediaStream")
+            .field("len", &self.len)
+            .field("mime", &self.mime)
+            .field("ext", &self.ext)
+            .field("seq", &self.seq)
+            .field("block_size", &self.block_size)
+            .field("cached_blocks", &cached)
+            .finish()
+    }
+}
+
+fn interrupted() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "")
+}
+
+impl RemoteMediaStream {
+    fn new(source: MediaRangeSource, len: u64, ext: String, latest: Arc<AtomicU64>, seq: u64, block_size: u64, max_blocks: usize) -> Self {
+        let mime = media_mime(&ext).to_string();
+        Self { source, len, mime, ext, latest, seq, block_size: block_size.max(1), cache: Mutex::new(BlockCache::new(max_blocks)) }
+    }
+
+    fn for_drive(drive: Arc<openexplorer_gdrive::Drive>, file: openexplorer_gdrive::DriveFile, len: u64, ext: String, latest: Arc<AtomicU64>, seq: u64) -> Self {
+        Self::new(MediaRangeSource::Drive { drive, file }, len, ext, latest, seq, STREAM_BLOCK, STREAM_CACHE_BLOCKS)
+    }
+
+    fn for_server(pool: Arc<openexplorer_remote::Pool>, server: openexplorer_remote::Server, path: String, len: u64, ext: String, latest: Arc<AtomicU64>, seq: u64) -> Self {
+        Self::new(MediaRangeSource::Server { pool, server, path }, len, ext, latest, seq, STREAM_BLOCK, STREAM_CACHE_BLOCKS)
+    }
+
+    fn alive(&self) -> bool {
+        self.latest.load(Ordering::Relaxed) == self.seq
+    }
+
+    fn cache_get(&self, block: u64) -> Option<Arc<[u8]>> {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(block)
+    }
+
+    fn cache_put(&self, block: u64, bytes: Arc<[u8]>) {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).put(block, bytes);
+    }
+
+    fn fetch_block(&self, start: u64, end: u64) -> io::Result<Vec<u8>> {
+        if !self.alive() {
+            return Err(interrupted());
+        }
+        let keep_going = || self.latest.load(Ordering::Relaxed) == self.seq;
+        let res = match &self.source {
+            MediaRangeSource::Drive { drive, file } => drive.read_range(file, start, end, &keep_going),
+            MediaRangeSource::Server { pool, server, path } => {
+                let mut conn = pool
+                    .take(server, || openexplorer_remote::store::secret(&server.id))
+                    .map_err(|e| if !self.alive() { interrupted() } else { io::Error::other(e) })?;
+                if !self.alive() {
+                    conn.done();
+                    return Err(interrupted());
+                }
+                let out = conn.read_range(path, self.seq, start, end, &keep_going);
+                conn.done();
+                out
+            }
+            #[cfg(test)]
+            MediaRangeSource::Custom(f) => f(start, end, &keep_going),
+        };
+        res.map_err(|e| {
+            if !self.alive() || e == openexplorer_remote::CANCELLED || e == openexplorer_gdrive::CANCELLED {
+                interrupted()
+            } else {
+                io::Error::other(e)
+            }
+        })
+    }
+}
+
+impl ByteStream for RemoteMediaStream {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn mime(&self) -> &str {
+        &self.mime
+    }
+
+    fn ext(&self) -> &str {
+        &self.ext
+    }
+
+    fn read_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<usize> {
+        if !self.alive() {
+            return Err(interrupted());
+        }
+        if dst.is_empty() || offset >= self.len {
+            return Ok(0);
+        }
+        let target_end = offset.saturating_add(dst.len() as u64).min(self.len);
+        let target_len = (target_end - offset) as usize;
+        let mut cursor = offset;
+        let mut written = 0usize;
+        while cursor < target_end {
+            if !self.alive() {
+                return Err(interrupted());
+            }
+            let block_idx = cursor / self.block_size;
+            let block_start = block_idx * self.block_size;
+            let in_block = (cursor - block_start) as usize;
+            let block = match self.cache_get(block_idx) {
+                Some(b) => b,
+                None => {
+                    let block_end = (block_start + self.block_size).min(self.len);
+                    let bytes = self.fetch_block(block_start, block_end)?;
+                    if !self.alive() {
+                        return Err(interrupted());
+                    }
+                    let arc: Arc<[u8]> = Arc::from(bytes);
+                    self.cache_put(block_idx, arc.clone());
+                    arc
+                }
+            };
+            if in_block >= block.len() {
+                break;
+            }
+            let take = (block.len() - in_block).min(target_len - written);
+            dst[written..written + take].copy_from_slice(&block[in_block..in_block + take]);
+            written += take;
+            cursor += take as u64;
+        }
+        Ok(written)
+    }
+}
+
 /// Plays video or audio file `e` in `loc`: one here from its path, whatever its size; one in a
-/// cloud or on a server once read into memory on a thread, at most [`CAP`] (its bytes come as
-/// [`Msg::PreviewMedia`], and [`arrived_media`] plays them). A format the system's player
-/// doesn't open, or one elsewhere over the cap, says why at once, nothing read.
+/// cloud or on a server either streamed on demand when over [`CAP`] and supported by the provider,
+/// or read into memory up to [`CAP`] (its bytes come as [`Msg::PreviewMedia`], and [`arrived_media`]
+/// plays them). A format the system's player doesn't open, or one elsewhere over the cap without
+/// streaming support, says why at once, nothing read.
 fn start_media(s: &mut State, e: Entry, loc: Location, seq: u64) {
     let Some(lb) = &mut s.preview else { return };
-    let here = matches!(loc, Location::Local(_) | Location::Found(_));
+    let plan = media_plan(&e, &loc);
     lb.shown = if !plays(&e) {
         Shown::Failed(t!("preview.no_preview_for_this_format").into())
-    } else if !here && e.size.is_some_and(|n| n > CAP) {
+    } else if plan == MediaPlan::TooLarge {
         Shown::Failed(too_large(CAP))
     } else {
         Shown::Loading
@@ -470,22 +694,44 @@ fn start_media(s: &mut State, e: Entry, loc: Location, seq: u64) {
     }
     let Some(waker) = s.waker.clone() else { return };
     let (latest, doing, volume, muted) = (s.previews.latest.clone(), t!("preview.read_the_file"), lb.volume, lb.muted);
-    match &loc {
-        Location::Local(_) | Location::Found(_) => {
+    match (&loc, plan) {
+        (_, MediaPlan::Local) => {
             let Some(path) = loc.local_path(&e) else { return };
             let player = if e.kind() == Kind::Audio { Player::audio(path) } else { Player::file(path) };
             lb.shown = Shown::Media(play(player, waker, volume, muted));
             return;
         }
+        (Location::Drive { .. } | Location::DriveSearch(_), MediaPlan::Stream(len)) => {
+            let Some(email) = crate::actions::item_account(&loc, &e).map(str::to_string) else { return };
+            let file = crate::actions::drive_file(&e);
+            let ext = e.ext().unwrap_or_default();
+            if let Some(drive) = s.drives.get(&email).cloned() {
+                let stream = MediaStream::new(Arc::new(RemoteMediaStream::for_drive(drive, file, len, ext, latest, seq)));
+                lb.shown = Shown::Media(play_stream(&e, stream, waker, volume, muted));
+                return;
+            }
+            let account = crate::AccountRef::of(s, &email);
+            crate::background(s, move |emit| {
+                let result = account.open(emit).map(|drive| MediaStream::new(Arc::new(RemoteMediaStream::for_drive(drive, file, len, ext, latest, seq))));
+                emit(Msg::PreviewStream { seq, result });
+            });
+        }
+        (Location::Server { server, .. }, MediaPlan::Stream(len)) => {
+            let Some(path) = crate::servers::path_of(&loc, &e) else { return };
+            let ext = e.ext().unwrap_or_default();
+            let stream = MediaStream::new(Arc::new(RemoteMediaStream::for_server(s.servers.pool.clone(), (**server).clone(), path, len, ext, latest, seq)));
+            lb.shown = Shown::Media(play_stream(&e, stream, waker, volume, muted));
+            return;
+        }
         // The bytes go to the window's thread ready for the player: a copy of up to 64 MB
         // made here, not there.
-        Location::Drive { .. } | Location::DriveSearch(_) => {
+        (Location::Drive { .. } | Location::DriveSearch(_), MediaPlan::Buffered) => {
             let Some(email) = crate::actions::item_account(&loc, &e).map(str::to_string) else { return };
             let file = crate::actions::drive_file(&e);
             let work = move |d: &openexplorer_gdrive::Drive| read_drive(d, &file, &latest, seq, CAP).map(Arc::<[u8]>::from);
             crate::drive_task(s, &email, doing, work, move |result| Msg::PreviewMedia { seq, result });
         }
-        Location::Server { server, .. } => {
+        (Location::Server { server, .. }, MediaPlan::Buffered) => {
             let Some(path) = crate::servers::path_of(&loc, &e) else { return };
             let (pool, server) = (s.servers.pool.clone(), (**server).clone());
             crate::background(s, move |emit| {
@@ -493,7 +739,7 @@ fn start_media(s: &mut State, e: Entry, loc: Location, seq: u64) {
                 emit(Msg::PreviewMedia { seq, result });
             });
         }
-        Location::Mock(_) | Location::Computer => return,
+        (Location::Local(_) | Location::Found(_) | Location::Mock(_) | Location::Computer, _) | (_, MediaPlan::TooLarge) => return,
     }
     if let Some(lb) = &mut s.preview {
         lb.reading = true;
@@ -508,6 +754,11 @@ fn play(player: Player, waker: Waker, volume: f32, muted: bool) -> Player {
     player.set_waker(waker);
     player.play();
     player
+}
+
+fn play_stream(e: &Entry, stream: MediaStream, waker: Waker, volume: f32, muted: bool) -> Player {
+    let player = if e.kind() == Kind::Audio { Player::audio_stream(stream) } else { Player::stream(stream) };
+    play(player, waker, volume, muted)
 }
 
 /// What a read on a thread brought for video or audio file `seq`: its bytes, played from
@@ -525,9 +776,25 @@ pub fn arrived_media(s: &mut State, seq: u64, result: Result<Arc<[u8]>, String>)
         Ok(bytes) => {
             let ext = e.ext().unwrap_or_default();
             let stream = MediaStream::from_bytes(bytes, media_mime(&ext), ext);
-            let player = if e.kind() == Kind::Audio { Player::audio_stream(stream) } else { Player::stream(stream) };
-            Shown::Media(play(player, waker, volume, muted))
+            Shown::Media(play_stream(e, stream, waker, volume, muted))
         }
+        Err(why) => Shown::Failed(why),
+    };
+}
+
+/// What opening a streaming account brought for video or audio file `seq`: its stream, played on
+/// demand, or why not. One for a file left behind is dropped.
+pub fn arrived_stream(s: &mut State, seq: u64, result: Result<MediaStream, String>) {
+    let Some(lb) = &mut s.preview else { return };
+    if lb.seq != seq {
+        return;
+    }
+    let Some(waker) = s.waker.clone() else { return };
+    lb.reading = false;
+    let e = &lb.items[lb.at];
+    let (volume, muted) = (lb.volume, lb.muted);
+    lb.shown = match result {
+        Ok(stream) => Shown::Media(play_stream(e, stream, waker, volume, muted)),
         Err(why) => Shown::Failed(why),
     };
 }
@@ -3610,5 +3877,202 @@ mod tests {
         let (cx, cy) = rt.find(rune_kit::image_zoom::CLOSE_KEY).unwrap();
         click_at(&mut rt, cx, cy);
         assert!(!is_open(&mut rt), "close button closes preview");
+    }
+
+    #[test]
+    fn remote_media_stream_coalesces_short_probes_seeks_and_handles_eof() {
+        let data: Vec<u8> = (0..1500u32).map(|i| (i * 29 % 251) as u8).collect();
+        let fetched = Arc::new(Mutex::new(Vec::<(u64, u64)>::new()));
+        let (data_srv, fetched_srv) = (data.clone(), fetched.clone());
+        let latest = Arc::new(AtomicU64::new(7));
+        let stream = RemoteMediaStream::new(
+            MediaRangeSource::Custom(Arc::new(move |start, end, keep_going| {
+                assert!(keep_going());
+                fetched_srv.lock().unwrap().push((start, end));
+                Ok(data_srv[start as usize..end as usize].to_vec())
+            })),
+            data.len() as u64,
+            "mp4".into(),
+            latest,
+            7,
+            512,
+            4,
+        );
+
+        // Multiple short probes inside block 0 trigger only 1 fetch.
+        let mut buf = [0u8; 8];
+        assert_eq!(stream.read_at(0, &mut buf).unwrap(), 8);
+        assert_eq!(&buf, &data[0..8]);
+        assert_eq!(stream.read_at(16, &mut buf).unwrap(), 8);
+        assert_eq!(&buf, &data[16..24]);
+        assert_eq!(stream.read_at(400, &mut buf).unwrap(), 8);
+        assert_eq!(&buf, &data[400..408]);
+        assert_eq!(fetched.lock().unwrap().as_slice(), &[(0, 512)]);
+
+        // Out-of-order seek to tail block (clamped to len) and back to block 0 (still cached).
+        let mut tail = [0u8; 64];
+        assert_eq!(stream.read_at(1480, &mut tail).unwrap(), 20);
+        assert_eq!(&tail[..20], &data[1480..1500]);
+        assert_eq!(stream.read_at(100, &mut buf).unwrap(), 8);
+        assert_eq!(&buf, &data[100..108]);
+        assert_eq!(fetched.lock().unwrap().as_slice(), &[(0, 512), (1024, 1500)]);
+
+        // Cross-block read spanning block 0 and block 1.
+        let mut span = [0u8; 32];
+        assert_eq!(stream.read_at(500, &mut span).unwrap(), 32);
+        assert_eq!(&span, &data[500..532]);
+        assert_eq!(fetched.lock().unwrap().as_slice(), &[(0, 512), (1024, 1500), (512, 1024)]);
+
+        // EOF and beyond-EOF return 0; empty dst returns 0.
+        assert_eq!(stream.read_at(1500, &mut buf).unwrap(), 0);
+        assert_eq!(stream.read_at(99_999, &mut buf).unwrap(), 0);
+        assert_eq!(stream.read_at(0, &mut []).unwrap(), 0);
+    }
+
+    #[test]
+    fn remote_media_stream_evicts_lru_bounded_cache() {
+        let data: Vec<u8> = (0..512u32).map(|i| i as u8).collect();
+        let fetches = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let (data_srv, fetches_srv) = (data.clone(), fetches.clone());
+        let stream = RemoteMediaStream::new(
+            MediaRangeSource::Custom(Arc::new(move |start, end, _| {
+                fetches_srv.lock().unwrap().push(start);
+                Ok(data_srv[start as usize..end as usize].to_vec())
+            })),
+            data.len() as u64,
+            "mp4".into(),
+            Arc::new(AtomicU64::new(1)),
+            1,
+            64,
+            2,
+        );
+
+        let mut b = [0u8; 4];
+        // Fill cache with blocks 0 and 1.
+        stream.read_at(0, &mut b).unwrap();
+        stream.read_at(64, &mut b).unwrap();
+        // Touch block 0 again so block 1 becomes least recently used.
+        stream.read_at(8, &mut b).unwrap();
+        // Read block 2 -> evicts block 1, keeps block 0 and block 2.
+        stream.read_at(128, &mut b).unwrap();
+        assert_eq!(stream.cache.lock().unwrap().entries.len(), 2);
+        // Block 0 is still cached (no new fetch), block 1 must be fetched again.
+        let before = fetches.lock().unwrap().len();
+        stream.read_at(12, &mut b).unwrap();
+        assert_eq!(fetches.lock().unwrap().len(), before);
+        stream.read_at(68, &mut b).unwrap();
+        assert_eq!(fetches.lock().unwrap().len(), before + 1);
+    }
+
+    #[test]
+    fn remote_media_stream_cancels_immediately_when_latest_changes() {
+        let latest = Arc::new(AtomicU64::new(10));
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_srv = calls.clone();
+        let latest_srv = latest.clone();
+        let stream = RemoteMediaStream::new(
+            MediaRangeSource::Custom(Arc::new(move |_, _, keep_going| {
+                calls_srv.fetch_add(1, Ordering::Relaxed);
+                latest_srv.store(11, Ordering::Relaxed);
+                if !keep_going() {
+                    return Err(openexplorer_remote::CANCELLED.into());
+                }
+                Ok(vec![1; 64])
+            })),
+            1024,
+            "mp4".into(),
+            latest.clone(),
+            10,
+            64,
+            4,
+        );
+
+        // Cancelled during fetch -> Interrupted, nothing cached.
+        let mut buf = [0u8; 16];
+        let err = stream.read_at(0, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(stream.cache.lock().unwrap().entries.is_empty());
+
+        // Subsequent read_at while latest != seq fails immediately without calling source.
+        let err = stream.read_at(0, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn provider_routing_over_and_under_cap() {
+        use openexplorer_remote::{Protocol, Server};
+        let server = |protocol: Protocol| Server {
+            id: "s".into(),
+            name: "s".into(),
+            protocol,
+            brand: None,
+            host: "h".into(),
+            port: protocol.default_port(),
+            user: String::new(),
+            root: "/".into(),
+            key: None,
+            host_key: None,
+            cert: None,
+            connections: 4,
+            implicit: false,
+            base_id: String::new(),
+            base_path: Vec::new(),
+            base: None,
+        };
+        let sized = |name: &str, size: Option<u64>| Entry { size, ..entry(name) };
+        let over = sized("movie.mp4", Some(CAP + 1));
+        let under = sized("clip.mp4", Some(CAP));
+        let no_size = sized("stream.mp4", None);
+
+        assert_eq!(media_plan(&over, &Location::Local(PathBuf::from("C:\\v"))), MediaPlan::Local);
+        assert_eq!(media_plan(&over, &Location::Mock(Vec::new())), MediaPlan::TooLarge);
+        assert_eq!(media_plan(&under, &Location::Mock(Vec::new())), MediaPlan::Buffered);
+
+        // Google Drive: binary files > CAP stream; <= CAP or None buffer; Google Docs > CAP refuse.
+        let drive = Location::drive("ana@gmail.com", crate::model::Space::MyDrive);
+        assert_eq!(media_plan(&over, &drive), MediaPlan::Stream(CAP + 1));
+        assert_eq!(media_plan(&under, &drive), MediaPlan::Buffered);
+        assert_eq!(media_plan(&no_size, &drive), MediaPlan::Buffered);
+        let gdoc = Entry { mime: Some("application/vnd.google-apps.document".into()), ..over.clone() };
+        assert_eq!(media_plan(&gdoc, &drive), MediaPlan::TooLarge);
+
+        // Streaming servers/clouds: > CAP stream; <= CAP or None buffer.
+        for p in [Protocol::Sftp, Protocol::Dav, Protocol::Davs, Protocol::Mega, Protocol::Dropbox, Protocol::B2, Protocol::OneDrive] {
+            let loc = Location::Server { server: Box::new(server(p)), path: Vec::new(), find: None };
+            assert_eq!(media_plan(&over, &loc), MediaPlan::Stream(CAP + 1), "{p:?}");
+            assert_eq!(media_plan(&under, &loc), MediaPlan::Buffered, "{p:?}");
+            assert_eq!(media_plan(&no_size, &loc), MediaPlan::Buffered, "{p:?}");
+        }
+
+        // Non-streaming servers/wrappers: keep CAP = 64 MB limit.
+        for p in [Protocol::Crypt, Protocol::Ftp, Protocol::Ftps, Protocol::Telegram] {
+            let loc = Location::Server { server: Box::new(server(p)), path: Vec::new(), find: None };
+            assert_eq!(media_plan(&over, &loc), MediaPlan::TooLarge, "{p:?}");
+            assert_eq!(media_plan(&under, &loc), MediaPlan::Buffered, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn player_stream_smoke_over_clip_mp4_and_debug_redacts_secrets() {
+        let clip = include_bytes!("../tests/data/clip.mp4");
+        let stream_impl = Arc::new(RemoteMediaStream::new(
+            MediaRangeSource::Custom(Arc::new(move |start, end, _| Ok(clip[start as usize..end as usize].to_vec()))),
+            clip.len() as u64,
+            "mp4".into(),
+            Arc::new(AtomicU64::new(1)),
+            1,
+            4096,
+            8,
+        ));
+        let dbg = format!("{stream_impl:?}");
+        assert!(dbg.contains("RemoteMediaStream") && !dbg.contains("Bearer") && !dbg.contains("Basic"), "{dbg}");
+        let ms = MediaStream::new(stream_impl);
+        assert_eq!((ms.len(), ms.mime(), ms.ext()), (clip.len() as u64, "video/mp4", "mp4"));
+        let player = Player::stream(ms);
+        player.play();
+        assert!(!player.is_audio());
+        player.pause();
     }
 }
