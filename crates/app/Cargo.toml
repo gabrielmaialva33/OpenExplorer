@@ -4,9 +4,9 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-# `avif` and `jxl`: the image preview opens AVIF and JPEG XL photos (rav1d and jxl-oxide, in
-# Rust, on every platform).
-rune = { workspace = true, features = ["avif", "jxl"] }
+# `avif`, `jxl`, `exr` and `heif`: the image preview opens AVIF, JPEG XL, OpenEXR (pure Rust)
+# and HEIF/HEIC (system libheif loaded at runtime) photos.
+rune = { workspace = true, features = ["avif", "jxl", "exr", "heif"] }
 # `markdown`: the release notes in the update window, and Markdown files in the preview.
 rune-kit = { workspace = true, features = ["markdown"] }
 # The preview reads text files in UTF-16 and Windows-1252 too.

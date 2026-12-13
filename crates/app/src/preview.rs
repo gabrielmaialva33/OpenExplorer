@@ -12,8 +12,9 @@
 //! drawn on a thread of its own. The newest file asked for wins: a read for one left behind
 //! stops, and what it brings is dropped.
 //!
-//! On Windows, an image on this computer Rune can't show (HEIC, camera RAW, over 8192 pixels a
-//! side) shows the large thumbnail Windows makes of it instead, when Windows can make one.
+//! On Windows, an image on this computer Rune can't show (HEIC without system libheif, camera
+//! RAW, over 8192 pixels a side) shows the large thumbnail Windows makes of it instead, when
+//! Windows can make one.
 //!
 //! A video or an audio file plays with Rune's player (Media Foundation on Windows, AVFoundation
 //! on macOS, GStreamer on Linux), with sound, as it opens: one on this computer from its path,
@@ -69,6 +70,9 @@ thread_local! {
 pub struct Previews {
     images: Option<ImageCache>,
     latest: Arc<AtomicU64>,
+    /// System `libheif` was already seen missing in this process, so subsequent HEIF/HEIC files
+    /// skip decoding/downloading and go straight to Windows' thumbnail or the fallback card.
+    heif_unavailable: bool,
 }
 
 impl Previews {
@@ -198,12 +202,18 @@ fn media_mime(ext: &str) -> &'static str {
     }
 }
 
-/// The formats this build decodes. Other images (HEIC, RAW) show why there's no preview, and
-/// nothing is downloaded for them; on Windows, one here shows Windows' thumbnail. RAW files stay
-/// away from the decoder even when shaped like a TIFF (NEF, ARW, DNG): it would show the small
-/// picture inside, or the sensor's data, as if it were the photo.
+/// The formats this build decodes: standard web/desktop images, AVIF, JPEG XL, OpenEXR, and
+/// HEIF/HEIC (via system `libheif` loaded at runtime; when it isn't installed, `tick` falls back
+/// to Windows' thumbnail on a local file or says the format has no preview). Other images (RAW)
+/// show why there's no preview, and nothing is downloaded for them; on Windows, one here shows
+/// Windows' thumbnail. RAW files stay away from the decoder even when shaped like a TIFF (NEF, ARW,
+/// DNG): it would show the small picture inside, or the sensor's data, as if it were the photo.
 fn decodes(e: &Entry) -> bool {
-    matches!(e.ext().as_deref(), Some("jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "ico" | "svg" | "tif" | "tiff" | "avif" | "jxl"))
+    matches!(e.ext().as_deref(), Some("jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "heic" | "heif" | "ico" | "svg" | "tif" | "tiff" | "avif" | "jxl" | "exr"))
+}
+
+fn is_heif(e: &Entry) -> bool {
+    matches!(e.ext().as_deref(), Some("heic" | "heif"))
 }
 
 /// Why a file over `cap` bytes has no preview.
@@ -311,9 +321,10 @@ pub fn start(s: &mut State) {
     if is_media(&e) {
         return start_media(s, e, loc, seq);
     }
+    let can_decode = decodes(&e) && !(s.previews.heif_unavailable && is_heif(&e));
     let Some(lb) = &mut s.preview else { return };
     let here = matches!(loc, Location::Local(_) | Location::Found(_));
-    lb.shown = if !decodes(&e) {
+    lb.shown = if !can_decode {
         let why = t!("preview.no_preview_for_this_format").into();
         if cfg!(windows) && here { Shown::Shell(why) } else { Shown::Failed(why) }
     } else if e.size.is_some_and(|n| n > CAP) {
@@ -950,41 +961,18 @@ pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         return true;
     }
     let mut changed = false;
-    if let Shown::Image(image) = &lb.shown
+    let image_error = if let Shown::Image(image) = &lb.shown
         && !lb.landed
         && image.is_ready()
     {
         lb.landed = true;
         changed = true;
-        // A file here that didn't decode: its header says whether it's too large or unreadable
-        // (just read by the decoder, so this read comes from the system's cache). Too large, Rune
-        // scales it down; failing that, on Windows, it shows Windows' thumbnail when there's one.
-        // A thumbnail asked for first (a file over CAP, a format Rune doesn't read) isn't followed
-        // by Rune reading the file.
-        if image.error().is_some()
-            && let Some(path) = lb.loc.local_path(&lb.items[lb.at])
-        {
-            let size = imagesize::size(&path);
-            if !lb.scaled
-                && !lb.asked_shell
-                && too_wide(&size)
-                && let Some(images) = &s.previews.images
-            {
-                lb.scaled = true;
-                lb.landed = false;
-                lb.shown = Shown::Image(images.file_scaled_with_limits(path, MAX_SIDE as f32, 1.0, BIG));
-            } else if cfg!(windows) && !lb.asked_shell && too_wide(&size) {
-                lb.shown = Shown::Shell(undecoded(size));
-                lb.asked_shell = true;
-                let seq = lb.seq;
-                from_shell(s, path, seq);
-            } else {
-                lb.shown = Shown::Failed(undecoded(size));
-            }
-        } else if image.error().is_some() && lb.scaled {
-            // Read from elsewhere: scaled down because it's too wide.
-            lb.shown = Shown::Failed(t!("preview.too_many_pixels").into());
-        }
+        image.error().map(|e| (is_heif_unavailable(&e.0), is_over_budget(&e.0)))
+    } else {
+        None
+    };
+    if let Some((no_heif, over_budget)) = image_error {
+        handle_image_error(s, no_heif, over_budget);
     }
     // A PDF asks for what its pages lack at the zoom shown (it changed, or the window did),
     // and keeps its place through a zoom.
@@ -1021,6 +1009,67 @@ pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed |= s.preview_zoom.poll(now, tx);
     }
     changed
+}
+
+/// Whether Rune failed to decode a HEIF/HEIC image because system `libheif` isn't installed.
+fn is_heif_unavailable(err: &str) -> bool {
+    err.starts_with("HEIF/HEIC codec unavailable")
+}
+
+/// Whether Rune refused an image because its decoded or float-source buffer exceeds the pixel
+/// budget (e.g. a 12/16 bpp OpenEXR under 8192 px a side but over 256 MiB).
+fn is_over_budget(err: &str) -> bool {
+    err.contains("exceeds pixel budget")
+}
+
+/// Replaces an image Rune couldn't decode: when `libheif` isn't installed (`no_heif`), remembers
+/// that for the session, asks Windows' shell thumbnail for a local file, and elsewhere or in a
+/// cloud says the format has no preview; otherwise a local file too wide or heavy for Rune is
+/// scaled down or sent to Windows, or marked unreadable / too many pixels.
+fn handle_image_error(s: &mut State, no_heif: bool, over_budget: bool) {
+    if no_heif {
+        s.previews.heif_unavailable = true;
+    }
+    let Some(lb) = &mut s.preview else { return };
+    if no_heif {
+        if cfg!(windows)
+            && !lb.asked_shell
+            && let Some(path) = lb.loc.local_path(&lb.items[lb.at])
+        {
+            lb.shown = Shown::Shell(t!("preview.no_preview_for_this_format").into());
+            lb.asked_shell = true;
+            let seq = lb.seq;
+            from_shell(s, path, seq);
+        } else {
+            lb.shown = Shown::Failed(t!("preview.no_preview_for_this_format").into());
+        }
+    } else if let Some(path) = lb.loc.local_path(&lb.items[lb.at]) {
+        // A file here that didn't decode: its header says whether it's too large or unreadable
+        // (just read by the decoder, so this read comes from the system's cache). Too large, Rune
+        // scales it down; failing that, on Windows, it shows Windows' thumbnail when there's one.
+        let size = imagesize::size(&path);
+        if !lb.scaled
+            && !lb.asked_shell
+            && too_wide(&size)
+            && let Some(images) = &s.previews.images
+        {
+            lb.scaled = true;
+            lb.landed = false;
+            lb.shown = Shown::Image(images.file_scaled_with_limits(path, MAX_SIDE as f32, 1.0, BIG));
+        } else if cfg!(windows) && !lb.asked_shell && (too_wide(&size) || over_budget) {
+            let why = if over_budget { t!("preview.too_many_pixels").into() } else { undecoded(size) };
+            lb.shown = Shown::Shell(why);
+            lb.asked_shell = true;
+            let seq = lb.seq;
+            from_shell(s, path, seq);
+        } else {
+            let why = if over_budget { t!("preview.too_many_pixels").into() } else { undecoded(size) };
+            lb.shown = Shown::Failed(why);
+        }
+    } else if lb.scaled || over_budget {
+        // Read from elsewhere: scaled down or exceeded pixel budget.
+        lb.shown = Shown::Failed(t!("preview.too_many_pixels").into());
+    }
 }
 
 /// Whether a headless `--settle` capture can be taken: no image is still decoding, nor Windows'
@@ -1684,8 +1733,8 @@ mod tests {
         assert!(unpack(vec![1, 2, 3]).is_none(), "shorter than the sizes");
     }
 
-    /// A file here that only claims to be a HEIC (noise, the same each run): no thumbnail from
-    /// Windows either, so the preview says the format has none.
+    /// A file here that only claims to be a HEIC (noise, the same each run): Rune's decoder tries
+    /// it and refuses it as unreadable.
     #[test]
     fn a_broken_heic_here_has_no_preview() {
         let dir = std::env::temp_dir().join("openexplorer-preview-test-heic");
@@ -1694,7 +1743,7 @@ mod tests {
         std::fs::write(dir.join("broken.heic"), noise).unwrap();
         let mut s = opened_here(dir, "broken.heic");
         pump(&mut s);
-        assert!(matches!(&s.preview.as_ref().unwrap().shown, Shown::Failed(why) if why == t!("preview.no_preview_for_this_format")));
+        assert!(matches!(&s.preview.as_ref().unwrap().shown, Shown::Failed(why) if why == t!("preview.couldnt_read_this_image")));
     }
 
     /// A camera RAW shaped like a TIFF (as NEF and DNG are) never reaches Rune's decoder, which
@@ -1994,10 +2043,90 @@ mod tests {
 
     /// Formats this build can't decode go straight to why, nothing read.
     #[test]
-    fn heic_has_no_preview() {
-        let mut s = state_on(0, &["IMG_2041.HEIC", "b.png"], "IMG_2041.HEIC");
+    fn dng_has_no_preview() {
+        let mut s = state_on(0, &["IMG_2041.DNG", "b.png"], "IMG_2041.DNG");
         assert!(open(&mut s, 0));
         assert!(matches!(&s.preview.as_ref().unwrap().shown, Shown::Failed(why) if why == t!("preview.no_preview_for_this_format")));
+    }
+
+    /// When system `libheif` is missing (`HeifError::CodecUnavailable`), `tick` asks Windows for
+    /// a shell thumbnail on a local file (if not yet asked) and says the format has no preview
+    /// elsewhere or on a cloud/server file.
+    #[test]
+    fn heic_without_libheif_falls_back_cleanly() {
+        assert!(is_heif_unavailable("HEIF/HEIC codec unavailable: could not load system libheif"));
+        assert!(!is_heif_unavailable("HEIF/HEIC decode failed: corrupt bitstream"));
+
+        // Local file: on Windows it asks the shell thumbnail once; elsewhere it fails with
+        // no_preview_for_this_format.
+        let dir = std::env::temp_dir().join("openexplorer-preview-test-no-libheif");
+        let _ = std::fs::create_dir_all(&dir);
+        let heic_ftyp = b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic";
+        std::fs::write(dir.join("photo.heic"), heic_ftyp).unwrap();
+        let mut s = opened_here(dir.clone(), "photo.heic");
+        handle_image_error(&mut s, true, false);
+        assert!(s.previews.heif_unavailable, "remembered for the session");
+        let lb = s.preview.as_ref().unwrap();
+        let expected: String = t!("preview.no_preview_for_this_format").into();
+        if cfg!(windows) {
+            assert!(lb.asked_shell);
+            assert!(matches!(&lb.shown, Shown::Shell(why) if *why == expected));
+            // Second failure after shell already asked falls through to Failed, never looping.
+            handle_image_error(&mut s, true, false);
+            assert!(matches!(&s.preview.as_ref().unwrap().shown, Shown::Failed(why) if *why == expected));
+        } else {
+            assert!(!lb.asked_shell);
+            assert!(matches!(&lb.shown, Shown::Failed(why) if *why == expected));
+        }
+
+        // Cloud / remote file (no local path): always Failed with no_preview_for_this_format, and
+        // once `heif_unavailable` is remembered, subsequent `start()` skips loading/downloading.
+        let mut s = state_on(0, &["photo.heic", "next.heif"], "photo.heic");
+        s.previews.start(ImageCache::new(Arc::new(|| {})));
+        assert!(open(&mut s, 0));
+        let seq = s.preview.as_ref().unwrap().seq;
+        arrived(&mut s, seq, Ok(heic_ftyp.to_vec()));
+        handle_image_error(&mut s, true, false);
+        assert!(s.previews.heif_unavailable);
+        assert!(matches!(&s.preview.as_ref().unwrap().shown, Shown::Failed(why) if *why == expected));
+        step(&mut s, 1);
+        assert!(matches!(&s.preview.as_ref().unwrap().shown, Shown::Failed(why) if *why == expected));
+
+        // Subsequent local HEIC once `heif_unavailable` is set goes straight to shell/failed
+        // without asking Rune to read the file again.
+        let mut s2 = init();
+        s2.previews.heif_unavailable = true;
+        s2.panes[0] = Pane::new(Location::Local(dir.clone()));
+        crate::load(&mut s2, 0);
+        s2.panes[0].cursor = Some("photo.heic".into());
+        assert!(open(&mut s2, 0));
+        let lb2 = s2.preview.as_ref().unwrap();
+        if cfg!(windows) {
+            assert!(lb2.asked_shell);
+            assert!(matches!(&lb2.shown, Shown::Shell(why) if *why == expected));
+        } else {
+            assert!(!lb2.asked_shell);
+            assert!(matches!(&lb2.shown, Shown::Failed(why) if *why == expected));
+        }
+
+        // End-to-end through `tick()` when `libheif` is not installed on this machine.
+        let probe = s.previews.images.as_ref().unwrap().load(heic_ftyp.to_vec());
+        let _ = probe.wait();
+        if probe.error().is_some_and(|e| is_heif_unavailable(&e.0)) {
+            let mut s = state_on(0, &["photo.heic"], "photo.heic");
+            s.previews.start(ImageCache::new(Arc::new(|| {})));
+            assert!(open(&mut s, 0));
+            let seq = s.preview.as_ref().unwrap().seq;
+            arrived(&mut s, seq, Ok(heic_ftyp.to_vec()));
+            pump(&mut s);
+            assert!(matches!(&s.preview.as_ref().unwrap().shown, Shown::Failed(why) if *why == expected));
+
+            let mut s = opened_here(dir.clone(), "photo.heic");
+            pump(&mut s);
+            let lb = s.preview.as_ref().unwrap();
+            assert_eq!(lb.asked_shell, cfg!(windows));
+            assert!(matches!(&lb.shown, Shown::Failed(why) if *why == expected));
+        }
     }
 
     /// `bytes` as Space previews them, decoded: as file `name` in a folder here, and as the
@@ -2058,6 +2187,32 @@ mod tests {
         let image = previewed("a.tif", tiff.get_ref());
         assert_eq!(image.intrinsic_size(), Some([4.0, 2.0]));
         assert_eq!(colours(&image), FOUR_BY_TWO);
+    }
+
+    /// An OpenEXR decodes (both from disk and from a cloud).
+    #[test]
+    fn an_exr_decodes() {
+        let pixels = |x: u32, y: u32| image::Rgb(match (x < 2, y == 0) {
+            (true, true) => [1.0, 0.0, 0.0],
+            (false, true) => [0.0, 1.0, 0.0],
+            (true, false) => [0.0, 0.0, 1.0],
+            (false, false) => [1.0, 1.0, 1.0],
+        });
+        let mut exr = std::io::Cursor::new(Vec::new());
+        image::Rgb32FImage::from_fn(4, 2, pixels).write_to(&mut exr, image::ImageFormat::OpenExr).unwrap();
+        let image = previewed("a.exr", exr.get_ref());
+        assert_eq!(image.intrinsic_size(), Some([4.0, 2.0]));
+        assert_eq!(colours(&image), FOUR_BY_TWO);
+
+        // Over-budget OpenEXR (<= 8192 px a side, > 256 MiB float buffer) says too many pixels.
+        assert!(is_over_budget("OpenEXR image exceeds pixel budget"));
+        assert!(!is_over_budget("OpenEXR: truncated header"));
+        let mut s = state_on(0, &["huge.exr"], "huge.exr");
+        s.previews.start(ImageCache::new(Arc::new(|| {})));
+        assert!(open(&mut s, 0));
+        handle_image_error(&mut s, false, true);
+        let too_many: String = t!("preview.too_many_pixels").into();
+        assert!(matches!(&s.preview.as_ref().unwrap().shown, Shown::Failed(why) if *why == too_many));
     }
 
     /// An AVIF decodes (the file is Rune's, MIT: `tests/data/README.md`).

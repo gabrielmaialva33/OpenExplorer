@@ -5305,7 +5305,7 @@ fn preview_scene(s: &mut State) {
     );
     let _ = std::fs::write(dir.join("fachada_render_final.svg"), landscape);
     let _ = std::fs::copy(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/icon.png"), dir.join("logo.png"));
-    let _ = std::fs::write(dir.join("IMG_2041.HEIC"), "heic");
+    let _ = std::fs::write(dir.join("IMG_2041.DNG"), "dng");
     let _ = std::fs::write(dir.join("notas da reunião.txt"), "txt");
     switch(s, 0, Location::Local(dir));
     click(s, 0, "fachada_render_final.svg", Mods::default());
@@ -5570,6 +5570,14 @@ fn rune_labels_on(label: rune::Label<'_>, mac: bool) -> Option<String> {
 }
 
 fn main() {
+    // Exclude CWD and PATH from flagless LoadLibraryW calls (such as Rune's optional runtime
+    // `libheif` probe), leaving System32 and the application directory.
+    #[cfg(windows)]
+    // SAFETY: valid process-wide DLL search flags, set before any dynamic library is loaded.
+    unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, SetDefaultDllDirectories};
+        SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    }
     // Where the sign-in secrets live (on Linux), before anything reads one: the command line
     // below does too.
     keystore::install();
@@ -6300,8 +6308,8 @@ fn main() {
             // An image this build can't decode: no preview, and a way to open it.
             ("image-preview-fallback", |s| {
                 let e = |name: &str, size: u64| Entry { size: Some(size), modified: Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_762_000_000)), ..preview_entry(name) };
-                let list = vec![e("IMG_2041.HEIC", 3_250_000), e("IMG_2042.jpg", 2_900_000), e("notas.txt", 3_100)];
-                mock_scene(s, list, "IMG_2041.HEIC");
+                let list = vec![e("IMG_2041.DNG", 3_250_000), e("IMG_2042.jpg", 2_900_000), e("notas.txt", 3_100)];
+                mock_scene(s, list, "IMG_2041.DNG");
             }),
             // A README in the preview, formatted, at reading width (`setup` reads it).
             ("text-preview-markdown", |s| text_preview_scene(s, "README.md")),
