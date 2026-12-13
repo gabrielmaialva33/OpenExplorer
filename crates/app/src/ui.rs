@@ -3878,10 +3878,19 @@ pub(crate) fn context(s: &State, k: &Kit, picker: bool, layer: &mut Vec<El>) -> 
                             return;
                         };
                         let cur = Some((cur_pi, cur_ci, s.panes[p].moves));
-                        if s.panes[p].plugin_view == cur {
-                            s.panes[p].plugin_view = None;
+                        let next_view = if s.panes[p].plugin_view == cur {
+                            None
                         } else {
+                            Some((pid.as_str(), cid.as_str()))
+                        };
+                        if next_view.is_some() {
                             s.panes[p].plugin_view = cur;
+                        } else {
+                            s.panes[p].plugin_view = None;
+                        }
+                        if let Location::Local(dir) = s.panes[p].loc.clone() {
+                            s.plugins.remember_folder_view(&dir, next_view);
+                            s.plugins.sync_folder_view(&dir, &mut s.panes, &mut s.tabs);
                         }
                         crate::sync_plugin_roots(s);
                     })
@@ -8077,7 +8086,8 @@ pub(crate) fn pane(s: &State, k: &Kit, p: usize, backdrop: bool, layer: &mut Vec
                                 .child(el().w(1.0).h_full().fill(k.c.border_weak)),
                         );
                 }
-                let view_el = if s.panes[p].has_active_plugin_view()
+                let view_el = if p != layout::PICKER_PANE
+                    && s.panes[p].has_active_plugin_view()
                     && let Some((pi, ci, _)) = s.panes[p].plugin_view
                     && let Location::Local(ref dir) = s.panes[p].loc
                 {

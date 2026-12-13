@@ -1556,6 +1556,7 @@ fn setup(s: &mut State, waker: Waker) {
         {
             s.panes[0].plugin_view = Some((gi, 0, s.panes[0].moves));
         }
+        s.plugins.apply_saved_views(&mut s.panes, &mut s.tabs);
         sync_plugin_roots(s);
     }
     // A preview a scene opened, before there was a decoder.
@@ -3000,7 +3001,14 @@ pub(crate) fn set_view_mode(s: &mut State, p: usize, mode: model::ViewMode) {
         return;
     }
     s.panes[p].view_mode = mode;
-    s.panes[p].plugin_view = None;
+    let had_plugin_view = s.panes[p].plugin_view.take().is_some();
+    if had_plugin_view
+        && p != layout::PICKER_PANE
+        && let Location::Local(dir) = s.panes[p].loc.clone()
+    {
+        s.plugins.remember_folder_view(&dir, None);
+        s.plugins.sync_folder_view(&dir, &mut s.panes, &mut s.tabs);
+    }
     sync_plugin_roots(s);
     if s.lasso.as_ref().is_some_and(|l| l.pane == p) {
         s.lasso = None;
@@ -3552,8 +3560,11 @@ fn switch(s: &mut State, p: usize, loc: Location) {
     s.kbd_sel[p].stop();
     s.row_reorder[p].clear();
     s.panes[p].go(loc);
-    sync_plugin_roots(s);
+    if p != layout::PICKER_PANE {
+        s.plugins.apply_saved_view(&mut s.panes[p]);
+    }
     list(s, p, false);
+    sync_plugin_roots(s);
     tree::follow(s, p);
 }
 
@@ -3639,9 +3650,12 @@ fn handle_plugin_action(s: &mut State, mut action: plugins::PluginAction) {
                 return;
             };
             let expected = Location::Local(clean.clone());
+            let same_loc = s.panes[p].loc == expected;
             navigate(s, p, Location::Local(clean));
             if s.panes[p].loc == expected {
-                s.panes[p].plugin_view = None;
+                if same_loc {
+                    s.panes[p].plugin_view = None;
+                }
                 sync_plugin_roots(s);
                 action.settle_ok();
             } else {

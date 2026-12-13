@@ -456,6 +456,9 @@ fn open_tab_at(s: &mut State, p: usize, loc: Location, idx: usize) {
     s.tabs[p].picker.filter_open = false;
     s.tabs[p].picker.search = rune::TextEdit::new("");
     s.panes[p] = Pane::new(loc);
+    if p != crate::layout::PICKER_PANE {
+        s.plugins.apply_saved_view(&mut s.panes[p]);
+    }
     s.search_scope[p] = scope;
     set_search(s, p, String::new(), String::new());
     s.icons_for[p] = u64::MAX;
@@ -469,6 +472,9 @@ fn open_tab_at(s: &mut State, p: usize, loc: Location, idx: usize) {
 pub fn open_tab_behind(s: &mut State, p: usize, loc: Location) {
     let id = s.tabs[p].alloc_id();
     let mut pane = Pane::new(loc);
+    if p != crate::layout::PICKER_PANE {
+        s.plugins.apply_saved_view(&mut pane);
+    }
     pane.loading = true;
     s.tabs[p].items.push(TabSlot::new(id, Some(pane), crate::model::DriveSearchScope::Here));
 }
@@ -687,6 +693,9 @@ pub fn purge_locations(s: &mut State, gone: impl Fn(&Location) -> bool, fallback
                 pane.forward.retain(|l| !gone(l));
                 if gone(&pane.loc) {
                     pane.go(fallback.clone());
+                    if p != crate::layout::PICKER_PANE {
+                        s.plugins.apply_saved_view(pane);
+                    }
                     pane.loading = true;
                 }
             }
@@ -752,6 +761,13 @@ fn remap_history(pane: &mut Pane, from: &Location, to: Option<&Location>) {
 /// Moves the panes and tabs inside folder `from` to where [`moved`] says, and their history
 /// with them, so none shows or goes back to a folder that was renamed or deleted.
 pub fn repoint(s: &mut State, from: &Location, to: Option<&Location>) {
+    if let Location::Local(from_dir) = from {
+        match to {
+            Some(Location::Local(to_dir)) => s.plugins.remap_folder_views(from_dir, to_dir),
+            None => s.plugins.remove_folder_views_under(from_dir),
+            _ => {}
+        }
+    }
     for p in 0..crate::layout::MAX_PANES {
         remap_history(&mut s.panes[p], from, to);
         for pane in s.tabs[p].items.iter_mut().filter_map(|slot| slot.pane.as_mut()) {
@@ -764,6 +780,9 @@ pub fn repoint(s: &mut State, from: &Location, to: Option<&Location>) {
                 s.renaming = None;
             }
             s.panes[p].go(loc);
+            if p != crate::layout::PICKER_PANE {
+                s.plugins.apply_saved_view(&mut s.panes[p]);
+            }
             crate::list(s, p, false);
             crate::tree::follow(s, p);
         }
@@ -772,6 +791,9 @@ pub fn repoint(s: &mut State, from: &Location, to: Option<&Location>) {
                 && let Some(loc) = moved(&pane.loc, from, to)
             {
                 pane.go(loc);
+                if p != crate::layout::PICKER_PANE {
+                    s.plugins.apply_saved_view(pane);
+                }
                 pane.loading = true;
             }
         }

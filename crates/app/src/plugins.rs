@@ -363,6 +363,8 @@ struct CachedMeta {
     settings: Vec<PluginSettingDef>,
 }
 
+const MAX_SAVED_FOLDER_VIEWS: usize = 512;
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct StoredPluginState {
@@ -370,6 +372,19 @@ struct StoredPluginState {
     meta: HashMap<String, CachedMeta>,
     granted: HashMap<String, PluginPermissions>,
     settings: HashMap<String, BTreeMap<String, String>>,
+    folder_views: BTreeMap<String, (String, String)>,
+}
+
+fn folder_view_key(dir: &Path) -> Option<String> {
+    let clean = normalize_lexical(dir)?;
+    if !clean.is_absolute() {
+        return None;
+    }
+    let mut s = clean.to_str()?.to_owned();
+    if crate::ops::IGNORES_CASE {
+        s = s.to_lowercase();
+    }
+    (!s.is_empty()).then_some(s)
 }
 
 static STATE_SAVE_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -427,10 +442,31 @@ impl StoredPluginState {
         if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_STATE_BYTES {
             return Self::default();
         }
-        std::fs::read_to_string(path)
+        let Some(mut loaded): Option<Self> = std::fs::read_to_string(path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        else {
+            return Self::default();
+        };
+        let mut clean_views = BTreeMap::new();
+        for (raw_key, (pid, cid)) in std::mem::take(&mut loaded.folder_views) {
+            let Some(norm_key) = folder_view_key(Path::new(&raw_key)) else {
+                continue;
+            };
+            if !is_safe_plugin_folder_name(&pid)
+                || cid.is_empty()
+                || cid.len() > 64
+                || cid.chars().any(char::is_control)
+            {
+                continue;
+            }
+            clean_views.insert(norm_key, (pid, cid));
+            if clean_views.len() >= MAX_SAVED_FOLDER_VIEWS {
+                break;
+            }
+        }
+        loaded.folder_views = clean_views;
+        loaded
     }
 
     fn save(&self, path: &Path) {
@@ -2153,6 +2189,7 @@ impl Plugins {
         self.state.meta.remove(id);
         self.state.granted.remove(id);
         self.state.settings.remove(id);
+        self.state.folder_views.retain(|_, (pid, _)| pid != id);
         if let Some(sf) = self.storage_file(id) {
             let _ = std::fs::remove_file(sf);
         }
@@ -2171,6 +2208,162 @@ impl Plugins {
         Ok(name)
     }
 
+    /// Saves or clears the custom plugin view assigned to local folder `dir` across sessions.
+    pub fn remember_folder_view(&mut self, dir: &Path, view: Option<(&str, &str)>) {
+        let Some(key) = folder_view_key(dir) else {
+            return;
+        };
+        match view {
+            Some((plugin_id, cmd_id)) => {
+                if self
+                    .state
+                    .folder_views
+                    .get(&key)
+                    .is_some_and(|(p, c)| p == plugin_id && c == cmd_id)
+                {
+                    return;
+                }
+                while !self.state.folder_views.contains_key(&key)
+                    && self.state.folder_views.len() >= MAX_SAVED_FOLDER_VIEWS
+                {
+                    self.state.folder_views.pop_first();
+                }
+                self.state
+                    .folder_views
+                    .insert(key, (plugin_id.to_string(), cmd_id.to_string()));
+                self.save_state();
+            }
+            None => {
+                if self.state.folder_views.remove(&key).is_some() {
+                    self.save_state();
+                }
+            }
+        }
+    }
+
+    /// Resolves `(pi, ci)` if local folder `dir` has a saved custom plugin view that is enabled.
+    pub fn saved_folder_view(&self, dir: &Path) -> Option<(usize, usize)> {
+        let key = folder_view_key(dir)?;
+        let (pid, cid) = self.state.folder_views.get(&key)?;
+        let (pi, ci) = self.find_command(pid, cid)?;
+        self.plugins[pi]
+            .commands()
+            .get(ci)
+            .is_some_and(|c| c.view.is_some())
+            .then_some((pi, ci))
+    }
+
+    /// Restores any saved custom plugin view for `pane` when its current location is a marked local folder.
+    pub fn apply_saved_view(&self, pane: &mut crate::model::Pane) {
+        if pane.plugin_view.is_none()
+            && let Location::Local(ref dir) = pane.loc
+            && let Some((pi, ci)) = self.saved_folder_view(dir)
+        {
+            pane.plugin_view = Some((pi, ci, pane.moves));
+        }
+    }
+
+    /// Restores saved custom plugin views across all non-picker active panes and stashed tabs.
+    pub fn apply_saved_views(&self, panes: &mut [crate::model::Pane], tabs: &mut [crate::tabs::PaneTabs]) {
+        for (p, pane) in panes.iter_mut().enumerate() {
+            if p != crate::layout::PICKER_PANE {
+                self.apply_saved_view(pane);
+            }
+        }
+        for (p, tab) in tabs.iter_mut().enumerate() {
+            if p == crate::layout::PICKER_PANE {
+                continue;
+            }
+            for pane in tab.items.iter_mut().filter_map(|slot| slot.pane.as_mut()) {
+                self.apply_saved_view(pane);
+            }
+        }
+    }
+
+    /// Synchronizes every non-picker pane and stashed tab currently open at `dir` with the saved
+    /// custom plugin view for that folder (after toggling it on/off or leaving via `set_view_mode`).
+    pub fn sync_folder_view(&self, dir: &Path, panes: &mut [crate::model::Pane], tabs: &mut [crate::tabs::PaneTabs]) {
+        let Some(target_key) = folder_view_key(dir) else {
+            return;
+        };
+        let saved = self.saved_folder_view(dir);
+        let pane_iter = panes
+            .iter_mut()
+            .enumerate()
+            .chain(tabs.iter_mut().enumerate().flat_map(|(p, t)| {
+                t.items
+                    .iter_mut()
+                    .filter_map(move |slot| slot.pane.as_mut().map(|pane| (p, pane)))
+            }));
+        for (p, pane) in pane_iter {
+            if p == crate::layout::PICKER_PANE {
+                continue;
+            }
+            if let Location::Local(ref pdir) = pane.loc
+                && folder_view_key(pdir).as_deref() == Some(target_key.as_str())
+            {
+                pane.plugin_view = saved.map(|(pi, ci)| (pi, ci, pane.moves));
+            }
+        }
+    }
+
+    /// Moves saved custom plugin views at or under `from` to `to` after a local folder rename or move.
+    pub fn remap_folder_views(&mut self, from: &Path, to: &Path) {
+        let (Some(from_clean), Some(to_clean)) = (normalize_lexical(from), normalize_lexical(to)) else {
+            return;
+        };
+        if !from_clean.is_absolute() || !to_clean.is_absolute() {
+            return;
+        }
+        let n_from = from_clean.components().count();
+        let old = std::mem::take(&mut self.state.folder_views);
+        let mut next = BTreeMap::new();
+        let mut changed = false;
+        for (key, val) in old {
+            let Some(cand) = normalize_lexical(Path::new(&key)).filter(|p| p.is_absolute()) else {
+                changed = true;
+                continue;
+            };
+            if is_within_root(&cand, &from_clean) {
+                let mut remapped = to_clean.clone();
+                for comp in cand.components().skip(n_from) {
+                    remapped.push(comp.as_os_str());
+                }
+                match folder_view_key(&remapped) {
+                    Some(new_key) => {
+                        if new_key != key {
+                            changed = true;
+                        }
+                        next.insert(new_key, val);
+                    }
+                    None => changed = true,
+                }
+            } else {
+                next.entry(key).or_insert(val);
+            }
+        }
+        self.state.folder_views = next;
+        if changed {
+            self.save_state();
+        }
+    }
+
+    /// Drops saved custom plugin views at or under local `dir` after the folder is deleted or trashed.
+    pub fn remove_folder_views_under(&mut self, dir: &Path) {
+        let Some(root_clean) = normalize_lexical(dir).filter(|p| p.is_absolute()) else {
+            return;
+        };
+        let before = self.state.folder_views.len();
+        self.state.folder_views.retain(|key, _| {
+            normalize_lexical(Path::new(key))
+                .filter(|p| p.is_absolute())
+                .is_some_and(|cand| !is_within_root(&cand, &root_clean))
+        });
+        if self.state.folder_views.len() != before {
+            self.save_state();
+        }
+    }
+
     /// Reconciles `pane.plugin_view` on active panes and inactive tabs, remapping `(pi, ci)` across
     /// alphabetical shifts when `prev` is supplied and clearing views whose command stopped existing.
     pub fn reconcile_views(
@@ -2179,31 +2372,45 @@ impl Plugins {
         panes: &mut [crate::model::Pane],
         tabs: &mut [crate::tabs::PaneTabs],
     ) {
-        let tab_panes = tabs
+        let pane_iter = panes
             .iter_mut()
-            .flat_map(|t| t.items.iter_mut())
-            .filter_map(|slot| slot.pane.as_mut());
-        for pane in panes.iter_mut().chain(tab_panes) {
-            let Some((pi, ci, moves)) = pane.plugin_view else {
+            .enumerate()
+            .chain(tabs.iter_mut().enumerate().flat_map(|(p, t)| {
+                t.items
+                    .iter_mut()
+                    .filter_map(move |slot| slot.pane.as_mut().map(|pane| (p, pane)))
+            }));
+        for (p, pane) in pane_iter {
+            if p == crate::layout::PICKER_PANE {
+                pane.plugin_view = None;
                 continue;
-            };
-            let next = match prev {
-                Some(snap) => snap.get(pi).and_then(|(pid, cmds)| {
-                    let cid = cmds.get(ci)?;
-                    let (new_pi, new_ci) = self.find_command(pid, cid)?;
-                    let valid = self.plugins[new_pi]
-                        .commands()
-                        .get(new_ci)
-                        .is_some_and(|c| c.view.is_some());
-                    valid.then_some((new_pi, new_ci, moves))
-                }),
-                None => self
-                    .plugins
-                    .get(pi)
-                    .is_some_and(|p| p.enabled && p.commands().get(ci).is_some_and(|c| c.view.is_some()))
-                    .then_some((pi, ci, moves)),
-            };
-            pane.plugin_view = next;
+            }
+            if let Some((pi, ci, moves)) = pane.plugin_view {
+                let next = if moves != pane.moves {
+                    None
+                } else {
+                    match prev {
+                        Some(snap) => snap.get(pi).and_then(|(pid, cmds)| {
+                            let cid = cmds.get(ci)?;
+                            let (new_pi, new_ci) = self.find_command(pid, cid)?;
+                            let valid = self.plugins[new_pi]
+                                .commands()
+                                .get(new_ci)
+                                .is_some_and(|c| c.view.is_some());
+                            valid.then_some((new_pi, new_ci, moves))
+                        }),
+                        None => self
+                            .plugins
+                            .get(pi)
+                            .is_some_and(|pl| pl.enabled && pl.commands().get(ci).is_some_and(|c| c.view.is_some()))
+                            .then_some((pi, ci, moves)),
+                    }
+                };
+                pane.plugin_view = next;
+            }
+            if pane.plugin_view.is_none() {
+                self.apply_saved_view(pane);
+            }
         }
     }
 
@@ -5296,6 +5503,219 @@ module.exports = {
 
         stale_restart.uninstall("cfg").unwrap();
         assert!(!stale_restart.state.settings.contains_key("cfg"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn folder_plugin_view_persists_across_navigation_restart_rename_and_clear() {
+        let tmp = make_temp_dir("folder-view-persist");
+        let plugins_dir = tmp.join("plugins");
+        let g_dir = plugins_dir.join("games");
+        let games_dir = tmp.join("Games");
+        let other_dir = tmp.join("Other");
+        let renamed_dir = tmp.join("RenamedGames");
+        std::fs::create_dir_all(&g_dir).unwrap();
+        std::fs::create_dir_all(&games_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        std::fs::create_dir_all(&renamed_dir).unwrap();
+        std::fs::write(
+            g_dir.join("init.js"),
+            r#"const ui = require("@rune/ui");
+module.exports = {
+    name: "Games",
+    commands: [{ id: "games", label: "Show as games", view() { return ui.text("games"); } }]
+};"#,
+        )
+        .unwrap();
+
+        let state_path = tmp.join("plugins-state.json");
+        let mut plugins = Plugins::default();
+        plugins.set_state_path(state_path.clone());
+        plugins.start(&plugins_dir, dummy_cache(), Arc::new(|| {}), None);
+        let gi = plugins.index_of("games").unwrap();
+
+        // 1. Mark games_dir -> persists in plugins-state.json.
+        plugins.remember_folder_view(&games_dir, Some(("games", "games")));
+        let mut panes: [crate::model::Pane; crate::MAX_PANES] =
+            std::array::from_fn(|_| crate::model::Pane::new(Location::Local(games_dir.clone())));
+        plugins.apply_saved_view(&mut panes[0]);
+        assert_eq!(panes[0].plugin_view, Some((gi, 0, panes[0].moves)));
+
+        // 2. Navigate away clears plugin_view; returning (even with trailing slash / case difference) restores it.
+        panes[0].go(Location::Local(other_dir.clone()));
+        plugins.apply_saved_view(&mut panes[0]);
+        assert!(panes[0].plugin_view.is_none());
+
+        let with_slash = PathBuf::from(format!("{}{}", games_dir.display(), std::path::MAIN_SEPARATOR));
+        panes[0].go(Location::Local(with_slash));
+        plugins.apply_saved_view(&mut panes[0]);
+        assert_eq!(panes[0].plugin_view, Some((gi, 0, panes[0].moves)));
+        if crate::ops::IGNORES_CASE {
+            let upper = PathBuf::from(games_dir.to_string_lossy().to_uppercase());
+            panes[0].go(Location::Local(upper));
+            plugins.apply_saved_view(&mut panes[0]);
+            assert_eq!(panes[0].plugin_view, Some((gi, 0, panes[0].moves)));
+        }
+
+        // 3. Restart restores on both active pane and stashed background tab.
+        let mut s = State::placeholder();
+        s.is_placeholder = false;
+        s.plugins.set_state_path(state_path.clone());
+        s.plugins.start(&plugins_dir, dummy_cache(), Arc::new(|| {}), None);
+        s.panes[0] = crate::model::Pane::new(Location::Local(games_dir.clone()));
+        crate::tabs::open_tab_behind(&mut s, 0, Location::Local(games_dir.clone()));
+        s.tabs[0].items.last_mut().unwrap().pane.as_mut().unwrap().plugin_view = None;
+        s.plugins.apply_saved_views(&mut s.panes, &mut s.tabs);
+        assert_eq!(s.panes[0].plugin_view, Some((gi, 0, 0)));
+        assert_eq!(s.tabs[0].items.last().unwrap().pane.as_ref().unwrap().plugin_view, Some((gi, 0, 0)));
+        let mut plain_pane = crate::model::Pane::new(Location::Local(other_dir.clone()));
+        s.plugins.apply_saved_view(&mut plain_pane);
+        assert!(plain_pane.plugin_view.is_none());
+
+        // 4. Disable hides it; re-enabling restores automatically via reconcile_views.
+        s.plugins.set_enabled("games", false).unwrap();
+        s.plugins.reconcile_views(None, &mut s.panes, &mut s.tabs);
+        assert!(s.panes[0].plugin_view.is_none());
+        assert!(s.tabs[0].items.last().unwrap().pane.as_ref().unwrap().plugin_view.is_none());
+        s.plugins.set_enabled("games", true).unwrap();
+        s.plugins.reconcile_views(None, &mut s.panes, &mut s.tabs);
+        assert_eq!(s.panes[0].plugin_view, Some((gi, 0, 0)));
+        assert_eq!(s.tabs[0].items.last().unwrap().pane.as_ref().unwrap().plugin_view, Some((gi, 0, 0)));
+
+        // 5. Renaming moves the saved folder view key to renamed_dir.
+        s.plugins.remap_folder_views(&games_dir, &renamed_dir);
+        assert!(s.plugins.saved_folder_view(&games_dir).is_none());
+        assert_eq!(s.plugins.saved_folder_view(&renamed_dir), Some((gi, 0)));
+
+        // 6. Explicit clear removes saved state; uninstall cleans up any remaining folder_views for the plugin.
+        s.plugins.remember_folder_view(&renamed_dir, None);
+        assert!(s.plugins.saved_folder_view(&renamed_dir).is_none());
+        s.plugins.remember_folder_view(&other_dir, Some(("games", "games")));
+        assert_eq!(s.plugins.saved_folder_view(&other_dir), Some((gi, 0)));
+        s.plugins.uninstall("games").unwrap();
+        assert!(s.plugins.state.folder_views.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn folder_plugin_view_respects_picker_errors_tabs_repoint_and_state_sanitization() {
+        let tmp = make_temp_dir("folder-view-wiring");
+        let plugins_dir = tmp.join("plugins");
+        let g_dir = plugins_dir.join("games");
+        let games_dir = tmp.join("Games");
+        let sub_dir = games_dir.join("Sub");
+        let renamed_dir = tmp.join("RenamedGames");
+        let other_dir = tmp.join("Other");
+        let missing_dir = tmp.join("MissingMarked");
+        std::fs::create_dir_all(&g_dir).unwrap();
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::create_dir_all(&renamed_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        std::fs::write(
+            g_dir.join("init.js"),
+            r#"const ui = require("@rune/ui");
+module.exports = {
+    name: "Games",
+    commands: [{ id: "games", label: "Show as games", view() { return ui.text("games"); } }]
+};"#,
+        )
+        .unwrap();
+
+        let state_path = tmp.join("plugins-state.json");
+        let mut s = State::placeholder();
+        s.is_placeholder = false;
+        s.settings.pane_layout = crate::settings::PaneLayout::Two;
+        s.plugins.set_state_path(state_path.clone());
+        s.plugins.start(&plugins_dir, dummy_cache(), Arc::new(|| {}), None);
+        let gi = s.plugins.index_of("games").unwrap();
+
+        s.plugins.remember_folder_view(&games_dir, Some(("games", "games")));
+        s.plugins.remember_folder_view(&sub_dir, Some(("games", "games")));
+        s.plugins.remember_folder_view(&missing_dir, Some(("games", "games")));
+
+        // 1. Navigating from an errored pane into a healthy marked folder updates allowed_roots immediately.
+        s.panes[0].error = Some("previous folder error".into());
+        crate::switch(&mut s, 0, Location::Local(games_dir.clone()));
+        assert!(s.panes[0].error.is_none());
+        assert_eq!(s.panes[0].plugin_view, Some((gi, 0, s.panes[0].moves)));
+        assert!(
+            s.plugins.current_roots().contains(&games_dir),
+            "switch must sync allowed_roots after list clears pane.error"
+        );
+
+        // 2. Navigating into an unreadable/missing marked folder must not add it to allowed_roots.
+        crate::switch(&mut s, 0, Location::Local(missing_dir.clone()));
+        assert!(s.panes[0].error.is_some());
+        assert!(!s.plugins.current_roots().contains(&missing_dir));
+
+        // 3. PICKER_PANE never activates saved views and set_view_mode on it never clears saved state.
+        crate::switch(&mut s, crate::PICKER_PANE, Location::Local(games_dir.clone()));
+        assert!(s.panes[crate::PICKER_PANE].plugin_view.is_none());
+        s.panes[crate::PICKER_PANE].plugin_view = Some((gi, 0, s.panes[crate::PICKER_PANE].moves));
+        s.plugins.reconcile_views(None, &mut s.panes, &mut s.tabs);
+        assert!(s.panes[crate::PICKER_PANE].plugin_view.is_none());
+        crate::set_view_mode(&mut s, crate::PICKER_PANE, crate::model::ViewMode::LargeIcons);
+        assert_eq!(s.plugins.saved_folder_view(&games_dir), Some((gi, 0)));
+
+        // 4. set_view_mode on an unmarked pane/disabled plugin preserves saved views,
+        //    while exiting an active plugin view clears & syncs across panes and stashed tabs.
+        crate::switch(&mut s, 0, Location::Local(games_dir.clone()));
+        crate::switch(&mut s, 1, Location::Local(games_dir.clone()));
+        crate::tabs::open_tab_behind(&mut s, 0, Location::Local(games_dir.clone()));
+        assert_eq!(s.panes[1].plugin_view, Some((gi, 0, s.panes[1].moves)));
+        assert!(s.tabs[0].items.last().unwrap().pane.as_ref().unwrap().plugin_view.is_some());
+
+        s.plugins.set_enabled("games", false).unwrap();
+        s.plugins.reconcile_views(None, &mut s.panes, &mut s.tabs);
+        crate::set_view_mode(&mut s, 0, crate::model::ViewMode::Details);
+        assert_eq!(
+            s.plugins.state.folder_views.get(&folder_view_key(&games_dir).unwrap()),
+            Some(&("games".to_string(), "games".to_string())),
+            "set_view_mode while disabled (no active plugin_view) must not wipe saved state"
+        );
+        s.plugins.set_enabled("games", true).unwrap();
+        s.plugins.reconcile_views(None, &mut s.panes, &mut s.tabs);
+        assert_eq!(s.panes[0].plugin_view, Some((gi, 0, s.panes[0].moves)));
+
+        crate::set_view_mode(&mut s, 0, crate::model::ViewMode::Details);
+        assert!(s.plugins.saved_folder_view(&games_dir).is_none());
+        assert!(s.panes[0].plugin_view.is_none());
+        assert!(s.panes[1].plugin_view.is_none());
+        assert!(s.tabs[0].items.last().unwrap().pane.as_ref().unwrap().plugin_view.is_none());
+
+        // 5. tabs::repoint remaps marked folder + nested subfolders on rename and removes them on delete.
+        s.plugins.remember_folder_view(&games_dir, Some(("games", "games")));
+        crate::tabs::repoint(
+            &mut s,
+            &Location::Local(games_dir.clone()),
+            Some(&Location::Local(renamed_dir.clone())),
+        );
+        assert!(s.plugins.saved_folder_view(&games_dir).is_none());
+        assert_eq!(s.plugins.saved_folder_view(&renamed_dir), Some((gi, 0)));
+        assert_eq!(s.plugins.saved_folder_view(&renamed_dir.join("Sub")), Some((gi, 0)));
+        crate::tabs::repoint(&mut s, &Location::Local(renamed_dir.clone()), None);
+        assert!(s.plugins.saved_folder_view(&renamed_dir).is_none());
+        assert!(s.plugins.saved_folder_view(&renamed_dir.join("Sub")).is_none());
+
+        // 6. StoredPluginState::load drops invalid/relative/traversal entries and enforces MAX_SAVED_FOLDER_VIEWS.
+        let mut raw_map = serde_json::Map::new();
+        raw_map.insert("relative/path".into(), serde_json::json!(["games", "games"]));
+        raw_map.insert(
+            format!("{}{}..{}bad", games_dir.display(), std::path::MAIN_SEPARATOR, std::path::MAIN_SEPARATOR),
+            serde_json::json!(["games", "games"]),
+        );
+        raw_map.insert(games_dir.display().to_string(), serde_json::json!(["../evil", "games"]));
+        for i in 0..(MAX_SAVED_FOLDER_VIEWS + 10) {
+            let p = tmp.join(format!("Cap_{i:04}"));
+            raw_map.insert(p.display().to_string(), serde_json::json!(["games", "games"]));
+        }
+        let poisoned = serde_json::json!({ "folder_views": raw_map });
+        std::fs::write(&state_path, serde_json::to_vec(&poisoned).unwrap()).unwrap();
+        let loaded = StoredPluginState::load(&state_path);
+        assert_eq!(loaded.folder_views.len(), MAX_SAVED_FOLDER_VIEWS);
+        assert!(!loaded.folder_views.keys().any(|k| k.contains("relative") || k.contains("..")));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
