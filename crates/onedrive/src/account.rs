@@ -200,6 +200,15 @@ pub struct Account {
     watched: Mutex<Option<Instant>>,
     /// Folders Atualizar asked to read whole at their next opening, by id.
     stale: Mutex<HashSet<String>>,
+    /// Cached `@microsoft.graph.downloadUrl` and file size per path for one preview stream session.
+    pub(crate) download_urls: Mutex<HashMap<String, StreamUrl>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct StreamUrl {
+    pub session: u64,
+    pub url: String,
+    pub size: u64,
 }
 
 fn parts(path: &str) -> Vec<String> {
@@ -262,7 +271,7 @@ impl Account {
         });
         let from_cache = kept.is_some();
         let st = St { tree: kept.unwrap_or_default(), checked: None, epoch: 0, dirty: !from_cache, saved: Instant::now() };
-        let a = Account { meta, graph, st: Mutex::new(st), catching: Mutex::new(()), forgotten: AtomicBool::new(false), keep, mark, from_cache, bin: Default::default(), watched: Mutex::new(None), stale: Mutex::default() };
+        let a = Account { meta, graph, st: Mutex::new(st), catching: Mutex::new(()), forgotten: AtomicBool::new(false), keep, mark, from_cache, bin: Default::default(), watched: Mutex::new(None), stale: Mutex::default(), download_urls: Mutex::default() };
         // A kept tree is brought up to date by the first listing (`fresh`), so the panes can
         // show what it holds before any request; a new one needs its position now.
         if !from_cache {

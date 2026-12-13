@@ -13,7 +13,7 @@ use russh::Disconnect;
 use russh_sftp::client::SftpSession;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::StatusCode;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::runtime::Runtime;
 
 use crate::{Conn, Item, Progress, Result, Server, TIMEOUT, resolve, unreachable};
@@ -259,6 +259,48 @@ impl Conn for Sftp {
                     .map_err(|_| t!("remote.the_transfer_stopped_the_server").to_string())?
                     .map_err(|e| tr!("remote.the_transfer_stopped_error", error = e)),
             )
+        })
+    }
+
+    fn read_range(&mut self, path: &str, _session: u64, start: u64, end: u64, keep_going: &dyn Fn() -> bool) -> Result<Vec<u8>> {
+        if !keep_going() {
+            return Err(crate::CANCELLED.to_string());
+        }
+        if start >= end {
+            return Ok(Vec::new());
+        }
+        let want = usize::try_from(end - start).map_err(|_| t!("remote.the_transfer_stopped_the_server").to_string())?;
+        let Sftp { rt, sftp, .. } = self;
+        rt.block_on(async {
+            let mut file = sftp.open(path).await.map_err(said)?;
+            let read: Result<Vec<u8>> = async {
+                if start > 0 {
+                    file.seek(std::io::SeekFrom::Start(start))
+                        .await
+                        .map_err(|e| tr!("remote.the_transfer_stopped_error", error = e))?;
+                }
+                let mut out = Vec::with_capacity(want.min(64 * 1024));
+                let mut buf = vec![0u8; want.min(64 * 1024)];
+                while out.len() < want {
+                    if !keep_going() {
+                        return Err(crate::CANCELLED.to_string());
+                    }
+                    let take = buf.len().min(want - out.len());
+                    let n = file.read(&mut buf[..take]).await.map_err(|e| tr!("remote.the_transfer_stopped_error", error = e))?;
+                    if n == 0 {
+                        break;
+                    }
+                    out.extend_from_slice(&buf[..n]);
+                }
+                Ok(out)
+            }
+            .await;
+            let closed = tokio::time::timeout(Duration::from_secs(5), file.close()).await;
+            let out = read?;
+            closed
+                .map_err(|_| t!("remote.the_transfer_stopped_the_server").to_string())?
+                .map_err(|e| tr!("remote.the_transfer_stopped_error", error = e))?;
+            Ok(out)
         })
     }
 

@@ -205,6 +205,9 @@ enum Msg {
     /// The bytes of video or audio file number `seq` for the preview, ready for the player (see
     /// [`preview::arrived_media`]), or why not.
     PreviewMedia { seq: u64, result: Result<Arc<[u8]>, String> },
+    /// A streaming media source opened for video or audio file number `seq` (see
+    /// [`preview::arrived_stream`]), or why not.
+    PreviewStream { seq: u64, result: Result<rune::MediaStream, String> },
 }
 
 /// Which part of a listing a [`Msg::Listed`] is.
@@ -2362,6 +2365,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             Msg::PreviewDoc { seq, result } => preview::arrived_doc(s, seq, result),
             Msg::PreviewPdf { seq, got } => preview::arrived_pdf(s, seq, got),
             Msg::PreviewMedia { seq, result } => preview::arrived_media(s, seq, result),
+            Msg::PreviewStream { seq, result } => preview::arrived_stream(s, seq, result),
             Msg::Found { pane, request, result, info } => {
                 if s.live[pane].load(Ordering::Relaxed) != request {
                     continue;
@@ -2737,19 +2741,19 @@ fn open_drive(email: &str) -> Result<Arc<Drive>, String> {
 
 /// An account as a background job reaches it: by e-mail, with the [`Drive`] the app already
 /// keeps for it, if any. Taken on the UI thread, opened on the job's.
-struct AccountRef {
+pub(crate) struct AccountRef {
     email: String,
     kept: Option<Arc<Drive>>,
 }
 
 impl AccountRef {
-    fn of(s: &State, email: &str) -> AccountRef {
+    pub(crate) fn of(s: &State, email: &str) -> AccountRef {
         AccountRef { email: email.to_string(), kept: s.drives.get(email).cloned() }
     }
 
     /// The account's Drive: the one kept, or one opened now and handed to `poll` through
     /// `emit` to keep, so the next job finds it.
-    fn open(self, emit: &dyn Fn(Msg)) -> Result<Arc<Drive>, String> {
+    pub(crate) fn open(self, emit: &dyn Fn(Msg)) -> Result<Arc<Drive>, String> {
         if let Some(drive) = self.kept {
             return Ok(drive);
         }

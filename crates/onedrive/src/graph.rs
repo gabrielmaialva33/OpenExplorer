@@ -203,17 +203,23 @@ pub(crate) fn api_agent() -> ureq::Agent {
 }
 
 /// The agent the pre-authenticated addresses (downloads, upload sessions, copy monitors) go
-/// through: no overall limit, but a stalled connection gives up.
+/// through: cached to reuse TLS/HTTP keep-alive connections across range reads, with a stalled
+/// connection timeout instead of an overall cap.
 pub(crate) fn transfer_agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .max_redirects(0)
-        .timeout_connect(Some(Duration::from_secs(30)))
-        .timeout_per_write(Some(Duration::from_secs(120)))
-        .timeout_recv_response(Some(Duration::from_secs(300)))
-        .timeout_per_read(Some(Duration::from_secs(120)))
-        .build()
-        .into()
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT
+        .get_or_init(|| {
+            ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .max_redirects(0)
+                .timeout_connect(Some(Duration::from_secs(30)))
+                .timeout_per_write(Some(Duration::from_secs(120)))
+                .timeout_recv_response(Some(Duration::from_secs(300)))
+                .timeout_per_read(Some(Duration::from_secs(120)))
+                .build()
+                .into()
+        })
+        .clone()
 }
 
 /// What a login's tokens answer holds.
