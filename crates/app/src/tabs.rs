@@ -398,6 +398,7 @@ pub fn select_tab(s: &mut State, p: usize, idx: usize) {
     reset_transient(s, p);
     stash_active(s, p);
     bring_in(s, p, idx);
+    crate::sync_plugin_roots(s);
 }
 
 /// Opens the "+" new-tab picker on pane `p`.
@@ -410,6 +411,7 @@ pub fn open_picker(s: &mut State, p: usize) {
     stash_active(s, p);
     s.tabs[p].picker.filter_open = false;
     s.tabs[p].picker.search = rune::TextEdit::new("");
+    crate::sync_plugin_roots(s);
 }
 
 /// Returns from the "+" picker to the previously active tab (if any).
@@ -454,11 +456,15 @@ fn open_tab_at(s: &mut State, p: usize, loc: Location, idx: usize) {
     s.tabs[p].picker.filter_open = false;
     s.tabs[p].picker.search = rune::TextEdit::new("");
     s.panes[p] = Pane::new(loc);
+    if p != crate::layout::PICKER_PANE {
+        s.plugins.apply_saved_view(&mut s.panes[p]);
+    }
     s.search_scope[p] = scope;
     set_search(s, p, String::new(), String::new());
     s.icons_for[p] = u64::MAX;
     crate::list(s, p, false);
     crate::tree::follow(s, p);
+    crate::sync_plugin_roots(s);
 }
 
 /// Opens `loc` in a new tab after pane `p`'s others, staying on the tab in view: a folder's
@@ -466,6 +472,9 @@ fn open_tab_at(s: &mut State, p: usize, loc: Location, idx: usize) {
 pub fn open_tab_behind(s: &mut State, p: usize, loc: Location) {
     let id = s.tabs[p].alloc_id();
     let mut pane = Pane::new(loc);
+    if p != crate::layout::PICKER_PANE {
+        s.plugins.apply_saved_view(&mut pane);
+    }
     pane.loading = true;
     s.tabs[p].items.push(TabSlot::new(id, Some(pane), crate::model::DriveSearchScope::Here));
 }
@@ -511,10 +520,12 @@ fn take_tab(s: &mut State, p: usize, idx: usize) -> Option<TabSlot> {
         if s.tabs[p].items.is_empty() {
             s.tabs[p].last_active = None;
             s.search_scope[p] = crate::model::DriveSearchScope::Here;
+            crate::sync_plugin_roots(s);
             return Some(slot);
         }
         let next = idx.min(s.tabs[p].items.len() - 1);
         bring_in(s, p, next);
+        crate::sync_plugin_roots(s);
         Some(slot)
     } else {
         let slot = s.tabs[p].items.remove(idx);
@@ -570,6 +581,7 @@ pub fn move_tab_to_pane(s: &mut State, from: usize, idx: usize, to: usize, at: u
     let at = at.min(s.tabs[to].items.len());
     s.tabs[to].items.insert(at, slot);
     bring_in(s, to, at);
+    crate::sync_plugin_roots(s);
 }
 
 /// Opens tab `idx`'s folder again in a new tab right after it, with its name, and shows it, as
@@ -681,6 +693,9 @@ pub fn purge_locations(s: &mut State, gone: impl Fn(&Location) -> bool, fallback
                 pane.forward.retain(|l| !gone(l));
                 if gone(&pane.loc) {
                     pane.go(fallback.clone());
+                    if p != crate::layout::PICKER_PANE {
+                        s.plugins.apply_saved_view(pane);
+                    }
                     pane.loading = true;
                 }
             }
@@ -746,6 +761,13 @@ fn remap_history(pane: &mut Pane, from: &Location, to: Option<&Location>) {
 /// Moves the panes and tabs inside folder `from` to where [`moved`] says, and their history
 /// with them, so none shows or goes back to a folder that was renamed or deleted.
 pub fn repoint(s: &mut State, from: &Location, to: Option<&Location>) {
+    if let Location::Local(from_dir) = from {
+        match to {
+            Some(Location::Local(to_dir)) => s.plugins.remap_folder_views(from_dir, to_dir),
+            None => s.plugins.remove_folder_views_under(from_dir),
+            _ => {}
+        }
+    }
     for p in 0..crate::layout::MAX_PANES {
         remap_history(&mut s.panes[p], from, to);
         for pane in s.tabs[p].items.iter_mut().filter_map(|slot| slot.pane.as_mut()) {
@@ -758,6 +780,9 @@ pub fn repoint(s: &mut State, from: &Location, to: Option<&Location>) {
                 s.renaming = None;
             }
             s.panes[p].go(loc);
+            if p != crate::layout::PICKER_PANE {
+                s.plugins.apply_saved_view(&mut s.panes[p]);
+            }
             crate::list(s, p, false);
             crate::tree::follow(s, p);
         }
@@ -766,6 +791,9 @@ pub fn repoint(s: &mut State, from: &Location, to: Option<&Location>) {
                 && let Some(loc) = moved(&pane.loc, from, to)
             {
                 pane.go(loc);
+                if p != crate::layout::PICKER_PANE {
+                    s.plugins.apply_saved_view(pane);
+                }
                 pane.loading = true;
             }
         }
@@ -775,6 +803,7 @@ pub fn repoint(s: &mut State, from: &Location, to: Option<&Location>) {
             closed.loc = loc;
         }
     }
+    crate::sync_plugin_roots(s);
 }
 
 /// Tabs left showing a folder in `reload`, which an operation changed, list it again when
