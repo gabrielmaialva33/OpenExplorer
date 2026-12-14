@@ -1,13 +1,16 @@
-# Builds the Windows x64 binaries for every pull request targeting main so a PR can be
-# downloaded and tested without compiling locally.
+# Builds the Windows x64 dev binaries (dependencies stay at opt-level = 2 per Cargo.toml)
+# for every pull request targeting main so a PR can be downloaded and tested locally.
 #
-# - Reads release.yml's main cache without saving (`save-if: false`) so PR builds do not use up
-#   the repository's 10 GB cache budget.
+# - Pushes to main run in cache-only mode so jdx/mr-boxington-action@v1 saves the warm target
+#   tree and workspace incremental state; pull requests only restore it.
 # - Deliberately omits OPENEXPLORER_RELEASE so test binaries from a PR never touch scheduled tasks.
 
 name: PR build
 
 on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", ".claude/**", ".agents/**", "bench/**"]
   pull_request:
     branches: [main]
     paths-ignore: ["**.md", ".claude/**", ".agents/**", "bench/**"]
@@ -22,10 +25,9 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CACHE_ONLY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
 jobs:
-  # Job id `build` and cache key `windows-x64` match release.yml so Swatinem/rust-cache@v2 hits
-  # the main branch cache.
   build:
     name: Build windows-x64
     runs-on: windows-latest
@@ -36,30 +38,32 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Install the pinned toolchain before mr-boxington-action so the cache key hashes it.
       - name: Rust
         run: |
           rustup toolchain install --profile minimal
           rustc --version
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: jdx/mr-boxington-action@v1
         with:
-          key: windows-x64
-          save-if: false
+          cache-links: true
 
       - name: Build (Windows)
         env:
           OPENEXPLORER_GOOGLE_CLIENT_ID: ${{ secrets.OPENEXPLORER_GOOGLE_CLIENT_ID }}
           OPENEXPLORER_GOOGLE_CLIENT_SECRET: ${{ secrets.OPENEXPLORER_GOOGLE_CLIENT_SECRET }}
-        run: cargo build --release --locked -p openexplorer -p openexplorer-cli
+        run: mbx build --locked -p openexplorer -p openexplorer-cli
 
       - name: Stage binaries
+        if: env.CACHE_ONLY != 'true'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/release/openexplorer.exe dist/openexplorer.exe
-          Copy-Item target/release/openexplorer-cli.exe dist/openexplorer-cli.exe
+          Copy-Item target/debug/openexplorer.exe dist/openexplorer.exe
+          Copy-Item target/debug/openexplorer-cli.exe dist/openexplorer-cli.exe
 
       - uses: actions/upload-artifact@v4
+        if: env.CACHE_ONLY != 'true'
         with:
           name: openexplorer-windows-x64
           path: dist/*
