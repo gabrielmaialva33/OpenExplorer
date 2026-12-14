@@ -26,10 +26,11 @@ param(
     [Parameter(Mandatory)] [string] $Old,
     [Parameter(Mandatory)] [string] $New,
     [int] $Rounds = 5,
-    [string[]] $Sets = @('small', 'tree', 'uneven', 'flat', 'mixed', 'big'),
+    [string[]] $Sets = @('small', 'tree', 'uneven', 'flat', 'mixed', 'big', 'merge', 'deep'),
     [string] $Work = 'C:\oe-bench-local',
     [string] $Other = 'D:\oe-bench-local',
-    [switch] $Robocopy
+    [switch] $Robocopy,
+    [switch] $ColdBig
 )
 $ErrorActionPreference = 'Stop'
 $Sets = @($Sets | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim("' ") } | Where-Object { $_ })
@@ -45,9 +46,13 @@ $cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name
 Write-Host "Defender real-time protection: $rt; $cpu, $([Environment]::ProcessorCount) threads"
 foreach ($p in $Work, $Other) {
     $letter = (Split-Path -Qualifier $p).TrimEnd(':')
-    $disk = Get-Partition -DriveLetter $letter | Get-Disk
-    $phys = Get-PhysicalDisk | Where-Object DeviceId -eq $disk.Number
-    Write-Host "${p}: $($phys.FriendlyName), $($phys.MediaType), $($phys.BusType)"
+    try {
+        $disk = Get-Partition -DriveLetter $letter | Get-Disk
+        $phys = Get-PhysicalDisk | Where-Object DeviceId -eq $disk.Number
+        Write-Host "${p}: $($phys.FriendlyName), $($phys.MediaType), $($phys.BusType)"
+    } catch {
+        Write-Host "${p}: (virtual/subst/unmapped drive)"
+    }
 }
 
 function New-Data([string] $set) {
@@ -68,14 +73,30 @@ function New-Data([string] $set) {
         } finally { $f.Dispose() }
     }
     switch ($set) {
-        { $_ -in 'small', 'tree' } {
+        { $_ -in 'small', 'tree', 'merge' } {
             # `tree` puts the same 100 folders in one folder: the copy is then one item, where
             # `small` is 100 (the command line copies what the source folder holds, item by item).
+            # `merge` copies into a destination already holding the 100 folders and 10% of the files.
             $top = if ($set -eq 'tree') { New-Item -ItemType Directory (Join-Path $dir 'project') } else { Get-Item $dir }
             for ($d = 0; $d -lt 100; $d++) {
                 $sub = Join-Path $top.FullName ('d{0:d3}' -f $d)
                 New-Item -ItemType Directory $sub | Out-Null
                 for ($i = 0; $i -lt 100; $i++) { & $write (Join-Path $sub ('f{0:d3}.bin' -f $i)) 4KB }
+            }
+        }
+        'deep' {
+            # 4-level nested tree (8 x 4 x 4 x 4 = 512 leaf folders, 680 dirs total, 5,120 files of 4 KB).
+            $top = New-Item -ItemType Directory (Join-Path $dir 'root')
+            for ($a = 0; $a -lt 8; $a++) {
+                for ($b = 0; $b -lt 4; $b++) {
+                    for ($c = 0; $c -lt 4; $c++) {
+                        for ($e = 0; $e -lt 4; $e++) {
+                            $sub = Join-Path $top.FullName "a$a\b$b\c$c\e$e"
+                            New-Item -ItemType Directory -Force $sub | Out-Null
+                            for ($i = 0; $i -lt 10; $i++) { & $write (Join-Path $sub ('f{0:d2}.bin' -f $i)) 4KB }
+                        }
+                    }
+                }
             }
         }
         'uneven' {
@@ -104,11 +125,31 @@ function New-Data([string] $set) {
     $dir
 }
 
-# One timed copy of what `$src` holds into the new folder `$dst` (as rclone's copy), in seconds; stops everything when it fails.
-function Invoke-Copy([string] $exe, [string] $src, [string] $dst) {
+# Pre-populates `$dst` for the `merge` set: all 100 folders + first 10 files (10%) of each folder.
+function Seed-Merge([string] $src, [string] $dst) {
     if (Test-Path -LiteralPath $dst) { Remove-Item -Recurse -Force -LiteralPath $dst }
+    New-Item -ItemType Directory $dst | Out-Null
+    for ($d = 0; $d -lt 100; $d++) {
+        $name = 'd{0:d3}' -f $d
+        $srcSub = Join-Path $src $name
+        $dstSub = Join-Path $dst $name
+        New-Item -ItemType Directory $dstSub | Out-Null
+        for ($i = 0; $i -lt 10; $i++) {
+            $f = 'f{0:d3}.bin' -f $i
+            [IO.File]::Copy((Join-Path $srcSub $f), (Join-Path $dstSub $f), $true)
+        }
+    }
+}
+
+# One timed copy of what `$src` holds into `$dst` (as rclone's copy). Returns `[pscustomobject]@{ Wall; Engine }`.
+function Invoke-Copy([string] $exe, [string] $src, [string] $dst, [bool] $isMerge = $false) {
+    if ($isMerge) {
+        Seed-Merge $src $dst
+    } else {
+        if (Test-Path -LiteralPath $dst) { Remove-Item -Recurse -Force -LiteralPath $dst }
+    }
     $psi = [Diagnostics.ProcessStartInfo]::new($exe)
-    foreach ($a in 'copy', $src, $dst) { $psi.ArgumentList.Add($a) }
+    foreach ($a in 'copy', '--json', $src, $dst) { $psi.ArgumentList.Add($a) }
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
@@ -121,19 +162,39 @@ function Invoke-Copy([string] $exe, [string] $src, [string] $dst) {
     $p.WaitForExit()
     $watch.Stop()
     if ($p.ExitCode -ne 0) { throw "$exe copy $src $dst failed ($($p.ExitCode)): $($err.Result)$($out.Result)" }
-    $watch.Elapsed.TotalSeconds
+    $engine = $null
+    try {
+        $j = ($out.Result.Trim() | ConvertFrom-Json)
+        if ($null -ne $j.seconds) { $engine = [double]$j.seconds }
+    } catch {}
+    [pscustomobject]@{ Wall = $watch.Elapsed.TotalSeconds; Engine = $engine }
 }
 
 # The same copy by robocopy, 16 files at once, in seconds.
-function Invoke-Robocopy([string] $src, [string] $dst) {
-    if (Test-Path -LiteralPath $dst) { Remove-Item -Recurse -Force -LiteralPath $dst }
+function Invoke-Robocopy([string] $src, [string] $dst, [bool] $isMerge = $false) {
+    if ($isMerge) {
+        Seed-Merge $src $dst
+    } else {
+        if (Test-Path -LiteralPath $dst) { Remove-Item -Recurse -Force -LiteralPath $dst }
+    }
     $watch = [Diagnostics.Stopwatch]::StartNew()
     # No retries: a file it can't read fails the run instead of waiting 30 s a try.
-    & robocopy $src $dst /E /MT:16 /R:0 /W:0 /NFL /NDL /NJH /NJS /NP | Out-Null
+    # For `merge`, skip existing files (same as `openexplorer copy` without `--update`).
+    $extra = if ($isMerge) { @('/XC', '/XN', '/XO') } else { @() }
+    & robocopy $src $dst /E /MT:16 /R:0 /W:0 /NFL /NDL /NJH /NJS /NP @extra | Out-Null
     $watch.Stop()
     # robocopy's codes from 8 up are failures.
     if ($LASTEXITCODE -ge 8) { throw "robocopy $src $dst failed ($LASTEXITCODE)" }
     $watch.Elapsed.TotalSeconds
+}
+
+function Get-TreeStats([string] $dir) {
+    $count = 0L; $bytes = 0L
+    foreach ($f in [IO.Directory]::EnumerateFiles($dir, '*', [IO.SearchOption]::AllDirectories)) {
+        $count++
+        $bytes += ([IO.FileInfo]::new($f)).Length
+    }
+    [pscustomobject]@{ Files = $count; Bytes = $bytes }
 }
 
 function Get-Median([double[]] $v) { $s = $v | Sort-Object; $n = $s.Count; if ($n % 2) { $s[[int][math]::Floor($n / 2)] } else { ($s[$n / 2 - 1] + $s[$n / 2]) / 2 } }
@@ -141,12 +202,16 @@ $f = { param($x) [string]::Format([cultureinfo]::InvariantCulture, '{0:0.000}', 
 
 foreach ($set in $Sets) {
     $src = New-Data $set
+    $isMerge = ($set -eq 'merge')
+    $wantStats = Get-TreeStats $src
     foreach ($where in 'same disk', 'other disk') {
         $dst = if ($where -eq 'same disk') { Join-Path $Work 'dst' } else { Join-Path $Other 'dst' }
-        Invoke-Copy $Old $src $dst | Out-Null
-        Invoke-Copy $New $src $dst | Out-Null
-        $o = @(); $n = @(); $rc = @()
-        if ($Robocopy) { Invoke-Robocopy $src $dst | Out-Null }
+        if (-not ($set -eq 'big' -and $ColdBig)) {
+            Invoke-Copy $Old $src $dst $isMerge | Out-Null
+            Invoke-Copy $New $src $dst $isMerge | Out-Null
+            if ($Robocopy) { Invoke-Robocopy $src $dst $isMerge | Out-Null }
+        }
+        $o = @(); $oe = @(); $n = @(); $ne = @(); $rc = @()
         $sides = if ($Robocopy) { @('old', 'new', 'robocopy') } else { @('old', 'new') }
         for ($r = 1; $r -le $Rounds; $r++) {
             # Each side goes first in turn: old, new (, robocopy); then new, robocopy, old; ...
@@ -154,24 +219,38 @@ foreach ($set in $Sets) {
             $order = @($sides[$k..($sides.Count - 1)]) + @(if ($k) { $sides[0..($k - 1)] })
             foreach ($side in $order) {
                 switch ($side) {
-                    'old' { $o += Invoke-Copy $Old $src $dst }
-                    'new' { $n += Invoke-Copy $New $src $dst }
-                    'robocopy' { $rc += Invoke-Robocopy $src $dst }
+                    'old' {
+                        $res = Invoke-Copy $Old $src $dst $isMerge
+                        $o += $res.Wall
+                        if ($null -ne $res.Engine) { $oe += $res.Engine }
+                    }
+                    'new' {
+                        $res = Invoke-Copy $New $src $dst $isMerge
+                        $n += $res.Wall
+                        if ($null -ne $res.Engine) { $ne += $res.Engine }
+                    }
+                    'robocopy' { $rc += Invoke-Robocopy $src $dst $isMerge }
                 }
             }
         }
+        # Verify the new build's copy matches source file count & byte total (and SHA-256 on `big`).
+        Invoke-Copy $New $src $dst $isMerge | Out-Null
+        $gotStats = Get-TreeStats $dst
+        if ($gotStats.Files -ne $wantStats.Files -or $gotStats.Bytes -ne $wantStats.Bytes) {
+            throw "the $set copy ($where) differs: got $($gotStats.Files) files / $($gotStats.Bytes) B, want $($wantStats.Files) / $($wantStats.Bytes)"
+        }
         if ($set -eq 'big') {
-            # Checked on a copy the new build makes last: the timed rounds may end on another side.
-            Invoke-Copy $New $src $dst | Out-Null
             $a = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $src 'one.bin')).Hash
             $b = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $dst 'one.bin')).Hash
             if ($a -ne $b) { throw "the 4 GB copy ($where) differs" }
-            Write-Host "the 4 GB copy ($where) is identical"
+            Write-Host "the 4 GB copy ($where) is identical (SHA-256 verified)"
         }
         Remove-Item -Recurse -Force -LiteralPath $dst
-        Write-Host ("{0} -> {1}: old median {2} s [{3}]  new median {4} s [{5}]" -f $set, $where,
-            (& $f (Get-Median $o)), (($o | ForEach-Object { & $f $_ }) -join ' '),
-            (& $f (Get-Median $n)), (($n | ForEach-Object { & $f $_ }) -join ' '))
+        $oldEng = if ($oe.Count) { " (engine $(& $f (Get-Median $oe)) s)" } else { "" }
+        $newEng = if ($ne.Count) { " (engine $(& $f (Get-Median $ne)) s)" } else { "" }
+        Write-Host ("{0} -> {1}: old median {2} s{3} [{4}]  new median {5} s{6} [{7}]" -f $set, $where,
+            (& $f (Get-Median $o)), $oldEng, (($o | ForEach-Object { & $f $_ }) -join ' '),
+            (& $f (Get-Median $n)), $newEng, (($n | ForEach-Object { & $f $_ }) -join ' '))
         if ($Robocopy) {
             Write-Host ("{0} -> {1}: robocopy /MT:16 median {2} s [{3}]" -f $set, $where,
                 (& $f (Get-Median $rc)), (($rc | ForEach-Object { & $f $_ }) -join ' '))

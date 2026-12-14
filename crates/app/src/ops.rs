@@ -1526,9 +1526,27 @@ fn copy_file_to_inner(src: &Path, to: &Path, overwrite: bool, known_size: Option
     res
 }
 
-/// Gives `part` the name `to` only while no file has it, in one step: a hard link fails on a
-/// taken name, where a rename would replace whatever took it a moment before. A disk without
-/// hard links (FAT, some network folders) gets a check and a rename.
+/// Gives `part` the name `to` only while no file has it, in one step: on Windows `MoveFileExW`
+/// without `MOVEFILE_REPLACE_EXISTING` fails atomically if `to` already exists (one rename, works
+/// on FAT/exFAT/SMB too); elsewhere a hard link fails on a taken name, with a check+rename fallback
+/// on filesystems without hard links.
+#[cfg(windows)]
+fn take_free_name(part: &Path, to: &Path) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let (from, into) = (wide_path(part), wide_path(to));
+    // SAFETY: NUL-terminated UTF-16 paths; flags=0 fails atomically when `to` already exists.
+    if unsafe { MoveFileExW(from.as_ptr(), into.as_ptr(), 0) } != 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if matches!(err.raw_os_error(), Some(c) if c == ERROR_ALREADY_EXISTS as i32 || c == ERROR_FILE_EXISTS as i32) {
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, err));
+    }
+    Err(err)
+}
+
+#[cfg(not(windows))]
 fn take_free_name(part: &Path, to: &Path) -> std::io::Result<()> {
     match std::fs::hard_link(part, to) {
         Ok(()) => {
@@ -1541,43 +1559,79 @@ fn take_free_name(part: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
-/// One file, through Windows' own copy (as Explorer does: attributes and dates come along),
-/// reporting each chunk and stopping, with the partial file removed, on Cancelar or `stop`.
+/// One file, through Windows' `CopyFile2` (as Explorer does: attributes, dates, ReFS/Dev Drive
+/// block cloning, and SMB server-side copy come along), batching progress updates to >=1 MiB
+/// while checking Cancelar / `stop` on every callback.
 #[cfg(windows)]
 fn copy_bytes(src: &Path, to: &Path, prog: &Progress, stop: Option<&AtomicBool>) -> std::io::Result<()> {
-    use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::Storage::FileSystem::{CopyFileExW, PROGRESS_CANCEL, PROGRESS_CONTINUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        COPY_FILE_FAIL_IF_EXISTS, COPYFILE2_CALLBACK_CHUNK_FINISHED, COPYFILE2_CALLBACK_STREAM_FINISHED, COPYFILE2_EXTENDED_PARAMETERS, COPYFILE2_MESSAGE,
+        COPYFILE2_MESSAGE_ACTION, COPYFILE2_PROGRESS_CANCEL, COPYFILE2_PROGRESS_CONTINUE, CopyFile2,
+    };
+    const REPORT_STEP: u64 = 1 << 20;
     struct Sent<'a> {
         prog: &'a Progress,
         stop: Option<&'a AtomicBool>,
-        bytes: u64,
+        reported: u64,
+        seen: u64,
     }
-    /// Called by CopyFileExW between chunks, on this thread.
-    unsafe extern "system" fn chunk(_size: i64, done: i64, _: i64, _: i64, _: u32, _: u32, _: HANDLE, _: HANDLE, data: *const core::ffi::c_void) -> u32 {
-        // SAFETY: `data` is the `Sent` below, alive for the whole call.
-        let sent = unsafe { &mut *(data as *mut Sent) };
-        let done = done.max(0) as u64;
-        if done > sent.bytes {
-            sent.prog.add_bytes(done - sent.bytes);
-            sent.bytes = done;
+    /// Called by `CopyFile2` on chunk/stream events, on this thread.
+    unsafe extern "system" fn chunk(msg: *const COPYFILE2_MESSAGE, data: *const core::ffi::c_void) -> COPYFILE2_MESSAGE_ACTION {
+        // SAFETY: `msg` is valid for the callback duration and `data` is the `Sent` below.
+        let (msg, sent) = unsafe { (&*msg, &mut *(data as *mut Sent)) };
+        match msg.Type {
+            COPYFILE2_CALLBACK_CHUNK_FINISHED => {
+                // SAFETY: `Type == COPYFILE2_CALLBACK_CHUNK_FINISHED` selects `ChunkFinished`.
+                let done = unsafe { msg.Info.ChunkFinished.uliTotalBytesTransferred };
+                sent.seen = sent.seen.max(done);
+                if done >= sent.reported.saturating_add(REPORT_STEP) {
+                    sent.prog.add_bytes(done - sent.reported);
+                    sent.reported = done;
+                }
+            }
+            COPYFILE2_CALLBACK_STREAM_FINISHED => {
+                // SAFETY: `Type == COPYFILE2_CALLBACK_STREAM_FINISHED` selects `StreamFinished`.
+                let done = unsafe { msg.Info.StreamFinished.uliTotalBytesTransferred };
+                sent.seen = sent.seen.max(done);
+                if done > sent.reported {
+                    sent.prog.add_bytes(done - sent.reported);
+                    sent.reported = done;
+                }
+            }
+            _ => {}
         }
         if sent.prog.cancelled() || sent.stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
-            PROGRESS_CANCEL
+            COPYFILE2_PROGRESS_CANCEL
         } else {
-            PROGRESS_CONTINUE
+            COPYFILE2_PROGRESS_CONTINUE
         }
     }
+    let aborted = || prog.cancelled() || stop.is_some_and(|s| s.load(Ordering::Relaxed));
+    if aborted() {
+        return Err(std::io::ErrorKind::Interrupted.into());
+    }
     let (from, into) = (wide_path(src), wide_path(to));
-    let mut sent = Sent { prog, stop, bytes: 0 };
-    let flags = windows_sys::Win32::Storage::FileSystem::COPY_FILE_FAIL_IF_EXISTS;
-    // SAFETY: NUL-terminated paths, and a callback whose data outlives the call.
-    let ok = unsafe { CopyFileExW(from.as_ptr(), into.as_ptr(), Some(chunk), (&raw mut sent).cast(), std::ptr::null_mut(), flags) };
-    if ok != 0 {
+    let mut sent = Sent { prog, stop, reported: 0, seen: 0 };
+    let params = COPYFILE2_EXTENDED_PARAMETERS {
+        dwSize: size_of::<COPYFILE2_EXTENDED_PARAMETERS>() as u32,
+        dwCopyFlags: COPY_FILE_FAIL_IF_EXISTS,
+        pfCancel: std::ptr::null_mut(),
+        pProgressRoutine: Some(chunk),
+        pvCallbackContext: (&raw mut sent).cast(),
+    };
+    // SAFETY: NUL-terminated UTF-16 paths and a valid parameters struct whose context outlives the call.
+    let hr = unsafe { CopyFile2(from.as_ptr(), into.as_ptr(), &params) };
+    if hr >= 0 {
+        if sent.seen > sent.reported {
+            prog.add_bytes(sent.seen - sent.reported);
+        }
         Ok(())
-    } else if prog.cancelled() || stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+    } else if aborted() {
         Err(std::io::ErrorKind::Interrupted.into())
     } else {
-        Err(std::io::Error::last_os_error())
+        // Convert Win32 HRESULT (`0x8007xxxx`) back to a Win32 error code so `ErrorKind` matches.
+        let code = if (hr as u32 & 0xFFFF_0000) == 0x8007_0000 { (hr & 0xFFFF) as i32 } else { hr };
+        Err(std::io::Error::from_raw_os_error(code))
     }
 }
 
