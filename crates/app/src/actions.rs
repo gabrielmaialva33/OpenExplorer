@@ -1343,9 +1343,6 @@ pub fn local_transfer(
     let recyclable = undo::has_recycle_bin(&dst);
     let max_threads = s.local_transfers_cap;
     undo::local_job(s, reload, move |n| transfer_words(op, n), move |rec| {
-        for (p, path) in batch.rows().iter().zip(&sources) {
-            p.size(ops::measure(path, &|| p.cancelled()));
-        }
         let move_item = op == Op::Move;
         let n = ops::copy_threads_capped(move_item, &sources, &dst, max_threads);
         // What Desfazer keeps of a row that went.
@@ -1360,10 +1357,14 @@ pub fn local_transfer(
         };
         let each = |i: usize, p: &ops::Progress| -> Result<(), String> { ops::transfer_local_capped(&sources[i], &dst, move_item, p, Some(&resolver), max_threads).map(record) };
         if n <= 1 {
+            for (p, path) in batch.rows().iter().zip(&sources) {
+                p.size(ops::measure(path, &|| p.cancelled()));
+            }
             return batch.run(each);
         }
         // Files and folders whose name is free share one pool of `n` copies; names that may
-        // clash go after, one at a time, in selection order.
+        // clash go after, one at a time, in selection order. `transfer_fresh` sizes each pooled
+        // row while gathering its files (one walk instead of two).
         let (together, in_turn) = ops::split_rows(&sources, &dst);
         let rows: Vec<(&std::path::Path, &ops::Progress)> = together.iter().map(|&i| (sources[i].as_path(), &*batch.rows()[i])).collect();
         let pooled = rows.len() > 1;
@@ -1380,6 +1381,10 @@ pub fn local_transfer(
         });
         if pooled && let Some(&first) = together.first() {
             batch.rows()[first].wake_now();
+        }
+        for &i in &in_turn {
+            let p = &batch.rows()[i];
+            p.size(ops::measure(&sources[i], &|| p.cancelled()));
         }
         batch.run_rows(&in_turn, each);
         batch.summary()

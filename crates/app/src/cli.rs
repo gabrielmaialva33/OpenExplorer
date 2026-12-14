@@ -3017,18 +3017,77 @@ fn dest_existing_info(s: &mut State, dest_loc: &Location, items: &[Entry], need_
         return Ok(vec![DestExisting::None; items.len()]);
     }
     match dest_loc {
-        Location::Local(dir) => Ok(items
-            .iter()
-            .map(|e| {
-                let meta = std::fs::metadata(dir.join(&e.name))
-                    .or_else(|_| std::fs::metadata(dir.join(crate::ops::windows_name(&e.name))));
-                match meta {
-                    Ok(m) if m.is_dir() => DestExisting::Dir,
-                    Ok(_) => DestExisting::File,
-                    Err(_) => DestExisting::None,
+        Location::Local(dir) => {
+            // Read `dir` once when probing many items and `dir` isn't huge (zero per-item stats on
+            // fresh/small destinations); fall back to per-item `metadata` on large destinations.
+            let dir_map: Option<HashMap<String, DestExisting>> = if items.len() >= 16 {
+                let limit = items.len().saturating_mul(4);
+                let mut map = HashMap::new();
+                let mut ok = true;
+                match std::fs::read_dir(dir) {
+                    Ok(entries) => {
+                        for entry in entries {
+                            let Ok(entry) = entry else {
+                                ok = false;
+                                break;
+                            };
+                            if map.len() >= limit {
+                                ok = false;
+                                break;
+                            }
+                            let key = crate::ops::path_key(std::path::Path::new(&entry.file_name()));
+                            let kind = match entry.file_type() {
+                                Ok(ft) if ft.is_symlink() => match std::fs::metadata(entry.path()) {
+                                    Ok(m) if m.is_dir() => DestExisting::Dir,
+                                    Ok(_) => DestExisting::File,
+                                    Err(_) => DestExisting::None,
+                                },
+                                Ok(ft) if ft.is_dir() => DestExisting::Dir,
+                                Ok(_) => DestExisting::File,
+                                Err(_) => DestExisting::None,
+                            };
+                            map.insert(key, kind);
+                        }
+                    }
+                    Err(_) => ok = false,
                 }
-            })
-            .collect()),
+                ok.then_some(map)
+            } else {
+                None
+            };
+            Ok(items
+                .iter()
+                .map(|e| {
+                    if let Some(map) = &dir_map {
+                        let key = crate::ops::path_key(std::path::Path::new(&e.name));
+                        if let Some(&kind) = map.get(&key) {
+                            return kind;
+                        }
+                        let win = crate::ops::windows_name(&e.name);
+                        if win != e.name {
+                            let win_key = crate::ops::path_key(std::path::Path::new(&win));
+                            if let Some(&kind) = map.get(&win_key) {
+                                return kind;
+                            }
+                        }
+                        return DestExisting::None;
+                    }
+                    let meta = std::fs::metadata(dir.join(&e.name)).or_else(|_| {
+                        let win = crate::ops::windows_name(&e.name);
+                        if win == e.name {
+                            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+                        } else {
+                            std::fs::metadata(dir.join(win))
+                        }
+                    });
+                    match meta {
+                        Ok(m) if m.is_dir() => DestExisting::Dir,
+                        Ok(_) => DestExisting::File,
+                        Err(_) => DestExisting::None,
+                    }
+                })
+                .collect())
+        }
         Location::Server { .. } => {
             let map: HashMap<String, bool> = list_pane(s, dest_loc.clone())?
                 .into_iter()
