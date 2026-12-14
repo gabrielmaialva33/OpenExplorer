@@ -1,0 +1,67 @@
+# Builds the Windows x64 binaries for every pull request targeting main so a PR can be
+# downloaded and tested without compiling locally.
+#
+# - Reads release.yml's main cache without saving (`save-if: false`) so PR builds do not use up
+#   the repository's 10 GB cache budget.
+# - Deliberately omits OPENEXPLORER_RELEASE so test binaries from a PR never touch scheduled tasks.
+
+name: PR build
+
+on:
+  pull_request:
+    branches: [main]
+    paths-ignore: ["**.md", ".claude/**", ".agents/**", "bench/**"]
+  workflow_dispatch:
+
+concurrency:
+  group: pr-build-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Job id `build` and cache key `windows-x64` match release.yml so Swatinem/rust-cache@v2 hits
+  # the main branch cache.
+  build:
+    name: Build windows-x64
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust
+        run: |
+          rustup toolchain install --profile minimal
+          rustc --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x64
+          save-if: false
+
+      - name: Build (Windows)
+        env:
+          OPENEXPLORER_GOOGLE_CLIENT_ID: ${{ secrets.OPENEXPLORER_GOOGLE_CLIENT_ID }}
+          OPENEXPLORER_GOOGLE_CLIENT_SECRET: ${{ secrets.OPENEXPLORER_GOOGLE_CLIENT_SECRET }}
+        run: cargo build --release --locked -p openexplorer -p openexplorer-cli
+
+      - name: Stage binaries
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/openexplorer.exe dist/openexplorer.exe
+          Copy-Item target/release/openexplorer-cli.exe dist/openexplorer-cli.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openexplorer-windows-x64
+          path: dist/*
+          retention-days: 7
+          if-no-files-found: error
