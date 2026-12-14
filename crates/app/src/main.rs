@@ -1593,6 +1593,9 @@ fn init() -> State {
             }
         }
     }
+    if state.settings.adaptive_layout {
+        adapt_shown(&mut state);
+    }
     state
 }
 
@@ -2214,6 +2217,7 @@ fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed: &mut bool
             p.loading = false;
             p.prune_selection();
             drop_stale_rename(s, pane);
+            adapt(s, pane);
             if let Some(k) = cache::key(&s.panes[pane].loc) {
                 s.cache.keep(k, listing);
             }
@@ -3173,9 +3177,6 @@ pub(crate) fn set_view_mode(s: &mut State, p: usize, mode: model::ViewMode) {
         s.plugins.sync_folder_view(&dir, &mut s.panes, &mut s.tabs);
     }
     sync_plugin_roots(s);
-    if s.lasso.as_ref().is_some_and(|l| l.pane == p) {
-        s.lasso = None;
-    }
 }
 
 /// Pane `p` shows its items as `mode`.
@@ -3248,7 +3249,7 @@ fn remember_layout(s: &mut State, p: usize) {
 /// last given by hand, or for one never given any, Grid when it holds mostly pictures and videos
 /// and Details otherwise (`layouts::guess`). Nothing is remembered: only a hand's pick is. Not in
 /// Select folder's pane, nor for a search's results or This PC.
-fn adapt(s: &mut State, p: usize) {
+pub(crate) fn adapt(s: &mut State, p: usize) {
     let pane = &s.panes[p];
     if !s.settings.adaptive_layout || p == PICKER_PANE || pane.adapted == Some(pane.moves) {
         return;
@@ -3264,8 +3265,19 @@ fn adapt(s: &mut State, p: usize) {
 /// Adaptive layout turned on: the folders in view take their layouts now; one still being read
 /// takes its own when its items come in.
 pub(crate) fn adapt_shown(s: &mut State) {
+    for strip in &mut s.tabs {
+        for slot in &mut strip.items {
+            if let Some(pane) = &mut slot.pane {
+                pane.adapted = None;
+            }
+        }
+    }
+    for p in 0..MAX_PANES {
+        if p != PICKER_PANE {
+            s.panes[p].adapted = None;
+        }
+    }
     for p in 0..s.settings.pane_layout.count() {
-        s.panes[p].adapted = None;
         if !s.panes[p].loading {
             adapt(s, p);
         }
@@ -3675,6 +3687,9 @@ fn list(s: &mut State, p: usize, fresh: bool) {
     }
     pane.loading = true;
     pane.error = None;
+    if quiet {
+        adapt(s, p);
+    }
     let live = s.live[p].clone();
     let folder = path.last().map(|(id, _)| id.clone());
     background(s, move |emit| {
@@ -10805,6 +10820,69 @@ mod tests {
         assert_eq!(take(&mut rt, listed(Part::Page { first: true, more: false }, &["a.pdf", "b.pdf", "c.pdf"])), (3, model::ViewMode::Grid(2)));
         // So does a reload of it.
         assert_eq!(take(&mut rt, listed(Part::WHOLE, &["a.pdf"])), (1, model::ViewMode::Grid(2)));
+    }
+
+    #[test]
+    fn adaptive_layout_adapts_cached_drive_folder_and_unchanged_reply() {
+        let mut s = init();
+        s.cache = cache::Cache::memory_only();
+        s.settings.adaptive_layout = true;
+        let fotos = Location::Drive { email: "voce@gmail.com".into(), space: Space::MyDrive, path: vec![("x".into(), "Fotos".into())] };
+        let pic = |name: &str| Entry { id: name.into(), name: name.into(), is_dir: false, size: Some(1), modified: None, target: None, mime: None, md5: None, starred: false, drive_origin: None };
+        let k = cache::key(&fotos).unwrap();
+        s.cache.put(k.clone(), Arc::new(vec![pic("a.jpg"), pic("b.jpg")]), None);
+
+        // Revisiting an in-memory cached Drive folder adapts immediately from the cached listing.
+        s.panes[0].go(fotos);
+        assert_eq!(s.panes[0].view_mode, model::ViewMode::Details);
+        list(&mut s, 0, false);
+        assert_eq!(s.panes[0].view_mode, model::ViewMode::Grid(2));
+
+        // If Adaptive layout was enabled while loading, `Msg::Unchanged` adapts on arrival.
+        let request = s.live[0].fetch_add(1, Ordering::Relaxed) + 1;
+        s.panes[0].view_mode = model::ViewMode::Details;
+        s.panes[0].loading = true;
+        adapt_shown(&mut s);
+        let listing = s.cache.get(&k).unwrap().clone();
+        s.outbox.send(Msg::Unchanged { pane: 0, request, listing }).unwrap();
+        let mut tx = Tx::default();
+        poll(&mut s, 1.0, &mut tx);
+        assert_eq!(s.panes[0].view_mode, model::ViewMode::Grid(2));
+        assert!(!s.panes[0].loading);
+    }
+
+    #[test]
+    fn adaptive_layout_adapts_stashed_tab_when_switched_back() {
+        let mut s = init();
+        navigate(&mut s, 0, Location::Mock(vec!["Documentos".into()]));
+        tabs::open_new_tab(&mut s, 0, Location::Mock(vec!["Fotos".into()]));
+        assert_eq!(s.panes[0].view_mode, model::ViewMode::Details);
+        tabs::select_tab(&mut s, 0, 0);
+        assert_eq!(s.panes[0].view_mode, model::ViewMode::Details);
+
+        s.settings.adaptive_layout = true;
+        adapt_shown(&mut s);
+        tabs::select_tab(&mut s, 0, 1);
+        assert_eq!(s.panes[0].view_mode, model::ViewMode::Grid(2));
+    }
+
+    #[test]
+    fn adaptive_layout_clears_hidden_panes_on_layout_switch() {
+        let mut s = init();
+        s.settings.pane_layout = settings::PaneLayout::Two;
+        s.settings.adaptive_layout = true;
+        navigate(&mut s, 1, Location::Mock(vec!["Fotos".into()]));
+        assert_eq!(s.panes[1].view_mode, model::ViewMode::Grid(2));
+
+        // Turn Adaptive layout off, change pane 1, hide it in 1-pane mode, then re-enable Adaptive layout.
+        s.settings.adaptive_layout = false;
+        set_view_mode(&mut s, 1, model::ViewMode::List);
+        assert_eq!(s.panes[1].view_mode, model::ViewMode::List);
+        set_pane_layout(&mut s, settings::PaneLayout::One);
+        s.settings.adaptive_layout = true;
+        adapt_shown(&mut s);
+        set_pane_layout(&mut s, settings::PaneLayout::Two);
+        assert_eq!(s.panes[1].view_mode, model::ViewMode::Grid(2));
     }
 
     /// Adaptive layout off: a folder of pictures keeps the pane's layout and a pick isn't kept.
