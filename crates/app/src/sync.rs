@@ -3540,7 +3540,7 @@ impl Run<'_> {
         let there: Vec<PathBuf> = rows.iter().filter_map(|row| Some(local_join_rel(self.bin_of(row)?, &row.rel_path))).filter(|path| path.exists()).collect();
         let together = catch_panic(t!("sync.move_to_the_recycle_bin"), || match there.is_empty() {
             true => Ok(()),
-            false => trash::delete_all(&there).map_err(|e| e.to_string()),
+            false => crate::ops::trash_context().delete_all(&there).map_err(|e| e.to_string()),
         });
         match together {
             Ok(()) => rows.iter().map(|_| Ok(true)).collect(),
@@ -3985,7 +3985,7 @@ fn delete_item(
                 return Ok(false);
             }
             let gone = if !skip_recycle_bin && !crate::network::is_remote(&target) {
-                trash::delete(&target).map_err(|e| e.to_string())
+                crate::ops::trash_context().delete(&target).map_err(|e| e.to_string())
             } else if whole {
                 // Not `remove_dir_all`: should something arrive after the look above, this fails.
                 std::fs::remove_dir(&target).map_err(|e| e.to_string())
