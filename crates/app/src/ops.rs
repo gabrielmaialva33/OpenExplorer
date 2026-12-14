@@ -448,37 +448,78 @@ pub fn delete_forever(paths: &[PathBuf]) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `path` is `ancestor` itself or inside it, comparing whole components so `C:\a` does
+/// not match `C:\ab` and respecting [`IGNORES_CASE`] on Windows and macOS.
+fn path_within(path: &Path, ancestor: &Path) -> bool {
+    let mut anc = ancestor.components();
+    let Some(first) = anc.next() else { return false };
+    let mut sub = path.components();
+    let Some(sub_first) = sub.next() else { return false };
+    if path_key(first.as_os_str().as_ref()) != path_key(sub_first.as_os_str().as_ref()) {
+        return false;
+    }
+    for a in anc {
+        let Some(b) = sub.next() else { return false };
+        if path_key(a.as_os_str().as_ref()) != path_key(b.as_os_str().as_ref()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `a` and `b` name the same path, ignoring trailing separators and (where [`IGNORES_CASE`])
+/// letter case.
+fn same_path(a: &Path, b: &Path) -> bool {
+    let mut ca = a.components();
+    let mut cb = b.components();
+    loop {
+        match (ca.next(), cb.next()) {
+            (None, None) => return true,
+            (Some(x), Some(y)) if path_key(x.as_os_str().as_ref()) == path_key(y.as_os_str().as_ref()) => {}
+            _ => return false,
+        }
+    }
+}
+
 /// Copies a file or a whole folder into `dir`, under a free name there.
+#[cfg(test)]
 pub fn copy_into(src: &Path, dir: &Path, prog: &Progress) -> Result<PathBuf, String> {
+    copy_into_capped(src, dir, prog, None)
+}
+
+fn copy_into_capped(src: &Path, dir: &Path, prog: &Progress, max_threads: Option<usize>) -> Result<PathBuf, String> {
     let name = src.file_name().ok_or(t!("ops.item_has_no_name"))?.to_string_lossy().into_owned();
-    if src.is_dir() && dir.starts_with(src) {
+    if src.is_dir() && path_within(dir, src) {
         return Err(tr!("common.cant_copy_the_folder_name", name));
     }
     let to = unique_in(dir, &name);
-    copy_tree(src, &to, prog).map(|_| to.clone()).map_err(|e| failed(e, &to, &tr!("ops.couldnt_copy_name", name)))
+    copy_tree_capped(src, &to, prog, max_threads)
+        .map(|_| to.clone())
+        .map_err(|e| failed(e, &to, src.is_dir(), &tr!("ops.couldnt_copy_name", name)))
 }
 
-/// The message for a copy that stopped. A cancelled one takes away the folder it was in the
-/// middle of, so what's left in the destination is only whole items; a file takes its own half
-/// away (see [`copy_file_to`]), and what has its name may be another job's by then.
-fn failed(e: std::io::Error, to: &Path, what: &str) -> String {
+/// The message for a copy that stopped. A cancelled one takes away the folder it made
+/// (`remove_dir`), so what's left in the destination is only whole items while a cancelled file
+/// copy never deletes an unrelated folder that appeared at `to`; a file takes its own half away
+/// (see [`copy_file_to`]).
+fn failed(e: std::io::Error, to: &Path, remove_dir: bool, what: &str) -> String {
     if e.kind() != std::io::ErrorKind::Interrupted {
         return format!("{what}: {e}");
     }
-    if to.is_dir() {
+    if remove_dir && to.is_dir() {
         let _ = std::fs::remove_dir_all(to);
     }
     CANCELLED.into()
 }
 
 /// Copies `src`, a file or a whole folder, to `to`. A folder's files go several at once where
-/// both disks take it (see [`copy_threads`]), else one after the other.
-fn copy_tree(src: &Path, to: &Path, prog: &Progress) -> std::io::Result<()> {
+/// both disks take it (see [`copy_threads`]), capped by `max_threads`, else one after the other.
+fn copy_tree_capped(src: &Path, to: &Path, prog: &Progress, max_threads: Option<usize>) -> std::io::Result<()> {
     if prog.cancelled() {
         return Err(std::io::ErrorKind::Interrupted.into());
     }
     if src.is_dir() {
-        let n = copy_threads(false, &[src.to_path_buf()], to.parent().unwrap_or(to));
+        let n = copy_threads_for_folders(false, &[src], to.parent().unwrap_or(to), max_threads);
         if n > 1 {
             return copy_tree_at_once(src, to, prog, n);
         }
@@ -486,7 +527,7 @@ fn copy_tree(src: &Path, to: &Path, prog: &Progress) -> std::io::Result<()> {
     copy_tree_in_turn(src, to, prog)
 }
 
-/// [`copy_tree`] one file after the other.
+/// [`copy_tree_capped`] one file after the other.
 fn copy_tree_in_turn(src: &Path, to: &Path, prog: &Progress) -> std::io::Result<()> {
     if prog.cancelled() {
         return Err(std::io::ErrorKind::Interrupted.into());
@@ -504,31 +545,39 @@ fn copy_tree_in_turn(src: &Path, to: &Path, prog: &Progress) -> std::io::Result<
 }
 
 /// Makes the folders of `src`, copied to `to`, in the order [`copy_tree_in_turn`] makes them, and
-/// lists its files, with where each goes, in `files`: `src` itself when it's a file. An error
-/// reading or making a folder stops it.
-fn gather(src: &Path, to: &Path, prog: &Progress, files: &mut Vec<(PathBuf, PathBuf)>) -> std::io::Result<()> {
-    if prog.cancelled() {
-        return Err(std::io::ErrorKind::Interrupted.into());
-    }
-    if src.is_dir() {
-        std::fs::create_dir(to)?;
-        for item in std::fs::read_dir(src)? {
-            let item = item?;
-            gather(&item.path(), &to.join(item.file_name()), prog, files)?;
+/// lists its files, with where each goes, in `files`: `src` itself when it's a file. Sets
+/// `made_dir` once the top-level directory `to` is created, so a caller knows whether it owns `to`
+/// on cancellation. An error reading or making a folder stops it.
+fn gather(src: &Path, to: &Path, prog: &Progress, files: &mut Vec<(PathBuf, PathBuf)>, made_dir: &mut bool) -> std::io::Result<()> {
+    fn walk(src: &Path, to: &Path, prog: &Progress, files: &mut Vec<(PathBuf, PathBuf)>, top_made: Option<&mut bool>) -> std::io::Result<()> {
+        if prog.cancelled() {
+            return Err(std::io::ErrorKind::Interrupted.into());
         }
-    } else {
-        files.push((src.to_path_buf(), to.to_path_buf()));
+        if src.is_dir() {
+            std::fs::create_dir(to)?;
+            if let Some(flag) = top_made {
+                *flag = true;
+            }
+            for item in std::fs::read_dir(src)? {
+                let item = item?;
+                walk(&item.path(), &to.join(item.file_name()), prog, files, None)?;
+            }
+        } else {
+            files.push((src.to_path_buf(), to.to_path_buf()));
+        }
+        Ok(())
     }
-    Ok(())
+    walk(src, to, prog, files, Some(made_dir))
 }
 
-/// [`copy_tree`] with `n` files going at once. The folders are made first, here (see
+/// [`copy_tree_capped`] with `n` files going at once. The folders are made first, here (see
 /// [`gather`]), and any error reading or making one stops it before a file goes. Then the files
-/// go as [`copy_files`] copies them; the first error stops the others once their file is done. A
+/// go as [`copy_files`] copies them; the first error aborts the row's other in-flight files. A
 /// Cancelar wins over any error, so the caller takes the half-made folder away.
 pub(crate) fn copy_tree_at_once(src: &Path, to: &Path, prog: &Progress, n: usize) -> std::io::Result<()> {
     let mut files = Vec::new();
-    gather(src, to, prog, &mut files)?;
+    let mut made_dir = false;
+    gather(src, to, prog, &mut files, &mut made_dir)?;
     if files.is_empty() {
         return Ok(());
     }
@@ -541,9 +590,10 @@ pub(crate) fn copy_tree_at_once(src: &Path, to: &Path, prog: &Progress, n: usize
 /// threads, taken from each destination folder in turn, across rows: threads writing into one
 /// folder wait on each other there (RustyFiles measured 20,000 small files at ~3,400 a second in
 /// folder order, ~6,500 spread). `start(r)` comes when row `r`'s first file is taken, and
-/// `end(r, result)` once its last is over, on that thread. A row's first error stops its other
-/// files, which are passed over, and is its result; a Cancelar of its progress wins over any
-/// error, so the caller takes the half-made folder away. Every row has at least one file.
+/// `end(r, result)` once its last is over, on that thread. A row's first error aborts its other
+/// in-flight files and passes over the rest without overwriting that error or marking the row
+/// cancelled; a Cancelar of its progress wins over any error, so the caller takes the half-made
+/// folder away. Every row has at least one file.
 fn copy_files(
     rows: &[(&Progress, Vec<(PathBuf, PathBuf)>)],
     n: usize,
@@ -593,14 +643,19 @@ fn copy_files(
                 start(r);
             }
             if !row.stop.load(Ordering::SeqCst) && !prog.cancelled() {
-                match copy_file(from, into, prog) {
+                match copy_file_with_stop(from, into, prog, Some(&row.stop)) {
                     Ok(()) => {
                         row.copied.fetch_add(1, Ordering::SeqCst);
                     }
                     Err(e) => {
-                        let mut first = row.first.lock().unwrap_or_else(|e| e.into_inner());
-                        if first.is_none() {
-                            *first = Some(e);
+                        // A sibling aborted because `row.stop` was already set (or the user
+                        // cancelled) must not overwrite the original failure in `row.first`.
+                        let sibling_abort = e.kind() == std::io::ErrorKind::Interrupted && (row.stop.load(Ordering::SeqCst) || prog.cancelled());
+                        if !sibling_abort {
+                            let mut first = row.first.lock().unwrap_or_else(|e| e.into_inner());
+                            if first.is_none() {
+                                *first = Some(e);
+                            }
                         }
                         row.stop.store(true, Ordering::SeqCst);
                     }
@@ -641,13 +696,14 @@ fn copy_files(
 /// row, from whichever thread finished it.
 pub fn transfer_fresh(rows: &[(&Path, &Progress)], dst: &Path, move_item: bool, n: usize, done: &(dyn Fn(usize, Result<TransferOutcome, String>) + Sync)) {
     let what = |name: &str| if move_item { tr!("ops.couldnt_move_name", name) } else { tr!("ops.couldnt_copy_name", name) };
-    // How row `i` ends, its files copied or not.
-    let finish = |i: usize, res: std::io::Result<()>| {
+    // How row `i` ends, its files copied or not. `made_dir` is true only when `gather` created
+    // `dst.join(name)` itself, so a cancelled file copy never deletes an unrelated folder there.
+    let finish = |i: usize, made_dir: bool, res: std::io::Result<()>| {
         let src = rows[i].0;
         let name = src.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let to = dst.join(&name);
         let outcome = match res {
-            Err(e) => Err(failed(e, &to, &what(&name))),
+            Err(e) => Err(failed(e, &to, made_dir, &what(&name))),
             Ok(()) if !move_item => Ok(TransferOutcome::Copied { made: to, replaced: false }),
             Ok(()) => {
                 let removed = if src.is_dir() { std::fs::remove_dir_all(src) } else { std::fs::remove_file(src) };
@@ -670,17 +726,18 @@ pub fn transfer_fresh(rows: &[(&Path, &Progress)], dst: &Path, move_item: bool, 
         }
         let to = dst.join(name);
         let mut files = Vec::new();
-        if let Err(e) = gather(src, &to, prog, &mut files) {
-            done(i, Err(failed(e, &to, &what(&name.to_string_lossy()))));
+        let mut made_dir = false;
+        if let Err(e) = gather(src, &to, prog, &mut files, &mut made_dir) {
+            done(i, Err(failed(e, &to, made_dir, &what(&name.to_string_lossy()))));
             continue;
         }
         if files.is_empty() {
             let began = prog.begin() && !prog.cancelled();
-            finish(i, if began { Ok(()) } else { Err(std::io::ErrorKind::Interrupted.into()) });
+            finish(i, made_dir, if began { Ok(()) } else { Err(std::io::ErrorKind::Interrupted.into()) });
             continue;
         }
         pool.push((prog, files));
-        of_pool.push(i);
+        of_pool.push((i, made_dir));
     }
     copy_files(
         &pool,
@@ -688,7 +745,10 @@ pub fn transfer_fresh(rows: &[(&Path, &Progress)], dst: &Path, move_item: bool, 
         &|r| {
             pool[r].0.begin();
         },
-        &|r, res| finish(of_pool[r], res),
+        &|r, res| {
+            let (i, made_dir) = of_pool[r];
+            finish(i, made_dir, res);
+        },
     );
 }
 
@@ -697,52 +757,90 @@ pub fn transfer_fresh(rows: &[(&Path, &Progress)], dst: &Path, move_item: bool, 
 /// more: elsewhere than on Windows, a network folder, a removable or unknown disk, a disk that
 /// spins, one on USB or behind RAID or Storage Spaces. A move whose item stays on `dst`'s volume
 /// is a rename, and renames into one folder from several threads only wait on each other.
+#[cfg(test)]
 pub fn copy_threads(move_item: bool, sources: &[PathBuf], dst: &Path) -> usize {
+    copy_threads_capped(move_item, sources, dst, None)
+}
+
+/// [`copy_threads`], optionally capped by `cap` (from CLI `--transfers`).
+pub(crate) fn copy_threads_capped(move_item: bool, sources: &[PathBuf], dst: &Path, cap: Option<usize>) -> usize {
     #[cfg(windows)]
     {
-        use crate::model::{DriveKind, drive_kind};
         // Each folder the items are in is asked once, not each item: a selection of 2,000 files
         // took 0.23 ms each to ask, twice the time of the copy of its 2,000 files. An item that
         // is itself where another disk is mounted, or a link to one, counts as its folder's disk.
         let mut seen = std::collections::HashSet::new();
         let folders: Vec<&Path> = sources.iter().map(|s| s.parent().unwrap_or(s)).filter(|f| seen.insert(*f)).collect();
-        // Asked first, from Windows' own records, so a network share is never asked anything.
-        let local = |p: &Path| !crate::network::is_remote(p) && drive_kind(p) == DriveKind::Fixed;
-        if !local(dst) || !folders.iter().all(|f| local(f)) {
-            return 1;
-        }
-        let Some(into) = volume_path(dst) else { return 1 };
-        let mut roots = vec![into.clone()];
-        for src in folders {
-            let Some(root) = volume_path(src) else { return 1 };
-            if move_item && root == into {
-                return 1;
-            }
-            if !roots.contains(&root) {
-                roots.push(root);
-            }
-        }
-        roots.iter().map(|root| volume_threads(root)).min().unwrap_or(1)
+        copy_threads_for_folders(move_item, &folders, dst, cap)
     }
     #[cfg(not(windows))]
     {
-        let _ = (move_item, sources, dst);
+        let _ = (move_item, sources, dst, cap);
         1
     }
 }
 
+/// Like [`copy_threads_capped`], probing `folders` directly (e.g. a single folder in
+/// [`copy_tree_capped`], or an empty CLI source directory) rather than their parents.
+pub(crate) fn copy_threads_for_folders(move_item: bool, folders: &[&Path], dst: &Path, cap: Option<usize>) -> usize {
+    let auto = {
+        #[cfg(windows)]
+        {
+            use crate::model::{DriveKind, drive_kind};
+            // Asked first, from Windows' own records, so a network share is never asked anything.
+            let local = |p: &Path| !crate::network::is_remote(p) && drive_kind(p) == DriveKind::Fixed;
+            if !local(dst) || !folders.iter().all(|f| local(f)) {
+                return 1;
+            }
+            let Some(into) = volume_path(dst) else { return 1 };
+            let mut roots = vec![into.clone()];
+            for &src in folders {
+                let Some(root) = volume_path(src) else { return 1 };
+                if move_item && root == into {
+                    return 1;
+                }
+                if !roots.contains(&root) {
+                    roots.push(root);
+                }
+            }
+            roots.iter().map(|root| volume_threads(root)).min().unwrap_or(1)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (move_item, folders, dst);
+            1
+        }
+    };
+    cap.map_or(auto, |c| auto.min(c.max(1)))
+}
+
 /// The root of the volume `p` is on, lowercased: `c:\`, or the folder another disk is mounted
-/// on (`c:\discos\fotos\`).
+/// on (`c:\discos\fotos\`). Uses [`wide_path`] so paths past 260 characters still resolve.
 #[cfg(windows)]
 pub fn volume_path(p: &Path) -> Option<String> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
-    let wide: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+    let wide = wide_path(p);
     let mut out = [0u16; 1024];
     // SAFETY: `wide` ends in a NUL and `out` holds the length passed.
     let ok = unsafe { GetVolumePathNameW(wide.as_ptr(), out.as_mut_ptr(), out.len() as u32) };
     let len = out.iter().position(|&c| c == 0)?;
-    (ok != 0).then(|| String::from_utf16_lossy(&out[..len]).to_lowercase())
+    if ok == 0 {
+        return None;
+    }
+    let raw = String::from_utf16_lossy(&out[..len]).to_lowercase();
+    // Normalize `\\?\c:\` back to `c:\` (and `\\?\unc\server\share\` to `\\server\share\`) so
+    // long and short paths on the same volume compare equal and work with
+    // `GetVolumeNameForVolumeMountPointW`. Keep `\\?\volume{...}` as-is.
+    let norm = if let Some(rest) = raw.strip_prefix(r"\\?\unc\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\")
+        && !rest.starts_with("volume{")
+    {
+        rest.to_string()
+    } else {
+        raw
+    };
+    Some(norm)
 }
 
 /// How many files at once the volume whose root is `root` takes, asked of its disk once per run
@@ -835,19 +933,50 @@ fn threads_for(seek_penalty: Option<bool>, bus: Option<u32>, cores: usize) -> us
 /// The rows of a local copy or move of `sources` into `dst` that can share one pool of copies
 /// ([`transfer_fresh`]), and those that go after, one at a time, both in selection order. A row,
 /// file or folder, joins the pool only when it isn't already in `dst`, its name is free there, no
-/// other row has its name, and, a folder, it doesn't hold `dst`: a clash asks one question at a
-/// time, and [`transfer_local`] refuses a folder into itself.
+/// other row has its name, no other row is an ancestor or descendant of it (e.g. search results),
+/// and, a folder, it doesn't hold `dst`: a clash asks one question at a time, and
+/// [`transfer_local`] refuses a folder into itself.
 pub fn split_rows(sources: &[PathBuf], dst: &Path) -> (Vec<usize>, Vec<usize>) {
     let names: Vec<Option<String>> = sources.iter().map(|p| p.file_name().map(|n| path_key(Path::new(n)))).collect();
     let mut count: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for name in names.iter().flatten() {
         *count.entry(name).or_default() += 1;
     }
+    // Two items in the same parent can never be strict ancestor/descendant of one another
+    // (identical paths already fail `count[n] == 1`), so the 99% single-folder selection pays O(N)
+    // pointer/slice comparisons with zero extra allocations.
+    let mut nested = vec![false; sources.len()];
+    let same_parent_all = sources.first().is_none_or(|first| sources.iter().all(|s| s.parent() == first.parent()));
+    if !same_parent_all {
+        let comps: Vec<Vec<String>> = sources
+            .iter()
+            .map(|p| p.components().map(|c| path_key(c.as_os_str().as_ref())).collect())
+            .collect();
+        let mut by_path: std::collections::HashMap<&[String], Vec<usize>> = std::collections::HashMap::with_capacity(sources.len());
+        for (i, c) in comps.iter().enumerate() {
+            // A folder that holds `dst` will be refused in `transfer_local` without touching its
+            // children, so it cannot race with descendants selected alongside it.
+            if !(path_within(dst, &sources[i]) && sources[i].is_dir()) {
+                by_path.entry(c.as_slice()).or_default().push(i);
+            }
+        }
+        for (i, c) in comps.iter().enumerate() {
+            for k in 1..c.len() {
+                if let Some(ancestors) = by_path.get(&c[..k]) {
+                    nested[i] = true;
+                    for &a in ancestors {
+                        nested[a] = true;
+                    }
+                }
+            }
+        }
+    }
     (0..sources.len()).partition(|&i| {
         let src = &sources[i];
-        names[i].as_deref().is_some_and(|n| count[n] == 1)
-            && !(dst.starts_with(src) && src.is_dir())
-            && src.parent() != Some(dst)
+        !nested[i]
+            && names[i].as_deref().is_some_and(|n| count[n] == 1)
+            && !(path_within(dst, src) && src.is_dir())
+            && !src.parent().is_some_and(|p| same_path(p, dst))
             && src.file_name().is_some_and(|n| !crate::conflict::path_occupied(&dst.join(n)))
     })
 }
@@ -855,6 +984,12 @@ pub fn split_rows(sources: &[PathBuf], dst: &Path) -> (Vec<usize>, Vec<usize>) {
 /// One file to a name that isn't taken (see [`copy_file_to`]).
 fn copy_file(src: &Path, to: &Path, prog: &Progress) -> std::io::Result<()> {
     copy_file_to(src, to, false, prog)
+}
+
+/// Like [`copy_file`], also aborting mid-file if `stop` is set (a sibling file in the same row
+/// failed).
+fn copy_file_with_stop(src: &Path, to: &Path, prog: &Progress, stop: Option<&AtomicBool>) -> std::io::Result<()> {
+    copy_file_to_inner(src, to, false, prog, stop)
 }
 
 /// Size from which a new file is copied through a part file. Below it the copy is over in a
@@ -869,11 +1004,15 @@ pub const PART_FROM: u64 = 16 << 20;
 /// a cancelled copy never destroys the previous file; without it a file that took the name
 /// meanwhile is kept and the copy fails. A Cancelar takes a file's half away in either case.
 pub fn copy_file_to(src: &Path, to: &Path, overwrite: bool, prog: &Progress) -> std::io::Result<()> {
+    copy_file_to_inner(src, to, overwrite, prog, None)
+}
+
+fn copy_file_to_inner(src: &Path, to: &Path, overwrite: bool, prog: &Progress, stop: Option<&AtomicBool>) -> std::io::Result<()> {
     if !overwrite && std::fs::metadata(src).is_ok_and(|m| m.len() < PART_FROM) {
-        return copy_bytes(src, to, prog);
+        return copy_bytes(src, to, prog, stop);
     }
     let part = part_path(to);
-    let res = copy_bytes(src, &part, prog).and_then(|()| if overwrite { std::fs::rename(&part, to) } else { take_free_name(&part, to) });
+    let res = copy_bytes(src, &part, prog, stop).and_then(|()| if overwrite { std::fs::rename(&part, to) } else { take_free_name(&part, to) });
     if res.is_err() {
         let _ = std::fs::remove_file(&part);
     }
@@ -896,13 +1035,14 @@ fn take_free_name(part: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// One file, through Windows' own copy (as Explorer does: attributes and dates come along),
-/// reporting each chunk and stopping, with the partial file removed, on Cancelar.
+/// reporting each chunk and stopping, with the partial file removed, on Cancelar or `stop`.
 #[cfg(windows)]
-fn copy_bytes(src: &Path, to: &Path, prog: &Progress) -> std::io::Result<()> {
+fn copy_bytes(src: &Path, to: &Path, prog: &Progress, stop: Option<&AtomicBool>) -> std::io::Result<()> {
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::Storage::FileSystem::{CopyFileExW, PROGRESS_CANCEL, PROGRESS_CONTINUE};
     struct Sent<'a> {
         prog: &'a Progress,
+        stop: Option<&'a AtomicBool>,
         bytes: u64,
     }
     /// Called by CopyFileExW between chunks, on this thread.
@@ -914,16 +1054,20 @@ fn copy_bytes(src: &Path, to: &Path, prog: &Progress) -> std::io::Result<()> {
             sent.prog.add_bytes(done - sent.bytes);
             sent.bytes = done;
         }
-        if sent.prog.cancelled() { PROGRESS_CANCEL } else { PROGRESS_CONTINUE }
+        if sent.prog.cancelled() || sent.stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            PROGRESS_CANCEL
+        } else {
+            PROGRESS_CONTINUE
+        }
     }
     let (from, into) = (wide_path(src), wide_path(to));
-    let mut sent = Sent { prog, bytes: 0 };
+    let mut sent = Sent { prog, stop, bytes: 0 };
     let flags = windows_sys::Win32::Storage::FileSystem::COPY_FILE_FAIL_IF_EXISTS;
     // SAFETY: NUL-terminated paths, and a callback whose data outlives the call.
     let ok = unsafe { CopyFileExW(from.as_ptr(), into.as_ptr(), Some(chunk), (&raw mut sent).cast(), std::ptr::null_mut(), flags) };
     if ok != 0 {
         Ok(())
-    } else if prog.cancelled() {
+    } else if prog.cancelled() || stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
         Err(std::io::ErrorKind::Interrupted.into())
     } else {
         Err(std::io::Error::last_os_error())
@@ -957,13 +1101,14 @@ fn wide_path(p: &Path) -> Vec<u16> {
 
 /// One file, through macOS' own copy (as Finder does: a clone on the same APFS volume, extended
 /// attributes and dates come along), reporting each chunk and stopping, with the partial file
-/// removed, on Cancelar. A name taken meanwhile fails, as on Windows.
+/// removed, on Cancelar or `stop`. A name taken meanwhile fails, as on Windows.
 #[cfg(target_os = "macos")]
-fn copy_bytes(src: &Path, to: &Path, prog: &Progress) -> std::io::Result<()> {
+fn copy_bytes(src: &Path, to: &Path, prog: &Progress, stop: Option<&AtomicBool>) -> std::io::Result<()> {
     use libc::{c_char, c_int, c_void, copyfile_state_t};
     use std::os::unix::ffi::OsStrExt;
     struct Sent<'a> {
         prog: &'a Progress,
+        stop: Option<&'a AtomicBool>,
         bytes: u64,
     }
     /// Called by copyfile between chunks, on this thread.
@@ -980,10 +1125,15 @@ fn copy_bytes(src: &Path, to: &Path, prog: &Progress) -> std::io::Result<()> {
             sent.prog.add_bytes(done as u64 - sent.bytes);
             sent.bytes = done as u64;
         }
-        if sent.prog.cancelled() { libc::COPYFILE_QUIT } else { libc::COPYFILE_CONTINUE }
+        if sent.prog.cancelled() || sent.stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            libc::COPYFILE_QUIT
+        } else {
+            libc::COPYFILE_CONTINUE
+        }
     }
+    let aborted = || prog.cancelled() || stop.is_some_and(|s| s.load(Ordering::Relaxed));
     // A clone is done in one step and calls `chunk` never: a Cancelar already given stops it here.
-    if prog.cancelled() {
+    if aborted() {
         return Err(std::io::ErrorKind::Interrupted.into());
     }
     // A link is copied as what it points to, as before; the clone would copy the link itself.
@@ -991,7 +1141,7 @@ fn copy_bytes(src: &Path, to: &Path, prog: &Progress) -> std::io::Result<()> {
     let len = std::fs::metadata(&real)?.len();
     let from = std::ffi::CString::new(real.as_os_str().as_bytes())?;
     let into = std::ffi::CString::new(to.as_os_str().as_bytes())?;
-    let mut sent = Sent { prog, bytes: 0 };
+    let mut sent = Sent { prog, stop, bytes: 0 };
     // SAFETY: a fresh state, given the callback and its data, freed below.
     let state = unsafe { libc::copyfile_state_alloc() };
     let cb: extern "C" fn(c_int, c_int, copyfile_state_t, *const c_char, *const c_char, *mut c_void) -> c_int = chunk;
@@ -1015,21 +1165,21 @@ fn copy_bytes(src: &Path, to: &Path, prog: &Progress) -> std::io::Result<()> {
         return Err(err);
     }
     let _ = std::fs::remove_file(to);
-    Err(if prog.cancelled() { std::io::ErrorKind::Interrupted.into() } else { err })
+    Err(if aborted() { std::io::ErrorKind::Interrupted.into() } else { err })
 }
 
 /// One file, in chunks the kernel copies itself where it can (a clone on Btrfs or XFS), reporting
-/// each and stopping, with the partial file removed, on Cancelar. A name taken meanwhile fails,
-/// as on Windows. Its permissions and date come along: the copy would otherwise be dated now and
-/// read as newer than what it was copied from.
+/// each and stopping, with the partial file removed, on Cancelar or `stop`. A name taken
+/// meanwhile fails, as on Windows. Its permissions and date come along: the copy would otherwise
+/// be dated now and read as newer than what it was copied from.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn copy_bytes(src: &Path, to: &Path, prog: &Progress) -> std::io::Result<()> {
+fn copy_bytes(src: &Path, to: &Path, prog: &Progress, stop: Option<&AtomicBool>) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::fs::PermissionsExt;
     let from = std::fs::File::open(src)?;
     let meta = from.metadata()?;
     let into = std::fs::File::options().write(true).create_new(true).mode(meta.permissions().mode()).open(to)?;
-    let res = copy_chunks(&from, &into, meta.len(), prog);
+    let res = copy_chunks(&from, &into, meta.len(), prog, stop);
     if res.is_ok() {
         let _ = into.set_permissions(meta.permissions());
         if let Ok(at) = meta.modified() {
@@ -1042,11 +1192,18 @@ fn copy_bytes(src: &Path, to: &Path, prog: &Progress) -> std::io::Result<()> {
     res
 }
 
-/// The bytes of `from` onto the end of `into`, a chunk at a time, Cancelar checked between them.
+/// The bytes of `from` onto the end of `into`, a chunk at a time, Cancelar and `stop` checked
+/// between them.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn copy_chunks(from: &std::fs::File, into: &std::fs::File, len: u64, prog: &Progress) -> std::io::Result<()> {
+fn copy_chunks(from: &std::fs::File, into: &std::fs::File, len: u64, prog: &Progress, stop_flag: Option<&AtomicBool>) -> std::io::Result<()> {
     use std::io::{Read, Write};
-    let stop = || if prog.cancelled() { Err(std::io::Error::from(std::io::ErrorKind::Interrupted)) } else { Ok(()) };
+    let stop = || {
+        if prog.cancelled() || stop_flag.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
+        } else {
+            Ok(())
+        }
+    };
     // The kernel copies by itself where it can: within one file system (a clone on Btrfs or
     // XFS), else from its cache to another one, as the system's own copy does.
     #[cfg(target_os = "linux")]
@@ -1126,16 +1283,29 @@ pub enum TransferOutcome {
 
 /// Copies or moves `src` into `dst`, resolving destination collisions with `resolver`.
 /// Same-folder copies auto-rename without prompting; folders meeting folders merge.
+#[cfg(test)]
 pub fn transfer_local(src: &Path, dst: &Path, move_item: bool, prog: &Progress, resolver: Option<&crate::conflict::Resolver>) -> Result<TransferOutcome, String> {
+    transfer_local_capped(src, dst, move_item, prog, resolver, None)
+}
+
+/// [`transfer_local`], optionally capping folder copy threads with `max_threads`.
+pub(crate) fn transfer_local_capped(
+    src: &Path,
+    dst: &Path,
+    move_item: bool,
+    prog: &Progress,
+    resolver: Option<&crate::conflict::Resolver>,
+    max_threads: Option<usize>,
+) -> Result<TransferOutcome, String> {
     use crate::conflict::{self, Decision, FileInfo};
     let name = src.file_name().ok_or(t!("ops.item_has_no_name"))?.to_string_lossy().into_owned();
-    if !move_item && src.parent() == Some(dst) {
-        return copy_into(src, dst, prog).map(|made| TransferOutcome::Copied { made, replaced: false });
+    if !move_item && src.parent().is_some_and(|p| same_path(p, dst)) {
+        return copy_into_capped(src, dst, prog, max_threads).map(|made| TransferOutcome::Copied { made, replaced: false });
     }
-    if move_item && src.parent() == Some(dst) {
+    if move_item && src.parent().is_some_and(|p| same_path(p, dst)) {
         return Ok(TransferOutcome::Moved { from: src.to_path_buf(), to: src.to_path_buf(), replaced: false });
     }
-    if src.is_dir() && dst.starts_with(src) {
+    if src.is_dir() && path_within(dst, src) {
         return Err(if move_item {
             tr!("common.cant_move_the_folder_name", name)
         } else {
@@ -1145,16 +1315,16 @@ pub fn transfer_local(src: &Path, dst: &Path, move_item: bool, prog: &Progress, 
     let to = dst.join(&name);
     if !crate::conflict::path_occupied(&to) {
         return if move_item {
-            move_into(src, dst, prog).map(|to| TransferOutcome::Moved { from: src.to_path_buf(), to, replaced: false })
+            move_into_capped(src, dst, prog, max_threads).map(|to| TransferOutcome::Moved { from: src.to_path_buf(), to, replaced: false })
         } else {
-            copy_tree(src, &to, prog)
+            copy_tree_capped(src, &to, prog, max_threads)
                 .map(|_| TransferOutcome::Copied { made: to.clone(), replaced: false })
-                .map_err(|e| failed(e, &to, &tr!("ops.couldnt_copy_name", name)))
+                .map_err(|e| failed(e, &to, src.is_dir(), &tr!("ops.couldnt_copy_name", name)))
         };
     }
     if src.is_dir() && to.is_dir() {
         let mut kept = false;
-        merge_local_dir(src, &to, move_item, prog, resolver, &mut kept)?;
+        merge_local_dir(src, &to, move_item, prog, resolver, max_threads, &mut kept)?;
         if move_item && !kept {
             let _ = std::fs::remove_dir(src);
         }
@@ -1162,9 +1332,9 @@ pub fn transfer_local(src: &Path, dst: &Path, move_item: bool, prog: &Progress, 
     }
     let Some(res) = resolver else {
         return if move_item {
-            move_into(src, dst, prog).map(|to| TransferOutcome::Moved { from: src.to_path_buf(), to, replaced: false })
+            move_into_capped(src, dst, prog, max_threads).map(|to| TransferOutcome::Moved { from: src.to_path_buf(), to, replaced: false })
         } else {
-            copy_into(src, dst, prog).map(|made| TransferOutcome::Copied { made, replaced: false })
+            copy_into_capped(src, dst, prog, max_threads).map(|made| TransferOutcome::Copied { made, replaced: false })
         };
     };
     let src_info = FileInfo::local(src).unwrap_or_else(|| FileInfo {
@@ -1203,15 +1373,15 @@ pub fn transfer_local(src: &Path, dst: &Path, move_item: bool, prog: &Progress, 
                 if std::fs::rename(src, &free).is_ok() {
                     return Ok(TransferOutcome::Moved { from: src.to_path_buf(), to: free, replaced: false });
                 }
-                copy_tree(src, &free, prog).map_err(|e| failed(e, &free, &tr!("ops.couldnt_move_name", name)))?;
+                copy_tree_capped(src, &free, prog, max_threads).map_err(|e| failed(e, &free, src.is_dir(), &tr!("ops.couldnt_move_name", name)))?;
                 let removed = if src.is_dir() { std::fs::remove_dir_all(src) } else { std::fs::remove_file(src) };
                 removed
                     .map(|_| TransferOutcome::Moved { from: src.to_path_buf(), to: free, replaced: false })
                     .map_err(|e| tr!("ops.name_was_copied_but_the", name, error = e))
             } else {
-                copy_tree(src, &free, prog)
+                copy_tree_capped(src, &free, prog, max_threads)
                     .map(|_| TransferOutcome::Copied { made: free.clone(), replaced: false })
-                    .map_err(|e| failed(e, &free, &tr!("ops.couldnt_copy_name", name)))
+                    .map_err(|e| failed(e, &free, src.is_dir(), &tr!("ops.couldnt_copy_name", name)))
             }
         }
     }
@@ -1243,7 +1413,15 @@ fn transfer_local_file(src: &Path, to: &Path, name: &str, move_item: bool, overw
     }
 }
 
-fn merge_local_dir(src: &Path, to: &Path, move_item: bool, prog: &Progress, resolver: Option<&crate::conflict::Resolver>, kept: &mut bool) -> Result<(), String> {
+fn merge_local_dir(
+    src: &Path,
+    to: &Path,
+    move_item: bool,
+    prog: &Progress,
+    resolver: Option<&crate::conflict::Resolver>,
+    max_threads: Option<usize>,
+    kept: &mut bool,
+) -> Result<(), String> {
     use crate::conflict::{self, Decision, FileInfo};
     let entries = std::fs::read_dir(src).map_err(|e| tr!("ops.couldnt_read_src_error", src = src.display(), error = e))?;
     for entry in entries {
@@ -1257,18 +1435,18 @@ fn merge_local_dir(src: &Path, to: &Path, move_item: bool, prog: &Progress, reso
         if !crate::conflict::path_occupied(&child_to) {
             if move_item {
                 if std::fs::rename(&child_src, &child_to).is_err() {
-                    copy_tree(&child_src, &child_to, prog).map_err(|e| failed(e, &child_to, &tr!("ops.couldnt_move_child_name", child_name)))?;
+                    copy_tree_capped(&child_src, &child_to, prog, max_threads).map_err(|e| failed(e, &child_to, child_src.is_dir(), &tr!("ops.couldnt_move_child_name", child_name)))?;
                     let removed = if child_src.is_dir() { std::fs::remove_dir_all(&child_src) } else { std::fs::remove_file(&child_src) };
                     removed.map_err(|e| tr!("ops.child_name_was_copied_but", child_name, error = e))?;
                 }
             } else {
-                copy_tree(&child_src, &child_to, prog).map_err(|e| failed(e, &child_to, &tr!("ops.couldnt_copy_child_name", child_name)))?;
+                copy_tree_capped(&child_src, &child_to, prog, max_threads).map_err(|e| failed(e, &child_to, child_src.is_dir(), &tr!("ops.couldnt_copy_child_name", child_name)))?;
             }
             continue;
         }
         if child_src.is_dir() && child_to.is_dir() {
             let mut sub_kept = false;
-            merge_local_dir(&child_src, &child_to, move_item, prog, resolver, &mut sub_kept)?;
+            merge_local_dir(&child_src, &child_to, move_item, prog, resolver, max_threads, &mut sub_kept)?;
             if sub_kept {
                 *kept = true;
             } else if move_item {
@@ -1280,12 +1458,12 @@ fn merge_local_dir(src: &Path, to: &Path, move_item: bool, prog: &Progress, reso
             let free = unique_in(to, &child_name);
             if move_item {
                 if std::fs::rename(&child_src, &free).is_err() {
-                    copy_tree(&child_src, &free, prog).map_err(|e| failed(e, &free, &tr!("ops.couldnt_move_child_name", child_name)))?;
+                    copy_tree_capped(&child_src, &free, prog, max_threads).map_err(|e| failed(e, &free, child_src.is_dir(), &tr!("ops.couldnt_move_child_name", child_name)))?;
                     let removed = if child_src.is_dir() { std::fs::remove_dir_all(&child_src) } else { std::fs::remove_file(&child_src) };
                     removed.map_err(|e| tr!("ops.child_name_was_copied_but", child_name, error = e))?;
                 }
             } else {
-                copy_tree(&child_src, &free, prog).map_err(|e| failed(e, &free, &tr!("ops.couldnt_copy_child_name", child_name)))?;
+                copy_tree_capped(&child_src, &free, prog, max_threads).map_err(|e| failed(e, &free, child_src.is_dir(), &tr!("ops.couldnt_copy_child_name", child_name)))?;
             }
             continue;
         };
@@ -1319,12 +1497,12 @@ fn merge_local_dir(src: &Path, to: &Path, move_item: bool, prog: &Progress, reso
             Decision::KeepBoth | Decision::Replace => {
                 if move_item {
                     if std::fs::rename(&child_src, &free).is_err() {
-                        copy_tree(&child_src, &free, prog).map_err(|e| failed(e, &free, &tr!("ops.couldnt_move_child_name", child_name)))?;
+                        copy_tree_capped(&child_src, &free, prog, max_threads).map_err(|e| failed(e, &free, child_src.is_dir(), &tr!("ops.couldnt_move_child_name", child_name)))?;
                         let removed = if child_src.is_dir() { std::fs::remove_dir_all(&child_src) } else { std::fs::remove_file(&child_src) };
                         removed.map_err(|e| tr!("ops.child_name_was_copied_but", child_name, error = e))?;
                     }
                 } else {
-                    copy_tree(&child_src, &free, prog).map_err(|e| failed(e, &free, &tr!("ops.couldnt_copy_child_name", child_name)))?;
+                    copy_tree_capped(&child_src, &free, prog, max_threads).map_err(|e| failed(e, &free, child_src.is_dir(), &tr!("ops.couldnt_copy_child_name", child_name)))?;
                 }
             }
         }
@@ -1340,11 +1518,15 @@ pub fn measure(path: &Path, stop: &dyn Fn() -> bool) -> u64 {
 /// Moves a file or folder into `dir`, keeping its name; a rename when both are on one disk,
 /// a copy then delete across disks.
 pub fn move_into(src: &Path, dir: &Path, prog: &Progress) -> Result<PathBuf, String> {
+    move_into_capped(src, dir, prog, None)
+}
+
+fn move_into_capped(src: &Path, dir: &Path, prog: &Progress, max_threads: Option<usize>) -> Result<PathBuf, String> {
     let name = src.file_name().ok_or(t!("ops.item_has_no_name"))?.to_string_lossy().into_owned();
-    if src.parent() == Some(dir) {
+    if src.parent().is_some_and(|p| same_path(p, dir)) {
         return Ok(src.to_path_buf());
     }
-    if src.is_dir() && dir.starts_with(src) {
+    if src.is_dir() && path_within(dir, src) {
         return Err(tr!("common.cant_move_the_folder_name", name));
     }
     let to = dir.join(&name);
@@ -1354,7 +1536,7 @@ pub fn move_into(src: &Path, dir: &Path, prog: &Progress) -> Result<PathBuf, Str
     if std::fs::rename(src, &to).is_ok() {
         return Ok(to);
     }
-    copy_tree(src, &to, prog).map_err(|e| failed(e, &to, &tr!("ops.couldnt_move_name", name)))?;
+    copy_tree_capped(src, &to, prog, max_threads).map_err(|e| failed(e, &to, src.is_dir(), &tr!("ops.couldnt_move_name", name)))?;
     let removed = if src.is_dir() { std::fs::remove_dir_all(src) } else { std::fs::remove_file(src) };
     removed.map(|_| to).map_err(|e| tr!("ops.name_was_copied_but_the", name, error = e))
 }
@@ -1810,7 +1992,7 @@ mod tests {
         let err = copy_tree_at_once(&src, &to, &prog, 4).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
         assert!(prog.bytes.load(Ordering::Relaxed) < 400 * (64 << 10), "stopped before the end");
-        assert_eq!(failed(err, &to, "x"), CANCELLED);
+        assert_eq!(failed(err, &to, true, "x"), CANCELLED);
         assert!(!to.exists(), "the half-made folder goes");
         let _ = std::fs::remove_dir_all(d);
     }
@@ -1847,13 +2029,223 @@ mod tests {
             d.clone(),            // 10: holds dst
         ];
         let (together, in_turn) = split_rows(&sources, &dst);
-        if IGNORES_CASE {
-            assert_eq!(together, [0, 1, 4, 9]);
-            assert_eq!(in_turn, [2, 3, 5, 6, 7, 8, 10]);
-        } else {
-            assert_eq!(together, [0, 1, 4, 7, 8, 9]);
-            assert_eq!(in_turn, [2, 3, 5, 6, 10]);
+        assert_eq!(together, if IGNORES_CASE { vec![0, 1, 4, 9] } else { vec![0, 1, 4, 7, 8, 9] });
+        assert_eq!(in_turn, if IGNORES_CASE { vec![2, 3, 5, 6, 7, 8, 10] } else { vec![2, 3, 5, 6, 10] });
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// Dangling symlinks in the destination, nested ancestor/descendant selections (e.g. search
+    /// results), and case-differing ancestor paths all stay out of the shared pool; sibling
+    /// prefixes (`a` vs `ab`) still join it.
+    #[test]
+    fn split_rows_guards_dangling_links_nested_sources_and_case_ancestors() {
+        let d = scratch("split-safety");
+        let (a, ab, dst) = (d.join("a"), d.join("ab"), d.join("dst"));
+        std::fs::create_dir_all(a.join("sub")).unwrap();
+        std::fs::create_dir_all(&ab).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(a.join("sub/inside.txt"), "1").unwrap();
+        std::fs::write(ab.join("sibling.txt"), "2").unwrap();
+        std::fs::write(a.join("dangling.txt"), "3").unwrap();
+        // Create a dangling symlink (or NTFS junction on Windows without symlink privileges).
+        let broken = dst.join("dangling.txt");
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_file(d.join("missing"), &broken).is_err() {
+            let target = d.join("dangling-target");
+            std::fs::create_dir_all(&target).unwrap();
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&broken)
+                .arg(&target)
+                .output()
+                .expect("mklink /J");
+            assert!(status.status.success(), "mklink /J failed: {:?}", status);
+            std::fs::remove_dir(&target).unwrap();
         }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(d.join("missing"), &broken).unwrap();
+        assert!(std::fs::symlink_metadata(&broken).is_ok() && !broken.exists(), "link must be dangling");
+
+        // 0: folder `a`, 1: descendant `a/sub/inside.txt` -> both nested -> in_turn.
+        // 2: `ab/sibling.txt` (prefix `a` is NOT an ancestor of `ab`) -> together.
+        // 3: `a/dangling.txt` -> occupied by dangling link in dst -> in_turn.
+        let sources = vec![a.clone(), a.join("sub/inside.txt"), ab.join("sibling.txt"), a.join("dangling.txt")];
+        let (together, in_turn) = split_rows(&sources, &dst);
+        assert_eq!(together, [2]);
+        assert_eq!(in_turn, [0, 1, 3]);
+
+        // Case-differing ancestor check: `Dir` into `dir/sub` must stay out of `together` and be
+        // refused by `transfer_local` where letter case is ignored.
+        let upper = d.join("CaseDir");
+        let lower_sub = d.join("casedir").join("sub");
+        std::fs::create_dir_all(upper.join("sub")).unwrap();
+        if IGNORES_CASE {
+            let (t2, it2) = split_rows(std::slice::from_ref(&upper), &lower_sub);
+            assert!(t2.is_empty(), "case-differing ancestor must not enter together: {t2:?}");
+            assert_eq!(it2, [0]);
+            let err = transfer_local(&upper, &lower_sub, false, &Progress::new(None), None).unwrap_err();
+            assert!(err.contains("CaseDir"), "expected folder-into-itself refusal: {err}");
+        }
+        // Prefix boundary: `a` is NOT an ancestor of `ab`.
+        assert!(!path_within(&ab, &a));
+        assert!(path_within(&a.join("sub/inside.txt"), &a));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// Cancelling a loose-file row never deletes an unrelated directory that appeared at `to`.
+    #[test]
+    fn cancelled_file_copy_never_deletes_unrelated_directory_at_target() {
+        let d = scratch("cancel-toctou");
+        let (src, dst) = (d.join("src"), d.join("dst"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(dst.join("note.txt")).unwrap();
+        std::fs::write(dst.join("note.txt").join("keep.txt"), "important").unwrap();
+        let file = src.join("note.txt");
+        std::fs::write(&file, "new").unwrap();
+
+        let prog = Progress::new(None);
+        prog.cancel();
+        let res = fresh(&[file], &[&prog], &dst, false);
+        assert_eq!(res[0], Err(CANCELLED.into()));
+        assert_eq!(std::fs::read_to_string(dst.join("note.txt").join("keep.txt")).unwrap(), "important", "unrelated dir must stay");
+
+        // Also check `failed(..., remove_dir = false, ...)` directly.
+        let msg = failed(std::io::ErrorKind::Interrupted.into(), &dst.join("note.txt"), false, "x");
+        assert_eq!(msg, CANCELLED);
+        assert!(dst.join("note.txt").join("keep.txt").is_file(), "remove_dir=false must not delete target dir");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// When one file in a folder fails, sibling in-flight copies abort cleanly without
+    /// overwriting the original error with `Interrupted`, without marking the row cancelled,
+    /// and without leaving `.openexplorer-part` files behind.
+    #[test]
+    fn sibling_error_aborts_in_flight_copy_and_preserves_original_error() {
+        let d = scratch("siberr");
+        let src = d.join("s");
+        std::fs::create_dir_all(src.join("big")).unwrap();
+        // A large file (>= PART_FROM, goes through a part file) in `big/` plus an unreadable
+        // sibling at the top level so both run together across destination folders.
+        std::fs::write(src.join("big").join("huge.bin"), vec![5u8; (PART_FROM + 4096) as usize]).unwrap();
+        let stuck = src.join("stuck.txt");
+        std::fs::write(&stuck, "x").unwrap();
+        #[cfg(windows)]
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().read(true).share_mode(0).open(&stuck).unwrap()
+        };
+        #[cfg(unix)]
+        let held = {
+            std::fs::remove_file(&stuck).unwrap();
+            std::os::unix::net::UnixListener::bind(&stuck).unwrap()
+        };
+        let prog = Progress::new(None);
+        let to = d.join("t");
+        let err = copy_tree_at_once(&src, &to, &prog, 4).unwrap_err();
+        assert_ne!(err.kind(), std::io::ErrorKind::Interrupted, "must keep original error, not Interrupted: {err}");
+        assert!(!prog.cancelled(), "sibling failure must not mark progress cancelled");
+        let parts: Vec<_> = std::fs::read_dir(to.join("big"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".openexplorer-part"))
+            .collect();
+        assert!(parts.is_empty(), "aborted big file must leave no part file behind: {parts:?}");
+        drop(held);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// Cancelling a pooled Move mid-copy keeps its source whole and removes its half-made
+    /// destination folder, while sibling rows still move whole.
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn mid_copy_cancel_of_pooled_move_keeps_source_and_cleans_dest() {
+        let d = scratch("move-mid-cancel");
+        let (src, dst) = (d.join("src"), d.join("dst"));
+        std::fs::create_dir_all(src.join("cancel_me")).unwrap();
+        std::fs::create_dir_all(src.join("keep_going")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        for i in 0..300 {
+            std::fs::write(src.join("cancel_me").join(format!("c{i:03}.bin")), vec![b'a'; 64 << 10]).unwrap();
+        }
+        for i in 0..10 {
+            std::fs::write(src.join("keep_going").join(format!("k{i:02}.txt")), format!("keep {i}")).unwrap();
+        }
+        let p_cancel = Arc::new(Progress::new(None));
+        let p_ok = Progress::new(None);
+        // Cancel row 0 as soon as it reports bytes, without depending on the 100 ms wake throttle.
+        let done_watching = Arc::new(AtomicBool::new(false));
+        let watch_p = p_cancel.clone();
+        let watch_done = done_watching.clone();
+        let watcher = std::thread::spawn(move || {
+            while !watch_done.load(Ordering::Relaxed) {
+                if watch_p.bytes.load(Ordering::Relaxed) > 0 {
+                    watch_p.cancel();
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        });
+
+        let sources = vec![src.join("cancel_me"), src.join("keep_going")];
+        let got = fresh(&sources, &[&*p_cancel, &p_ok], &dst, true);
+        done_watching.store(true, Ordering::Relaxed);
+        watcher.join().unwrap();
+        assert!(p_cancel.cancelled(), "row 0 cancelled after copying bytes");
+        assert!(p_cancel.bytes.load(Ordering::Relaxed) > 0, "bytes were copied before cancel");
+        assert_eq!(got[0], Err(CANCELLED.into()));
+        assert!(!dst.join("cancel_me").exists(), "half-copied destination folder must be removed");
+        assert_eq!(std::fs::read_dir(src.join("cancel_me")).unwrap().count(), 300, "cancelled move source must stay whole");
+        assert_eq!(
+            got[1],
+            Ok(TransferOutcome::Moved { from: src.join("keep_going"), to: dst.join("keep_going"), replaced: false })
+        );
+        assert!(!src.join("keep_going").exists(), "sibling row moved cleanly");
+        assert_eq!(std::fs::read_dir(dst.join("keep_going")).unwrap().count(), 10);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// When `gather` fails partway through creating a folder tree during a pooled Move, the row
+    /// fails and its source stays completely intact.
+    #[test]
+    fn gather_failure_mid_tree_on_move_keeps_source_intact() {
+        let d = scratch("gather-fail");
+        let (src, dst) = (d.join("src"), d.join("dst"));
+        let folder = src.join("tree");
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        std::fs::write(folder.join("sub/a.txt"), "keep").unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        // Pre-create `dst/tree` so `gather`'s `create_dir` fails with AlreadyExists.
+        std::fs::create_dir(dst.join("tree")).unwrap();
+
+        let p = Progress::new(None);
+        let got = fresh(std::slice::from_ref(&folder), &[&p], &dst, true);
+        let err = got[0].as_ref().unwrap_err();
+        assert_ne!(err, CANCELLED, "gather error must not report cancelled: {err}");
+        assert!(err.starts_with(&tr!("ops.couldnt_move_name", name = "tree")), "{err}");
+        assert_eq!(std::fs::read_to_string(folder.join("sub/a.txt")).unwrap(), "keep", "source must stay intact");
+        assert!(dst.join("tree").is_dir(), "pre-existing destination folder must stay intact");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// Windows `volume_path` resolves deep paths past 260 characters to the same normalized
+    /// volume root as short paths, and `copy_threads_for_folders` honours `cap`.
+    #[cfg(windows)]
+    #[test]
+    fn volume_path_handles_long_paths_and_cap_limits_threads() {
+        let d = scratch("longvol");
+        let mut deep = d.clone();
+        while deep.as_os_str().len() < 280 {
+            deep.push("pasta-bem-longa");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let short_vol = volume_path(&d).expect("short volume_path");
+        let deep_vol = volume_path(&deep).expect("deep volume_path past 260 chars");
+        assert_eq!(deep_vol, short_vol, "long path must match short path's normalized volume");
+        assert!(!deep_vol.starts_with(r"\\?\"), "normalized volume must strip \\\\?\\: {deep_vol}");
+
+        assert_eq!(copy_threads_for_folders(false, &[d.as_path()], &d, Some(1)), 1);
+        let auto = copy_threads_for_folders(false, &[d.as_path()], &d, None);
+        assert_eq!(copy_threads_for_folders(false, &[d.as_path()], &d, Some(2)), auto.min(2));
         let _ = std::fs::remove_dir_all(d);
     }
 

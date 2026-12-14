@@ -1341,12 +1341,13 @@ pub fn local_transfer(
     // Copies where there's no Recycle Bin (a shared folder, WSL, a USB stick) aren't kept for Desfazer,
     // which would have to delete them for good.
     let recyclable = undo::has_recycle_bin(&dst);
+    let max_threads = s.local_transfers_cap;
     undo::local_job(s, reload, move |n| transfer_words(op, n), move |rec| {
         for (p, path) in batch.rows().iter().zip(&sources) {
             p.size(ops::measure(path, &|| p.cancelled()));
         }
         let move_item = op == Op::Move;
-        let n = ops::copy_threads(move_item, &sources, &dst);
+        let n = ops::copy_threads_capped(move_item, &sources, &dst, max_threads);
         // What Desfazer keeps of a row that went.
         let record = |outcome: ops::TransferOutcome| match outcome {
             ops::TransferOutcome::Copied { made, replaced: false } if recyclable => {
@@ -1357,7 +1358,7 @@ pub fn local_transfer(
             }
             _ => {}
         };
-        let each = |i: usize, p: &ops::Progress| -> Result<(), String> { ops::transfer_local(&sources[i], &dst, move_item, p, Some(&resolver)).map(record) };
+        let each = |i: usize, p: &ops::Progress| -> Result<(), String> { ops::transfer_local_capped(&sources[i], &dst, move_item, p, Some(&resolver), max_threads).map(record) };
         if n <= 1 {
             return batch.run(each);
         }

@@ -472,6 +472,8 @@ struct State {
     /// Shared concurrency caps across all upload and download batches.
     upload_slots: Arc<work::Slots>,
     download_slots: Arc<work::Slots>,
+    /// Optional cap on concurrent local copy threads (set by CLI `--transfers`).
+    local_transfers_cap: Option<usize>,
     /// Copies and moves under way, each with its bar.
     transfers: Vec<transfers::Transfer>,
     /// The transfer queue's right-click menu: the row it was opened on, and where.
@@ -902,6 +904,7 @@ impl State {
             settings: Default::default(),
             upload_slots: Arc::new(work::Slots::new(usize::from(settings::Settings::default().uploads))),
             download_slots: Arc::new(work::Slots::new(usize::from(settings::Settings::default().downloads))),
+            local_transfers_cap: None,
             transfers: Vec::new(),
             transfer_menu: None,
             transfers_live: 0,
@@ -1455,6 +1458,7 @@ fn init() -> State {
         waker: None,
         upload_slots: Arc::new(work::Slots::new(usize::from(settings.uploads))),
         download_slots: Arc::new(work::Slots::new(usize::from(settings.downloads))),
+        local_transfers_cap: None,
         settings,
         transfers: Vec::new(),
         transfer_menu: None,
@@ -10949,6 +10953,137 @@ mod tests {
         let rows = &s.transfers[s.transfers.len() - 302..];
         assert_eq!(rows[0].progress.stage(), ops::Stage::Skipped);
         assert!(rows[1..].iter().all(|r| r.progress.stage() == ops::Stage::Done));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Replaying Desfazer and Refazer on a parallel `local_transfer` Copy record restores and
+    /// recycles cleanly, and a Move record excludes any failed row while undoing/redoing the rest.
+    #[test]
+    fn parallel_local_transfer_undo_and_redo_replay_cleanly() {
+        // 1. Copy record: replay Undo (moves copies to Recycle Bin) then Redo (restores them back
+        // so nothing stays in the Recycle Bin).
+        let mut s = init();
+        s.cache = cache::Cache::memory_only();
+        let root = std::env::temp_dir().join(format!("oe-undo-replay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (src, dst) = (root.join("src"), root.join("dst"));
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let mut sources = vec![src.join("sub")];
+        std::fs::write(src.join("sub/in.txt"), "inside").unwrap();
+        for i in 0..4 {
+            let f = src.join(format!("c{i}.txt"));
+            std::fs::write(&f, format!("copy {i}")).unwrap();
+            sources.push(f);
+        }
+        actions::local_transfer(&mut s, transfers::Op::Copy, sources, dst.clone(), vec![], None);
+        let mut answer = None;
+        while answer.is_none() {
+            if let Msg::Undo(a @ undo::Answer::Did { .. }) = s.inbox.recv_timeout(std::time::Duration::from_secs(30)).expect("copy done") {
+                answer = Some(a);
+            }
+        }
+        undo::arrived(&mut s, answer.unwrap());
+        assert_eq!(s.undo.lens(), (1, 0));
+
+        // Undo copies -> destination emptied (if destination has a Recycle Bin).
+        if undo::has_recycle_bin(&dst) {
+            undo::undo(&mut s, false);
+            let mut undone = None;
+            while undone.is_none() {
+                if let Msg::Undo(a @ undo::Answer::Undid { .. }) = s.inbox.recv_timeout(std::time::Duration::from_secs(30)).expect("undo done") {
+                    undone = Some(a);
+                }
+            }
+            let undone = undone.unwrap();
+            if let undo::Answer::Undid { ref result, .. } = undone {
+                assert!(result.is_ok(), "copy undo failed: {result:?}");
+            }
+            undo::arrived(&mut s, undone);
+            assert_eq!(std::fs::read_dir(&dst).unwrap().count(), 0, "undo must remove all copied items");
+
+            // Redo copies -> items restored out of Recycle Bin back to dst.
+            undo::undo(&mut s, true);
+            let mut redone = None;
+            while redone.is_none() {
+                if let Msg::Undo(a @ undo::Answer::Undid { .. }) = s.inbox.recv_timeout(std::time::Duration::from_secs(30)).expect("redo done") {
+                    redone = Some(a);
+                }
+            }
+            let redone = redone.unwrap();
+            if let undo::Answer::Undid { ref result, .. } = redone {
+                assert!(result.is_ok(), "copy redo failed: {result:?}");
+            }
+            undo::arrived(&mut s, redone);
+            assert_eq!(std::fs::read_to_string(dst.join("sub/in.txt")).unwrap(), "inside");
+            assert_eq!(std::fs::read_to_string(dst.join("c0.txt")).unwrap(), "copy 0");
+        }
+
+        // 2. Pooled Move (simulated directly through `transfer_fresh` + `undo::Rec` so it exercises
+        // the parallel pool even on a single-volume machine) with one failed row excluded from
+        // Undo, followed by real `undo::undo` + redo replay through `State`.
+        let (msrc, mdst) = (root.join("msrc"), root.join("mdst"));
+        std::fs::create_dir_all(msrc.join("ok_dir")).unwrap();
+        std::fs::create_dir_all(msrc.join("bad_dir")).unwrap();
+        std::fs::create_dir_all(&mdst).unwrap();
+        std::fs::write(msrc.join("ok_dir/a.txt"), "ok").unwrap();
+        std::fs::write(msrc.join("loose.txt"), "loose").unwrap();
+        std::fs::write(msrc.join("bad_dir/b.txt"), "stay").unwrap();
+        // Pre-create `mdst/bad_dir` so `bad_dir` fails in `gather` while `ok_dir` and `loose.txt`
+        // move in the pool.
+        std::fs::create_dir(mdst.join("bad_dir")).unwrap();
+
+        let move_sources = [msrc.join("ok_dir"), msrc.join("loose.txt"), msrc.join("bad_dir")];
+        let progs: Vec<ops::Progress> = move_sources.iter().map(|_| ops::Progress::new(None)).collect();
+        let rows: Vec<(&std::path::Path, &ops::Progress)> = move_sources.iter().map(PathBuf::as_path).zip(progs.iter()).collect();
+        let rec = undo::Rec::default();
+        ops::transfer_fresh(&rows, &mdst, true, 4, &|_, res| {
+            if let Ok(ops::TransferOutcome::Moved { from, to, replaced: false }) = res {
+                rec.add([undo::Step::Move { from: to, to: from }]);
+            }
+        });
+        let msg = undo::did(&rec, |n| tr!("actions.move_items", items = actions::count(n)), vec![], Ok("moved".into()));
+        let Msg::Undo(did_ans) = msg else { unreachable!() };
+        if let undo::Answer::Did { record: Some(ref r), .. } = did_ans {
+            assert_eq!(r.steps.len(), 2, "failed row must be excluded from Undo record: {r:?}");
+        } else {
+            panic!("expected move Undo record");
+        }
+        undo::arrived(&mut s, did_ans);
+        assert!(msrc.join("bad_dir/b.txt").is_file(), "failed row source stays");
+        assert!(!msrc.join("loose.txt").exists() && mdst.join("loose.txt").is_file());
+
+        // Undo the move -> moved items return to `msrc`.
+        undo::undo(&mut s, false);
+        let mut move_undone = None;
+        while move_undone.is_none() {
+            if let Msg::Undo(a @ undo::Answer::Undid { .. }) = s.inbox.recv_timeout(std::time::Duration::from_secs(30)).expect("move undo") {
+                move_undone = Some(a);
+            }
+        }
+        let move_undone = move_undone.unwrap();
+        if let undo::Answer::Undid { ref result, .. } = move_undone {
+            assert!(result.is_ok(), "move undo failed: {result:?}");
+        }
+        undo::arrived(&mut s, move_undone);
+        assert_eq!(std::fs::read_to_string(msrc.join("loose.txt")).unwrap(), "loose");
+        assert_eq!(std::fs::read_to_string(msrc.join("ok_dir/a.txt")).unwrap(), "ok");
+        assert!(!mdst.join("loose.txt").exists());
+
+        // Redo the move -> moved items go back to `mdst`.
+        undo::undo(&mut s, true);
+        let mut move_redone = None;
+        while move_redone.is_none() {
+            if let Msg::Undo(a @ undo::Answer::Undid { .. }) = s.inbox.recv_timeout(std::time::Duration::from_secs(30)).expect("move redo") {
+                move_redone = Some(a);
+            }
+        }
+        let move_redone = move_redone.unwrap();
+        if let undo::Answer::Undid { ref result, .. } = move_redone {
+            assert!(result.is_ok(), "move redo failed: {result:?}");
+        }
+        assert_eq!(std::fs::read_to_string(mdst.join("loose.txt")).unwrap(), "loose");
+        assert_eq!(std::fs::read_to_string(mdst.join("ok_dir/a.txt")).unwrap(), "ok");
         let _ = std::fs::remove_dir_all(&root);
     }
 
