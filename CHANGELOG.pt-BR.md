@@ -2,6 +2,72 @@
 
 [English](CHANGELOG.md)
 
+## 1.0.0-rc.1 - 2026-12-14
+
+O Open Explorer 1.0.0-rc.1 traz reprodução de vídeo e áudio na prévia rápida, um novo painel de Layout com Cartões e miniaturas reais, comparação de arquivos, plugins em JavaScript isolados, abas arrastáveis, Modo explorador de arquivos e cópias paralelas em SSDs.
+
+### Prévia rápida
+
+- Apertar Espaço sobre um vídeo ou áudio reproduz o arquivo com som no Windows, Linux e macOS, com controles de reproduzir/pausar, barra de progresso, volume e silenciar. Vídeos HDR de 10 bits aparecem com as cores reais em vez de tela preta.
+- Vídeos e áudios acima de 64 MB são reproduzidos por streaming sob demanda direto do Google Drive, OneDrive, Dropbox, Backblaze B2, MEGA, SFTP e WebDAV.
+- As imagens agora mostram fotos HEIC, HEIF e OpenEXR, fotos JPEG XL em alta resolução e imagens maiores que 8192 px (reduzidas para caber em vez de recusadas) em todos os sistemas.
+- Os botões Copiar como WebP e Salvar como WebP exportam imagens e páginas de PDF da prévia em WebP com um clique.
+- A prévia de Markdown desenha diagramas Mermaid, torna links dentro de código em linha clicáveis e lida com tabelas largas ou muito grandes.
+- PDFs com páginas de tamanhos variados rolam com precisão e mantêm o ponto da leitura quando você redimensiona a janela.
+- No macOS, documentos `.docx`, `.xlsx` e `.pages` abrem na prévia com Espaço, tanto locais quanto em nuvens ou servidores.
+
+### Layout, miniaturas e Este computador
+
+- O botão Layout de cada painel abre um painel com os modos Detalhes, Lista, Cartões e Grade, um controle deslizante de Tamanho em cinco níveis e chaves para Itens ocultos, Extensões de arquivo e Layout adaptável.
+- O modo Cartões mostra o ícone de cada item ao lado do nome, tipo e tamanho ou data, e ícones maiores que 48 pt usam miniaturas nítidas de 256 px.
+- O modo Grade exibe miniaturas reais e sem cortes para fotos locais, SVGs e vídeos (com selo de vídeo no canto).
+- Desligar Extensões de arquivo oculta as extensões nas listas de arquivos mantendo o nome completo em todo o resto, inclusive ao renomear.
+- Ligar Layout adaptável lembra o layout e o tamanho escolhidos em cada pasta (para as últimas 2.000 pastas) e abre pastas de fotos ou vídeos em Grade por padrão.
+- A árvore de pastas ganha o grupo Unidades com barras de espaço livre dos discos e barras de cota em Contas para Google Drive, OneDrive, Dropbox e MEGA. Este computador mostra cartões de Dispositivos e unidades e Nuvens (escolha quais nuvens aparecem em Mostrar em Unidades), e o comando `about` da linha de comando também aceita caminhos locais.
+
+### Abas, Modo explorador de arquivos e atalhos
+
+- Arraste abas para reordenar ou mover para outro painel (segure Ctrl para copiar). Clique com o botão direito numa aba para duplicar, renomear (`F2`), mover para o outro painel, abrir em nova janela, fechar as outras abas ou as da esquerda/direita, ou reabrir abas fechadas (`Ctrl+Shift+T`, até 20 guardadas).
+- A nova chave Modo explorador de arquivos em Opções › Experimental coloca as abas dos painéis de cima direto na barra de título e leva Contas, Sincronizar, Agendar e Opções para o menu `⋯`. Nesse modo, `Ctrl+T` abre uma nova aba na pasta atual.
+- Atalhos conhecidos do Explorador de Arquivos agora funcionam em toda a janela: `Ctrl+Tab`/`Ctrl+Shift+Tab` e `Ctrl+1`–`Ctrl+9` alternam abas, clique do meio fecha uma aba ou abre uma pasta em segundo plano, `Backspace` volta, `Alt+Cima` sobe, `Ctrl+E`/`F3` abrem a busca, `Ctrl+D` envia para a lixeira, `Shift+Del` apaga de vez em discos locais e no Google Drive, `Ctrl+Shift+1/2/3/5/6` trocam o modo de visualização e `Ctrl+N` abre uma nova janela na pasta atual.
+
+### Comparação de arquivos
+
+- Clique com o botão direito em Comparar sobre duas imagens ou dois arquivos de texto (no mesmo painel ou entre painéis), ou clique em Comparar na janela de conflito de arquivos antes de substituir.
+- Imagens podem ser comparadas Lado a lado ou com Deslizar; arquivos de texto mostram diferenças nos modos Unificado e Lado a lado com contagem de linhas adicionadas e removidas.
+
+### Plugins
+
+- Plugins em JavaScript rodando em sandbox podem adicionar visualizações personalizadas e ações no menu do botão direito em pastas locais, com Permissões e Configurações por plugin (campos secretos ficam protegidos no cofre de credenciais do sistema).
+- Em Opções › Plugins você ativa, recarrega ou remove plugins Instalados e explora o Catálogo da comunidade, que já traz os plugins de exemplo Games (grade de capas com busca automática) e Flatten. Visualizações de plugin ficam lembradas por pasta mesmo após reiniciar.
+
+### Velocidade e transferências
+
+- Cópias locais, movimentações entre discos e mesclagens em pastas existentes agora copiam vários arquivos ao mesmo tempo em SSDs no Windows, Linux e macOS, usando caminhos rápidos nativos nos sistemas de arquivos suportados. A linha de comando usa o mesmo motor e respeita `--transfers`.
+- Notificações do sistema (configuráveis em Opções › Transferências) avisam quando uma transferência longa, sincronização ou tarefa agendada termina ou falha, e a barra de tarefas do Windows e o Dock do macOS mostram o número de transferências ativas.
+- A rolagem pela roda do mouse começa mais rápido por padrão; em Opções › Animações › Rolagem › Rolagem pela roda do mouse você pode escolher Suave e rápida, Suave (anterior) ou Desligada.
+- Menor uso de memória RAM e GPU em prévias, pastas grandes e janelas secundárias fechadas, além de prévias de PDF e texto mais rápidas.
+
+### Outras melhorias
+
+- Pastas locais abertas num painel agora atualizam sozinhas quando outro programa adiciona, renomeia ou apaga arquivos, sem travar a pasta nem impedir a ejeção de unidades USB.
+- Os painéis de Explorar e a fila de transferências encostam nas bordas da janela sem margem em volta, e a janela de Opções acompanha o tamanho da janela principal.
+
+### Correções
+
+- Enviar arquivos para uma pasta de nuvem ou servidor para a qual eles já estavam sendo enviados podia gerar envios duplicados. Itens que já estão a caminho daquela pasta agora ficam de fora com aviso na barra de status.
+- No macOS, enviar itens para a Lixeira passava pela automação do Finder, o que podia pedir permissão, deixar arquivos `.DS_Store` para trás e tocar o som da lixeira repetidas vezes. Agora usa diretamente a API nativa de Lixeira do sistema.
+- Clicar numa aba, no botão de fechar dela, em `+` ou na área vazia da barra de abas deixava os atalhos do painel (`Ctrl+T`, `Ctrl+W`, `F5` e outros) sem resposta até clicar na lista de arquivos. Os atalhos de aba e painel agora funcionam onde quer que o foco do teclado esteja.
+- Apertar `Ctrl+Z` depois de escolher um item anterior com as setas para cima ou para baixo no campo de endereço ou na busca não fazia nada. Agora desfaz de volta para o que você tinha digitado.
+- No modo Lista, com o Windows configurado para rolar uma tela por vez, a roda do mouse movia as colunas pela altura da lista em vez da largura. Agora avança pela largura da tela.
+- Na janela Selecionar pasta, Nova pasta (e Renomear, Propriedades e Excluir) podia levar segundos para aparecer. Os diálogos ali agora abrem na hora.
+- Apertar `Enter` nos campos de várias linhas dos filtros de Sincronizar e do editor de regras fechava a janela em vez de pular de linha. Agora `Enter` insere uma quebra de linha e `Ctrl+Enter` (`Cmd+Enter` no macOS) confirma.
+- Em discos do Windows, renomear ou criar uma pasta com emoji podia passar pelo limite de 255 caracteres e falhar no disco porque o Windows conta unidades UTF-16. O campo agora conta unidades UTF-16 para o nome sempre caber.
+- No Windows, uma janela maximizada restaurada da barra de tarefas ou da bandeja podia voltar sem estar maximizada, o ícone da bandeja não voltava depois de reiniciar o Explorador do Windows e janelas com Mica ou Acrylic continuavam redesenhando paradas. Os três casos foram corrigidos, e o ícone da bandeja agora usa desenhos nítidos em vários tamanhos.
+- No editor de regras, rolar um campo de várias linhas podia fechar o aplicativo com erro. Agora rola normalmente.
+- Alternar entre 1, 2 e 4 painéis deslizava devagar em vez de mudar na hora, e no modo Detalhes com um painel a linha do cabeçalho das colunas parava antes da borda direita. Ambos foram corrigidos.
+- No macOS, trocar para a sessão de outro usuário deixava o Backblaze B2 e o Telegram checando em segundo plano. Agora pausam até a sua sessão voltar.
+
 ## 0.9.0 - 2026-12-04
 
 O Open Explorer 0.9.0 mostra a prévia dos arquivos no Espaço, guarda pastas criptografadas em servidores e nuvens, roda tarefas agendadas mesmo com o aplicativo fechado e traz uma linha de comando no estilo do rclone.
