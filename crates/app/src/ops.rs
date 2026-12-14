@@ -1172,6 +1172,24 @@ pub(crate) fn copy_threads_for_folders(move_item: bool, folders: &[&Path], dst: 
     cap.map_or(auto, |c| auto.min(c.max(1)))
 }
 
+/// Nearest existing ancestor of `path` (falling back to `.` for relative single-component paths),
+/// together with its metadata, so volume detection works even before a destination folder exists.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn existing_ancestor(path: &Path) -> Option<(&Path, std::fs::Metadata)> {
+    let mut at = if path.as_os_str().is_empty() { Path::new(".") } else { path };
+    loop {
+        if let Ok(meta) = std::fs::metadata(at) {
+            return Some((at, meta));
+        }
+        let parent = at.parent()?;
+        if parent.as_os_str().is_empty() {
+            let dot = Path::new(".");
+            return std::fs::metadata(dot).ok().map(|meta| (dot, meta));
+        }
+        at = parent;
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn linux_copy_threads(move_item: bool, folders: &[&Path], dst: &Path) -> usize {
     use std::collections::HashMap;
@@ -1183,12 +1201,13 @@ fn linux_copy_threads(move_item: bool, folders: &[&Path], dst: &Path) -> usize {
     static KNOWN: LazyLock<Mutex<HashMap<u64, usize>>> = LazyLock::new(Default::default);
 
     fn probe(path: &Path) -> Option<(u64, usize)> {
-        let dev = std::fs::metadata(path).ok()?.dev();
+        let (at, meta) = existing_ancestor(path)?;
+        let dev = meta.dev();
         if let Some(&n) = KNOWN.lock().unwrap_or_else(|e| e.into_inner()).get(&dev) {
             return Some((dev, n));
         }
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let cpath = CString::new(at.as_os_str().as_bytes()).ok()?;
         let mut st: libc::statfs = unsafe { std::mem::zeroed() };
         // SAFETY: NUL-terminated path and valid `statfs` output buffer.
         if unsafe { libc::statfs(cpath.as_ptr(), &mut st) } != 0 {
@@ -1267,11 +1286,12 @@ fn macos_copy_threads(move_item: bool, folders: &[&Path], dst: &Path) -> usize {
     static KNOWN: LazyLock<Mutex<HashMap<u64, usize>>> = LazyLock::new(Default::default);
 
     fn probe(path: &Path) -> Option<(u64, usize)> {
-        let dev = std::fs::metadata(path).ok()?.dev();
+        let (at, meta) = existing_ancestor(path)?;
+        let dev = meta.dev();
         if let Some(&n) = KNOWN.lock().unwrap_or_else(|e| e.into_inner()).get(&dev) {
             return Some((dev, n));
         }
-        let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let cpath = CString::new(at.as_os_str().as_bytes()).ok()?;
         let mut st: libc::statfs = unsafe { std::mem::zeroed() };
         // SAFETY: NUL-terminated path and valid `statfs` output buffer.
         if unsafe { libc::statfs(cpath.as_ptr(), &mut st) } != 0 {
@@ -3095,6 +3115,29 @@ mod tests {
         assert!((1..=16).contains(&n));
         // A move within one volume always stays single-threaded (renames).
         assert_eq!(copy_threads(true, std::slice::from_ref(&probe), &d), 1);
+    }
+
+    /// Probing a destination path that does not exist yet (single-level, nested, or relative)
+    /// resolves through its nearest existing ancestor instead of falling back to 1 thread.
+    #[test]
+    fn copy_threads_resolves_nonexistent_destination_via_ancestor() {
+        let d = scratch("nonexistent-dst");
+        let probe = d.join("probe");
+        let base = copy_threads_capped(false, std::slice::from_ref(&probe), &d, None);
+        let new_one = d.join("new-dir");
+        let new_nested = d.join("new-dir/deep/sub");
+        assert!(!new_one.exists());
+        assert_eq!(copy_threads_capped(false, std::slice::from_ref(&probe), &new_one, None), base);
+        assert_eq!(copy_threads_capped(false, std::slice::from_ref(&probe), &new_nested, None), base);
+        assert_eq!(copy_threads_capped(true, std::slice::from_ref(&probe), &new_nested, None), 1, "same-volume move stays 1");
+        // Relative single-component destination resolves via `.`.
+        let rel_src = PathBuf::from("oe-nonexistent-src-probe");
+        let rel_dst = Path::new("oe-nonexistent-dst-probe");
+        assert_eq!(
+            copy_threads_capped(false, std::slice::from_ref(&rel_src), rel_dst, None),
+            copy_threads_capped(false, &[PathBuf::from("./probe")], Path::new("."), None),
+        );
+        let _ = std::fs::remove_dir_all(d);
     }
 
     /// A tree of every kind (nested and empty folders, an empty file, many small ones, one
