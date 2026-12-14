@@ -381,6 +381,8 @@ fn bring_in(s: &mut State, p: usize, idx: usize) {
     // Este Computador lists the disks as they are now: some may have come or gone meanwhile.
     if s.panes[p].loading || s.panes[p].loc == Location::Computer {
         crate::list(s, p, false);
+    } else {
+        crate::adapt(s, p);
     }
     crate::tree::follow(s, p);
 }

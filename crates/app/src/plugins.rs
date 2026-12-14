@@ -5656,7 +5656,7 @@ module.exports = {
         s.panes[crate::PICKER_PANE].plugin_view = Some((gi, 0, s.panes[crate::PICKER_PANE].moves));
         s.plugins.reconcile_views(None, &mut s.panes, &mut s.tabs);
         assert!(s.panes[crate::PICKER_PANE].plugin_view.is_none());
-        crate::set_view_mode(&mut s, crate::PICKER_PANE, crate::model::ViewMode::LargeIcons);
+        crate::set_view_mode(&mut s, crate::PICKER_PANE, crate::model::ViewMode::Grid(2));
         assert_eq!(s.plugins.saved_folder_view(&games_dir), Some((gi, 0)));
 
         // 4. set_view_mode on an unmarked pane/disabled plugin preserves saved views,

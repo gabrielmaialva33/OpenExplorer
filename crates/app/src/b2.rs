@@ -309,6 +309,7 @@ fn same(s: &mut State, pane: usize, request: u64) {
     p.loading = false;
     p.prune_selection();
     crate::drop_stale_rename(s, pane);
+    crate::adapt(s, pane);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1384,5 +1385,22 @@ mod tests {
         assert!(missing(&all).is_empty());
         let read_only = b2::Allowed { capabilities: ["listBuckets", "listFiles", "readFiles"].map(String::from).to_vec(), ..all };
         assert_eq!(missing(&read_only).len(), 2);
+    }
+
+    #[test]
+    fn same_reply_adapts_cached_b2_folder() {
+        let mut s = crate::init();
+        s.cache = crate::cache::Cache::memory_only();
+        s.panes[0].go(at_path(&["fotos"]));
+        s.panes[0].set_entries(Ok(vec![file("a.jpg"), file("b.jpg")]));
+        s.panes[0].loading = true;
+        assert_eq!(s.panes[0].view_mode, crate::model::ViewMode::Details);
+
+        s.settings.adaptive_layout = true;
+        crate::adapt_shown(&mut s);
+        let request = s.live[0].load(Ordering::Relaxed);
+        same(&mut s, 0, request);
+        assert_eq!(s.panes[0].view_mode, crate::model::ViewMode::Grid(2));
+        assert!(!s.panes[0].loading);
     }
 }
