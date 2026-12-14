@@ -7505,7 +7505,7 @@ fn tab_strip(s: &State, k: &Kit, p: usize, pane_border: Color, title: Option<Tit
             .border_sides(open_look(tabs.items.is_empty()).1, pane_border)
             .cursor(Cursor::Pointer)
             .on_press(move |s: &mut State, tx: &mut Tx| {
-                crate::tabs::open_picker(s, p);
+                crate::new_tab(s, p);
                 tx.focus(pane_key(p), false);
             })
             .child(icon(&icons::PLUS, 13.0).color(k.c.text_base))
@@ -7526,7 +7526,7 @@ fn tab_strip(s: &State, k: &Kit, p: usize, pane_border: Color, title: Option<Tit
             .border_sides([0.0, 0.0, 1.0, 0.0], pane_border)
             .cursor(Cursor::Pointer)
             .on_press(move |s: &mut State, tx: &mut Tx| {
-                crate::tabs::open_picker(s, p);
+                crate::new_tab(s, p);
                 tx.focus(pane_key(p), false);
             })
             .child(icon(&icons::PLUS, 13.0).color(k.c.icon_muted))

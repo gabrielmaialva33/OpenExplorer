@@ -4281,8 +4281,8 @@ fn tab_keys(s: &mut State, p: usize, ev: &KeyEvent, tx: &Tx) -> bool {
     true
 }
 
-/// Ctrl+T, and a tab's New tab. File explorer mode opens the new tab on the folder in view, as
-/// the system's file manager does; a search, or the "+" picker, still asks where to go. A folder
+/// Ctrl+T, the "+" button, and a tab's New tab open a new tab on the folder in view, as the
+/// system's file manager does; a search, or the "+" picker, still asks where to go. A folder
 /// opened from a Drive search's results is a folder like any other.
 pub(crate) fn new_tab(s: &mut State, p: usize) {
     let here = &s.panes[p].loc;
@@ -4292,7 +4292,7 @@ pub(crate) fn new_tab(s: &mut State, p: usize) {
         _ => false,
     };
     let folder = !s.tabs[p].is_picker() && !search;
-    if s.settings.explorer_mode && folder {
+    if folder {
         tabs::open_new_tab(s, p, here.clone());
     } else {
         tabs::open_picker(s, p);
@@ -9740,10 +9740,11 @@ mod tests {
         assert!(!key(&mut s, 0, &alt_f4, &mut tx), "the pane took Alt+F4");
     }
 
-    /// Ctrl+T in file explorer mode opens a new tab on the folder in view, the old tab kept on
-    /// it too; in the standard mode, and from a search, it opens the "+" picker.
+    /// Ctrl+T (and New tab) opens a new tab on the folder in view in both standard mode and file
+    /// explorer mode, keeping the old tab on it too; from a search, or on the "+" picker, it opens
+    /// or stays on the picker.
     #[test]
-    fn ctrl_t_in_explorer_mode_opens_the_folder_in_view() {
+    fn new_tab_opens_the_folder_in_view() {
         let mut s = init();
         let ctrl_t = KeyEvent { key: Key::Command('t'), mods: Mods { ctrl: true, ..Mods::default() } };
         let mut tx = Tx::default();
@@ -9751,26 +9752,27 @@ mod tests {
         navigate(&mut s, 0, downloads.clone());
         let (before, was) = (s.tabs[0].items.len(), s.tabs[0].active.expect("a tab"));
         assert!(key(&mut s, 0, &ctrl_t, &mut tx));
-        assert!(s.tabs[0].is_picker(), "the standard mode asks where to go");
-        tabs::cancel_picker(&mut s, 0);
+        assert!(!s.tabs[0].is_picker(), "standard mode duplicates the folder in view");
+        assert_eq!((s.tabs[0].items.len(), s.tabs[0].active), (before + 1, Some(before)));
         assert_eq!(s.panes[0].loc, downloads);
+        assert_eq!(s.tabs[0].items[was].pane.as_ref().map(|p| &p.loc), Some(&downloads));
 
         s.settings.explorer_mode = true;
         assert!(key(&mut s, 0, &ctrl_t, &mut tx));
         assert!(!s.tabs[0].is_picker());
-        assert_eq!((s.tabs[0].items.len(), s.tabs[0].active), (before + 1, Some(before)));
+        assert_eq!((s.tabs[0].items.len(), s.tabs[0].active), (before + 2, Some(before + 1)));
         assert_eq!(s.panes[0].loc, downloads);
-        assert_eq!(s.tabs[0].items[was].pane.as_ref().map(|p| &p.loc), Some(&downloads));
+        assert_eq!(s.tabs[0].items[before].pane.as_ref().map(|p| &p.loc), Some(&downloads));
 
         // A search's results are no folder to open again: the picker asks.
         s.panes[0].loc = Location::Found(Box::new(model::Found { text: "x".into(), within: None, place: String::new() }));
         assert!(key(&mut s, 0, &ctrl_t, &mut tx));
         assert!(s.tabs[0].is_picker());
-        assert_eq!(s.tabs[0].items.len(), before + 1);
+        assert_eq!(s.tabs[0].items.len(), before + 2);
         // On the picker it stays the picker, adding no tab.
         assert!(key(&mut s, 0, &ctrl_t, &mut tx));
         assert!(s.tabs[0].is_picker());
-        assert_eq!(s.tabs[0].items.len(), before + 1);
+        assert_eq!(s.tabs[0].items.len(), before + 2);
 
         // A search across every Drive account asks too.
         tabs::cancel_picker(&mut s, 0);
@@ -9793,7 +9795,7 @@ mod tests {
         s.panes[0].loc = folder.clone();
         assert!(key(&mut s, 0, &ctrl_t, &mut tx));
         assert!(!s.tabs[0].is_picker());
-        assert_eq!((s.tabs[0].items.len(), &s.panes[0].loc), (before + 2, &folder));
+        assert_eq!((s.tabs[0].items.len(), &s.panes[0].loc), (before + 3, &folder));
     }
 
     #[test]
@@ -10202,11 +10204,11 @@ mod tests {
         let ids = |rt: &rune::Runtime<State>, p: usize| rt.state.tabs[p].items.iter().map(|t| t.id).collect::<Vec<_>>();
         let ctrl = Mods { ctrl: !cfg!(target_os = "macos"), cmd: cfg!(target_os = "macos"), ..Mods::default() };
         let chord = |c| KeyEvent { key: Key::Command(c), mods: ctrl };
-        let esc = KeyEvent { key: Key::Escape, mods: Mods::default() };
         frames(&mut rt);
         assert_eq!(ids(&rt, 0).len(), 3);
 
-        // A tab: it shows, and Ctrl+T opens "+" there.
+        // A tab: it shows, and Ctrl+T duplicates that tab's folder.
+        let tab0_loc = rt.state.tabs[0].location_of(&rt.state.panes[0], 0).clone();
         away_from(&mut rt, 0);
         rt.click(&format!("tab-sel-0-{}", ids(&rt, 0)[0]));
         frames(&mut rt);
@@ -10214,12 +10216,15 @@ mod tests {
         assert_eq!(focused(&mut rt), Some(pane_key(0)));
         rt.key(chord('t'));
         frames(&mut rt);
-        assert!(rt.state.tabs[0].is_picker(), "Ctrl+T after a click on a tab");
+        assert!(!rt.state.tabs[0].is_picker(), "Ctrl+T after a click on a tab");
+        assert_eq!(ids(&rt, 0).len(), 4);
+        assert_eq!(rt.state.tabs[0].active, Some(3));
+        assert_eq!(rt.state.panes[0].loc, tab0_loc);
 
-        // Esc goes back to the tab; a click on a tab again, and Ctrl+W closes just that one.
-        rt.key(esc.clone());
+        // Ctrl+W closes the duplicate tab; a click on a tab again, and Ctrl+W closes just that one.
+        rt.key(chord('w'));
         frames(&mut rt);
-        assert_eq!(rt.state.tabs[0].active, Some(0), "Esc back from the picker");
+        assert_eq!(ids(&rt, 0).len(), 3);
         away_from(&mut rt, 0);
         let clicked = ids(&rt, 0)[1];
         rt.click(&format!("tab-sel-0-{clicked}"));
@@ -10231,22 +10236,19 @@ mod tests {
         assert!(!ids(&rt, 0).contains(&clicked), "the one clicked");
         assert!(!rt.state.tabs[0].is_picker());
 
-        // "+": the picker shows with the keys on the pane, and Esc brings the tab back.
-        let before = rt.state.tabs[0].active;
+        // "+": duplicates the active tab's folder with the keys on the pane, and Ctrl+W closes it.
+        let before_count = ids(&rt, 0).len();
+        let active_loc = rt.state.panes[0].loc.clone();
         away_from(&mut rt, 0);
         rt.click("tab-plus-0");
         frames(&mut rt);
-        assert!(rt.state.tabs[0].is_picker());
+        assert!(!rt.state.tabs[0].is_picker());
+        assert_eq!(ids(&rt, 0).len(), before_count + 1);
+        assert_eq!(rt.state.panes[0].loc, active_loc);
         assert_eq!(focused(&mut rt), Some(pane_key(0)));
-        // "+" again while the picker shows: the same.
-        away_from(&mut rt, 0);
-        rt.click("tab-plus-0");
+        rt.key(chord('w'));
         frames(&mut rt);
-        assert!(rt.state.tabs[0].is_picker());
-        assert_eq!(focused(&mut rt), Some(pane_key(0)));
-        rt.key(esc);
-        frames(&mut rt);
-        assert_eq!(rt.state.tabs[0].active, before, "Esc after a click on \"+\"");
+        assert_eq!(ids(&rt, 0).len(), before_count);
 
         // A tab's close button.
         away_from(&mut rt, 0);
@@ -10259,6 +10261,12 @@ mod tests {
         rt.click(&format!("tab-close-0-{}", ids(&rt, 0)[0]));
         frames(&mut rt);
         assert!(ids(&rt, 0).is_empty() && rt.state.tabs[0].is_picker());
+        assert_eq!(focused(&mut rt), Some(pane_key(0)));
+        // "+" again while the picker shows: keeps the picker and gives pane-0 the keys.
+        away_from(&mut rt, 0);
+        rt.click("tab-plus-0");
+        frames(&mut rt);
+        assert!(rt.state.tabs[0].is_picker());
         assert_eq!(focused(&mut rt), Some(pane_key(0)));
 
         // A tab of the other pane gives that pane the keys and makes it the active one.
@@ -13218,9 +13226,9 @@ mod tests {
         assert_eq!((s.tabs[1].items.len(), s.tabs[1].active, s.panes[1].loc.clone()), (2, Some(1), ab.clone()), "Ctrl+Shift+T reopened it");
         assert!(main_key_capture(&mut s, &ev(Key::Command('w'), cmd), &mut tx));
         assert!(main_key_capture(&mut s, &ev(Key::Command('t'), cmd), &mut tx));
-        assert!(s.tabs[1].is_picker(), "Ctrl+T opened the picker");
-        tabs::cancel_picker(&mut s, 1);
-        assert!(!s.tabs[1].is_picker());
+        assert_eq!((s.tabs[1].items.len(), s.tabs[1].is_picker(), s.panes[1].loc.clone()), (2, false, x.clone()), "Ctrl+T duplicated the active tab");
+        assert!(main_key_capture(&mut s, &ev(Key::Command('w'), cmd), &mut tx));
+        assert_eq!(s.tabs[1].items.len(), 1);
         // Reload and the search box (which a mock folder has none of: a disk's here).
         for reload in [ev(Key::Function(5), Mods::default()), ev(Key::Command('r'), cmd)] {
             assert!(main_key_capture(&mut s, &reload, &mut tx), "{reload:?}");
@@ -13252,7 +13260,7 @@ mod tests {
         navigate(&mut s, 1, ab.clone());
         assert!(!pane_keys_anywhere(&mut s, 1, &ev(Key::Left, alt), &mut tx, true));
         assert!(!pane_keys_anywhere(&mut s, 1, &ev(Key::Command('t'), alt_gr), &mut tx, false));
-        assert_eq!((s.panes[1].loc.clone(), s.tabs[1].is_picker()), (ab.clone(), false));
+        assert_eq!((s.tabs[1].items.len(), s.panes[1].loc.clone(), s.tabs[1].is_picker()), (1, ab.clone(), false));
         assert!(main_key_capture(&mut s, &ev(Key::Left, alt), &mut tx));
         assert_eq!(s.panes[1].loc, x, "Alt+Left went back");
         // A name typed in place keeps every key while its field has the focus.
@@ -13260,18 +13268,20 @@ mod tests {
         s.renaming = Some((1, renamed));
         s.name_edit = rune::TextEdit::new("");
         assert!(!pane_keys_anywhere(&mut s, 1, &ev(Key::Command('t'), cmd), &mut tx, true));
+        assert_eq!(s.tabs[1].items.len(), 1);
         // Elsewhere, Ctrl+T keeps a name that can't be taken (empty) and its field, as a click does.
         assert!(main_key_capture(&mut s, &ev(Key::Command('t'), cmd), &mut tx));
-        assert_eq!((s.renaming.is_some(), s.tabs[1].is_picker()), (true, false));
+        assert_eq!((s.renaming.is_some(), s.tabs[1].items.len(), s.tabs[1].is_picker()), (true, 1, false));
         s.renaming = None;
         // Not under the queue's menu, nor the title bar's ⋯: what they do would land on another tab.
         s.transfer_menu = Some((None, rune::PointerPress { x: 400.0, y: 700.0 }));
         assert!(!main_key_capture(&mut s, &ev(Key::Command('t'), cmd), &mut tx));
+        assert_eq!(s.tabs[1].items.len(), 1);
         s.transfer_menu = None;
         s.more_menu_open = true;
         assert!(!main_key_capture(&mut s, &ev(Key::Command('t'), cmd), &mut tx));
         s.more_menu_open = false;
-        assert!(!s.tabs[1].is_picker());
+        assert_eq!((s.tabs[1].items.len(), s.tabs[1].is_picker()), (1, false));
         assert_eq!(s.tabs[0].items.len(), 1, "the other pane's tabs stay");
     }
 
@@ -13301,7 +13311,10 @@ mod tests {
             rt.frame(1.0 / 60.0);
             assert!(rt.update_if(|s, tx| main_key_capture(s, &ctrl_t, tx)), "{target}");
             rt.frame(1.0 / 60.0);
-            rt.update(|s, _| assert_eq!((s.tabs[0].is_picker(), s.tabs[1].is_picker()), (false, true), "{target}"));
+            rt.update(|s, _| {
+                assert_eq!((s.tabs[0].items.len(), s.tabs[1].items.len()), (1, 2), "{target}");
+                assert_eq!(s.panes[1].loc, Location::Mock(vec!["A".into()]), "{target}");
+            });
         }
     }
 
