@@ -972,7 +972,7 @@ pub fn upload(s: &mut State, sources: Vec<PathBuf>, to: &Location, remove: bool,
                         return Err(e);
                     }
                     if remove {
-                        trash::delete(&sources[*i]).map_err(|e| tr!("servers.uploaded_but_couldnt_move_the", error = e))?;
+                        crate::ops::trash_context().delete(&sources[*i]).map_err(|e| tr!("servers.uploaded_but_couldnt_move_the", error = e))?;
                     }
                     Ok(())
                 })
@@ -1000,7 +1000,7 @@ pub fn upload(s: &mut State, sources: Vec<PathBuf>, to: &Location, remove: bool,
                         return Err(e);
                     }
                     if remove && !kept {
-                        trash::delete(&sources[*i]).map_err(|e| tr!("servers.uploaded_but_couldnt_move_the", error = e))?;
+                        crate::ops::trash_context().delete(&sources[*i]).map_err(|e| tr!("servers.uploaded_but_couldnt_move_the", error = e))?;
                     }
                     Ok(())
                 }

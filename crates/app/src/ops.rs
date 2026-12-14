@@ -506,9 +506,27 @@ pub fn new_folder(dir: &Path, name: &str) -> Result<PathBuf, String> {
     std::fs::create_dir(&path).map(|_| path).map_err(|e| tr!("ops.couldnt_create_the_folder_error", error = e))
 }
 
+/// Returns a [`trash::TrashContext`] configured for this platform. On macOS, uses
+/// `NSFileManager` instead of AppleScript/Finder so trashing is synchronous, never prompts
+/// for Finder Automation permission, never leaves `.DS_Store` behind, and never plays
+/// repeated Finder sounds per item.
+pub(crate) fn trash_context() -> trash::TrashContext {
+    #[cfg(target_os = "macos")]
+    {
+        use trash::macos::{DeleteMethod, TrashContextExtMacos};
+        let mut ctx = trash::TrashContext::new();
+        ctx.set_delete_method(DeleteMethod::NsFileManager);
+        ctx
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        trash::TrashContext::new()
+    }
+}
+
 /// Sends files and folders to the Recycle Bin, where they can be restored.
 pub fn to_recycle_bin(paths: &[PathBuf]) -> Result<(), String> {
-    trash::delete_all(paths).map_err(|e| tr!("ops.couldnt_move_to_the_recycle", error = e))
+    trash_context().delete_all(paths).map_err(|e| tr!("ops.couldnt_move_to_the_recycle", error = e))
 }
 
 /// Deletes files and folders for good, where there's no Recycle Bin (a shared folder, WSL).
@@ -4134,5 +4152,12 @@ mod tests {
         assert_eq!(out, TransferOutcome::Copied { made: dst.join("r - Cópia.txt"), replaced: false });
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn trash_context_uses_ns_file_manager_on_macos() {
+        use trash::macos::{DeleteMethod, TrashContextExtMacos};
+        assert!(matches!(trash_context().delete_method(), DeleteMethod::NsFileManager));
     }
 }

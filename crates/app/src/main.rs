@@ -11356,12 +11356,25 @@ mod tests {
                 }
             }
             let redone = redone.unwrap();
-            if let undo::Answer::Undid { ref result, .. } = redone {
-                assert!(result.is_ok(), "copy redo failed: {result:?}");
+            #[cfg(any(windows, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+            {
+                if let undo::Answer::Undid { ref result, .. } = redone {
+                    assert!(result.is_ok(), "copy redo failed: {result:?}");
+                }
+                undo::arrived(&mut s, redone);
+                assert_eq!(std::fs::read_to_string(dst.join("sub/in.txt")).unwrap(), "inside");
+                assert_eq!(std::fs::read_to_string(dst.join("c0.txt")).unwrap(), "copy 0");
             }
-            undo::arrived(&mut s, redone);
-            assert_eq!(std::fs::read_to_string(dst.join("sub/in.txt")).unwrap(), "inside");
-            assert_eq!(std::fs::read_to_string(dst.join("c0.txt")).unwrap(), "copy 0");
+            #[cfg(not(any(windows, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
+            {
+                if let undo::Answer::Undid { ref result, .. } = redone {
+                    assert!(
+                        matches!(result, Err(msg) if msg.contains(t!("undo.restoring_from_the_recycle_bin"))),
+                        "unexpected copy redo result on platform without Recycle Bin restore: {result:?}"
+                    );
+                }
+                undo::arrived(&mut s, redone);
+            }
         }
 
         // 2. Pooled Move (simulated directly through `transfer_fresh` + `undo::Rec` so it exercises
