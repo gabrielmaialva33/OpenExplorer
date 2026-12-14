@@ -93,6 +93,15 @@ pub fn resized() {
     }
 }
 
+/// Updates the main window's taskbar / Dock progress and badge overlay, if open.
+pub(crate) fn set_taskbar(state: rune::Taskbar) {
+    MAIN.with(|m| {
+        if let Some(win) = m.borrow().as_ref() {
+            win.set_taskbar(state);
+        }
+    });
+}
+
 /// `App::on_window`: the main window was created. On macOS and Linux the displays can only be
 /// asked through an open window, so a place none of them shows any more (one unplugged, a
 /// resolution changed) is found now, and the window goes to the middle of the screen. Windows

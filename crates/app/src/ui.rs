@@ -54,6 +54,7 @@ pub(crate) fn window_kit(s: &State, cx: &mut Cx<State>, hover: Anim) -> Kit {
     let zoom = cx.system_text_scale();
     cx.zoom(zoom);
     TEXT_ZOOM.with(|z| z.set(zoom));
+    DISPLAY_SCALE.with(|d| d.set(cx.env().scale));
     let mut k = kit(s.settings.theme.dark(cx.system_dark()));
     k.motion = k.motion.hover_motion(hover, hover);
     k
@@ -63,11 +64,18 @@ thread_local! {
     /// The zoom the last view ran with (`window_kit`), for the parts of it that pick a bitmap
     /// by size. The system has one text size, so every window has the same.
     static TEXT_ZOOM: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+    /// Display scale factor observed in `window_kit` (`cx.env().scale`), for crisp HiDPI thumbnails.
+    static DISPLAY_SCALE: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
 }
 
 /// The zoom the views run with: the system's text size, 1 at 100 %.
 pub(crate) fn text_zoom() -> f32 {
     TEXT_ZOOM.with(std::cell::Cell::get)
+}
+
+/// The display scale factor observed on the active window (`1.0` at 100% DPI).
+pub(crate) fn display_scale() -> f32 {
+    DISPLAY_SCALE.with(std::cell::Cell::get)
 }
 
 /// The hover the main and account windows glide with: the app's 80 ms curve while Opções keeps
@@ -139,9 +147,18 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     notice_toast(s, &k, &mut layer);
     let main_content = match s.main_tab {
         MainTab::Explore => panes(s, &k, see_through, &mut layer),
-        MainTab::Accounts => accounts_hub(s, &k),
-        MainTab::Sync => crate::sync_ui::sync_view(s, &k, backdrop, &mut layer),
-        MainTab::Tasks => crate::tasks_ui::tasks_view(s, &k, backdrop, &mut layer),
+        MainTab::Accounts => {
+            s.thumbs.demand.clear_inactive_panes(0);
+            accounts_hub(s, &k)
+        }
+        MainTab::Sync => {
+            s.thumbs.demand.clear_inactive_panes(0);
+            crate::sync_ui::sync_view(s, &k, backdrop, &mut layer)
+        }
+        MainTab::Tasks => {
+            s.thumbs.demand.clear_inactive_panes(0);
+            crate::tasks_ui::tasks_view(s, &k, backdrop, &mut layer)
+        }
     };
     let page = if see_through { Color::TRANSPARENT } else { k.c.page };
     let body = col()
@@ -197,6 +214,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.preview.is_some() {
         let (w, h) = cx.window_size();
         crate::preview::layer(s, &k, [w, h], cx.env().scale, &mut layer);
+    }
+    // Compare Files overlay (above dialogs and preview, below Licenças).
+    if s.compare.is_some() {
+        let (w, h) = cx.window_size();
+        crate::compare::layer(s, &k, [w, h], &mut layer);
     }
     // Opções' Licenças de terceiros, over Opções.
     if s.licenses.is_some() {
@@ -379,6 +401,23 @@ pub(crate) fn dialog_title(k: &Kit, title: &str) -> El {
     text(title.to_string()).font(rune::TextStyle { size: 15.0, weight: 600.0, line_height: 21.0, ..k.ty.body_medium }).color(k.c.text_base).wrap().w_full().min_w(0.0)
 }
 
+/// A dialog's close X icon button.
+pub(crate) fn dialog_close_button(k: &Kit, close: impl Fn(&mut State) + 'static) -> El {
+    row()
+        .key("dialog-close")
+        .role("button")
+        .label(t!("common.close"))
+        .focusable(true)
+        .focus_ring(2.0, 1.0, k.c.border_focus)
+        .size(28.0, 28.0)
+        .center()
+        .radius(7.0)
+        .hover(k.alpha(k.c.text_base, 0.06))
+        .cursor(Cursor::Pointer)
+        .on_press(close)
+        .child(icon(k.glyph.close, 13.0).color(k.c.icon_muted))
+}
+
 /// A dialog's head: its title and an X that closes it.
 pub(crate) fn dialog_head(k: &Kit, title: &str, close: impl Fn(&mut State) + 'static) -> El {
     row()
@@ -391,21 +430,7 @@ pub(crate) fn dialog_head(k: &Kit, title: &str, close: impl Fn(&mut State) + 'st
         .gap(8.0)
         .center_y()
         .child(row().grow(1.0).w(0.0).min_w(0.0).child(dialog_title(k, title)))
-        .child(
-            row()
-                .key("dialog-close")
-                .role("button")
-                .label(t!("common.close"))
-                .focusable(true)
-                .focus_ring(2.0, 1.0, k.c.border_focus)
-                .size(28.0, 28.0)
-                .center()
-                .radius(7.0)
-                .hover(k.alpha(k.c.text_base, 0.06))
-                .cursor(Cursor::Pointer)
-                .on_press(close)
-                .child(icon(k.glyph.close, 13.0).color(k.c.icon_muted)),
-        )
+        .child(dialog_close_button(k, close))
 }
 
 /// A dialog's foot: a line over it, `lead` on the left and `buttons` on the right.
@@ -1656,12 +1681,22 @@ fn options_dialog(s: &State, k: &Kit, opt: &crate::settings::OptionsView, window
                 toggle_clear_completed,
             ));
 
+            let notify_card = card_box("card-notifications").child(switch_row(
+                "opt-system-notifications",
+                t!("notify.enable_notifications"),
+                t!("notify.enable_notifications_desc"),
+                None,
+                st.system_notifications,
+                |s| change_settings(s, |c| c.system_notifications = !c.system_notifications),
+            ));
+
             let note = t!("ui.changes_to_simultaneous_transfers_and");
 
             opt_page(k, "page-transfers", t!("common.transfers"))
                 .child(opt_group(k, Some(t!("ui.at_the_same_time")), concurrency, Some(note)).key("transfer-note"))
                 .child(opt_group(k, Some(t!("ui.large_downloads")), speed_card, None))
                 .child(opt_group(k, Some(t!("ui.queue")), queue_card, None))
+                .child(opt_group(k, Some(t!("notify.group_label")), notify_card, None))
         }
         OptionsTab::Cache => cache_page(k, &opt.cache),
         OptionsTab::Plugins => plugins_page(s, k, opt, &mut menus),
@@ -2368,6 +2403,9 @@ fn tab_terms(tab: crate::settings::OptionsTab) -> Vec<&'static str> {
             t!("ui.download_large_files_in_parallel"),
             t!("ui.queue"),
             t!("ui.clear_finished_automatically"),
+            t!("notify.group_label"),
+            t!("notify.enable_notifications"),
+            t!("notify.enable_notifications_desc"),
         ],
         OptionsTab::Cache => vec![
             t!("ui.space_used_by_the_cache"),
@@ -3795,7 +3833,10 @@ pub(crate) fn context(s: &State, k: &Kit, picker: bool, layer: &mut Vec<El>) -> 
         menu = menu
             .separator()
             .item(item(Act::Delete, &icons::M_DELETE, "Del", changeable, |s, p, _| actions::ask_delete(s, p)).danger(true))
-            .item(item(rename, &icons::M_RENAME, "F2", changeable, actions::ask_rename));
+            .item(item(rename, &icons::M_RENAME, "F2", changeable, actions::ask_rename))
+            .item(item(Act::Compare, &icons::SYNC_COMPARE, "", crate::compare::resolve_from_panes(s, p).is_ok(), |s, p, _| {
+                actions::compare(s, p);
+            }));
         if changeable && matches!(s.panes[p].loc, Location::Drive { .. } | Location::DriveSearch(_)) {
             let star = if actions::stars_to_add(s, p) { Act::AddStar } else { Act::RemoveStar };
             menu = menu.item(item(star, &icons::M_STAR, "", true, |s, p, _| actions::star(s, p)));
@@ -5389,7 +5430,26 @@ fn conflict_dialog(k: &Kit, prompt: &conflict::Prompt, layer: &mut Vec<El>) {
         .child(file)
         .child(text(lead).font(k.ty.text_small).color(k.c.text_muted).wrap().w_full().min_w(0.0))
         .child(options);
-    let foot = dialog_foot(lead_el, vec![Button::new(t!("common.cancel")).variant(ButtonVariant::Neutral).on_press(cancel).build(k).cursor(Cursor::Pointer).key("conflict-cancel")], k);
+    let mut buttons = Vec::new();
+    if prompt.can_compare() {
+        buttons.push(
+            Button::new(t!("compare.compare"))
+                .variant(ButtonVariant::Neutral)
+                .on_press(|s: &mut State| crate::compare::open_from_conflict(s))
+                .build(k)
+                .cursor(Cursor::Pointer)
+                .key("conflict-compare"),
+        );
+    }
+    buttons.push(
+        Button::new(t!("common.cancel"))
+            .variant(ButtonVariant::Neutral)
+            .on_press(cancel)
+            .build(k)
+            .cursor(Cursor::Pointer)
+            .key("conflict-cancel"),
+    );
+    let foot = dialog_foot(lead_el, buttons, k);
     page_dialog(k, "conflict", modal_title, 540.0, dialog_head(k, modal_title, cancel), content, foot, cancel, layer);
 }
 
@@ -5884,6 +5944,64 @@ pub(crate) fn entry_icon(s: &State, loc: &Location, e: &crate::model::Entry, siz
         }
     }
     shell_icon(s, sysicons::key_for(e, loc).as_ref(), fallback, size)
+}
+
+/// Renders either the decoded local photo/video thumbnail inside a subtle rounded card (Option A)
+/// with a discrete corner badge on videos, or falls back to `entry_icon`.
+fn grid_tile_artwork(
+    s: &State,
+    k: &Kit,
+    loc: &Location,
+    e: &crate::model::Entry,
+    icon_size: f32,
+    thumb_px: u32,
+    shows_thumbs: bool,
+) -> El {
+    if shows_thumbs
+        && let Some((path, _)) = crate::thumbnails::local_thumb_target(loc, e, s.previews.heif_unavailable)
+    {
+        let key = crate::thumbnails::key_for(e, path, thumb_px);
+        if let crate::thumbnails::ThumbLookup::Ready(art) = s.thumbs.lookup(&key) {
+            let pad = if icon_size >= 80.0 { 3.0 } else { 2.0 };
+            let inner_r = if icon_size >= 80.0 { 4.0 } else { 3.0 };
+            let mut slot = row()
+                .size(icon_size, icon_size)
+                .padding(pad)
+                .center()
+                .radius(k.radius.sm)
+                .clip_rounded(k.radius.sm)
+                .fill(k.alpha(k.c.text_base, if k.dark { 0.055 } else { 0.035 }))
+                .border(1.0, k.alpha(k.c.text_base, if k.dark { 0.10 } else { 0.075 }))
+                .child(
+                    el().w_full()
+                        .h_full()
+                        .radius(inner_r)
+                        .clip_rounded(inner_r)
+                        .pixels_fit(&art.pixels, rune::SurfaceFit::Fit),
+                );
+            if art.kind == crate::thumbnails::ThumbKind::Video {
+                let (inset, badge_h, badge_px, glyph_sz) = if icon_size >= 140.0 {
+                    (6.0, 20.0, 6.0, 12.0)
+                } else if icon_size >= 80.0 {
+                    (4.0, 18.0, 5.0, 10.0)
+                } else {
+                    (2.0, 14.0, 4.0, 9.0)
+                };
+                let badge = row()
+                    .pin(None, None, Some(inset), Some(inset))
+                    .h(badge_h)
+                    .px(badge_px)
+                    .center()
+                    .radius(badge_h / 2.0)
+                    .fill(k.dark_a(0.76))
+                    .border(1.0, k.alpha(Color::WHITE, 0.24))
+                    .child(icon(&icons::FILM, glyph_sz).color(Color::WHITE));
+                slot = slot.child(badge);
+            }
+            return slot;
+        }
+    }
+    entry_icon(s, loc, e, icon_size)
 }
 
 fn kind_icon(kind: Kind) -> &'static Icon {
@@ -7090,6 +7208,7 @@ fn splitter(k: &Kit, key: &str, thick: f32, way: Split, size: impl Fn(&mut State
 /// left, right and bottom edges, as Contas, Sincronizar and Agendar do; only the top keeps a
 /// strip, under the toolbar (see [`window_edges`]).
 fn panes(s: &State, k: &Kit, backdrop: bool, layer: &mut Vec<El>) -> El {
+    s.thumbs.demand.clear_inactive_panes(s.settings.pane_layout.count());
     // In file explorer mode the top panes' tabs are in the title bar, right above them.
     let top = if s.settings.explorer_mode { 0.0 } else { 6.0 };
     match s.settings.pane_layout {
@@ -9593,6 +9712,14 @@ fn list(s: &State, k: &Kit, p: usize) -> El {
     let n = pane.entries.len();
     let show_header = mode == ViewMode::Details;
     let header_h = if show_header { HEADER_H } else { 0.0 };
+    let scale = display_scale();
+    let shows_thumbs = mode.shows_thumbnails()
+        && n > 0
+        && pane.error.is_none()
+        && crate::onedrive::bin_notice(s, k, p).is_none();
+    if !shows_thumbs {
+        s.thumbs.demand.clear_pane(p);
+    }
 
     // How the items are laid out, for the keyboard and its menu (`lasso::Flow`).
     let flow = &s.views[p].flow;
@@ -9813,6 +9940,10 @@ fn list(s: &State, k: &Kit, p: usize) -> El {
             let vp_w = s.views[p].rect[2];
             let cols = if vp_w > 0.0 { grid_columns_for(vp_w, tile_w) } else { s.grid_cols[p].max(1) };
             let grid_rows = n.div_ceil(cols);
+            let thumb_px = crate::thumbnails::scaled_px(mode.thumbnail_px(), scale);
+            if shows_thumbs {
+                s.thumbs.demand.set_pane_view(p, pane.moves, thumb_px, cols, n);
+            }
             // Este Computador's tiles sit under their group's name.
             let head = if mode == ViewMode::Tiles { TILES_HEAD_H } else { 0.0 };
             flow.set(crate::lasso::Flow {
@@ -9871,20 +10002,36 @@ fn list(s: &State, k: &Kit, p: usize) -> El {
                         }
                     };
                     let tile = tile
-                        .child(entry_icon(s, &pane.loc, e, icon_size))
+                        .child(grid_tile_artwork(s, &tile_kit, &pane.loc, e, icon_size, thumb_px, shows_thumbs))
                         .child(col().w_full().grow(1.0).min_h(0.0).clip_soft(0.0).child(label_el));
                     line = line.child(wire_entry_interactions(folder_drop(tile, s, p, e, drop_lit), p, &e.id));
                 }
                 line
             };
-            let grid = col()
+            let mut grid = col()
                 .key("rows-grid")
                 .w_full()
                 .pt(GRID_PAD)
                 .pb(2.0 * GRID_PAD)
                 .growth(GrowthSpec::default())
                 .virtual_rows(grid_rows, row_h, move |_, row_idx| Cow::Owned(format!("gr-{row_idx}")), build)
-                .virtual_rows_version((pane.version, mode, cols, s.renaming.as_ref().map(|(rp, e)| (*rp, e.id.clone())), crate::drop_row_of(s, p, true).map(str::to_string)));
+                .virtual_rows_version((
+                    pane.version,
+                    mode,
+                    cols,
+                    scale.to_bits(),
+                    s.thumbs.version(),
+                    s.renaming.as_ref().map(|(rp, e)| (*rp, e.id.clone())),
+                    crate::drop_row_of(s, p, true).map(str::to_string),
+                ));
+            if shows_thumbs {
+                grid = grid.on_visible_rows(move |s: &mut State, range| {
+                    let count = s.panes[p].entries.len();
+                    s.thumbs.demand.set_visible_rows(p, s.panes[p].moves, thumb_px, cols, count, range);
+                    s.thumbs.sync_panes(&s.panes, s.previews.heif_unavailable);
+                    s.thumbs.tick()
+                });
+            }
             if mode == ViewMode::Tiles {
                 col().key("drives-view").w_full().child(tiles_head(k, "drives-head", t!("ui.devices_and_drives"))).child(grid).children(cloud_tiles(s, k, p, cols))
             } else {

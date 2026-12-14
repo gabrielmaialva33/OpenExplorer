@@ -1709,6 +1709,9 @@ pub fn arrived(s: &mut State, ans: Answer) -> bool {
             } else {
                 s.status = msg;
             }
+            if !s.headless {
+                crate::notify_badge::on_sync_finished(s, ok, failed, cancelled);
+            }
             // Reload Explorer panes in case synced folders are currently visible.
             for p in 0..2 {
                 if !s.tabs[p].is_picker() {

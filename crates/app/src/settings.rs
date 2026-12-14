@@ -321,6 +321,10 @@ impl PaneLayout {
     }
 }
 
+fn yes() -> bool {
+    true
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -396,6 +400,9 @@ pub struct Settings {
     /// Closing the main window leaves the app in the tray (Windows only; see
     /// `tray::close_to_tray`).
     pub close_to_tray: bool,
+    /// Show desktop notifications when long transfers, folder syncs, or scheduled tasks finish or fail.
+    #[serde(default = "yes")]
+    pub system_notifications: bool,
 }
 
 impl Settings {
@@ -448,6 +455,7 @@ impl Default for Settings {
             open_at_login: false,
             start_in_tray: false,
             close_to_tray: false,
+            system_notifications: true,
         }
     }
 }
@@ -763,6 +771,9 @@ mod tests {
         assert_eq!((four.pane_layout, four.pane_layout.count()), (PaneLayout::Four, 4));
         let unknown: Settings = serde_json::from_str(r#"{"pane_layout":"Six"}"#).unwrap();
         assert_eq!(unknown.pane_layout, PaneLayout::Two);
+        assert!(Settings::default().system_notifications);
+        assert!(serde_json::from_str::<Settings>("{}").unwrap().system_notifications);
+        assert!(!serde_json::from_str::<Settings>(r#"{"system_notifications":false}"#).unwrap().system_notifications);
     }
 
     #[test]

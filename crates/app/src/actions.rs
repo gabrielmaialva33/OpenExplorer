@@ -64,6 +64,8 @@ acts! {
         Rename,
         /// Renomear em massa…, for more than one.
         BatchRename,
+        /// Comparar, for two files of the same kind (images or text).
+        Compare,
         AddStar,
         RemoveStar,
         /// Copiar link: Drive's sharing link, or the public link of a MEGA, Dropbox or OneDrive
@@ -109,6 +111,7 @@ impl Act {
             Act::Delete => t!("common.delete"),
             Act::Rename => t!("common.rename"),
             Act::BatchRename => t!("ui.batch_rename"),
+            Act::Compare => t!("compare.compare"),
             Act::AddStar => t!("common.add_star"),
             Act::RemoveStar => t!("common.remove_star"),
             Act::CopyLink => t!("common.copy_link"),
@@ -1226,9 +1229,19 @@ fn drive_within(s: &mut State, mode: ClipMode, from: &Location, items: Vec<Entry
             }
             let res = resolver.as_ref().expect("resolver when src != dst");
             let free = conflict::numbered_name(&e.name, file.is_dir, |n| taken.contains(n));
-            let decision = res.resolve(
+            let src_ref = (!file.is_dir).then(|| crate::compare::CompareRef::Drive {
+                email: who.clone(),
+                file: drive_file(e),
+            });
+            let dst_ref = (!ex.is_dir).then(|| crate::compare::CompareRef::Drive {
+                email: who.clone(),
+                file: ex.clone(),
+            });
+            let decision = res.resolve_with_refs(
                 conflict::FileInfo::entry(e, src_place.clone()),
                 conflict::FileInfo::drive(&ex, dst_place.clone()),
+                src_ref,
+                dst_ref,
                 free.clone(),
                 || p.cancelled(),
             );
@@ -1589,8 +1602,8 @@ pub fn upload(s: &mut State, sources: Vec<PathBuf>, to: &Location, remove: bool,
     let may_have_more = sources.len() > 1 || sources.iter().any(|p| p.is_dir());
     let resolver = make_resolver(s, op, may_have_more, &batch);
     let dst_place = dest.text;
-    drive_job(s, &email, reload, move |d| {
-        crate::uploads::run_with_conflict(d, &batch, &sources, &parent, &dst_place, initial_existing, remove, at_once, &slots, Some(&resolver))
+    drive_job(s, &email.clone(), reload, move |d| {
+        crate::uploads::run_with_conflict(d, &email, &batch, &sources, &parent, &dst_place, initial_existing, remove, at_once, &slots, Some(&resolver))
     });
 }
 
@@ -1657,9 +1670,19 @@ fn merge_drive_into(
             continue;
         }
         let free = conflict::numbered_name(&child.name, child.is_dir, |n| taken.contains(n));
-        let decision = resolver.resolve(
+        let src_ref = (!child.is_dir).then(|| crate::compare::CompareRef::Drive {
+            email: who.to_string(),
+            file: child.clone(),
+        });
+        let dst_ref = (!ex.is_dir).then(|| crate::compare::CompareRef::Drive {
+            email: who.to_string(),
+            file: ex.clone(),
+        });
+        let decision = resolver.resolve_with_refs(
             conflict::FileInfo::drive(&child, src_place.to_string()),
             conflict::FileInfo::drive(&ex, dst_place.to_string()),
+            src_ref,
+            dst_ref,
             free,
             cancelled,
         );
@@ -1787,7 +1810,7 @@ pub fn download(s: &mut State, from: &Location, items: Vec<Entry>, dst: PathBuf,
                     Then::Open => ops::open(path),
                 }
             };
-            crate::downloads::run(d, &batch, &files, &dst, &src_root, at_once, segmented, &slots, resolver.as_ref(), &finish)
+            crate::downloads::run(d, &who, &batch, &files, &dst, &src_root, at_once, segmented, &slots, resolver.as_ref(), &finish)
         });
     }
 }
@@ -2896,6 +2919,11 @@ pub fn close_properties(s: &mut State) {
         p.alive.store(false, Ordering::Relaxed);
         s.dialog = None;
     }
+}
+
+/// Opens the Compare modal for two selected files in `pane` or across dual panes.
+pub fn compare(s: &mut State, pane: usize) {
+    crate::compare::open_from_panes(s, pane);
 }
 
 #[cfg(test)]

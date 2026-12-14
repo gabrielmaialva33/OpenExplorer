@@ -349,6 +349,16 @@ impl ViewMode {
         matches!(self, ViewMode::ExtraLargeIcons | ViewMode::LargeIcons | ViewMode::MediumIcons | ViewMode::Tiles)
     }
 
+    /// Whether this view mode shows content thumbnails for local photos and videos.
+    pub fn shows_thumbnails(self) -> bool {
+        matches!(self, ViewMode::MediumIcons | ViewMode::LargeIcons | ViewMode::ExtraLargeIcons)
+    }
+
+    /// Logical square thumbnail icon size in points for this view mode.
+    pub fn thumbnail_px(self) -> u32 {
+        self.tile_metrics().2.round() as u32
+    }
+
     /// `(tile_w, tile_h, icon_size)` for grid modes, sized to match Windows Explorer.
     pub fn tile_metrics(self) -> (f32, f32, f32) {
         match self {
@@ -1313,6 +1323,15 @@ mod tests {
         assert!(ViewMode::MediumIcons.is_grid());
         assert!(!ViewMode::List.is_grid());
         assert!(!ViewMode::Details.is_grid());
+        assert!(ViewMode::ExtraLargeIcons.shows_thumbnails());
+        assert!(ViewMode::LargeIcons.shows_thumbnails());
+        assert!(ViewMode::MediumIcons.shows_thumbnails());
+        assert!(!ViewMode::List.shows_thumbnails());
+        assert!(!ViewMode::Details.shows_thumbnails());
+        assert!(!ViewMode::Tiles.shows_thumbnails());
+        assert_eq!(ViewMode::MediumIcons.thumbnail_px(), 48);
+        assert_eq!(ViewMode::LargeIcons.thumbnail_px(), 96);
+        assert_eq!(ViewMode::ExtraLargeIcons.thumbnail_px(), 200);
     }
 
     #[test]

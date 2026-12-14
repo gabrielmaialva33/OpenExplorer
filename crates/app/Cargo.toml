@@ -11,6 +11,8 @@ rune = { workspace = true, features = ["avif", "jxl", "exr", "heif"] }
 rune-kit = { workspace = true, features = ["markdown", "mermaid"] }
 # Plugins: sandboxed JavaScript/TypeScript scripts (`plugins.rs`).
 rune-psychoscript = { workspace = true }
+# Desktop notifications (`notify_badge.rs`).
+rune-notify = { workspace = true }
 # The preview reads text files in UTF-16 and Windows-1252 too.
 encoding_rs = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
@@ -44,8 +46,9 @@ ring = "0.17"
 # an SVG too: Koofr's logo comes only as a PNG, which its brand terms say not to redraw.
 resvg = { version = "0.50", default-features = false, features = ["raster-images"] }
 # The one `image` Rune decodes with, the version it uses: Cargo merges a crate's features, so
-# `tiff` here turns TIFF on there too, and the image preview opens TIFF files.
-image = { version = "0.25", default-features = false, features = ["tiff"] }
+# `tiff` here turns TIFF on there too, and the image preview opens TIFF files. `webp` enables
+# direct WebP decoding for preview round-trip validation.
+image = { version = "0.25", default-features = false, features = ["tiff", "webp"] }
 # PDFs in the preview (`preview_pdf.rs`), drawn in Rust on every platform, with the standard
 # fonts and character maps built in for PDFs that don't embed them.
 hayro = "0.9"
@@ -72,8 +75,8 @@ libc = "0.2"
 # Rune and arboard use; UTType is for `iconForContentType`.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSGeometry", "objc2-core-foundation"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWorkspace", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSGraphicsContext", "NSGraphics", "NSColorSpace", "objc2-core-foundation", "objc2-uniform-type-identifiers"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL", "NSGeometry", "objc2-core-foundation"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWorkspace", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSGraphicsContext", "NSGraphics", "NSColorSpace", "NSView", "objc2-core-foundation", "objc2-uniform-type-identifiers"] }
 objc2-uniform-type-identifiers = { version = "0.3", default-features = false, features = ["std", "UTType", "UTCoreTypes"] }
 
 [target.'cfg(windows)'.dependencies]

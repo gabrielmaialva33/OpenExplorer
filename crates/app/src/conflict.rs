@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime};
 use openexplorer_gdrive::DriveFile;
 use openexplorer_remote::Item;
 
+use crate::compare::CompareRef;
 use crate::model::{Entry, Kind};
 use crate::transfers::Op;
 
@@ -126,6 +127,8 @@ pub struct Prompt {
     pub op: Op,
     pub src: FileInfo,
     pub dst: FileInfo,
+    pub src_ref: Option<CompareRef>,
+    pub dst_ref: Option<CompareRef>,
     pub renamed: String,
     pub may_have_more: bool,
     pub apply_all: bool,
@@ -137,6 +140,17 @@ impl Prompt {
     /// Whether the waiting worker gave up (e.g. its row was cancelled externally).
     pub fn is_stale(&self) -> bool {
         self.live.as_ref().is_some_and(|l| !l.load(Ordering::Relaxed))
+    }
+
+    /// Whether the source and destination items can be compared visually.
+    pub fn can_compare(&self) -> bool {
+        crate::compare::can_compare_conflict(
+            &self.src,
+            &self.dst,
+            self.src_ref.as_ref(),
+            self.dst_ref.as_ref(),
+        )
+        .is_some()
     }
 
     /// Sends cancellation to the waiting worker, if any.
@@ -243,6 +257,20 @@ impl Resolver {
     /// Resolves a conflict for one item, blocking until the user answers if no batch policy
     /// is active yet. Concurrent workers serialize cleanly so only one prompt opens at a time.
     pub fn resolve(&self, src: FileInfo, dst: FileInfo, renamed: String, is_cancelled: impl Fn() -> bool) -> Decision {
+        self.resolve_with_refs(src, dst, None, None, renamed, is_cancelled)
+    }
+
+    /// Resolves a conflict with optional source and destination [`CompareRef`] handles for visual
+    /// comparison inside the conflict prompt.
+    pub fn resolve_with_refs(
+        &self,
+        src: FileInfo,
+        dst: FileInfo,
+        src_ref: Option<CompareRef>,
+        dst_ref: Option<CompareRef>,
+        renamed: String,
+        is_cancelled: impl Fn() -> bool,
+    ) -> Decision {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.cancelled || is_cancelled() {
             return Decision::Cancel;
@@ -259,6 +287,8 @@ impl Resolver {
                 op: self.op,
                 src: src.clone(),
                 dst: dst.clone(),
+                src_ref: src_ref.clone(),
+                dst_ref: dst_ref.clone(),
                 renamed: renamed.clone(),
                 may_have_more: self.may_have_more,
                 apply_all: false,

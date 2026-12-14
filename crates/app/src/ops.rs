@@ -1982,7 +1982,9 @@ pub(crate) fn transfer_local_capped(
     });
     let free = conflict::numbered_local(dst, &name, src.is_dir(), &|_| false);
     let renamed = free.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| name.clone());
-    match res.resolve(src_info, dst_info, renamed, || prog.cancelled()) {
+    let src_ref = (!src.is_dir()).then(|| crate::compare::CompareRef::Local(src.to_path_buf()));
+    let dst_ref = (!to.is_dir()).then(|| crate::compare::CompareRef::Local(to.clone()));
+    match res.resolve_with_refs(src_info, dst_info, src_ref, dst_ref, renamed, || prog.cancelled()) {
         Decision::Cancel => Err(CANCELLED.into()),
         Decision::Skip => {
             prog.skip();
@@ -2232,7 +2234,9 @@ fn resolve_merge_conflicts(
         });
         let free = conflict::numbered_local(&item.to_dir, &item.child_name, item.child_is_dir, &|p| reserved.contains(&path_key(p)));
         let renamed = free.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| item.child_name.clone());
-        match res.resolve(src_info, dst_info, renamed, || prog.cancelled()) {
+        let src_ref = (!item.child_is_dir).then(|| crate::compare::CompareRef::Local(item.child_src.clone()));
+        let dst_ref = (!item.child_to.is_dir()).then(|| crate::compare::CompareRef::Local(item.child_to.clone()));
+        match res.resolve_with_refs(src_info, dst_info, src_ref, dst_ref, renamed, || prog.cancelled()) {
             Decision::Cancel => return Err(CANCELLED.into()),
             Decision::Skip => {
                 *kept = true;
@@ -2700,7 +2704,9 @@ fn merge_local_dir_in_turn(
         });
         let free = conflict::numbered_local(to, &child_name, child_src.is_dir(), &|_| false);
         let renamed = free.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| child_name.clone());
-        match res.resolve(src_info, dst_info, renamed, || prog.cancelled()) {
+        let src_ref = (!child_src.is_dir()).then(|| crate::compare::CompareRef::Local(child_src.clone()));
+        let dst_ref = (!child_to.is_dir()).then(|| crate::compare::CompareRef::Local(child_to.clone()));
+        match res.resolve_with_refs(src_info, dst_info, src_ref, dst_ref, renamed, || prog.cancelled()) {
             Decision::Cancel => return Err(CANCELLED.into()),
             Decision::Skip => {
                 *kept = true;
