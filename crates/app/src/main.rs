@@ -2105,6 +2105,20 @@ fn main_memory_warning(s: &mut State, _: &mut Tx) -> bool {
     false
 }
 
+/// Process-wide GPU texture residency budget for [`rune::ImageCache`].
+///
+/// Kept `None` (Rune's default draw-only texture lifetime): with a finite `GpuBudget`, Rune's
+/// off-UI-thread uploader registers standalone heads with `atlas_id: None`, so on non-purgeable
+/// backends (Windows D3D12/Vulkan, Linux Vulkan — and on macOS past `volatile`) any image whose
+/// mipmapped head exceeds `resident` (e.g. a 7 MP 2316×3088 photo at ~36.4 MiB vs 32 MiB) is
+/// evicted and destroyed right before or after draw submission, causing an infinite upload-evict-
+/// redraw flicker loop (or a wgpu validation panic on a destroyed standalone texture). Draw-only
+/// lifetime frees closed previews on the next frame, bounds off-screen shelves to Rune's 40 MiB
+/// default, and evicts unshown slots at rest.
+fn main_image_gpu_budget() -> Option<rune::GpuBudget> {
+    None
+}
+
 /// Headless CLI poll: blocks on `s.inbox` for up to `wait` so transfer completion and conflict
 /// dialogs wake immediately without paying 10–15 ms timer sleep ticks.
 pub(crate) fn poll_wait(s: &mut State, now: f64, tx: &mut Tx, wait: std::time::Duration) -> bool {
@@ -7767,10 +7781,7 @@ fn main() {
         .wheel_glide(initial.wheel_scroll.glides())
         .wheel_curve(initial.wheel_scroll.curve())
         .font_smoothing(initial.text_render.smoothing())
-        .image_gpu_budget(Some(rune::GpuBudget {
-            resident: 32 * 1024 * 1024,
-            volatile: 64 * 1024 * 1024,
-        }))
+        .image_gpu_budget(main_image_gpu_budget())
         .args(rune_args(cli.args.into_iter()))
         .turn_scope(enter_main_turn, leave_main_turn)
         // B2 folders and Telegram accounts on screen look for changes only while the window is in
@@ -13895,5 +13906,13 @@ mod tests {
         });
         assert!(rt.presented("rows-grid").is_some(), "rows-grid rendered");
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join("openexplorer-grid-scene"));
+    }
+
+    /// A finite GPU residency budget smaller than a single mipmapped preview photo (e.g. a 7 MP
+    /// photo's ~36.4 MiB standalone head vs 32 MiB) causes Rune to evict and destroy the uploaded
+    /// texture on non-purgeable backends before drawing, triggering a redraw/flicker loop.
+    #[test]
+    fn main_image_gpu_budget_avoids_eviction_loop_on_large_photos() {
+        assert_eq!(main_image_gpu_budget(), None);
     }
 }
