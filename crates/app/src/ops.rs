@@ -1111,10 +1111,10 @@ pub fn transfer_fresh(rows: &[(&Path, &Progress)], dst: &Path, move_item: bool, 
 }
 
 /// How many files a local copy or move of `sources` into `dst` copies at once: as many as the
-/// slowest disk involved takes. 1, today's one after the other, wherever that isn't known to be
-/// more: elsewhere than on Windows, a network folder, a removable or unknown disk, a disk that
-/// spins, one on USB or behind RAID or Storage Spaces. A move whose item stays on `dst`'s volume
-/// is a rename, and renames into one folder from several threads only wait on each other.
+/// slowest disk involved takes. 1, one after the other, wherever that isn't known to be more: a
+/// network folder, a removable or unknown disk, a disk that spins, or an unsupported bus. A move
+/// whose item stays on `dst`'s volume is a rename, and renames into one folder from several
+/// threads only wait on each other.
 #[cfg(test)]
 pub fn copy_threads(move_item: bool, sources: &[PathBuf], dst: &Path) -> usize {
     copy_threads_capped(move_item, sources, dst, None)
@@ -1122,20 +1122,12 @@ pub fn copy_threads(move_item: bool, sources: &[PathBuf], dst: &Path) -> usize {
 
 /// [`copy_threads`], optionally capped by `cap` (from CLI `--transfers`).
 pub(crate) fn copy_threads_capped(move_item: bool, sources: &[PathBuf], dst: &Path, cap: Option<usize>) -> usize {
-    #[cfg(windows)]
-    {
-        // Each folder the items are in is asked once, not each item: a selection of 2,000 files
-        // took 0.23 ms each to ask, twice the time of the copy of its 2,000 files. An item that
-        // is itself where another disk is mounted, or a link to one, counts as its folder's disk.
-        let mut seen = std::collections::HashSet::new();
-        let folders: Vec<&Path> = sources.iter().map(|s| s.parent().unwrap_or(s)).filter(|f| seen.insert(*f)).collect();
-        copy_threads_for_folders(move_item, &folders, dst, cap)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (move_item, sources, dst, cap);
-        1
-    }
+    // Each folder the items are in is asked once, not each item: a selection of 2,000 files
+    // took 0.23 ms each to ask, twice the time of the copy of its 2,000 files. An item that
+    // is itself where another disk is mounted, or a link to one, counts as its folder's disk.
+    let mut seen = std::collections::HashSet::new();
+    let folders: Vec<&Path> = sources.iter().map(|s| s.parent().unwrap_or(s)).filter(|f| seen.insert(*f)).collect();
+    copy_threads_for_folders(move_item, &folders, dst, cap)
 }
 
 /// Like [`copy_threads_capped`], probing `folders` directly (e.g. a single folder in
@@ -1163,13 +1155,146 @@ pub(crate) fn copy_threads_for_folders(move_item: bool, folders: &[&Path], dst: 
             }
             roots.iter().map(|root| volume_threads(root)).min().unwrap_or(1)
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            linux_copy_threads(move_item, folders, dst)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            macos_copy_threads(move_item, folders, dst)
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         {
             let _ = (move_item, folders, dst);
             1
         }
     };
     cap.map_or(auto, |c| auto.min(c.max(1)))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_copy_threads(move_item: bool, folders: &[&Path], dst: &Path) -> usize {
+    use std::collections::HashMap;
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::LazyLock;
+
+    static KNOWN: LazyLock<Mutex<HashMap<u64, usize>>> = LazyLock::new(Default::default);
+
+    fn probe(path: &Path) -> Option<(u64, usize)> {
+        let dev = std::fs::metadata(path).ok()?.dev();
+        if let Some(&n) = KNOWN.lock().unwrap_or_else(|e| e.into_inner()).get(&dev) {
+            return Some((dev, n));
+        }
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: NUL-terminated path and valid `statfs` output buffer.
+        if unsafe { libc::statfs(cpath.as_ptr(), &mut st) } != 0 {
+            return Some((dev, 1));
+        }
+        let fs_type = st.f_type as u64;
+        // Network and FUSE/9p filesystems stay single-threaded.
+        const TMPFS_MAGIC: u64 = 0x0102_1994;
+        const RAMFS_MAGIC: u64 = 0x8584_58f6;
+        const NFS_MAGIC: u64 = 0x6969;
+        const SMB_MAGIC: u64 = 0x517b;
+        const CIFS_MAGIC: u64 = 0xff53_4d42;
+        const SMB2_MAGIC: u64 = 0xfe53_4d42;
+        const FUSE_MAGIC: u64 = 0x6573_5546;
+        const V9FS_MAGIC: u64 = 0x0102_1997;
+        let n = if matches!(fs_type, TMPFS_MAGIC | RAMFS_MAGIC) {
+            cores.clamp(4, 16)
+        } else if matches!(fs_type, NFS_MAGIC | SMB_MAGIC | CIFS_MAGIC | SMB2_MAGIC | FUSE_MAGIC | V9FS_MAGIC) {
+            1
+        } else {
+            let major = libc::major(dev);
+            let minor = libc::minor(dev);
+            linux_block_threads(major, minor, cores)
+        };
+        KNOWN.lock().unwrap_or_else(|e| e.into_inner()).insert(dev, n);
+        Some((dev, n))
+    }
+
+    fn linux_block_threads(major: u32, minor: u32, cores: usize) -> usize {
+        let sys = PathBuf::from(format!("/sys/dev/block/{major}:{minor}"));
+        let Ok(real) = std::fs::canonicalize(&sys) else { return 1 };
+        // Partitions (e.g. `nvme0n1p1`, `sda1`) inherit `queue/rotational` from their parent block device.
+        let dev_dir = if real.join("queue/rotational").exists() {
+            real
+        } else if let Some(parent) = real.parent()
+            && parent.join("queue/rotational").exists()
+        {
+            parent.to_path_buf()
+        } else {
+            return 1;
+        };
+        if std::fs::read_to_string(dev_dir.join("removable")).ok().is_some_and(|s| s.trim() == "1") {
+            return 1;
+        }
+        let Ok(rot) = std::fs::read_to_string(dev_dir.join("queue/rotational")) else { return 1 };
+        if rot.trim() != "0" {
+            return 1;
+        }
+        let name = dev_dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with("nvme") {
+            cores.clamp(4, 16)
+        } else {
+            cores.clamp(4, 8)
+        }
+    }
+
+    let Some((dst_dev, mut best)) = probe(dst) else { return 1 };
+    for &src in folders {
+        let Some((src_dev, n)) = probe(src) else { return 1 };
+        if move_item && src_dev == dst_dev {
+            return 1;
+        }
+        best = best.min(n);
+    }
+    best
+}
+
+#[cfg(target_os = "macos")]
+fn macos_copy_threads(move_item: bool, folders: &[&Path], dst: &Path) -> usize {
+    use std::collections::HashMap;
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::LazyLock;
+
+    static KNOWN: LazyLock<Mutex<HashMap<u64, usize>>> = LazyLock::new(Default::default);
+
+    fn probe(path: &Path) -> Option<(u64, usize)> {
+        let dev = std::fs::metadata(path).ok()?.dev();
+        if let Some(&n) = KNOWN.lock().unwrap_or_else(|e| e.into_inner()).get(&dev) {
+            return Some((dev, n));
+        }
+        let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: NUL-terminated path and valid `statfs` output buffer.
+        if unsafe { libc::statfs(cpath.as_ptr(), &mut st) } != 0 {
+            return Some((dev, 1));
+        }
+        let local = (st.f_flags & libc::MNT_LOCAL as u32) != 0;
+        // SAFETY: `f_fstypename` is a NUL-terminated C string from `statfs`.
+        let fs = unsafe { CStr::from_ptr(st.f_fstypename.as_ptr()) }.to_str().unwrap_or("");
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let n = if local && fs == "apfs" { cores.clamp(4, 8) } else { 1 };
+        KNOWN.lock().unwrap_or_else(|e| e.into_inner()).insert(dev, n);
+        Some((dev, n))
+    }
+
+    let Some((dst_dev, mut best)) = probe(dst) else { return 1 };
+    for &src in folders {
+        let Some((src_dev, n)) = probe(src) else { return 1 };
+        if move_item && src_dev == dst_dev {
+            return 1;
+        }
+        best = best.min(n);
+    }
+    best
 }
 
 /// The root of the volume `p` is on, lowercased: `c:\`, or the folder another disk is mounted
@@ -1272,10 +1397,11 @@ fn volume_threads(root: &str) -> usize {
 }
 
 /// How many files at once a disk takes: 1 where it spins or that isn't known, a few per core on
-/// an SSD, more on NVMe than on SATA, and 1 on any other bus (USB, RAID, Storage Spaces, a
-/// virtual disk, SCSI), where many at once was measured as slower or not known to help. The
-/// numbers follow RustyFiles' `threads_for_kind` (MIT, gelenmedya/rustyfiles), measured there;
-/// no code of it is copied. The buses are Windows' `STORAGE_BUS_TYPE`: 17 NVMe, 11 SATA, 3 ATA.
+/// an SSD, more on NVMe than on SATA/virtual SSDs, and 1 on any other bus (USB, RAID, Storage
+/// Spaces, SCSI), where many at once was measured as slower or RAID drivers may misreport seek
+/// penalty on spinning disks. The numbers follow RustyFiles' `threads_for_kind` (MIT,
+/// gelenmedya/rustyfiles), measured there; no code of it is copied. The buses are Windows'
+/// `STORAGE_BUS_TYPE`: 17 NVMe, 11 SATA, 3 ATA, 14 Virtual, 15 FileBackedVirtual.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn threads_for(seek_penalty: Option<bool>, bus: Option<u32>, cores: usize) -> usize {
     if seek_penalty != Some(false) {
@@ -1283,7 +1409,7 @@ fn threads_for(seek_penalty: Option<bool>, bus: Option<u32>, cores: usize) -> us
     }
     match bus {
         Some(17) => cores.clamp(4, 16),
-        Some(11 | 3) => cores.clamp(4, 8),
+        Some(11 | 3 | 14 | 15) => cores.clamp(4, 8),
         _ => 1,
     }
 }
@@ -1518,8 +1644,18 @@ fn copy_bytes(src: &Path, to: &Path, prog: &Progress, stop: Option<&AtomicBool>)
         return Err(std::io::ErrorKind::Interrupted.into());
     }
     // A link is copied as what it points to, as before; the clone would copy the link itself.
-    let real = std::fs::canonicalize(src)?;
-    let len = std::fs::metadata(&real)?.len();
+    // Skip `canonicalize` on regular files to avoid an extra path walk per file, and reuse the
+    // single metadata read for both `len` and `modified`.
+    let sym = std::fs::symlink_metadata(src)?;
+    let (real, meta) = if sym.file_type().is_symlink() {
+        let resolved = std::fs::canonicalize(src)?;
+        let m = std::fs::metadata(&resolved)?;
+        (std::borrow::Cow::Owned(resolved), m)
+    } else {
+        (std::borrow::Cow::Borrowed(src), sym)
+    };
+    let len = meta.len();
+    let mtime = meta.modified().ok();
     let from = std::ffi::CString::new(real.as_os_str().as_bytes())?;
     let into = std::ffi::CString::new(to.as_os_str().as_bytes())?;
     let mut sent = Sent { prog, stop, bytes: 0 };
@@ -1538,7 +1674,7 @@ fn copy_bytes(src: &Path, to: &Path, prog: &Progress, stop: Option<&AtomicBool>)
     if ok == 0 {
         // A clone reports no chunks.
         prog.add_bytes(len.saturating_sub(sent.bytes));
-        keep_date(to, std::fs::metadata(&real).and_then(|m| m.modified()).ok());
+        keep_date(to, mtime);
         return Ok(());
     }
     // The name taken by another file: that one stays.
@@ -1591,6 +1727,19 @@ fn copy_chunks(from: &std::fs::File, into: &std::fs::File, len: u64, prog: &Prog
     {
         use std::os::fd::AsRawFd;
         let (src, dst) = (from.as_raw_fd(), into.as_raw_fd());
+        // On Btrfs/XFS/OCFS2, `FICLONE` clones the entire file in one syscall instead of 8 MiB
+        // `copy_file_range` loops. Unsupported filesystems return EXDEV/EOPNOTSUPP/EINVAL and fall
+        // straight through to `copy_file_range`.
+        if len > 0 {
+            stop()?;
+            // `_IOW(0x94, 9, int)` from `linux/fs.h`.
+            const FICLONE: libc::c_ulong = 0x4004_9409;
+            // SAFETY: two open regular file descriptors; `FICLONE` takes `src` fd as value.
+            if unsafe { libc::ioctl(dst, FICLONE as _, src) } == 0 {
+                prog.add_bytes(len);
+                return Ok(());
+            }
+        }
         let mut sent = 0u64;
         for within in [true, false] {
             loop {
@@ -2566,12 +2715,12 @@ mod tests {
         for (cores, n) in [(2, 4), (8, 8), (16, 16), (32, 16)] {
             assert_eq!(threads_for(Some(false), Some(17), cores), n, "NVMe, {cores} cores");
         }
-        for bus in [11, 3] {
+        for bus in [11, 3, 14, 15] {
             for (cores, n) in [(2, 4), (16, 8)] {
                 assert_eq!(threads_for(Some(false), Some(bus), cores), n, "bus {bus}, {cores} cores");
             }
         }
-        for bus in [Some(7), Some(8), Some(16), Some(14), None] {
+        for bus in [Some(7), Some(8), Some(16), None] {
             assert_eq!(threads_for(Some(false), bus, 16), 1, "bus {bus:?}");
         }
     }
@@ -2580,12 +2729,12 @@ mod tests {
     #[test]
     fn files_at_once_on_this_machine() {
         let d = std::env::temp_dir();
-        let n = copy_threads(false, std::slice::from_ref(&d), &d);
+        let probe = d.join("probe");
+        let n = copy_threads(false, std::slice::from_ref(&probe), &d);
         println!("copy_threads for {}: {n}", d.display());
-        assert!(n >= 1);
-        if !cfg!(windows) {
-            assert_eq!(n, 1, "only Windows copies several at once");
-        }
+        assert!((1..=16).contains(&n));
+        // A move within one volume always stays single-threaded (renames).
+        assert_eq!(copy_threads(true, std::slice::from_ref(&probe), &d), 1);
     }
 
     /// A tree of every kind (nested and empty folders, an empty file, many small ones, one
