@@ -23,6 +23,19 @@ pub enum Stage {
     Skipped,
 }
 
+/// Shared 100 ms wake gate for a batch of [`Progress`] rows so many concurrent rows redraw the
+/// window at most ten times a second instead of waking once per row start/end.
+pub struct WakeGate {
+    made: Instant,
+    woke: AtomicU64,
+}
+
+impl Default for WakeGate {
+    fn default() -> WakeGate {
+        WakeGate { made: Instant::now(), woke: AtomicU64::new(0) }
+    }
+}
+
 /// How far one item's copy, move, upload or download has got, shared by the thread doing it
 /// and the window showing it.
 pub struct Progress {
@@ -36,8 +49,9 @@ pub struct Progress {
     stage: AtomicU8,
     /// Why it failed.
     error: Mutex<String>,
-    /// When it started running, for its speed.
-    began: Mutex<Option<Instant>>,
+    /// Nanoseconds after `made` when it started running (`0` until [`Progress::begin`]), lock-free
+    /// for [`transfers::refresh`].
+    began_ns: AtomicU64,
     /// Set by Cancelar: the copy stops within a chunk.
     cancel: AtomicBool,
     made: Instant,
@@ -45,10 +59,16 @@ pub struct Progress {
     /// Milliseconds after `made` of the last wake: the window redraws at most ten times a
     /// second, not once per 64 KB chunk.
     woke: AtomicU64,
+    /// Optional batch-wide wake throttle shared by every row in one transfer batch.
+    batch_woke: Option<Arc<WakeGate>>,
 }
 
 impl Progress {
     pub fn new(wake: Option<Arc<dyn Fn() + Send + Sync>>) -> Progress {
+        Progress::with_gate(wake, None)
+    }
+
+    pub fn with_gate(wake: Option<Arc<dyn Fn() + Send + Sync>>, batch_woke: Option<Arc<WakeGate>>) -> Progress {
         Progress {
             bytes: AtomicU64::new(0),
             total: AtomicU64::new(0),
@@ -57,23 +77,52 @@ impl Progress {
             items: AtomicU64::new(0),
             stage: AtomicU8::new(Stage::Waiting as u8),
             error: Mutex::new(String::new()),
-            began: Mutex::new(None),
+            began_ns: AtomicU64::new(0),
             cancel: AtomicBool::new(false),
             made: Instant::now(),
             wake,
             woke: AtomicU64::new(0),
+            batch_woke,
         }
     }
 
+    pub fn has_wake(&self) -> bool {
+        self.wake.is_some()
+    }
+
     fn tick(&self, now: bool) {
-        let at = self.made.elapsed().as_millis() as u64;
-        let last = self.woke.load(Ordering::Relaxed);
-        if (now || at >= last + 100)
-            && self.woke.compare_exchange(last, at, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-            && let Some(wake) = &self.wake
-        {
+        let Some(wake) = &self.wake else { return };
+        let (origin, woke) = match &self.batch_woke {
+            Some(gate) => (gate.made, &gate.woke),
+            None => (self.made, &self.woke),
+        };
+        let at = origin.elapsed().as_millis() as u64;
+        let last = woke.load(Ordering::Relaxed);
+        if (now || at >= last + 100) && woke.compare_exchange(last, at, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
             wake();
         }
+    }
+
+    /// Throttled wake for pooled `begin`/`end`: fires immediately on the very first transition
+    /// (`last == 0`) and then at most once every 100 ms across the batch.
+    fn tick_pooled(&self) {
+        let Some(wake) = &self.wake else { return };
+        let (origin, woke) = match &self.batch_woke {
+            Some(gate) => (gate.made, &gate.woke),
+            None => (self.made, &self.woke),
+        };
+        let at = origin.elapsed().as_millis() as u64;
+        let last = woke.load(Ordering::Relaxed);
+        let next = at.max(1);
+        if (last == 0 || at >= last + 100) && woke.compare_exchange(last, next, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            wake();
+        }
+    }
+
+    /// Wakes the window immediately regardless of the 100 ms throttle (e.g. once a pooled batch
+    /// finishes so the final row states always paint).
+    pub fn wake_now(&self) {
+        self.tick(true);
     }
 
     pub fn stage(&self) -> Stage {
@@ -136,23 +185,51 @@ impl Progress {
 
     /// Starts it running, unless it was cancelled while waiting.
     pub fn begin(&self) -> bool {
+        self.begin_inner(true)
+    }
+
+    /// Like [`Progress::begin`], sharing the batch's 100 ms wake throttle so bulk pools don't
+    /// trigger thousands of full UI rebuilds.
+    pub fn begin_pooled(&self) -> bool {
+        self.begin_inner(false)
+    }
+
+    fn begin_inner(&self, immediate_wake: bool) -> bool {
         if self.stage.compare_exchange(Stage::Waiting as u8, Stage::Running as u8, Ordering::Relaxed, Ordering::Relaxed).is_err() {
             return false;
         }
-        if let Ok(mut b) = self.began.lock() {
-            *b = Some(Instant::now());
+        let ns = (self.made.elapsed().as_nanos() as u64).max(1);
+        self.began_ns.store(ns, Ordering::Release);
+        if immediate_wake {
+            self.tick(true);
+        } else {
+            self.tick_pooled();
         }
-        self.tick(true);
         true
     }
 
     /// Seconds since it started running.
     pub fn running_for(&self) -> Option<f64> {
-        self.began.lock().ok()?.map(|b| b.elapsed().as_secs_f64())
+        let start = self.began_ns.load(Ordering::Acquire);
+        if start == 0 {
+            return None;
+        }
+        let now = self.made.elapsed().as_nanos() as u64;
+        Some(now.saturating_sub(start) as f64 / 1e9)
     }
 
     /// How it ended: done (its bar full), cancelled, or failed with why.
     pub fn end(&self, result: Result<(), String>) {
+        self.end_inner(result, true);
+    }
+
+    /// Like [`Progress::end`], sharing the batch's 100 ms wake throttle; callers wake once when
+    /// the whole pool finishes.
+    pub fn end_pooled(&self, result: Result<(), String>) {
+        self.end_inner(result, false);
+    }
+
+    fn end_inner(&self, result: Result<(), String>, immediate_wake: bool) {
         let stage = match result {
             Ok(()) => {
                 self.bytes.store(self.total.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -167,7 +244,11 @@ impl Progress {
             }
         };
         self.stage.store(stage as u8, Ordering::Relaxed);
-        self.tick(true);
+        if immediate_wake {
+            self.tick(true);
+        } else {
+            self.tick_pooled();
+        }
     }
 
     /// Takes back bytes reported for data that has to go again (an upload resumed from
@@ -714,6 +795,7 @@ pub fn transfer_fresh(rows: &[(&Path, &Progress)], dst: &Path, move_item: bool, 
         };
         done(i, outcome);
     };
+    let pooled = rows.len() > 1;
     let (mut pool, mut of_pool) = (Vec::new(), Vec::new());
     for (i, &(src, prog)) in rows.iter().enumerate() {
         let Some(name) = src.file_name() else {
@@ -732,7 +814,7 @@ pub fn transfer_fresh(rows: &[(&Path, &Progress)], dst: &Path, move_item: bool, 
             continue;
         }
         if files.is_empty() {
-            let began = prog.begin() && !prog.cancelled();
+            let began = (if pooled { prog.begin_pooled() } else { prog.begin() }) && !prog.cancelled();
             finish(i, made_dir, if began { Ok(()) } else { Err(std::io::ErrorKind::Interrupted.into()) });
             continue;
         }
@@ -743,13 +825,20 @@ pub fn transfer_fresh(rows: &[(&Path, &Progress)], dst: &Path, move_item: bool, 
         &pool,
         n,
         &|r| {
-            pool[r].0.begin();
+            if pooled {
+                pool[r].0.begin_pooled();
+            } else {
+                pool[r].0.begin();
+            }
         },
         &|r, res| {
             let (i, made_dir) = of_pool[r];
             finish(i, made_dir, res);
         },
     );
+    if pooled && let Some((_, prog)) = rows.iter().find(|(_, p)| p.has_wake()) {
+        prog.wake_now();
+    }
 }
 
 /// How many files a local copy or move of `sources` into `dst` copies at once: as many as the
@@ -2426,6 +2515,42 @@ mod tests {
             assert_eq!(got[i], Ok(TransferOutcome::Copied { made: made.clone(), replaced: false }), "row {i}");
             assert!(tree_of(&made) == tree_of(src), "row {i} arrived whole");
         }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A pooled copy of many rows sharing a [`WakeGate`] throttles UI wakes across the batch
+    /// instead of waking once per row start and end, and lock-free `running_for` reports elapsed
+    /// time once begun.
+    #[test]
+    fn pooled_copy_throttles_wakes_and_tracks_running_for_lock_free() {
+        use std::sync::atomic::AtomicUsize;
+        let d = scratch("pool-wakes");
+        let (src, dst) = (d.join("src"), d.join("dst"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let mut sources = Vec::new();
+        for i in 0..100 {
+            let f = src.join(format!("w{i:03}.txt"));
+            std::fs::write(&f, format!("wake {i}")).unwrap();
+            sources.push(f);
+        }
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_c = wakes.clone();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            wakes_c.fetch_add(1, Ordering::Relaxed);
+        });
+        let gate = Arc::new(WakeGate::default());
+        let progs: Vec<Progress> = (0..sources.len()).map(|_| Progress::with_gate(Some(wake.clone()), Some(gate.clone()))).collect();
+        assert!(progs[0].running_for().is_none(), "not started yet");
+        let rows: Vec<(&Path, &Progress)> = sources.iter().map(PathBuf::as_path).zip(progs.iter()).collect();
+        transfer_fresh(&rows, &dst, false, 4, &|i, res| {
+            progs[i].end_pooled(res.map(|_| ()));
+        });
+        progs[0].wake_now();
+        assert!(progs.iter().all(|p| p.stage() == Stage::Done));
+        assert!(progs[0].running_for().is_some_and(|s| s >= 0.0));
+        let n_wakes = wakes.load(Ordering::Relaxed);
+        assert!((2..40).contains(&n_wakes), "100 pooled rows must not fire 200 unthrottled wakes, got {n_wakes}");
         let _ = std::fs::remove_dir_all(d);
     }
 

@@ -1366,13 +1366,21 @@ pub fn local_transfer(
         // clash go after, one at a time, in selection order.
         let (together, in_turn) = ops::split_rows(&sources, &dst);
         let rows: Vec<(&std::path::Path, &ops::Progress)> = together.iter().map(|&i| (sources[i].as_path(), &*batch.rows()[i])).collect();
+        let pooled = rows.len() > 1;
         ops::transfer_fresh(&rows, &dst, move_item, n, &|k, result| {
             let p = &batch.rows()[together[k]];
             let result = result.map(record);
             if p.stage() != ops::Stage::Skipped {
-                p.end(result);
+                if pooled {
+                    p.end_pooled(result);
+                } else {
+                    p.end(result);
+                }
             }
         });
+        if pooled && let Some(&first) = together.first() {
+            batch.rows()[first].wake_now();
+        }
         batch.run_rows(&in_turn, each);
         batch.summary()
     });

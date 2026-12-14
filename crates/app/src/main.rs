@@ -474,6 +474,9 @@ struct State {
     download_slots: Arc<work::Slots>,
     /// Optional cap on concurrent local copy threads (set by CLI `--transfers`).
     local_transfers_cap: Option<usize>,
+    /// True in headless CLI mode: skips GUI-only `poll` work (icons, animations, transfer live
+    /// refreshes) and pane reloads on `Msg::Done`.
+    headless: bool,
     /// Copies and moves under way, each with its bar.
     transfers: Vec<transfers::Transfer>,
     /// The transfer queue's right-click menu: the row it was opened on, and where.
@@ -810,7 +813,7 @@ impl State {
             accounts_filter: None,
             accounts_hovered: None,
             accounts_search: rune::TextEdit::new(""),
-            sync: sync::SyncState::load(),
+            sync: sync::SyncState::empty(),
             tasks: Box::default(),
             panes: std::array::from_fn(|_| Pane::new(loc.clone())),
             tabs: std::array::from_fn(|_| tabs::PaneTabs::initial()),
@@ -905,6 +908,7 @@ impl State {
             upload_slots: Arc::new(work::Slots::new(usize::from(settings::Settings::default().uploads))),
             download_slots: Arc::new(work::Slots::new(usize::from(settings::Settings::default().downloads))),
             local_transfers_cap: None,
+            headless: false,
             transfers: Vec::new(),
             transfer_menu: None,
             transfers_live: 0,
@@ -1318,6 +1322,27 @@ fn leave_turn(s: &mut State) {
     }
 }
 
+/// Lightweight state for headless CLI commands: skips Shell32 known-folder queries, Desktop
+/// listing, mount scans, UI layout/history/sync/tasks loads, and SQLite disk cache creation.
+pub(crate) fn init_cli() -> State {
+    let mut s = State::placeholder();
+    s.is_placeholder = false;
+    s.headless = true;
+    let mut settings = settings::Settings::load();
+    if !cfg!(test) {
+        openexplorer_i18n::set_locale(openexplorer_i18n::system_locale());
+    }
+    settings.clear_completed = false;
+    settings.show_hidden = true;
+    s.upload_slots = Arc::new(work::Slots::new(usize::from(settings.uploads)));
+    s.download_slots = Arc::new(work::Slots::new(usize::from(settings.downloads)));
+    s.settings = settings;
+    s.accounts = if cfg!(test) { Vec::new() } else { store::accounts() };
+    s.servers = servers::Servers::load();
+    s.temp = std::env::temp_dir().join("OpenExplorer-drag");
+    s
+}
+
 fn init() -> State {
     let (outbox, inbox) = channel();
     let settings = settings::Settings::load();
@@ -1459,6 +1484,7 @@ fn init() -> State {
         upload_slots: Arc::new(work::Slots::new(usize::from(settings.uploads))),
         download_slots: Arc::new(work::Slots::new(usize::from(settings.downloads))),
         local_transfers_cap: None,
+        headless: false,
         settings,
         transfers: Vec::new(),
         transfer_menu: None,
@@ -2029,9 +2055,397 @@ fn main_memory_warning(s: &mut State, _: &mut Tx) -> bool {
     false
 }
 
+/// Headless CLI poll: blocks on `s.inbox` for up to `wait` so transfer completion and conflict
+/// dialogs wake immediately without paying 10–15 ms timer sleep ticks.
+pub(crate) fn poll_wait(s: &mut State, now: f64, tx: &mut Tx, wait: std::time::Duration) -> bool {
+    let mut changed = false;
+    let mut for_picker = false;
+    if let Ok(msg) = s.inbox.try_recv() {
+        handle_msg(s, msg, now, tx, &mut changed, &mut for_picker);
+        while let Ok(msg) = s.inbox.try_recv() {
+            handle_msg(s, msg, now, tx, &mut changed, &mut for_picker);
+        }
+    } else if let Ok(msg) = s.inbox.recv_timeout(wait) {
+        handle_msg(s, msg, now, tx, &mut changed, &mut for_picker);
+        while let Ok(msg) = s.inbox.try_recv() {
+            handle_msg(s, msg, now, tx, &mut changed, &mut for_picker);
+        }
+    }
+    dismiss_and_advance_dialogs(s, &mut changed);
+    changed
+}
+
+fn dismiss_and_advance_dialogs(s: &mut State, changed: &mut bool) {
+    // Dismiss a conflict or plugin move dialog if its worker/script was cancelled externally.
+    if matches!(&s.dialog, Some(actions::Dialog::Conflict(p)) if p.is_stale())
+        || matches!(&s.dialog, Some(actions::Dialog::PluginMove(p)) if p.is_stale())
+    {
+        s.dialog = None;
+        *changed = true;
+    }
+    // A transfer conflict or plugin move prompt waiting for another dialog to close.
+    if s.dialog.is_none() && !s.conflict_waiting.is_empty() {
+        actions::next_conflict(s);
+        *changed = true;
+    }
+    if s.dialog.is_none() && !s.plugin_move_waiting.is_empty() {
+        actions::next_plugin_move(s);
+        *changed = true;
+    }
+}
+
+fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed: &mut bool, for_picker: &mut bool) {
+    *changed = true;
+    *for_picker = true;
+    match msg {
+        Msg::Opened { email, drive } => keep_drive(s, email, drive),
+        Msg::TreeKids { id, hidden, result } => tree::arrived(s, id, hidden, result),
+        Msg::Servers { found, done } => tree::servers_found(s, found, done),
+        Msg::DrivesMoved => *changed |= tree::read_drives(s),
+        Msg::DriveNames(names) => {
+            tree::drive_names(s, names);
+            *changed = true;
+        }
+        Msg::DiskSpace(disk, space) => *changed |= tree::space_read(s, disk, space),
+        Msg::ServerChecked { attempt, result, secret } => servers::checked(s, attempt, result, secret),
+        Msg::Encrypted(answer) => encrypted::arrived(s, answer),
+        Msg::Listed { pane, request, part, result, at } => {
+            if s.live[pane].load(Ordering::Relaxed) != request {
+                return;
+            }
+            let (first, more) = match part {
+                Part::Cached => (true, true),
+                Part::Page { first, more } => (first, more),
+            };
+            let ok = result.is_ok();
+            let locked = match &result {
+                Err(e) if first => Some(e.clone()),
+                _ => None,
+            };
+            let p = &mut s.panes[pane];
+            // The selection (the folder just left, say) may be on a page still to come, and
+            // so may the cursor's item.
+            let held = (p.selected.clone(), p.cursor.clone(), p.anchor.clone());
+            match result {
+                r if first => p.set_entries(r),
+                Ok(page) => p.append_entries(page),
+                // A later page, or the refresh of a cached listing, failed: keep what the pane
+                // shows and say so.
+                Err(e) => fail(s, tr!("main.couldnt_finish_the_listing_showing", error = e)),
+            }
+            let p = &mut s.panes[pane];
+            p.loading = ok && more;
+            if p.loading {
+                (p.selected, p.cursor, p.anchor) = held;
+            } else {
+                p.prune_selection();
+            }
+            drop_stale_rename(s, pane);
+            // An encrypted folder whose password isn't here asks for it.
+            if let Some(e) = locked {
+                encrypted::listing_failed(s, pane, &e);
+            }
+            // A complete fresh listing replaces the cached one.
+            if ok
+                && !more
+                && part != Part::Cached
+                && let Some(k) = cache::key(&s.panes[pane].loc)
+            {
+                let entries = Arc::new(s.panes[pane].entries.clone());
+                s.cache.put(k, entries, at);
+            }
+        }
+        Msg::Unchanged { pane, request, listing } => {
+            if s.live[pane].load(Ordering::Relaxed) != request {
+                return;
+            }
+            // The pane already shows the cached listing: it only stops loading.
+            let p = &mut s.panes[pane];
+            p.loading = false;
+            p.prune_selection();
+            drop_stale_rename(s, pane);
+            if let Some(k) = cache::key(&s.panes[pane].loc) {
+                s.cache.keep(k, listing);
+            }
+        }
+        Msg::Placed(what) => placed(s, *what),
+        Msg::Settled(folders) => s.settled.extend(folders),
+        Msg::Done { reload, result } => {
+            changed_here(s, &reload);
+            let ok = result.is_ok();
+            match &result {
+                Ok(msg) => openexplorer_gdrive::log(&format!("operação: {msg}")),
+                Err(msg) => openexplorer_gdrive::log(&format!("erro: {msg}")),
+            }
+            if let Some(actions::Dialog::Options(opt)) = &mut s.dialog {
+                opt.refresh_logs();
+            }
+            match result {
+                Ok(msg) => s.status = msg,
+                Err(msg) => fail(s, msg),
+            }
+            if s.headless {
+                s.renamed.clear();
+                s.settled.retain(|l| !reload.contains(l));
+                s.relist.clear();
+                return;
+            }
+            for (parent, from, to) in std::mem::take(&mut s.renamed) {
+                if !reload.contains(&parent) {
+                    s.renamed.push((parent, from, to));
+                } else if ok {
+                    tabs::repoint(s, &from, Some(&to));
+                }
+            }
+            for p in 0..MAX_PANES {
+                // A folder whose panes took every change as Google answered it isn't read
+                // again, unless a listing of it was still coming in (it may predate them).
+                let loc = &s.panes[p].loc;
+                if reload.contains(loc) && (s.panes[p].loading || !s.settled.contains(loc)) || s.relist.contains(loc) {
+                    load(s, p);
+                }
+            }
+            s.settled.retain(|l| !reload.contains(l));
+            s.relist.clear();
+            tabs::changed(s, &reload);
+            // A folder no pane shows (one changed from the tree's menu) is read again for
+            // the tree; a pane's listing tells the tree itself.
+            for l in &reload {
+                if !s.panes.iter().any(|p| &p.loc == l) {
+                    tree::reread(s, l);
+                }
+            }
+            // An upload, a copy or a delete there changes what the account uses.
+            let mut touched: Vec<&String> = reload.iter().filter_map(|l| if let Location::Drive { email, .. } = l { Some(email) } else { None }).collect();
+            touched.dedup();
+            for email in touched {
+                ask_quota(s, email);
+            }
+            // So does one in a cloud account: each asked once.
+            let mut seen = std::collections::HashSet::new();
+            let clouds: Vec<openexplorer_remote::Server> = reload
+                .iter()
+                .filter_map(|l| match l {
+                    Location::Server { server, .. } if accounts::Account::of(server).is_some() && seen.insert(server.id.clone()) => Some((**server).clone()),
+                    _ => None,
+                })
+                .collect();
+            for sv in clouds {
+                accounts::ask_quota(s, &sv);
+            }
+            // And one on a disk changes its free space.
+            if reload.iter().any(Location::is_local) {
+                tree::read_space(s);
+            }
+        }
+        Msg::Undo(answer) => undo::arrived(s, answer),
+        #[cfg(windows)]
+        Msg::DragWheel { delta } => {
+            if autoscroll::wheel(&s.autoscroll, &s.edges, |p| (ui::list_key(p), ui::tree_key(p)), delta, ROW_H, tx) {
+                drag_scrolled(s);
+            }
+        }
+        Msg::Mega(answer) => mega::arrived(s, answer, tx, now),
+        Msg::Dropbox(answer) => dropbox::arrived(s, answer, tx, now),
+        Msg::B2(answer) => b2::arrived(s, answer),
+        Msg::OneDrive(answer) => onedrive::arrived(s, answer, tx, now),
+        Msg::Telegram(answer) => telegram::arrived(s, answer),
+        Msg::Caches(answer) => caches::arrived(s, answer),
+        Msg::Sync(answer) => {
+            *changed |= sync::arrived(s, answer);
+        }
+        Msg::Media(answer) => media_rename::arrived(s, answer),
+        Msg::LoginItem { status, error } => {
+            if let Some(e) = &error {
+                openexplorer_gdrive::log(&format!("erro: abrir com o sistema: {e}"));
+            }
+            s.login_item = Some(status);
+            s.login_item_error = error.is_some();
+            *changed = true;
+        }
+        Msg::RunTask { id } => tasks::run_now(s, &id),
+        Msg::StopTask { id } => tasks::stop(s, &id),
+        Msg::Task(answer) => *changed |= tasks::arrived(s, answer),
+        Msg::Changes { email, result } => watch::arrived(s, email, result, now),
+        Msg::Quota { email, result } => {
+            if s.accounts.iter().any(|a| a.email == email) {
+                match result {
+                    Ok(q) => {
+                        s.quotas.insert(email, Some(q));
+                        // Its bar under Contas in the tree.
+                        s.tree.version += 1;
+                    }
+                    // Only the status bar misses it: logged, not shown.
+                    Err(e) => openexplorer_gdrive::log(&format!("cota de {email}: {e}")),
+                }
+            }
+        }
+        Msg::Share { item, update } => sharing::update(s, &item, update),
+        Msg::Link(answer) => sharing::link_answer(s, answer, tx),
+        #[cfg(windows)]
+        Msg::DragEnded { from, ids, ended } => drive_drag_ended(s, from, ids, ended),
+        #[cfg(windows)]
+        Msg::DriveDragAt { at } => drive_drag_at(s, at, tx),
+        Msg::SharedDrives { email, names, roles } => {
+            if s.accounts.iter().any(|a| a.email == email) {
+                s.shared_drive_names.insert(email.clone(), names);
+                s.shared_drive_roles.insert(email.clone(), roles);
+                name_shared_drives(s, &email);
+            }
+        }
+        Msg::DriveSearchWarnings { pane, request, warnings } => {
+            if s.live[pane].load(Ordering::Relaxed) == request {
+                s.drive_search_warnings[pane] = warnings;
+            }
+        }
+        Msg::Preview { seq, result } => preview::arrived(s, seq, result),
+        Msg::PreviewDoc { seq, result } => preview::arrived_doc(s, seq, result),
+        Msg::PreviewPdf { seq, got } => preview::arrived_pdf(s, seq, got),
+        Msg::PreviewMedia { seq, result } => preview::arrived_media(s, seq, result),
+        Msg::PreviewStream { seq, result } => preview::arrived_stream(s, seq, result),
+        Msg::Found { pane, request, result, info } => {
+            if s.live[pane].load(Ordering::Relaxed) != request {
+                return;
+            }
+            s.panes[pane].set_entries(result);
+            // Partial: asked again until every disk is read.
+            if !info.indexing.is_empty() || info.service == finder::Service::Starting {
+                s.found_again[pane] = now + FOUND_AGAIN;
+                tx.wake_at(s.found_again[pane]);
+            }
+            s.found[pane] = Some(info);
+            drop_stale_rename(s, pane);
+        }
+        Msg::Installed { reload, result } => {
+            s.installing_finder = false;
+            match result {
+                Ok(m) => s.status = m,
+                Err(m) => fail(s, m),
+            }
+            for p in 0..MAX_PANES {
+                if reload.contains(&s.panes[p].loc) {
+                    load(s, p);
+                }
+            }
+        }
+        Msg::Prop { id, update } => actions::props_update(s, id, update),
+        Msg::Icon { key, rgba } => s.icons.arrived(key, rgba),
+        Msg::Conflict(prompt) => actions::enqueue_conflict(s, *prompt),
+        Msg::PluginMove(prompt) => actions::enqueue_plugin_move(s, *prompt),
+        Msg::PluginCatalog(answer) => plugin_catalog::arrived(s, answer),
+        Msg::PluginAction(action) => handle_plugin_action(s, *action),
+        Msg::LoggedIn { pane, attempt, result } => {
+            let current = s.login == Some(attempt);
+            if current {
+                s.login = None;
+                s.notify_account();
+            } else if result.is_err() {
+                return;
+            }
+            match result {
+                Ok((account, drive)) => {
+                    openexplorer_gdrive::log(&format!("conta Google conectada: {}", account.email));
+                    s.status = tr!("main.account_connected_email", email = account.email);
+                    s.drives.insert(account.email.clone(), drive);
+                    s.tree.account_added(&account.email);
+                    let email = account.email.clone();
+                    match s.accounts.iter_mut().find(|a| a.email == account.email) {
+                        Some(a) => *a = account,
+                        None => s.accounts.push(account),
+                    }
+                    navigate(s, pane, Location::drive(email, Space::MyDrive));
+                }
+                Err(e) => {
+                    openexplorer_gdrive::log(&format!("erro login Google: {e}"));
+                    fail(s, e);
+                }
+            }
+        }
+        Msg::Reached { pane, moves, result } => {
+            // The pane moved on while the place was looked for.
+            if s.panes[pane].moves != moves {
+                return;
+            }
+            s.history.reached(pane, moves, result.is_ok());
+            match result {
+                Ok(to) => {
+                    s.status.clear();
+                    actions::arrive(s, pane, to);
+                }
+                Err(e) => fail(s, e),
+            }
+        }
+        Msg::Update(ans) => match ans {
+            updater::Answer::Checked { manual, result } => {
+                s.updater.checking = false;
+                s.updater.checked_once = true;
+                let now_unix = updater::now_unix();
+                s.updater.last_checked = Some(now_unix);
+                updater::record_check(now_unix);
+                match result {
+                    Ok(Some(rel)) => {
+                        openexplorer_gdrive::log(&format!("atualização disponível: v{}", rel.version));
+                        let already_staged_same = matches!(
+                            &s.updater.download,
+                            updater::DownloadState::Ready(st) if st.version == rel.version
+                        );
+                        // A download or install under way stays: a second one would write
+                        // the same file.
+                        let busy = matches!(s.updater.download, updater::DownloadState::Downloading { .. } | updater::DownloadState::Installing);
+                        s.updater.release = Some(rel);
+                        if !already_staged_same && !busy {
+                            s.updater.download = updater::DownloadState::Idle;
+                            if s.updater.support.is_ok()
+                                && s.updater.offer(s.settings.auto_update) == Some(updater::Offer::Automatic)
+                            {
+                                actions::download_update(s);
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        s.updater.check_error = None;
+                        if manual {
+                            s.status = tr!("main.youre_already_on_the_latest", version = updater::VERSION);
+                        }
+                    }
+                    Err(e) => {
+                        openexplorer_gdrive::log(&format!("erro verificar atualizações: {e}"));
+                        s.updater.check_error = Some(e.clone());
+                        if manual {
+                            fail(s, e);
+                        }
+                    }
+                }
+            }
+            updater::Answer::Progress { received, total } => {
+                s.updater.download = updater::DownloadState::Downloading { received, total };
+            }
+            updater::Answer::Downloaded(result) => match result {
+                Ok(staged) => {
+                    openexplorer_gdrive::log(&format!("atualização baixada e verificada: v{}", staged.version));
+                    s.updater.download = updater::DownloadState::Ready(staged);
+                }
+                Err(e) => {
+                    openexplorer_gdrive::log(&format!("erro baixar atualização: {e}"));
+                    s.updater.download = updater::DownloadState::Failed(e);
+                }
+            },
+        },
+    }
+}
+
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.is_placeholder {
         return false;
+    }
+    if s.headless {
+        let mut changed = false;
+        let mut for_picker = false;
+        while let Ok(msg) = s.inbox.try_recv() {
+            handle_msg(s, msg, now, tx, &mut changed, &mut for_picker);
+        }
+        dismiss_and_advance_dialogs(s, &mut changed);
+        return changed;
     }
     if let Some(focused) = PENDING_MAIN_FOCUS.with(|c| c.take()) {
         main_focus(s, focused, tx);
@@ -2209,337 +2623,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.transfers_live = live;
     changed |= actions::quit_question_done(s);
     while let Ok(msg) = s.inbox.try_recv() {
-        changed = true;
-        for_picker = true;
-        match msg {
-            Msg::Opened { email, drive } => keep_drive(s, email, drive),
-            Msg::TreeKids { id, hidden, result } => tree::arrived(s, id, hidden, result),
-            Msg::Servers { found, done } => tree::servers_found(s, found, done),
-            Msg::DrivesMoved => changed |= tree::read_drives(s),
-            Msg::DriveNames(names) => {
-                tree::drive_names(s, names);
-                changed = true;
-            }
-            Msg::DiskSpace(disk, space) => changed |= tree::space_read(s, disk, space),
-            Msg::ServerChecked { attempt, result, secret } => servers::checked(s, attempt, result, secret),
-            Msg::Encrypted(answer) => encrypted::arrived(s, answer),
-            Msg::Listed { pane, request, part, result, at } => {
-                if s.live[pane].load(Ordering::Relaxed) != request {
-                    continue;
-                }
-                let (first, more) = match part {
-                    Part::Cached => (true, true),
-                    Part::Page { first, more } => (first, more),
-                };
-                let ok = result.is_ok();
-                let locked = match &result {
-                    Err(e) if first => Some(e.clone()),
-                    _ => None,
-                };
-                let p = &mut s.panes[pane];
-                // The selection (the folder just left, say) may be on a page still to come, and
-                // so may the cursor's item.
-                let held = (p.selected.clone(), p.cursor.clone(), p.anchor.clone());
-                match result {
-                    r if first => p.set_entries(r),
-                    Ok(page) => p.append_entries(page),
-                    // A later page, or the refresh of a cached listing, failed: keep what the pane
-                    // shows and say so.
-                    Err(e) => fail(s, tr!("main.couldnt_finish_the_listing_showing", error = e)),
-                }
-                let p = &mut s.panes[pane];
-                p.loading = ok && more;
-                if p.loading {
-                    (p.selected, p.cursor, p.anchor) = held;
-                } else {
-                    p.prune_selection();
-                }
-                drop_stale_rename(s, pane);
-                // An encrypted folder whose password isn't here asks for it.
-                if let Some(e) = locked {
-                    encrypted::listing_failed(s, pane, &e);
-                }
-                // A complete fresh listing replaces the cached one.
-                if ok
-                    && !more
-                    && part != Part::Cached
-                    && let Some(k) = cache::key(&s.panes[pane].loc)
-                {
-                    let entries = Arc::new(s.panes[pane].entries.clone());
-                    s.cache.put(k, entries, at);
-                }
-            }
-            Msg::Unchanged { pane, request, listing } => {
-                if s.live[pane].load(Ordering::Relaxed) != request {
-                    continue;
-                }
-                // The pane already shows the cached listing: it only stops loading.
-                let p = &mut s.panes[pane];
-                p.loading = false;
-                p.prune_selection();
-                drop_stale_rename(s, pane);
-                if let Some(k) = cache::key(&s.panes[pane].loc) {
-                    s.cache.keep(k, listing);
-                }
-            }
-            Msg::Placed(what) => placed(s, *what),
-            Msg::Settled(folders) => s.settled.extend(folders),
-            Msg::Done { reload, result } => {
-                changed_here(s, &reload);
-                let ok = result.is_ok();
-                match &result {
-                    Ok(msg) => openexplorer_gdrive::log(&format!("operação: {msg}")),
-                    Err(msg) => openexplorer_gdrive::log(&format!("erro: {msg}")),
-                }
-                if let Some(actions::Dialog::Options(opt)) = &mut s.dialog {
-                    opt.refresh_logs();
-                }
-                match result {
-                    Ok(msg) => s.status = msg,
-                    Err(msg) => fail(s, msg),
-                }
-                for (parent, from, to) in std::mem::take(&mut s.renamed) {
-                    if !reload.contains(&parent) {
-                        s.renamed.push((parent, from, to));
-                    } else if ok {
-                        tabs::repoint(s, &from, Some(&to));
-                    }
-                }
-                for p in 0..MAX_PANES {
-                    // A folder whose panes took every change as Google answered it isn't read
-                    // again, unless a listing of it was still coming in (it may predate them).
-                    let loc = &s.panes[p].loc;
-                    if reload.contains(loc) && (s.panes[p].loading || !s.settled.contains(loc)) || s.relist.contains(loc) {
-                        load(s, p);
-                    }
-                }
-                s.settled.retain(|l| !reload.contains(l));
-                s.relist.clear();
-                tabs::changed(s, &reload);
-                // A folder no pane shows (one changed from the tree's menu) is read again for
-                // the tree; a pane's listing tells the tree itself.
-                for l in &reload {
-                    if !s.panes.iter().any(|p| &p.loc == l) {
-                        tree::reread(s, l);
-                    }
-                }
-                // An upload, a copy or a delete there changes what the account uses.
-                let mut touched: Vec<&String> = reload.iter().filter_map(|l| if let Location::Drive { email, .. } = l { Some(email) } else { None }).collect();
-                touched.dedup();
-                for email in touched {
-                    ask_quota(s, email);
-                }
-                // So does one in a cloud account: each asked once.
-                let mut seen = std::collections::HashSet::new();
-                let clouds: Vec<openexplorer_remote::Server> = reload
-                    .iter()
-                    .filter_map(|l| match l {
-                        Location::Server { server, .. } if accounts::Account::of(server).is_some() && seen.insert(server.id.clone()) => Some((**server).clone()),
-                        _ => None,
-                    })
-                    .collect();
-                for sv in clouds {
-                    accounts::ask_quota(s, &sv);
-                }
-                // And one on a disk changes its free space.
-                if reload.iter().any(Location::is_local) {
-                    tree::read_space(s);
-                }
-            }
-            Msg::Undo(answer) => undo::arrived(s, answer),
-            #[cfg(windows)]
-            Msg::DragWheel { delta } => {
-                if autoscroll::wheel(&s.autoscroll, &s.edges, |p| (ui::list_key(p), ui::tree_key(p)), delta, ROW_H, tx) {
-                    drag_scrolled(s);
-                }
-            }
-            Msg::Mega(answer) => mega::arrived(s, answer, tx, now),
-            Msg::Dropbox(answer) => dropbox::arrived(s, answer, tx, now),
-            Msg::B2(answer) => b2::arrived(s, answer),
-            Msg::OneDrive(answer) => onedrive::arrived(s, answer, tx, now),
-            Msg::Telegram(answer) => telegram::arrived(s, answer),
-            Msg::Caches(answer) => caches::arrived(s, answer),
-            Msg::Sync(answer) => {
-                changed |= sync::arrived(s, answer);
-            }
-            Msg::Media(answer) => media_rename::arrived(s, answer),
-            Msg::LoginItem { status, error } => {
-                if let Some(e) = &error {
-                    openexplorer_gdrive::log(&format!("erro: abrir com o sistema: {e}"));
-                }
-                s.login_item = Some(status);
-                s.login_item_error = error.is_some();
-                changed = true;
-            }
-            Msg::RunTask { id } => tasks::run_now(s, &id),
-            Msg::StopTask { id } => tasks::stop(s, &id),
-            Msg::Task(answer) => changed |= tasks::arrived(s, answer),
-            Msg::Changes { email, result } => watch::arrived(s, email, result, now),
-            Msg::Quota { email, result } => {
-                if s.accounts.iter().any(|a| a.email == email) {
-                    match result {
-                        Ok(q) => {
-                            s.quotas.insert(email, Some(q));
-                            // Its bar under Contas in the tree.
-                            s.tree.version += 1;
-                        }
-                        // Only the status bar misses it: logged, not shown.
-                        Err(e) => openexplorer_gdrive::log(&format!("cota de {email}: {e}")),
-                    }
-                }
-            }
-            Msg::Share { item, update } => sharing::update(s, &item, update),
-            Msg::Link(answer) => sharing::link_answer(s, answer, tx),
-            #[cfg(windows)]
-            Msg::DragEnded { from, ids, ended } => drive_drag_ended(s, from, ids, ended),
-            #[cfg(windows)]
-            Msg::DriveDragAt { at } => drive_drag_at(s, at, tx),
-            Msg::SharedDrives { email, names, roles } => {
-                if s.accounts.iter().any(|a| a.email == email) {
-                    s.shared_drive_names.insert(email.clone(), names);
-                    s.shared_drive_roles.insert(email.clone(), roles);
-                    name_shared_drives(s, &email);
-                }
-            }
-            Msg::DriveSearchWarnings { pane, request, warnings } => {
-                if s.live[pane].load(Ordering::Relaxed) == request {
-                    s.drive_search_warnings[pane] = warnings;
-                }
-            }
-            Msg::Preview { seq, result } => preview::arrived(s, seq, result),
-            Msg::PreviewDoc { seq, result } => preview::arrived_doc(s, seq, result),
-            Msg::PreviewPdf { seq, got } => preview::arrived_pdf(s, seq, got),
-            Msg::PreviewMedia { seq, result } => preview::arrived_media(s, seq, result),
-            Msg::PreviewStream { seq, result } => preview::arrived_stream(s, seq, result),
-            Msg::Found { pane, request, result, info } => {
-                if s.live[pane].load(Ordering::Relaxed) != request {
-                    continue;
-                }
-                s.panes[pane].set_entries(result);
-                // Partial: asked again until every disk is read.
-                if !info.indexing.is_empty() || info.service == finder::Service::Starting {
-                    s.found_again[pane] = now + FOUND_AGAIN;
-                    tx.wake_at(s.found_again[pane]);
-                }
-                s.found[pane] = Some(info);
-                drop_stale_rename(s, pane);
-            }
-            Msg::Installed { reload, result } => {
-                s.installing_finder = false;
-                match result {
-                    Ok(m) => s.status = m,
-                    Err(m) => fail(s, m),
-                }
-                for p in 0..MAX_PANES {
-                    if reload.contains(&s.panes[p].loc) {
-                        load(s, p);
-                    }
-                }
-            }
-            Msg::Prop { id, update } => actions::props_update(s, id, update),
-            Msg::Icon { key, rgba } => s.icons.arrived(key, rgba),
-            Msg::Conflict(prompt) => actions::enqueue_conflict(s, *prompt),
-            Msg::PluginMove(prompt) => actions::enqueue_plugin_move(s, *prompt),
-            Msg::PluginCatalog(answer) => plugin_catalog::arrived(s, answer),
-            Msg::PluginAction(action) => handle_plugin_action(s, *action),
-            Msg::LoggedIn { pane, attempt, result } => {
-                let current = s.login == Some(attempt);
-                if current {
-                    s.login = None;
-                    s.notify_account();
-                } else if result.is_err() {
-                    continue;
-                }
-                match result {
-                    Ok((account, drive)) => {
-                        openexplorer_gdrive::log(&format!("conta Google conectada: {}", account.email));
-                        s.status = tr!("main.account_connected_email", email = account.email);
-                        s.drives.insert(account.email.clone(), drive);
-                        s.tree.account_added(&account.email);
-                        let email = account.email.clone();
-                        match s.accounts.iter_mut().find(|a| a.email == account.email) {
-                            Some(a) => *a = account,
-                            None => s.accounts.push(account),
-                        }
-                        navigate(s, pane, Location::drive(email, Space::MyDrive));
-                    }
-                    Err(e) => {
-                        openexplorer_gdrive::log(&format!("erro login Google: {e}"));
-                        fail(s, e);
-                    }
-                }
-            }
-            Msg::Reached { pane, moves, result } => {
-                // The pane moved on while the place was looked for.
-                if s.panes[pane].moves != moves {
-                    continue;
-                }
-                s.history.reached(pane, moves, result.is_ok());
-                match result {
-                    Ok(to) => {
-                        s.status.clear();
-                        actions::arrive(s, pane, to);
-                    }
-                    Err(e) => fail(s, e),
-                }
-            }
-            Msg::Update(ans) => match ans {
-                updater::Answer::Checked { manual, result } => {
-                    s.updater.checking = false;
-                    s.updater.checked_once = true;
-                    let now_unix = updater::now_unix();
-                    s.updater.last_checked = Some(now_unix);
-                    updater::record_check(now_unix);
-                    match result {
-                        Ok(Some(rel)) => {
-                            openexplorer_gdrive::log(&format!("atualização disponível: v{}", rel.version));
-                            let already_staged_same = matches!(
-                                &s.updater.download,
-                                updater::DownloadState::Ready(st) if st.version == rel.version
-                            );
-                            // A download or install under way stays: a second one would write
-                            // the same file.
-                            let busy = matches!(s.updater.download, updater::DownloadState::Downloading { .. } | updater::DownloadState::Installing);
-                            s.updater.release = Some(rel);
-                            if !already_staged_same && !busy {
-                                s.updater.download = updater::DownloadState::Idle;
-                                if s.updater.support.is_ok()
-                                    && s.updater.offer(s.settings.auto_update) == Some(updater::Offer::Automatic)
-                                {
-                                    actions::download_update(s);
-                                }
-                            }
-                        }
-                        Ok(None) => {
-                            s.updater.check_error = None;
-                            if manual {
-                                s.status = tr!("main.youre_already_on_the_latest", version = updater::VERSION);
-                            }
-                        }
-                        Err(e) => {
-                            openexplorer_gdrive::log(&format!("erro verificar atualizações: {e}"));
-                            s.updater.check_error = Some(e.clone());
-                            if manual {
-                                fail(s, e);
-                            }
-                        }
-                    }
-                }
-                updater::Answer::Progress { received, total } => {
-                    s.updater.download = updater::DownloadState::Downloading { received, total };
-                }
-                updater::Answer::Downloaded(result) => match result {
-                    Ok(staged) => {
-                        openexplorer_gdrive::log(&format!("atualização baixada e verificada: v{}", staged.version));
-                        s.updater.download = updater::DownloadState::Ready(staged);
-                    }
-                    Err(e) => {
-                        openexplorer_gdrive::log(&format!("erro baixar atualização: {e}"));
-                        s.updater.download = updater::DownloadState::Failed(e);
-                    }
-                },
-            },
-        }
+        handle_msg(s, msg, now, tx, &mut changed, &mut for_picker);
     }
     // Accounts on screen are asked what changed elsewhere, every few seconds; after the
     // messages, so a listing that just ended is read again here if changes came during it.
@@ -2566,22 +2650,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if autoscroll::tick(&mut s.autoscroll, &s.edges, |p| (ui::list_key(p), ui::tree_key(p)), ui::HEADER_H, now, tx) {
         changed |= drag_scrolled(s);
     }
-    // Dismiss a conflict or plugin move dialog if its worker/script was cancelled externally.
-    if matches!(&s.dialog, Some(actions::Dialog::Conflict(p)) if p.is_stale())
-        || matches!(&s.dialog, Some(actions::Dialog::PluginMove(p)) if p.is_stale())
-    {
-        s.dialog = None;
-        changed = true;
-    }
-    // A transfer conflict or plugin move prompt waiting for another dialog to close.
-    if s.dialog.is_none() && !s.conflict_waiting.is_empty() {
-        actions::next_conflict(s);
-        changed = true;
-    }
-    if s.dialog.is_none() && !s.plugin_move_waiting.is_empty() {
-        actions::next_plugin_move(s);
-        changed = true;
-    }
+    dismiss_and_advance_dialogs(s, &mut changed);
     if for_picker && s.picker_shown {
         s.notify_picker();
     }

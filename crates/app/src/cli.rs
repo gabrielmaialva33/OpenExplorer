@@ -207,15 +207,7 @@ fn run_command(args: &[String]) -> i32 {
 }
 
 fn init_state() -> State {
-    let mut s = crate::init();
-    if !cfg!(test) {
-        openexplorer_i18n::set_locale(openexplorer_i18n::system_locale());
-    }
-    s.cache = crate::cache::Cache::memory_only();
-    s.history = crate::history::History::default();
-    s.settings.clear_completed = false;
-    s.settings.show_hidden = true;
-    s
+    crate::init_cli()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3387,6 +3379,11 @@ fn run_transfer_locs(
     let conflict_choice = if opts.update { Choice::ReplaceNewer } else { Choice::Skip };
     let mut clash_renamed: HashMap<String, String> = HashMap::new();
 
+    let poll_interval = if opts.verbose || opts.progress {
+        Duration::from_millis(10)
+    } else {
+        Duration::from_millis(50)
+    };
     STOPPABLE.store(true, Ordering::SeqCst);
     loop {
         crate::poll(s, started.elapsed().as_secs_f64(), &mut tx);
@@ -3431,7 +3428,7 @@ fn run_transfer_locs(
             break;
         }
         progress_line.maybe_draw(&rows, started, false, err);
-        std::thread::sleep(Duration::from_millis(10));
+        crate::poll_wait(s, started.elapsed().as_secs_f64(), &mut tx, poll_interval);
     }
     STOPPABLE.store(false, Ordering::SeqCst);
 
@@ -3445,10 +3442,7 @@ fn run_transfer_locs(
     // speedtest cleanup) don't mistake this transfer's status message for their own.
     let drain_started = Instant::now();
     while s.status.is_empty() && s.status_alert.is_empty() && drain_started.elapsed() < Duration::from_secs(2) {
-        crate::poll(s, started.elapsed().as_secs_f64(), &mut tx);
-        if s.status.is_empty() && s.status_alert.is_empty() {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        crate::poll_wait(s, started.elapsed().as_secs_f64(), &mut tx, Duration::from_millis(50));
     }
     let still_dirs = remaining_source_dirs(s, opts.mode, &from_loc, &rows);
     for row in &mut rows {

@@ -1531,15 +1531,14 @@ impl SyncState {
         shown
     }
 
-    pub fn load() -> Self {
-        let saved = load_saved_syncs();
+    pub fn empty() -> Self {
         Self {
             active_saved_id: None,
             active_name: String::new(),
             pairs: vec![FolderPair { id: 1, left: None, right: None }],
             next_pair_id: 2,
             options: SyncOptions::default(),
-            saved,
+            saved: Vec::new(),
             rows: Vec::new(),
             filtered_out_count: 0,
             hit_max_depth: false,
@@ -1566,6 +1565,10 @@ impl SyncState {
             paths: RefCell::new(None),
             tags: Vec::new(),
         }
+    }
+
+    pub fn load() -> Self {
+        Self { saved: load_saved_syncs(), ..Self::empty() }
     }
 
     pub fn is_busy(&self) -> bool {

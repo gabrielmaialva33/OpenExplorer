@@ -119,9 +119,9 @@ pub struct Shown {
     pub fill: rune::Live<[f32; 4]>,
     pub speed: rune::LiveText,
     pub left: rune::LiveText,
-    /// The look and bar width (its bits) it was last set for: a row over is set again only
-    /// when one of them changes.
-    seen: std::cell::Cell<Option<(Look, u32)>>,
+    /// The look, bar width (its bits), and size state it was last set for: a row over or still
+    /// waiting with unchanged size is set again only when one of them changes.
+    seen: std::cell::Cell<Option<(Look, u32, bool, u64)>>,
 }
 
 impl Default for Shown {
@@ -184,11 +184,14 @@ impl Transfer {
         stage.to_string()
     }
 
-    /// Sets the row's live values from where it stands, for a bar `bar_w` wide.
-    pub fn refresh(&self, bar_w: f32) {
+    /// Sets the row's live values from where it stands, for a bar `bar_w` wide, returning its
+    /// current speed so callers don't recompute it.
+    pub fn refresh(&self, bar_w: f32) -> Option<f64> {
         let p = &self.progress;
         let s = &self.shown;
-        s.seen.set(Some((self.look(), bar_w.to_bits())));
+        let sized = p.sized.load(Ordering::Relaxed);
+        let total = p.total.load(Ordering::Relaxed);
+        s.seen.set(Some((self.look(), bar_w.to_bits(), sized, total)));
         s.state.set(self.state_text());
         if p.stage() == Stage::Skipped {
             s.size.set(String::new());
@@ -197,15 +200,23 @@ impl Transfer {
             s.fill.set([1.0, 1.0, 0.0, BAR_H - 2.0]);
             s.speed.set(String::new());
             s.left.set(String::new());
-            return;
+            return None;
         }
-        s.size.set(if p.sized.load(Ordering::Relaxed) { pair(p.bytes.load(Ordering::Relaxed), p.total.load(Ordering::Relaxed)) } else { String::new() });
+        let bytes = p.bytes.load(Ordering::Relaxed);
+        s.size.set(if sized { pair(bytes, total) } else { String::new() });
         let fraction = self.fraction();
         s.percent.set(fraction.map(|f| format!("{}%", (f * 100.0).floor())).unwrap_or_else(|| "…".into()));
         s.fraction.set(fraction.unwrap_or(0.0));
         s.fill.set([1.0, 1.0, (bar_w - 2.0).max(0.0) * fraction.unwrap_or(0.0), BAR_H - 2.0]);
-        s.speed.set(self.speed().map(|v| format!("{}/s", crate::model::format_size(v as u64))).unwrap_or_default());
-        s.left.set(self.left().map(hms).unwrap_or_default());
+        let speed = self.speed();
+        s.speed.set(speed.map(|v| format!("{}/s", crate::model::format_size(v as u64))).unwrap_or_default());
+        let left = if sized {
+            speed.map(|v| total.saturating_sub(bytes) as f64 / v)
+        } else {
+            None
+        };
+        s.left.set(left.map(hms).unwrap_or_default());
+        speed
     }
     /// How far along, 0 to 1, or `None` while running with no size to measure by (a Drive
     /// folder, copied on Google's side).
@@ -228,14 +239,6 @@ impl Transfer {
         let secs = p.running_for().filter(|s| *s >= 0.5 && p.stage() == Stage::Running)?;
         let bytes = p.bytes.load(Ordering::Relaxed);
         (bytes > 0).then(|| bytes as f64 / secs)
-    }
-
-    /// Seconds left at the current speed.
-    pub fn left(&self) -> Option<f64> {
-        let p = &self.progress;
-        let rest = p.total.load(Ordering::Relaxed).saturating_sub(p.bytes.load(Ordering::Relaxed));
-        p.sized.load(Ordering::Relaxed).then_some(())?;
-        self.speed().map(|v| rest as f64 / v)
     }
 }
 
@@ -262,20 +265,26 @@ pub fn looks(list: &[Transfer]) -> Vec<Look> {
     list.iter().map(Transfer::look).collect()
 }
 
-/// Sets the queue's live values: each row still under way, or whose look or bar width
+/// Sets the queue's live values: each row still running, or whose look, bar width or size
 /// changed since it was last set (to show where it ended, or fill a column made wider), and
 /// the foot.
 pub fn refresh(list: &[Transfer], totals: &Totals, bar_w: f32) {
     let (mut done, mut total, mut speed) = (0u64, 0u64, 0.0);
+    let bar_bits = bar_w.to_bits();
     for t in list {
-        let over = t.progress.over();
-        if !over || t.shown.seen.get() != Some((t.look(), bar_w.to_bits())) {
-            t.refresh(bar_w);
-        }
+        let p = &t.progress;
+        let stage = p.stage();
+        let over = !matches!(stage, Stage::Waiting | Stage::Running);
+        let bytes = p.bytes.load(Ordering::Relaxed);
+        let row_total = p.total.load(Ordering::Relaxed);
+        let sized = p.sized.load(Ordering::Relaxed);
+        let key = (t.look(), bar_bits, sized, row_total);
+        let unchanged_idle = (over || (stage == Stage::Waiting && bytes == 0)) && t.shown.seen.get() == Some(key);
+        let row_speed = if unchanged_idle { None } else { t.refresh(bar_w) };
         if !over {
-            done += t.progress.bytes.load(Ordering::Relaxed);
-            total += t.progress.total.load(Ordering::Relaxed);
-            speed += t.speed().unwrap_or(0.0);
+            done += bytes;
+            total += row_total;
+            speed += row_speed.unwrap_or(0.0);
         }
     }
     let fraction = if total > 0 { (done as f64 / total as f64).min(1.0) as f32 } else { 0.0 };
@@ -384,11 +393,14 @@ fn items(n: usize) -> String {
 }
 
 /// Adds a row per `(from, to)` to `list`, waiting their turn; the job doing them holds the
-/// returned [`Batch`].
+/// returned [`Batch`]. Multi-row batches share one 100 ms wake gate so bulk transfers never
+/// flood the UI thread.
 pub fn queue(list: &mut Vec<Transfer>, wake: Option<rune::Waker>, op: Op, rows: impl IntoIterator<Item = (End, End)>) -> Batch {
-    let mut batch = Batch { op, rows: Vec::new() };
+    let rows: Vec<(End, End)> = rows.into_iter().collect();
+    let gate = (rows.len() > 1 && wake.is_some()).then(|| Arc::new(crate::ops::WakeGate::default()));
+    let mut batch = Batch { op, rows: Vec::with_capacity(rows.len()) };
     for (from, to) in rows {
-        let progress = Arc::new(Progress::new(wake.clone()));
+        let progress = Arc::new(Progress::with_gate(wake.clone(), gate.clone()));
         batch.rows.push(progress.clone());
         list.push(Transfer { op, from, to, progress, shown: Shown::default() });
     }
@@ -584,5 +596,52 @@ mod tests {
             Ok(())
         });
         assert_eq!(s2, Ok("Ignorados (já existiam): 1 item.".into()));
+    }
+
+    /// Refreshing 2,000 rows in the transfer queue stays fast (lock-free `began_ns` and skipping
+    /// unchanged waiting/finished rows), and a multi-row pooled batch throttles UI wakes instead
+    /// of firing once per row start/end.
+    #[test]
+    fn bulk_pool_throttles_wakes_and_refreshes_2000_rows_fast() {
+        use std::sync::atomic::AtomicUsize;
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_c = wakes.clone();
+        let waker: rune::Waker = Arc::new(move || {
+            wakes_c.fetch_add(1, Ordering::Relaxed);
+        });
+        let mut list = Vec::new();
+        let end = || End::local(Path::new(r"C:\x"));
+        let batch = queue(&mut list, Some(waker), Op::Copy, (0..2000).map(|_| (end(), end())));
+        for p in batch.rows() {
+            p.size(4096);
+        }
+        // First refresh sets every waiting row; subsequent steady-state refreshes with 16 running
+        // rows skip the 1,984 unchanged waiting rows and compute speed lock-free once per active
+        // row.
+        let totals = Totals::default();
+        refresh(&list, &totals, 100.0);
+        for p in &batch.rows()[..16] {
+            p.begin_pooled();
+            p.add_bytes(2048);
+        }
+        let t0 = std::time::Instant::now();
+        for _ in 0..20 {
+            refresh(&list, &totals, 100.0);
+        }
+        let per_poll = t0.elapsed() / 20;
+        assert!(per_poll < std::time::Duration::from_millis(50), "2000-row refresh too slow: {per_poll:?}");
+        assert_eq!(&*totals.text.get(), "0,03 / 7,81 MB");
+
+        // Finish all 2,000 rows through the pooled path + one final `wake_now`.
+        for p in batch.rows() {
+            p.begin_pooled();
+            p.end_pooled(Ok(()));
+        }
+        batch.rows()[0].wake_now();
+        let total_wakes = wakes.load(Ordering::Relaxed);
+        // Without batch throttling, 2,000 begin + 2,000 end would fire 4,000 wakes.
+        assert!((2..=20).contains(&total_wakes), "expected throttled wakes (2..=20), got {total_wakes}");
+        refresh(&list, &totals, 100.0);
+        assert!(list.iter().all(|t| t.progress.stage() == Stage::Done));
     }
 }
