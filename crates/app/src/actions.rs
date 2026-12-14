@@ -1341,24 +1341,75 @@ pub fn local_transfer(
     // Copies where there's no Recycle Bin (a shared folder, WSL, a USB stick) aren't kept for Desfazer,
     // which would have to delete them for good.
     let recyclable = undo::has_recycle_bin(&dst);
+    let max_threads = s.local_transfers_cap;
     undo::local_job(s, reload, move |n| transfer_words(op, n), move |rec| {
-        for (p, path) in batch.rows().iter().zip(&sources) {
-            p.size(ops::measure(path, &|| p.cancelled()));
-        }
-        batch.run(|i, p| {
-            let src = &sources[i];
-            let move_item = op == Op::Move;
-            match ops::transfer_local(src, &dst, move_item, p, Some(&resolver))? {
-                ops::TransferOutcome::Copied { made, replaced: false } if recyclable => {
-                    rec.add([Step::Recycle { path: made }]);
-                }
-                ops::TransferOutcome::Moved { from, to, replaced: false } if to != from => {
-                    rec.add([Step::Move { from: to, to: from }]);
-                }
-                _ => {}
+        let move_item = op == Op::Move;
+        let n = ops::copy_threads_capped(move_item, &sources, &dst, max_threads);
+        // What Desfazer keeps of a row that went.
+        let record = |outcome: ops::TransferOutcome| match outcome {
+            ops::TransferOutcome::Copied { made, replaced: false } if recyclable => {
+                rec.add([Step::Recycle { path: made }]);
             }
-            Ok(())
-        })
+            ops::TransferOutcome::Moved { from, to, replaced: false } if to != from => {
+                rec.add([Step::Move { from: to, to: from }]);
+            }
+            _ => {}
+        };
+        let each = |i: usize, p: &ops::Progress| -> Result<(), String> { ops::transfer_local_capped(&sources[i], &dst, move_item, p, Some(&resolver), max_threads).map(record) };
+        if n <= 1 {
+            for (p, path) in batch.rows().iter().zip(&sources) {
+                p.size(ops::measure(path, &|| p.cancelled()));
+            }
+            return batch.run(each);
+        }
+        // Files and folders whose name is free share one pool of `n` copies; names that may
+        // clash go after, one at a time, in selection order. `transfer_fresh` sizes each pooled
+        // row while gathering its files (one walk instead of two).
+        let (together, in_turn) = ops::split_rows(&sources, &dst);
+        let rows: Vec<(&std::path::Path, &ops::Progress)> = together.iter().map(|&i| (sources[i].as_path(), &*batch.rows()[i])).collect();
+        let pooled = rows.len() > 1;
+        ops::transfer_fresh(&rows, &dst, move_item, n, &|k, result| {
+            let p = &batch.rows()[together[k]];
+            let result = result.map(record);
+            if p.stage() != ops::Stage::Skipped {
+                if pooled {
+                    p.end_pooled(result);
+                } else {
+                    p.end(result);
+                }
+            }
+        });
+        if pooled && let Some(&first) = together.first() {
+            batch.rows()[first].wake_now();
+        }
+        // Multiple existing-folder merges share one pool of `n` copies too, preserving cross-folder
+        // interleaving instead of running one merged folder after another.
+        let (merges, rest) = ops::split_merge_rows(&sources, &in_turn, &dst);
+        if merges.len() > 1 {
+            let merge_rows: Vec<(&std::path::Path, &ops::Progress)> = merges.iter().map(|&i| (sources[i].as_path(), &*batch.rows()[i])).collect();
+            ops::transfer_merged(&merge_rows, &dst, move_item, Some(&resolver), n, &|k, result| {
+                let p = &batch.rows()[merges[k]];
+                let result = result.map(record);
+                if p.stage() != ops::Stage::Skipped {
+                    p.end_pooled(result);
+                }
+            });
+            if let Some(&first) = merges.first() {
+                batch.rows()[first].wake_now();
+            }
+            for &i in &rest {
+                let p = &batch.rows()[i];
+                p.size(ops::measure(&sources[i], &|| p.cancelled()));
+            }
+            batch.run_rows(&rest, each);
+        } else {
+            for &i in &in_turn {
+                let p = &batch.rows()[i];
+                p.size(ops::measure(&sources[i], &|| p.cancelled()));
+            }
+            batch.run_rows(&in_turn, each);
+        }
+        batch.summary()
     });
 }
 

@@ -472,6 +472,11 @@ struct State {
     /// Shared concurrency caps across all upload and download batches.
     upload_slots: Arc<work::Slots>,
     download_slots: Arc<work::Slots>,
+    /// Optional cap on concurrent local copy threads (set by CLI `--transfers`).
+    local_transfers_cap: Option<usize>,
+    /// True in headless CLI mode: skips GUI-only `poll` work (icons, animations, transfer live
+    /// refreshes) and pane reloads on `Msg::Done`.
+    headless: bool,
     /// Copies and moves under way, each with its bar.
     transfers: Vec<transfers::Transfer>,
     /// The transfer queue's right-click menu: the row it was opened on, and where.
@@ -808,7 +813,7 @@ impl State {
             accounts_filter: None,
             accounts_hovered: None,
             accounts_search: rune::TextEdit::new(""),
-            sync: sync::SyncState::load(),
+            sync: sync::SyncState::empty(),
             tasks: Box::default(),
             panes: std::array::from_fn(|_| Pane::new(loc.clone())),
             tabs: std::array::from_fn(|_| tabs::PaneTabs::initial()),
@@ -902,6 +907,8 @@ impl State {
             settings: Default::default(),
             upload_slots: Arc::new(work::Slots::new(usize::from(settings::Settings::default().uploads))),
             download_slots: Arc::new(work::Slots::new(usize::from(settings::Settings::default().downloads))),
+            local_transfers_cap: None,
+            headless: false,
             transfers: Vec::new(),
             transfer_menu: None,
             transfers_live: 0,
@@ -1315,6 +1322,27 @@ fn leave_turn(s: &mut State) {
     }
 }
 
+/// Lightweight state for headless CLI commands: skips Shell32 known-folder queries, Desktop
+/// listing, mount scans, UI layout/history/sync/tasks loads, and SQLite disk cache creation.
+pub(crate) fn init_cli() -> State {
+    let mut s = State::placeholder();
+    s.is_placeholder = false;
+    s.headless = true;
+    let mut settings = settings::Settings::load();
+    if !cfg!(test) {
+        openexplorer_i18n::set_locale(openexplorer_i18n::system_locale());
+    }
+    settings.clear_completed = false;
+    settings.show_hidden = true;
+    s.upload_slots = Arc::new(work::Slots::new(usize::from(settings.uploads)));
+    s.download_slots = Arc::new(work::Slots::new(usize::from(settings.downloads)));
+    s.settings = settings;
+    s.accounts = if cfg!(test) { Vec::new() } else { store::accounts() };
+    s.servers = servers::Servers::load();
+    s.temp = std::env::temp_dir().join("OpenExplorer-drag");
+    s
+}
+
 fn init() -> State {
     let (outbox, inbox) = channel();
     let settings = settings::Settings::load();
@@ -1455,6 +1483,8 @@ fn init() -> State {
         waker: None,
         upload_slots: Arc::new(work::Slots::new(usize::from(settings.uploads))),
         download_slots: Arc::new(work::Slots::new(usize::from(settings.downloads))),
+        local_transfers_cap: None,
+        headless: false,
         settings,
         transfers: Vec::new(),
         transfer_menu: None,
@@ -2025,9 +2055,397 @@ fn main_memory_warning(s: &mut State, _: &mut Tx) -> bool {
     false
 }
 
+/// Headless CLI poll: blocks on `s.inbox` for up to `wait` so transfer completion and conflict
+/// dialogs wake immediately without paying 10–15 ms timer sleep ticks.
+pub(crate) fn poll_wait(s: &mut State, now: f64, tx: &mut Tx, wait: std::time::Duration) -> bool {
+    let mut changed = false;
+    let mut for_picker = false;
+    if let Ok(msg) = s.inbox.try_recv() {
+        handle_msg(s, msg, now, tx, &mut changed, &mut for_picker);
+        while let Ok(msg) = s.inbox.try_recv() {
+            handle_msg(s, msg, now, tx, &mut changed, &mut for_picker);
+        }
+    } else if let Ok(msg) = s.inbox.recv_timeout(wait) {
+        handle_msg(s, msg, now, tx, &mut changed, &mut for_picker);
+        while let Ok(msg) = s.inbox.try_recv() {
+            handle_msg(s, msg, now, tx, &mut changed, &mut for_picker);
+        }
+    }
+    dismiss_and_advance_dialogs(s, &mut changed);
+    changed
+}
+
+fn dismiss_and_advance_dialogs(s: &mut State, changed: &mut bool) {
+    // Dismiss a conflict or plugin move dialog if its worker/script was cancelled externally.
+    if matches!(&s.dialog, Some(actions::Dialog::Conflict(p)) if p.is_stale())
+        || matches!(&s.dialog, Some(actions::Dialog::PluginMove(p)) if p.is_stale())
+    {
+        s.dialog = None;
+        *changed = true;
+    }
+    // A transfer conflict or plugin move prompt waiting for another dialog to close.
+    if s.dialog.is_none() && !s.conflict_waiting.is_empty() {
+        actions::next_conflict(s);
+        *changed = true;
+    }
+    if s.dialog.is_none() && !s.plugin_move_waiting.is_empty() {
+        actions::next_plugin_move(s);
+        *changed = true;
+    }
+}
+
+fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed: &mut bool, for_picker: &mut bool) {
+    *changed = true;
+    *for_picker = true;
+    match msg {
+        Msg::Opened { email, drive } => keep_drive(s, email, drive),
+        Msg::TreeKids { id, hidden, result } => tree::arrived(s, id, hidden, result),
+        Msg::Servers { found, done } => tree::servers_found(s, found, done),
+        Msg::DrivesMoved => *changed |= tree::read_drives(s),
+        Msg::DriveNames(names) => {
+            tree::drive_names(s, names);
+            *changed = true;
+        }
+        Msg::DiskSpace(disk, space) => *changed |= tree::space_read(s, disk, space),
+        Msg::ServerChecked { attempt, result, secret } => servers::checked(s, attempt, result, secret),
+        Msg::Encrypted(answer) => encrypted::arrived(s, answer),
+        Msg::Listed { pane, request, part, result, at } => {
+            if s.live[pane].load(Ordering::Relaxed) != request {
+                return;
+            }
+            let (first, more) = match part {
+                Part::Cached => (true, true),
+                Part::Page { first, more } => (first, more),
+            };
+            let ok = result.is_ok();
+            let locked = match &result {
+                Err(e) if first => Some(e.clone()),
+                _ => None,
+            };
+            let p = &mut s.panes[pane];
+            // The selection (the folder just left, say) may be on a page still to come, and
+            // so may the cursor's item.
+            let held = (p.selected.clone(), p.cursor.clone(), p.anchor.clone());
+            match result {
+                r if first => p.set_entries(r),
+                Ok(page) => p.append_entries(page),
+                // A later page, or the refresh of a cached listing, failed: keep what the pane
+                // shows and say so.
+                Err(e) => fail(s, tr!("main.couldnt_finish_the_listing_showing", error = e)),
+            }
+            let p = &mut s.panes[pane];
+            p.loading = ok && more;
+            if p.loading {
+                (p.selected, p.cursor, p.anchor) = held;
+            } else {
+                p.prune_selection();
+            }
+            drop_stale_rename(s, pane);
+            // An encrypted folder whose password isn't here asks for it.
+            if let Some(e) = locked {
+                encrypted::listing_failed(s, pane, &e);
+            }
+            // A complete fresh listing replaces the cached one.
+            if ok
+                && !more
+                && part != Part::Cached
+                && let Some(k) = cache::key(&s.panes[pane].loc)
+            {
+                let entries = Arc::new(s.panes[pane].entries.clone());
+                s.cache.put(k, entries, at);
+            }
+        }
+        Msg::Unchanged { pane, request, listing } => {
+            if s.live[pane].load(Ordering::Relaxed) != request {
+                return;
+            }
+            // The pane already shows the cached listing: it only stops loading.
+            let p = &mut s.panes[pane];
+            p.loading = false;
+            p.prune_selection();
+            drop_stale_rename(s, pane);
+            if let Some(k) = cache::key(&s.panes[pane].loc) {
+                s.cache.keep(k, listing);
+            }
+        }
+        Msg::Placed(what) => placed(s, *what),
+        Msg::Settled(folders) => s.settled.extend(folders),
+        Msg::Done { reload, result } => {
+            changed_here(s, &reload);
+            let ok = result.is_ok();
+            match &result {
+                Ok(msg) => openexplorer_gdrive::log(&format!("operação: {msg}")),
+                Err(msg) => openexplorer_gdrive::log(&format!("erro: {msg}")),
+            }
+            if let Some(actions::Dialog::Options(opt)) = &mut s.dialog {
+                opt.refresh_logs();
+            }
+            match result {
+                Ok(msg) => s.status = msg,
+                Err(msg) => fail(s, msg),
+            }
+            if s.headless {
+                s.renamed.clear();
+                s.settled.retain(|l| !reload.contains(l));
+                s.relist.clear();
+                return;
+            }
+            for (parent, from, to) in std::mem::take(&mut s.renamed) {
+                if !reload.contains(&parent) {
+                    s.renamed.push((parent, from, to));
+                } else if ok {
+                    tabs::repoint(s, &from, Some(&to));
+                }
+            }
+            for p in 0..MAX_PANES {
+                // A folder whose panes took every change as Google answered it isn't read
+                // again, unless a listing of it was still coming in (it may predate them).
+                let loc = &s.panes[p].loc;
+                if reload.contains(loc) && (s.panes[p].loading || !s.settled.contains(loc)) || s.relist.contains(loc) {
+                    load(s, p);
+                }
+            }
+            s.settled.retain(|l| !reload.contains(l));
+            s.relist.clear();
+            tabs::changed(s, &reload);
+            // A folder no pane shows (one changed from the tree's menu) is read again for
+            // the tree; a pane's listing tells the tree itself.
+            for l in &reload {
+                if !s.panes.iter().any(|p| &p.loc == l) {
+                    tree::reread(s, l);
+                }
+            }
+            // An upload, a copy or a delete there changes what the account uses.
+            let mut touched: Vec<&String> = reload.iter().filter_map(|l| if let Location::Drive { email, .. } = l { Some(email) } else { None }).collect();
+            touched.dedup();
+            for email in touched {
+                ask_quota(s, email);
+            }
+            // So does one in a cloud account: each asked once.
+            let mut seen = std::collections::HashSet::new();
+            let clouds: Vec<openexplorer_remote::Server> = reload
+                .iter()
+                .filter_map(|l| match l {
+                    Location::Server { server, .. } if accounts::Account::of(server).is_some() && seen.insert(server.id.clone()) => Some((**server).clone()),
+                    _ => None,
+                })
+                .collect();
+            for sv in clouds {
+                accounts::ask_quota(s, &sv);
+            }
+            // And one on a disk changes its free space.
+            if reload.iter().any(Location::is_local) {
+                tree::read_space(s);
+            }
+        }
+        Msg::Undo(answer) => undo::arrived(s, answer),
+        #[cfg(windows)]
+        Msg::DragWheel { delta } => {
+            if autoscroll::wheel(&s.autoscroll, &s.edges, |p| (ui::list_key(p), ui::tree_key(p)), delta, ROW_H, tx) {
+                drag_scrolled(s);
+            }
+        }
+        Msg::Mega(answer) => mega::arrived(s, answer, tx, now),
+        Msg::Dropbox(answer) => dropbox::arrived(s, answer, tx, now),
+        Msg::B2(answer) => b2::arrived(s, answer),
+        Msg::OneDrive(answer) => onedrive::arrived(s, answer, tx, now),
+        Msg::Telegram(answer) => telegram::arrived(s, answer),
+        Msg::Caches(answer) => caches::arrived(s, answer),
+        Msg::Sync(answer) => {
+            *changed |= sync::arrived(s, answer);
+        }
+        Msg::Media(answer) => media_rename::arrived(s, answer),
+        Msg::LoginItem { status, error } => {
+            if let Some(e) = &error {
+                openexplorer_gdrive::log(&format!("erro: abrir com o sistema: {e}"));
+            }
+            s.login_item = Some(status);
+            s.login_item_error = error.is_some();
+            *changed = true;
+        }
+        Msg::RunTask { id } => tasks::run_now(s, &id),
+        Msg::StopTask { id } => tasks::stop(s, &id),
+        Msg::Task(answer) => *changed |= tasks::arrived(s, answer),
+        Msg::Changes { email, result } => watch::arrived(s, email, result, now),
+        Msg::Quota { email, result } => {
+            if s.accounts.iter().any(|a| a.email == email) {
+                match result {
+                    Ok(q) => {
+                        s.quotas.insert(email, Some(q));
+                        // Its bar under Contas in the tree.
+                        s.tree.version += 1;
+                    }
+                    // Only the status bar misses it: logged, not shown.
+                    Err(e) => openexplorer_gdrive::log(&format!("cota de {email}: {e}")),
+                }
+            }
+        }
+        Msg::Share { item, update } => sharing::update(s, &item, update),
+        Msg::Link(answer) => sharing::link_answer(s, answer, tx),
+        #[cfg(windows)]
+        Msg::DragEnded { from, ids, ended } => drive_drag_ended(s, from, ids, ended),
+        #[cfg(windows)]
+        Msg::DriveDragAt { at } => drive_drag_at(s, at, tx),
+        Msg::SharedDrives { email, names, roles } => {
+            if s.accounts.iter().any(|a| a.email == email) {
+                s.shared_drive_names.insert(email.clone(), names);
+                s.shared_drive_roles.insert(email.clone(), roles);
+                name_shared_drives(s, &email);
+            }
+        }
+        Msg::DriveSearchWarnings { pane, request, warnings } => {
+            if s.live[pane].load(Ordering::Relaxed) == request {
+                s.drive_search_warnings[pane] = warnings;
+            }
+        }
+        Msg::Preview { seq, result } => preview::arrived(s, seq, result),
+        Msg::PreviewDoc { seq, result } => preview::arrived_doc(s, seq, result),
+        Msg::PreviewPdf { seq, got } => preview::arrived_pdf(s, seq, got),
+        Msg::PreviewMedia { seq, result } => preview::arrived_media(s, seq, result),
+        Msg::PreviewStream { seq, result } => preview::arrived_stream(s, seq, result),
+        Msg::Found { pane, request, result, info } => {
+            if s.live[pane].load(Ordering::Relaxed) != request {
+                return;
+            }
+            s.panes[pane].set_entries(result);
+            // Partial: asked again until every disk is read.
+            if !info.indexing.is_empty() || info.service == finder::Service::Starting {
+                s.found_again[pane] = now + FOUND_AGAIN;
+                tx.wake_at(s.found_again[pane]);
+            }
+            s.found[pane] = Some(info);
+            drop_stale_rename(s, pane);
+        }
+        Msg::Installed { reload, result } => {
+            s.installing_finder = false;
+            match result {
+                Ok(m) => s.status = m,
+                Err(m) => fail(s, m),
+            }
+            for p in 0..MAX_PANES {
+                if reload.contains(&s.panes[p].loc) {
+                    load(s, p);
+                }
+            }
+        }
+        Msg::Prop { id, update } => actions::props_update(s, id, update),
+        Msg::Icon { key, rgba } => s.icons.arrived(key, rgba),
+        Msg::Conflict(prompt) => actions::enqueue_conflict(s, *prompt),
+        Msg::PluginMove(prompt) => actions::enqueue_plugin_move(s, *prompt),
+        Msg::PluginCatalog(answer) => plugin_catalog::arrived(s, answer),
+        Msg::PluginAction(action) => handle_plugin_action(s, *action),
+        Msg::LoggedIn { pane, attempt, result } => {
+            let current = s.login == Some(attempt);
+            if current {
+                s.login = None;
+                s.notify_account();
+            } else if result.is_err() {
+                return;
+            }
+            match result {
+                Ok((account, drive)) => {
+                    openexplorer_gdrive::log(&format!("conta Google conectada: {}", account.email));
+                    s.status = tr!("main.account_connected_email", email = account.email);
+                    s.drives.insert(account.email.clone(), drive);
+                    s.tree.account_added(&account.email);
+                    let email = account.email.clone();
+                    match s.accounts.iter_mut().find(|a| a.email == account.email) {
+                        Some(a) => *a = account,
+                        None => s.accounts.push(account),
+                    }
+                    navigate(s, pane, Location::drive(email, Space::MyDrive));
+                }
+                Err(e) => {
+                    openexplorer_gdrive::log(&format!("erro login Google: {e}"));
+                    fail(s, e);
+                }
+            }
+        }
+        Msg::Reached { pane, moves, result } => {
+            // The pane moved on while the place was looked for.
+            if s.panes[pane].moves != moves {
+                return;
+            }
+            s.history.reached(pane, moves, result.is_ok());
+            match result {
+                Ok(to) => {
+                    s.status.clear();
+                    actions::arrive(s, pane, to);
+                }
+                Err(e) => fail(s, e),
+            }
+        }
+        Msg::Update(ans) => match ans {
+            updater::Answer::Checked { manual, result } => {
+                s.updater.checking = false;
+                s.updater.checked_once = true;
+                let now_unix = updater::now_unix();
+                s.updater.last_checked = Some(now_unix);
+                updater::record_check(now_unix);
+                match result {
+                    Ok(Some(rel)) => {
+                        openexplorer_gdrive::log(&format!("atualização disponível: v{}", rel.version));
+                        let already_staged_same = matches!(
+                            &s.updater.download,
+                            updater::DownloadState::Ready(st) if st.version == rel.version
+                        );
+                        // A download or install under way stays: a second one would write
+                        // the same file.
+                        let busy = matches!(s.updater.download, updater::DownloadState::Downloading { .. } | updater::DownloadState::Installing);
+                        s.updater.release = Some(rel);
+                        if !already_staged_same && !busy {
+                            s.updater.download = updater::DownloadState::Idle;
+                            if s.updater.support.is_ok()
+                                && s.updater.offer(s.settings.auto_update) == Some(updater::Offer::Automatic)
+                            {
+                                actions::download_update(s);
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        s.updater.check_error = None;
+                        if manual {
+                            s.status = tr!("main.youre_already_on_the_latest", version = updater::VERSION);
+                        }
+                    }
+                    Err(e) => {
+                        openexplorer_gdrive::log(&format!("erro verificar atualizações: {e}"));
+                        s.updater.check_error = Some(e.clone());
+                        if manual {
+                            fail(s, e);
+                        }
+                    }
+                }
+            }
+            updater::Answer::Progress { received, total } => {
+                s.updater.download = updater::DownloadState::Downloading { received, total };
+            }
+            updater::Answer::Downloaded(result) => match result {
+                Ok(staged) => {
+                    openexplorer_gdrive::log(&format!("atualização baixada e verificada: v{}", staged.version));
+                    s.updater.download = updater::DownloadState::Ready(staged);
+                }
+                Err(e) => {
+                    openexplorer_gdrive::log(&format!("erro baixar atualização: {e}"));
+                    s.updater.download = updater::DownloadState::Failed(e);
+                }
+            },
+        },
+    }
+}
+
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.is_placeholder {
         return false;
+    }
+    if s.headless {
+        let mut changed = false;
+        let mut for_picker = false;
+        while let Ok(msg) = s.inbox.try_recv() {
+            handle_msg(s, msg, now, tx, &mut changed, &mut for_picker);
+        }
+        dismiss_and_advance_dialogs(s, &mut changed);
+        return changed;
     }
     if let Some(focused) = PENDING_MAIN_FOCUS.with(|c| c.take()) {
         main_focus(s, focused, tx);
@@ -2205,337 +2623,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.transfers_live = live;
     changed |= actions::quit_question_done(s);
     while let Ok(msg) = s.inbox.try_recv() {
-        changed = true;
-        for_picker = true;
-        match msg {
-            Msg::Opened { email, drive } => keep_drive(s, email, drive),
-            Msg::TreeKids { id, hidden, result } => tree::arrived(s, id, hidden, result),
-            Msg::Servers { found, done } => tree::servers_found(s, found, done),
-            Msg::DrivesMoved => changed |= tree::read_drives(s),
-            Msg::DriveNames(names) => {
-                tree::drive_names(s, names);
-                changed = true;
-            }
-            Msg::DiskSpace(disk, space) => changed |= tree::space_read(s, disk, space),
-            Msg::ServerChecked { attempt, result, secret } => servers::checked(s, attempt, result, secret),
-            Msg::Encrypted(answer) => encrypted::arrived(s, answer),
-            Msg::Listed { pane, request, part, result, at } => {
-                if s.live[pane].load(Ordering::Relaxed) != request {
-                    continue;
-                }
-                let (first, more) = match part {
-                    Part::Cached => (true, true),
-                    Part::Page { first, more } => (first, more),
-                };
-                let ok = result.is_ok();
-                let locked = match &result {
-                    Err(e) if first => Some(e.clone()),
-                    _ => None,
-                };
-                let p = &mut s.panes[pane];
-                // The selection (the folder just left, say) may be on a page still to come, and
-                // so may the cursor's item.
-                let held = (p.selected.clone(), p.cursor.clone(), p.anchor.clone());
-                match result {
-                    r if first => p.set_entries(r),
-                    Ok(page) => p.append_entries(page),
-                    // A later page, or the refresh of a cached listing, failed: keep what the pane
-                    // shows and say so.
-                    Err(e) => fail(s, tr!("main.couldnt_finish_the_listing_showing", error = e)),
-                }
-                let p = &mut s.panes[pane];
-                p.loading = ok && more;
-                if p.loading {
-                    (p.selected, p.cursor, p.anchor) = held;
-                } else {
-                    p.prune_selection();
-                }
-                drop_stale_rename(s, pane);
-                // An encrypted folder whose password isn't here asks for it.
-                if let Some(e) = locked {
-                    encrypted::listing_failed(s, pane, &e);
-                }
-                // A complete fresh listing replaces the cached one.
-                if ok
-                    && !more
-                    && part != Part::Cached
-                    && let Some(k) = cache::key(&s.panes[pane].loc)
-                {
-                    let entries = Arc::new(s.panes[pane].entries.clone());
-                    s.cache.put(k, entries, at);
-                }
-            }
-            Msg::Unchanged { pane, request, listing } => {
-                if s.live[pane].load(Ordering::Relaxed) != request {
-                    continue;
-                }
-                // The pane already shows the cached listing: it only stops loading.
-                let p = &mut s.panes[pane];
-                p.loading = false;
-                p.prune_selection();
-                drop_stale_rename(s, pane);
-                if let Some(k) = cache::key(&s.panes[pane].loc) {
-                    s.cache.keep(k, listing);
-                }
-            }
-            Msg::Placed(what) => placed(s, *what),
-            Msg::Settled(folders) => s.settled.extend(folders),
-            Msg::Done { reload, result } => {
-                changed_here(s, &reload);
-                let ok = result.is_ok();
-                match &result {
-                    Ok(msg) => openexplorer_gdrive::log(&format!("operação: {msg}")),
-                    Err(msg) => openexplorer_gdrive::log(&format!("erro: {msg}")),
-                }
-                if let Some(actions::Dialog::Options(opt)) = &mut s.dialog {
-                    opt.refresh_logs();
-                }
-                match result {
-                    Ok(msg) => s.status = msg,
-                    Err(msg) => fail(s, msg),
-                }
-                for (parent, from, to) in std::mem::take(&mut s.renamed) {
-                    if !reload.contains(&parent) {
-                        s.renamed.push((parent, from, to));
-                    } else if ok {
-                        tabs::repoint(s, &from, Some(&to));
-                    }
-                }
-                for p in 0..MAX_PANES {
-                    // A folder whose panes took every change as Google answered it isn't read
-                    // again, unless a listing of it was still coming in (it may predate them).
-                    let loc = &s.panes[p].loc;
-                    if reload.contains(loc) && (s.panes[p].loading || !s.settled.contains(loc)) || s.relist.contains(loc) {
-                        load(s, p);
-                    }
-                }
-                s.settled.retain(|l| !reload.contains(l));
-                s.relist.clear();
-                tabs::changed(s, &reload);
-                // A folder no pane shows (one changed from the tree's menu) is read again for
-                // the tree; a pane's listing tells the tree itself.
-                for l in &reload {
-                    if !s.panes.iter().any(|p| &p.loc == l) {
-                        tree::reread(s, l);
-                    }
-                }
-                // An upload, a copy or a delete there changes what the account uses.
-                let mut touched: Vec<&String> = reload.iter().filter_map(|l| if let Location::Drive { email, .. } = l { Some(email) } else { None }).collect();
-                touched.dedup();
-                for email in touched {
-                    ask_quota(s, email);
-                }
-                // So does one in a cloud account: each asked once.
-                let mut seen = std::collections::HashSet::new();
-                let clouds: Vec<openexplorer_remote::Server> = reload
-                    .iter()
-                    .filter_map(|l| match l {
-                        Location::Server { server, .. } if accounts::Account::of(server).is_some() && seen.insert(server.id.clone()) => Some((**server).clone()),
-                        _ => None,
-                    })
-                    .collect();
-                for sv in clouds {
-                    accounts::ask_quota(s, &sv);
-                }
-                // And one on a disk changes its free space.
-                if reload.iter().any(Location::is_local) {
-                    tree::read_space(s);
-                }
-            }
-            Msg::Undo(answer) => undo::arrived(s, answer),
-            #[cfg(windows)]
-            Msg::DragWheel { delta } => {
-                if autoscroll::wheel(&s.autoscroll, &s.edges, |p| (ui::list_key(p), ui::tree_key(p)), delta, ROW_H, tx) {
-                    drag_scrolled(s);
-                }
-            }
-            Msg::Mega(answer) => mega::arrived(s, answer, tx, now),
-            Msg::Dropbox(answer) => dropbox::arrived(s, answer, tx, now),
-            Msg::B2(answer) => b2::arrived(s, answer),
-            Msg::OneDrive(answer) => onedrive::arrived(s, answer, tx, now),
-            Msg::Telegram(answer) => telegram::arrived(s, answer),
-            Msg::Caches(answer) => caches::arrived(s, answer),
-            Msg::Sync(answer) => {
-                changed |= sync::arrived(s, answer);
-            }
-            Msg::Media(answer) => media_rename::arrived(s, answer),
-            Msg::LoginItem { status, error } => {
-                if let Some(e) = &error {
-                    openexplorer_gdrive::log(&format!("erro: abrir com o sistema: {e}"));
-                }
-                s.login_item = Some(status);
-                s.login_item_error = error.is_some();
-                changed = true;
-            }
-            Msg::RunTask { id } => tasks::run_now(s, &id),
-            Msg::StopTask { id } => tasks::stop(s, &id),
-            Msg::Task(answer) => changed |= tasks::arrived(s, answer),
-            Msg::Changes { email, result } => watch::arrived(s, email, result, now),
-            Msg::Quota { email, result } => {
-                if s.accounts.iter().any(|a| a.email == email) {
-                    match result {
-                        Ok(q) => {
-                            s.quotas.insert(email, Some(q));
-                            // Its bar under Contas in the tree.
-                            s.tree.version += 1;
-                        }
-                        // Only the status bar misses it: logged, not shown.
-                        Err(e) => openexplorer_gdrive::log(&format!("cota de {email}: {e}")),
-                    }
-                }
-            }
-            Msg::Share { item, update } => sharing::update(s, &item, update),
-            Msg::Link(answer) => sharing::link_answer(s, answer, tx),
-            #[cfg(windows)]
-            Msg::DragEnded { from, ids, ended } => drive_drag_ended(s, from, ids, ended),
-            #[cfg(windows)]
-            Msg::DriveDragAt { at } => drive_drag_at(s, at, tx),
-            Msg::SharedDrives { email, names, roles } => {
-                if s.accounts.iter().any(|a| a.email == email) {
-                    s.shared_drive_names.insert(email.clone(), names);
-                    s.shared_drive_roles.insert(email.clone(), roles);
-                    name_shared_drives(s, &email);
-                }
-            }
-            Msg::DriveSearchWarnings { pane, request, warnings } => {
-                if s.live[pane].load(Ordering::Relaxed) == request {
-                    s.drive_search_warnings[pane] = warnings;
-                }
-            }
-            Msg::Preview { seq, result } => preview::arrived(s, seq, result),
-            Msg::PreviewDoc { seq, result } => preview::arrived_doc(s, seq, result),
-            Msg::PreviewPdf { seq, got } => preview::arrived_pdf(s, seq, got),
-            Msg::PreviewMedia { seq, result } => preview::arrived_media(s, seq, result),
-            Msg::PreviewStream { seq, result } => preview::arrived_stream(s, seq, result),
-            Msg::Found { pane, request, result, info } => {
-                if s.live[pane].load(Ordering::Relaxed) != request {
-                    continue;
-                }
-                s.panes[pane].set_entries(result);
-                // Partial: asked again until every disk is read.
-                if !info.indexing.is_empty() || info.service == finder::Service::Starting {
-                    s.found_again[pane] = now + FOUND_AGAIN;
-                    tx.wake_at(s.found_again[pane]);
-                }
-                s.found[pane] = Some(info);
-                drop_stale_rename(s, pane);
-            }
-            Msg::Installed { reload, result } => {
-                s.installing_finder = false;
-                match result {
-                    Ok(m) => s.status = m,
-                    Err(m) => fail(s, m),
-                }
-                for p in 0..MAX_PANES {
-                    if reload.contains(&s.panes[p].loc) {
-                        load(s, p);
-                    }
-                }
-            }
-            Msg::Prop { id, update } => actions::props_update(s, id, update),
-            Msg::Icon { key, rgba } => s.icons.arrived(key, rgba),
-            Msg::Conflict(prompt) => actions::enqueue_conflict(s, *prompt),
-            Msg::PluginMove(prompt) => actions::enqueue_plugin_move(s, *prompt),
-            Msg::PluginCatalog(answer) => plugin_catalog::arrived(s, answer),
-            Msg::PluginAction(action) => handle_plugin_action(s, *action),
-            Msg::LoggedIn { pane, attempt, result } => {
-                let current = s.login == Some(attempt);
-                if current {
-                    s.login = None;
-                    s.notify_account();
-                } else if result.is_err() {
-                    continue;
-                }
-                match result {
-                    Ok((account, drive)) => {
-                        openexplorer_gdrive::log(&format!("conta Google conectada: {}", account.email));
-                        s.status = tr!("main.account_connected_email", email = account.email);
-                        s.drives.insert(account.email.clone(), drive);
-                        s.tree.account_added(&account.email);
-                        let email = account.email.clone();
-                        match s.accounts.iter_mut().find(|a| a.email == account.email) {
-                            Some(a) => *a = account,
-                            None => s.accounts.push(account),
-                        }
-                        navigate(s, pane, Location::drive(email, Space::MyDrive));
-                    }
-                    Err(e) => {
-                        openexplorer_gdrive::log(&format!("erro login Google: {e}"));
-                        fail(s, e);
-                    }
-                }
-            }
-            Msg::Reached { pane, moves, result } => {
-                // The pane moved on while the place was looked for.
-                if s.panes[pane].moves != moves {
-                    continue;
-                }
-                s.history.reached(pane, moves, result.is_ok());
-                match result {
-                    Ok(to) => {
-                        s.status.clear();
-                        actions::arrive(s, pane, to);
-                    }
-                    Err(e) => fail(s, e),
-                }
-            }
-            Msg::Update(ans) => match ans {
-                updater::Answer::Checked { manual, result } => {
-                    s.updater.checking = false;
-                    s.updater.checked_once = true;
-                    let now_unix = updater::now_unix();
-                    s.updater.last_checked = Some(now_unix);
-                    updater::record_check(now_unix);
-                    match result {
-                        Ok(Some(rel)) => {
-                            openexplorer_gdrive::log(&format!("atualização disponível: v{}", rel.version));
-                            let already_staged_same = matches!(
-                                &s.updater.download,
-                                updater::DownloadState::Ready(st) if st.version == rel.version
-                            );
-                            // A download or install under way stays: a second one would write
-                            // the same file.
-                            let busy = matches!(s.updater.download, updater::DownloadState::Downloading { .. } | updater::DownloadState::Installing);
-                            s.updater.release = Some(rel);
-                            if !already_staged_same && !busy {
-                                s.updater.download = updater::DownloadState::Idle;
-                                if s.updater.support.is_ok()
-                                    && s.updater.offer(s.settings.auto_update) == Some(updater::Offer::Automatic)
-                                {
-                                    actions::download_update(s);
-                                }
-                            }
-                        }
-                        Ok(None) => {
-                            s.updater.check_error = None;
-                            if manual {
-                                s.status = tr!("main.youre_already_on_the_latest", version = updater::VERSION);
-                            }
-                        }
-                        Err(e) => {
-                            openexplorer_gdrive::log(&format!("erro verificar atualizações: {e}"));
-                            s.updater.check_error = Some(e.clone());
-                            if manual {
-                                fail(s, e);
-                            }
-                        }
-                    }
-                }
-                updater::Answer::Progress { received, total } => {
-                    s.updater.download = updater::DownloadState::Downloading { received, total };
-                }
-                updater::Answer::Downloaded(result) => match result {
-                    Ok(staged) => {
-                        openexplorer_gdrive::log(&format!("atualização baixada e verificada: v{}", staged.version));
-                        s.updater.download = updater::DownloadState::Ready(staged);
-                    }
-                    Err(e) => {
-                        openexplorer_gdrive::log(&format!("erro baixar atualização: {e}"));
-                        s.updater.download = updater::DownloadState::Failed(e);
-                    }
-                },
-            },
-        }
+        handle_msg(s, msg, now, tx, &mut changed, &mut for_picker);
     }
     // Accounts on screen are asked what changed elsewhere, every few seconds; after the
     // messages, so a listing that just ended is read again here if changes came during it.
@@ -2562,22 +2650,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if autoscroll::tick(&mut s.autoscroll, &s.edges, |p| (ui::list_key(p), ui::tree_key(p)), ui::HEADER_H, now, tx) {
         changed |= drag_scrolled(s);
     }
-    // Dismiss a conflict or plugin move dialog if its worker/script was cancelled externally.
-    if matches!(&s.dialog, Some(actions::Dialog::Conflict(p)) if p.is_stale())
-        || matches!(&s.dialog, Some(actions::Dialog::PluginMove(p)) if p.is_stale())
-    {
-        s.dialog = None;
-        changed = true;
-    }
-    // A transfer conflict or plugin move prompt waiting for another dialog to close.
-    if s.dialog.is_none() && !s.conflict_waiting.is_empty() {
-        actions::next_conflict(s);
-        changed = true;
-    }
-    if s.dialog.is_none() && !s.plugin_move_waiting.is_empty() {
-        actions::next_plugin_move(s);
-        changed = true;
-    }
+    dismiss_and_advance_dialogs(s, &mut changed);
     if for_picker && s.picker_shown {
         s.notify_picker();
     }
@@ -5087,17 +5160,7 @@ fn plan_into(s: &State, to: &Location, files: &[PathBuf], mods: Mods, offered: r
 fn same_disk(a: &std::path::Path, b: &std::path::Path) -> bool {
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
-        let volume = |p: &std::path::Path| -> Option<String> {
-            let wide: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
-            let mut out = [0u16; 1024];
-            // SAFETY: `wide` ends in a NUL and `out` holds the length passed.
-            let ok = unsafe { GetVolumePathNameW(wide.as_ptr(), out.as_mut_ptr(), out.len() as u32) };
-            let len = out.iter().position(|&c| c == 0)?;
-            (ok != 0).then(|| String::from_utf16_lossy(&out[..len]).to_lowercase())
-        };
-        volume(a).is_some_and(|v| volume(b) == Some(v))
+        ops::volume_path(a).is_some_and(|v| ops::volume_path(b) == Some(v))
     }
     #[cfg(unix)]
     {
@@ -10897,6 +10960,199 @@ mod tests {
         assert!(matches!(&s.dialog, Some(actions::Dialog::Conflict(p)) if p.apply_all));
         actions::answer_conflict(&mut s, None);
         assert!(s.dialog.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A local copy of 300 files, a folder of 50 and a name already in the destination: every
+    /// file arrives whole, the clash asks once and, skipped, stays as it was, and Desfazer takes
+    /// back each of the 301 items copied. Where the disk takes it, the files go several at once.
+    #[test]
+    fn a_local_copy_of_many_files_arrives_whole_and_can_be_undone() {
+        let mut s = init();
+        s.cache = cache::Cache::memory_only();
+        let root = std::env::temp_dir().join(format!("oe-many-local-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (src, dst) = (root.join("src"), root.join("dst"));
+        std::fs::create_dir_all(src.join("pasta")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        // The clash first: the rows that go together are then not the first ones in the queue.
+        std::fs::write(src.join("ja.txt"), "novo").unwrap();
+        std::fs::write(dst.join("ja.txt"), "velho").unwrap();
+        let mut sources = vec![src.join("ja.txt")];
+        for i in 0..300 {
+            let file = src.join(format!("f{i:03}.txt"));
+            std::fs::write(&file, format!("arquivo {i}")).unwrap();
+            sources.push(file);
+        }
+        for i in 0..50 {
+            std::fs::write(src.join("pasta").join(format!("p{i:02}.txt")), format!("pasta {i}")).unwrap();
+        }
+        sources.push(src.join("pasta"));
+        println!("{} files at once into {}", ops::copy_threads(false, &sources, &dst), dst.display());
+
+        actions::local_transfer(&mut s, transfers::Op::Copy, sources, dst.clone(), vec![], None);
+        let (mut prompts, mut record) = (0, None);
+        while record.is_none() {
+            match s.inbox.recv_timeout(std::time::Duration::from_secs(30)).expect("the copy answers") {
+                Msg::Conflict(mut prompt) => {
+                    prompts += 1;
+                    let reply = prompt.reply.take().expect("the copy waits for the answer");
+                    let _ = reply.send(conflict::Reply::Choose { choice: conflict::Choice::Skip, apply_all: false });
+                }
+                Msg::Undo(undo::Answer::Did { record: r, result, .. }) => {
+                    assert!(result.is_ok(), "{result:?}");
+                    record = Some(r.expect("the copies are kept for Desfazer"));
+                }
+                _ => {}
+            }
+        }
+        let record = record.unwrap();
+        assert_eq!(prompts, 1);
+        for i in 0..300 {
+            assert_eq!(std::fs::read_to_string(dst.join(format!("f{i:03}.txt"))).unwrap(), format!("arquivo {i}"));
+        }
+        for i in 0..50 {
+            assert_eq!(std::fs::read_to_string(dst.join("pasta").join(format!("p{i:02}.txt"))).unwrap(), format!("pasta {i}"));
+        }
+        assert_eq!(std::fs::read_to_string(dst.join("ja.txt")).unwrap(), "velho");
+        assert_eq!(std::fs::read_dir(&dst).unwrap().count(), 302, "nothing else, no part file");
+        assert_eq!(record.steps.len(), 301);
+        assert_eq!(record.what, tr!("actions.copy_items", items = actions::count(301)));
+        // Each row of the queue ended as its own item did: the clash skipped, every other done.
+        let rows = &s.transfers[s.transfers.len() - 302..];
+        assert_eq!(rows[0].progress.stage(), ops::Stage::Skipped);
+        assert!(rows[1..].iter().all(|r| r.progress.stage() == ops::Stage::Done));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Replaying Desfazer and Refazer on a parallel `local_transfer` Copy record restores and
+    /// recycles cleanly, and a Move record excludes any failed row while undoing/redoing the rest.
+    #[test]
+    fn parallel_local_transfer_undo_and_redo_replay_cleanly() {
+        // 1. Copy record: replay Undo (moves copies to Recycle Bin) then Redo (restores them back
+        // so nothing stays in the Recycle Bin).
+        let mut s = init();
+        s.cache = cache::Cache::memory_only();
+        let root = std::env::temp_dir().join(format!("oe-undo-replay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (src, dst) = (root.join("src"), root.join("dst"));
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let mut sources = vec![src.join("sub")];
+        std::fs::write(src.join("sub/in.txt"), "inside").unwrap();
+        for i in 0..4 {
+            let f = src.join(format!("c{i}.txt"));
+            std::fs::write(&f, format!("copy {i}")).unwrap();
+            sources.push(f);
+        }
+        actions::local_transfer(&mut s, transfers::Op::Copy, sources, dst.clone(), vec![], None);
+        let mut answer = None;
+        while answer.is_none() {
+            if let Msg::Undo(a @ undo::Answer::Did { .. }) = s.inbox.recv_timeout(std::time::Duration::from_secs(30)).expect("copy done") {
+                answer = Some(a);
+            }
+        }
+        undo::arrived(&mut s, answer.unwrap());
+        assert_eq!(s.undo.lens(), (1, 0));
+
+        // Undo copies -> destination emptied (if destination has a Recycle Bin).
+        if undo::has_recycle_bin(&dst) {
+            undo::undo(&mut s, false);
+            let mut undone = None;
+            while undone.is_none() {
+                if let Msg::Undo(a @ undo::Answer::Undid { .. }) = s.inbox.recv_timeout(std::time::Duration::from_secs(30)).expect("undo done") {
+                    undone = Some(a);
+                }
+            }
+            let undone = undone.unwrap();
+            if let undo::Answer::Undid { ref result, .. } = undone {
+                assert!(result.is_ok(), "copy undo failed: {result:?}");
+            }
+            undo::arrived(&mut s, undone);
+            assert_eq!(std::fs::read_dir(&dst).unwrap().count(), 0, "undo must remove all copied items");
+
+            // Redo copies -> items restored out of Recycle Bin back to dst.
+            undo::undo(&mut s, true);
+            let mut redone = None;
+            while redone.is_none() {
+                if let Msg::Undo(a @ undo::Answer::Undid { .. }) = s.inbox.recv_timeout(std::time::Duration::from_secs(30)).expect("redo done") {
+                    redone = Some(a);
+                }
+            }
+            let redone = redone.unwrap();
+            if let undo::Answer::Undid { ref result, .. } = redone {
+                assert!(result.is_ok(), "copy redo failed: {result:?}");
+            }
+            undo::arrived(&mut s, redone);
+            assert_eq!(std::fs::read_to_string(dst.join("sub/in.txt")).unwrap(), "inside");
+            assert_eq!(std::fs::read_to_string(dst.join("c0.txt")).unwrap(), "copy 0");
+        }
+
+        // 2. Pooled Move (simulated directly through `transfer_fresh` + `undo::Rec` so it exercises
+        // the parallel pool even on a single-volume machine) with one failed row excluded from
+        // Undo, followed by real `undo::undo` + redo replay through `State`.
+        let (msrc, mdst) = (root.join("msrc"), root.join("mdst"));
+        std::fs::create_dir_all(msrc.join("ok_dir")).unwrap();
+        std::fs::create_dir_all(msrc.join("bad_dir")).unwrap();
+        std::fs::create_dir_all(&mdst).unwrap();
+        std::fs::write(msrc.join("ok_dir/a.txt"), "ok").unwrap();
+        std::fs::write(msrc.join("loose.txt"), "loose").unwrap();
+        std::fs::write(msrc.join("bad_dir/b.txt"), "stay").unwrap();
+        // Pre-create `mdst/bad_dir` so `bad_dir` fails in `gather` while `ok_dir` and `loose.txt`
+        // move in the pool.
+        std::fs::create_dir(mdst.join("bad_dir")).unwrap();
+
+        let move_sources = [msrc.join("ok_dir"), msrc.join("loose.txt"), msrc.join("bad_dir")];
+        let progs: Vec<ops::Progress> = move_sources.iter().map(|_| ops::Progress::new(None)).collect();
+        let rows: Vec<(&std::path::Path, &ops::Progress)> = move_sources.iter().map(PathBuf::as_path).zip(progs.iter()).collect();
+        let rec = undo::Rec::default();
+        ops::transfer_fresh(&rows, &mdst, true, 4, &|_, res| {
+            if let Ok(ops::TransferOutcome::Moved { from, to, replaced: false }) = res {
+                rec.add([undo::Step::Move { from: to, to: from }]);
+            }
+        });
+        let msg = undo::did(&rec, |n| tr!("actions.move_items", items = actions::count(n)), vec![], Ok("moved".into()));
+        let Msg::Undo(did_ans) = msg else { unreachable!() };
+        if let undo::Answer::Did { record: Some(ref r), .. } = did_ans {
+            assert_eq!(r.steps.len(), 2, "failed row must be excluded from Undo record: {r:?}");
+        } else {
+            panic!("expected move Undo record");
+        }
+        undo::arrived(&mut s, did_ans);
+        assert!(msrc.join("bad_dir/b.txt").is_file(), "failed row source stays");
+        assert!(!msrc.join("loose.txt").exists() && mdst.join("loose.txt").is_file());
+
+        // Undo the move -> moved items return to `msrc`.
+        undo::undo(&mut s, false);
+        let mut move_undone = None;
+        while move_undone.is_none() {
+            if let Msg::Undo(a @ undo::Answer::Undid { .. }) = s.inbox.recv_timeout(std::time::Duration::from_secs(30)).expect("move undo") {
+                move_undone = Some(a);
+            }
+        }
+        let move_undone = move_undone.unwrap();
+        if let undo::Answer::Undid { ref result, .. } = move_undone {
+            assert!(result.is_ok(), "move undo failed: {result:?}");
+        }
+        undo::arrived(&mut s, move_undone);
+        assert_eq!(std::fs::read_to_string(msrc.join("loose.txt")).unwrap(), "loose");
+        assert_eq!(std::fs::read_to_string(msrc.join("ok_dir/a.txt")).unwrap(), "ok");
+        assert!(!mdst.join("loose.txt").exists());
+
+        // Redo the move -> moved items go back to `mdst`.
+        undo::undo(&mut s, true);
+        let mut move_redone = None;
+        while move_redone.is_none() {
+            if let Msg::Undo(a @ undo::Answer::Undid { .. }) = s.inbox.recv_timeout(std::time::Duration::from_secs(30)).expect("move redo") {
+                move_redone = Some(a);
+            }
+        }
+        let move_redone = move_redone.unwrap();
+        if let undo::Answer::Undid { ref result, .. } = move_redone {
+            assert!(result.is_ok(), "move redo failed: {result:?}");
+        }
+        assert_eq!(std::fs::read_to_string(mdst.join("loose.txt")).unwrap(), "loose");
+        assert_eq!(std::fs::read_to_string(mdst.join("ok_dir/a.txt")).unwrap(), "ok");
         let _ = std::fs::remove_dir_all(&root);
     }
 

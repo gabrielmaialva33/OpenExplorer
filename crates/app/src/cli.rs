@@ -207,15 +207,7 @@ fn run_command(args: &[String]) -> i32 {
 }
 
 fn init_state() -> State {
-    let mut s = crate::init();
-    if !cfg!(test) {
-        openexplorer_i18n::set_locale(openexplorer_i18n::system_locale());
-    }
-    s.cache = crate::cache::Cache::memory_only();
-    s.history = crate::history::History::default();
-    s.settings.clear_completed = false;
-    s.settings.show_hidden = true;
-    s
+    crate::init_cli()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3025,18 +3017,77 @@ fn dest_existing_info(s: &mut State, dest_loc: &Location, items: &[Entry], need_
         return Ok(vec![DestExisting::None; items.len()]);
     }
     match dest_loc {
-        Location::Local(dir) => Ok(items
-            .iter()
-            .map(|e| {
-                let meta = std::fs::metadata(dir.join(&e.name))
-                    .or_else(|_| std::fs::metadata(dir.join(crate::ops::windows_name(&e.name))));
-                match meta {
-                    Ok(m) if m.is_dir() => DestExisting::Dir,
-                    Ok(_) => DestExisting::File,
-                    Err(_) => DestExisting::None,
+        Location::Local(dir) => {
+            // Read `dir` once when probing many items and `dir` isn't huge (zero per-item stats on
+            // fresh/small destinations); fall back to per-item `metadata` on large destinations.
+            let dir_map: Option<HashMap<String, DestExisting>> = if items.len() >= 16 {
+                let limit = items.len().saturating_mul(4);
+                let mut map = HashMap::new();
+                let mut ok = true;
+                match std::fs::read_dir(dir) {
+                    Ok(entries) => {
+                        for entry in entries {
+                            let Ok(entry) = entry else {
+                                ok = false;
+                                break;
+                            };
+                            if map.len() >= limit {
+                                ok = false;
+                                break;
+                            }
+                            let key = crate::ops::path_key(std::path::Path::new(&entry.file_name()));
+                            let kind = match entry.file_type() {
+                                Ok(ft) if ft.is_symlink() => match std::fs::metadata(entry.path()) {
+                                    Ok(m) if m.is_dir() => DestExisting::Dir,
+                                    Ok(_) => DestExisting::File,
+                                    Err(_) => DestExisting::None,
+                                },
+                                Ok(ft) if ft.is_dir() => DestExisting::Dir,
+                                Ok(_) => DestExisting::File,
+                                Err(_) => DestExisting::None,
+                            };
+                            map.insert(key, kind);
+                        }
+                    }
+                    Err(_) => ok = false,
                 }
-            })
-            .collect()),
+                ok.then_some(map)
+            } else {
+                None
+            };
+            Ok(items
+                .iter()
+                .map(|e| {
+                    if let Some(map) = &dir_map {
+                        let key = crate::ops::path_key(std::path::Path::new(&e.name));
+                        if let Some(&kind) = map.get(&key) {
+                            return kind;
+                        }
+                        let win = crate::ops::windows_name(&e.name);
+                        if win != e.name {
+                            let win_key = crate::ops::path_key(std::path::Path::new(&win));
+                            if let Some(&kind) = map.get(&win_key) {
+                                return kind;
+                            }
+                        }
+                        return DestExisting::None;
+                    }
+                    let meta = std::fs::metadata(dir.join(&e.name)).or_else(|_| {
+                        let win = crate::ops::windows_name(&e.name);
+                        if win == e.name {
+                            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+                        } else {
+                            std::fs::metadata(dir.join(win))
+                        }
+                    });
+                    match meta {
+                        Ok(m) if m.is_dir() => DestExisting::Dir,
+                        Ok(_) => DestExisting::File,
+                        Err(_) => DestExisting::None,
+                    }
+                })
+                .collect())
+        }
         Location::Server { .. } => {
             let map: HashMap<String, bool> = list_pane(s, dest_loc.clone())?
                 .into_iter()
@@ -3303,6 +3354,7 @@ impl TransferRunResult {
 }
 
 fn apply_transfer_limit(s: &mut State, transfers: Option<u8>) {
+    s.local_transfers_cap = transfers.map(|n| usize::from(n).max(1));
     if let Some(n) = transfers {
         s.settings.uploads = n;
         s.settings.downloads = n;
@@ -3323,6 +3375,16 @@ fn run_transfer_locs(
 ) -> Result<TransferRunResult, String> {
     let (transfers_used, connections, connections_num) = concurrency_used(s, &from_loc, &dest_loc);
     let started = Instant::now();
+    let local_transfers = |mode: ClipMode| match (&from_loc, &dest_loc) {
+        (Location::Local(src_dir), Location::Local(dst)) if items.is_empty() => {
+            crate::ops::copy_threads_for_folders(mode == ClipMode::Cut, &[src_dir.as_path()], dst, s.local_transfers_cap)
+        }
+        (Location::Local(_) | Location::Found(_), Location::Local(dst)) => {
+            let sources: Vec<PathBuf> = items.iter().filter_map(|e| from_loc.local_path(e)).collect();
+            crate::ops::copy_threads_capped(mode == ClipMode::Cut, &sources, dst, s.local_transfers_cap)
+        }
+        _ => transfers_used,
+    };
     if items.is_empty() {
         return Ok(TransferRunResult {
             bytes: 0,
@@ -3332,7 +3394,7 @@ fn run_transfer_locs(
             partly_moved: 0,
             errors: 0,
             elapsed: started.elapsed(),
-            transfers: transfers_used,
+            transfers: local_transfers(opts.mode),
             connections,
             connections_num,
         });
@@ -3344,6 +3406,9 @@ fn run_transfer_locs(
         opts.mode = ClipMode::Copy;
         let _ = writeln!(err, "{}", t!("encrypted.copying_not_moving_it_holds"));
     }
+    // A local copy or move goes as many files at once as its disks take, capped by `--transfers`
+    // when given (see `local_transfer`).
+    let transfers_used = local_transfers(opts.mode);
     let existed = dest_existing_info(s, &dest_loc, &items, opts.update)?;
     let before = s.transfers.len();
     s.status.clear();
@@ -3373,6 +3438,11 @@ fn run_transfer_locs(
     let conflict_choice = if opts.update { Choice::ReplaceNewer } else { Choice::Skip };
     let mut clash_renamed: HashMap<String, String> = HashMap::new();
 
+    let poll_interval = if opts.verbose || opts.progress {
+        Duration::from_millis(10)
+    } else {
+        Duration::from_millis(50)
+    };
     STOPPABLE.store(true, Ordering::SeqCst);
     loop {
         crate::poll(s, started.elapsed().as_secs_f64(), &mut tx);
@@ -3417,7 +3487,7 @@ fn run_transfer_locs(
             break;
         }
         progress_line.maybe_draw(&rows, started, false, err);
-        std::thread::sleep(Duration::from_millis(10));
+        crate::poll_wait(s, started.elapsed().as_secs_f64(), &mut tx, poll_interval);
     }
     STOPPABLE.store(false, Ordering::SeqCst);
 
@@ -3431,10 +3501,7 @@ fn run_transfer_locs(
     // speedtest cleanup) don't mistake this transfer's status message for their own.
     let drain_started = Instant::now();
     while s.status.is_empty() && s.status_alert.is_empty() && drain_started.elapsed() < Duration::from_secs(2) {
-        crate::poll(s, started.elapsed().as_secs_f64(), &mut tx);
-        if s.status.is_empty() && s.status_alert.is_empty() {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        crate::poll_wait(s, started.elapsed().as_secs_f64(), &mut tx, Duration::from_millis(50));
     }
     let still_dirs = remaining_source_dirs(s, opts.mode, &from_loc, &rows);
     for row in &mut rows {
@@ -5920,7 +5987,8 @@ mod tests {
         assert!(v.get("partly_moved").is_none(), "copy --json must omit partly_moved: {v}");
         assert!(v.get("kept").is_none(), "copy --json must omit kept: {v}");
         assert_eq!(v["errors"], 0);
-        assert_eq!(v["transfers"], 1);
+        // As many at once as the disk takes.
+        assert_eq!(v["transfers"], crate::ops::copy_threads(false, &[src.join("a.txt"), src.join("b.txt")], &dst));
         assert!(v["connections"].is_null());
         assert!(err.contains("a.txt"), "-v lines stay on stderr: {err}");
         assert!(!err.contains(&tr!("cli.stats_counts", copied = 2, skipped = 0, errors = 0)), "human stats must not print with --json:\n{err}");
@@ -5980,6 +6048,9 @@ mod tests {
         assert_eq!(v["partly_moved"], 1);
         assert_eq!(v["kept"], 2);
         assert_eq!(v["errors"], 0);
+        // A move within one volume is renames: one at a time.
+        let moved = [msrc.join("go.txt"), msrc.join("keep.txt"), msrc.join("sub")];
+        assert_eq!(crate::ops::copy_threads(true, &moved, &mdst), 1);
         assert_eq!(v["transfers"], 1);
         assert!(v["connections"].is_null());
         assert!(err.trim().is_empty(), "stderr must stay quiet without -v or errors:\n{err}");
@@ -6356,6 +6427,65 @@ mod tests {
         let res = cleanup_speedtest_remote(&mut s, &parent_loc, &test_loc, folder_name, &expected);
         assert!(res.is_ok(), "subset of generated files must clean up: {res:?}");
         assert!(!test_dir.exists(), "speedtest folder with subset of our files must be removed");
+    }
+
+    #[test]
+    fn cli_transfers_flag_caps_local_copy_and_reports_actual_count() {
+        let tmp = TempDir::new("cli-local-cap");
+        let src = tmp.path().join("src");
+        let empty = tmp.path().join("empty");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::write(src.join("a.txt"), b"alpha").unwrap();
+        std::fs::write(src.join("sub/b.txt"), b"beta").unwrap();
+
+        let mut s = clean_state();
+        let auto = crate::ops::copy_threads(false, &[src.join("a.txt"), src.join("sub")], &tmp.path().join("dst1"));
+
+        // Explicit `--transfers 1` caps local copy to 1 and reports 1 in `--json`.
+        let dst1 = tmp.path().join("dst1");
+        let (code, out, err) = run_on(&mut s, &["copy", &src.display().to_string(), &dst1.display().to_string(), "--transfers", "1", "--json"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["transfers"], 1, "explicit --transfers 1 must cap local copy: {v}");
+        assert_eq!(v["copied"], 2);
+        assert_eq!(std::fs::read(dst1.join("sub/b.txt")).unwrap(), b"beta");
+
+        // Explicit `--transfers 2` caps local copy to min(auto, 2).
+        let dst2 = tmp.path().join("dst2");
+        let (code, out, err) = run_on(&mut s, &["copy", &src.display().to_string(), &dst2.display().to_string(), "--transfers", "2", "--json"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["transfers"], auto.min(2), "explicit --transfers 2 must cap local copy: {v}");
+
+        // Without `--transfers`, the cap resets and full auto threads are restored.
+        let dst3 = tmp.path().join("dst3");
+        let (code, out, err) = run_on(&mut s, &["copy", &src.display().to_string(), &dst3.display().to_string(), "--json"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["transfers"], auto, "without --transfers, full auto threads apply: {v}");
+
+        // Empty source folder is consistent with non-empty folders both with and without cap.
+        let dst4 = tmp.path().join("dst4");
+        let (code, out, err) = run_on(&mut s, &["copy", &empty.display().to_string(), &dst4.display().to_string(), "--transfers", "1", "--json"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["transfers"], 1, "empty dir with --transfers 1: {v}");
+
+        let dst5 = tmp.path().join("dst5");
+        let (code, out, err) = run_on(&mut s, &["copy", &empty.display().to_string(), &dst5.display().to_string(), "--json"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["transfers"], auto, "empty dir without --transfers matches auto: {v}");
+
+        // Local speedtest also honours `--transfers 1`.
+        let st_dir = tmp.path().join("speed");
+        std::fs::create_dir_all(&st_dir).unwrap();
+        let (code, out, err) = run_on(&mut s, &["speedtest", &st_dir.display().to_string(), "--size", "64K", "--files", "2", "--transfers", "1", "--json"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["upload"]["transfers"], 1, "speedtest upload cap: {v}");
+        assert_eq!(v["download"]["transfers"], 1, "speedtest download cap: {v}");
     }
 
     #[test]
