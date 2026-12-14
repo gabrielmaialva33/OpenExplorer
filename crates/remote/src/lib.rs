@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use openexplorer_i18n::tr;
+use openexplorer_i18n::{t, tr};
 use serde::{Deserialize, Serialize};
 
 pub use crypt::try_password;
@@ -36,6 +36,9 @@ pub const TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Returned by a transfer whose progress callback asked it to stop.
 pub const CANCELLED: &str = "Cancelado.";
+
+/// The largest file read whole into memory for preview; larger ones stream by range where supported.
+pub const STREAM_CAP: u64 = 64 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -386,6 +389,20 @@ impl Server {
         self.connections.clamp(1, MOST_CONNECTIONS) as usize
     }
 
+    /// Whether this server or account supports random-access range streaming for media preview.
+    pub fn supports_stream(&self) -> bool {
+        match self.protocol {
+            Protocol::Sftp
+            | Protocol::Dav
+            | Protocol::Davs
+            | Protocol::Mega
+            | Protocol::Dropbox
+            | Protocol::B2
+            | Protocol::OneDrive => true,
+            Protocol::Ftp | Protocol::Ftps | Protocol::Telegram | Protocol::Crypt => false,
+        }
+    }
+
     /// The full path on the server of `segs` under [`Server::root`].
     pub fn path(&self, segs: &[String]) -> String {
         join(&self.root, segs)
@@ -468,6 +485,12 @@ pub trait Conn: Send {
     fn remove_dir(&mut self, path: &str) -> Result<()>;
     /// Writes the file at `path` into `out`.
     fn download(&mut self, path: &str, out: &mut dyn Write, progress: Progress) -> Result<()>;
+    /// Reads bytes `[start, end)` of `path` (clamped at EOF) for stream `session`, cancelling
+    /// with [`CANCELLED`] when `keep_going` returns `false`.
+    fn read_range(&mut self, path: &str, session: u64, start: u64, end: u64, keep_going: &dyn Fn() -> bool) -> Result<Vec<u8>> {
+        let _ = (path, session, start, end, keep_going);
+        Err(t!("remote.the_server_doesnt_allow_that").into())
+    }
     /// Creates or replaces the file at `path` with the `len` bytes of `src`.
     fn upload(&mut self, path: &str, src: &mut dyn Read, len: u64, progress: Progress) -> Result<()>;
     /// The folder the server puts the user in at login.
@@ -1093,5 +1116,15 @@ mod tests {
         assert_eq!(join("/", &["a".into(), "b c".into()]), "/a/b c");
         assert_eq!(join("/home/ana/", &["x".into()]), "/home/ana/x");
         assert_eq!(join("", &[]), "/");
+    }
+
+    #[test]
+    fn supports_stream_matches_protocol() {
+        for p in [Protocol::Sftp, Protocol::Dav, Protocol::Davs, Protocol::Mega, Protocol::Dropbox, Protocol::B2, Protocol::OneDrive] {
+            assert!(server(p, 443).supports_stream(), "{p:?}");
+        }
+        for p in [Protocol::Ftp, Protocol::Ftps, Protocol::Telegram, Protocol::Crypt] {
+            assert!(!server(p, 21).supports_stream(), "{p:?}");
+        }
     }
 }

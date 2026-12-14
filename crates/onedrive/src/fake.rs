@@ -84,6 +84,9 @@ pub struct State {
     pub bin: Vec<FBin>,
     /// Requests to SharePoint's REST API.
     pub sp_requests: usize,
+    /// Download URL generation; `/dl/` requests carrying an older `g` fail with `dl_expired_status`.
+    pub dl_gen: u64,
+    pub dl_expired_status: Option<u16>,
 }
 
 /// A recycle bin item of the work account's site.
@@ -211,7 +214,7 @@ impl State {
             let mut h = QuickXor::new();
             h.update(&it.data);
             v["file"] = json!({ "mimeType": "application/octet-stream", "hashes": { "quickXorHash": h.base64() } });
-            v["@microsoft.graph.downloadUrl"] = format!("{base}/dl/{}", it.id).into();
+            v["@microsoft.graph.downloadUrl"] = format!("{base}/dl/{}?g={}", it.id, self.dl_gen).into();
         }
         if full {
             v["eTag"] = format!("\"{{{}}},{}\"", it.id, it.version).into();
@@ -430,6 +433,16 @@ fn answer(req: &Req, state: &Mutex<State>, base: &str) -> Resp {
     route(req, &mut st, base)
 }
 
+fn parse_range(header: Option<&str>, len: usize) -> (usize, usize) {
+    let Some(r) = header.and_then(|h| h.strip_prefix("bytes=")) else {
+        return (0, len);
+    };
+    let (a, b) = r.split_once('-').unwrap_or((r, ""));
+    let from = a.parse::<usize>().unwrap_or(0).min(len);
+    let to_excl = if b.is_empty() { len } else { b.parse::<usize>().map(|e| e.saturating_add(1).min(len)).unwrap_or(len) };
+    (from, to_excl.max(from))
+}
+
 fn route(req: &Req, st: &mut State, base: &str) -> Resp {
     let full = !req.query.contains_key("$select");
     let p = req.path.as_str();
@@ -454,10 +467,13 @@ fn route(req: &Req, st: &mut State, base: &str) -> Resp {
         return Resp::json(200, json!({ "responses": out }));
     }
     if let Some(id) = p.strip_prefix("/dl/") {
+        if req.query.get("g").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) < st.dl_gen {
+            return Resp { status: st.dl_expired_status.unwrap_or(403), headers: Vec::new(), body: Vec::new() };
+        }
         let Some(it) = st.items.get(id).filter(|i| !i.deleted) else { return Resp::error(404, "itemNotFound") };
-        let from: usize = req.headers.get("range").and_then(|r| r.strip_prefix("bytes=")).and_then(|r| r.trim_end_matches('-').parse().ok()).unwrap_or(0);
+        let (from, to_excl) = parse_range(req.headers.get("range").map(String::as_str), it.data.len());
         let status = if req.headers.contains_key("range") { 206 } else { 200 };
-        return Resp { status, headers: Vec::new(), body: it.data[from.min(it.data.len())..].to_vec() };
+        return Resp { status, headers: Vec::new(), body: it.data[from..to_excl].to_vec() };
     }
     if let Some(n) = p.strip_prefix("/monitor/") {
         let id = st.monitors.get(&n.parse().unwrap()).cloned().unwrap();

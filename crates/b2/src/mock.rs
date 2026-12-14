@@ -475,13 +475,24 @@ fn download(conn: &mut TcpStream, req: &Request, state: &Mutex<State>, faults: &
         let (s, b) = error(404, "not_found", "");
         return json_reply(conn, s, &b);
     };
-    let from: usize = req.headers.get("range").and_then(|r| r.strip_prefix("bytes=")).and_then(|r| r.trim_end_matches('-').parse().ok()).unwrap_or(0);
-    let status = if from > 0 { 206 } else { 200 };
-    let body = &v.data[from.min(v.data.len())..];
+    let range_hdr = req.headers.get("range").map(String::as_str);
+    let (from, to_incl) = match range_hdr.and_then(|r| r.strip_prefix("bytes=")) {
+        Some(r) => {
+            let (a, b) = r.split_once('-').unwrap_or((r, ""));
+            let from = a.parse::<usize>().unwrap_or(0).min(v.data.len());
+            let to = (!b.is_empty()).then(|| b.parse::<usize>().ok()).flatten();
+            (from, to)
+        }
+        None => (0, None),
+    };
+    let has_range = range_hdr.is_some();
+    let status = if has_range { 206 } else { 200 };
+    let end = to_incl.map_or(v.data.len(), |e| e.saturating_add(1).min(v.data.len())).max(from);
+    let body = &v.data[from..end];
     let sha1 = if v.content_type == "large" { "none".to_string() } else { v.sha1.clone() };
     let mut head = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\nX-Bz-File-Id: {}\r\nX-Bz-Content-Sha1: {sha1}\r\n", body.len(), v.id);
-    if from > 0 {
-        head.push_str(&format!("Content-Range: bytes {from}-{}/{}\r\n", v.data.len() - 1, v.data.len()));
+    if has_range && end > from {
+        head.push_str(&format!("Content-Range: bytes {from}-{}/{}\r\n", end - 1, v.data.len()));
     }
     head.push_str("\r\n");
     conn.write_all(head.as_bytes())?;

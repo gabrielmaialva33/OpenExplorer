@@ -4229,10 +4229,12 @@ fn update_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         let notes = rune_kit::Markdown::new(rel.notes.clone())
             .style(release_notes_style(k))
             .selectable(true)
+            .autolink_code(true)
+            .wrap_anywhere(true)
             // The English notes come from the release's body on GitHub, which the signature
             // doesn't cover: only web links open, never a file or another app's scheme.
             .on_link_tx(|_: &mut State, url: &str, tx: &mut Tx| {
-                if url.starts_with("https://") || url.starts_with("http://") {
+                if crate::preview_text::web_link(url) {
                     let _ = tx.open_url(url);
                 }
             })
@@ -10443,4 +10445,70 @@ pub(crate) fn whole_size(b: u64) -> String {
 /// A count with its thousands grouped: "1.946" in Portuguese, "1,946" in English.
 pub fn thousands(n: usize) -> String {
     openexplorer_i18n::grouped(n as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_dialog_opens_inline_code_web_links_and_wraps_long_tokens() {
+        let mut s = crate::init();
+        s.updater.release = Some(crate::updater::Release {
+            version: "0.9.1".into(),
+            url: "https://github.com/orezraey/OpenExplorer/releases/tag/v0.9.1".into(),
+            notes: "`https://example.com/update`\n\n`file:///C:/Windows/calc.exe`\n\n`https://example.com/very-long-unbroken-release-notes-token-without-spaces-for-wrapping`".into(),
+            asset_name: "OpenExplorer-0.9.1-windows-x64-setup.exe".into(),
+            download_url: "https://example.invalid/setup.exe".into(),
+            size: 18_400_000,
+            sha256: None,
+            signed: None,
+        });
+        s.dialog = Some(Dialog::Update);
+        let mut rt = rune::Runtime::new(s, view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        let notes_box = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("update-notes"))
+            .expect("update-notes box shows")
+            .rect;
+        let find_text = |rt: &rune::Runtime<State>, needle: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.text.as_deref().is_some_and(|t| t.trim_matches(|c| matches!(c, '\u{202f}' | '\u{2066}' | '\u{2069}' | '\u{200b}')) == needle))
+                .unwrap_or_else(|| panic!("{needle} shows in update-notes"))
+                .rect
+        };
+        let web_rect = find_text(&rt, "https://example.com/update");
+        rt.pointer_move(web_rect[0] + 12.0, web_rect[1] + web_rect[3] / 2.0);
+        rt.pointer_down(web_rect[0] + 12.0, web_rect[1] + web_rect[3] / 2.0);
+        rt.pointer_up(web_rect[0] + 12.0, web_rect[1] + web_rect[3] / 2.0);
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.take_url_requests(), ["https://example.com/update"]);
+
+        let file_rect = find_text(&rt, "file:///C:/Windows/calc.exe");
+        rt.pointer_move(file_rect[0] + 12.0, file_rect[1] + file_rect[3] / 2.0);
+        rt.pointer_down(file_rect[0] + 12.0, file_rect[1] + file_rect[3] / 2.0);
+        rt.pointer_up(file_rect[0] + 12.0, file_rect[1] + file_rect[3] / 2.0);
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.take_url_requests().is_empty(), "non-web link must not open");
+
+        let long_rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.text.as_deref().is_some_and(|t| t.contains("very-long-unbroken")))
+            .expect("long token shows")
+            .rect;
+        assert!(
+            long_rect[2] <= notes_box[2] + 0.5 && long_rect[3] > 20.0,
+            "long token wraps inside update-notes ({long_rect:?} in {notes_box:?})"
+        );
+    }
 }

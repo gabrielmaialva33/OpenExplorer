@@ -112,6 +112,17 @@ pub struct Account {
     mark: u64,
     /// Whether this start read the kept tree (and only the changes since), not the whole one.
     from_cache: AtomicBool,
+    /// Cached download URL and key material per path for one preview stream session.
+    pub(crate) stream_urls: Mutex<HashMap<String, StreamTarget>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct StreamTarget {
+    pub session: u64,
+    pub url: String,
+    pub size: u64,
+    pub key: [u8; 16],
+    pub nonce: [u8; 8],
 }
 
 #[derive(Default)]
@@ -159,7 +170,7 @@ impl Account {
         let mark = cache::mark();
         let kept = file.map(|f| (f, cache::Secret::of(&session.user, &session.master, &session.sek)));
         let keys = session_keys(&session);
-        let account = Account { email: session::normal_email(email), api, session, inner: Mutex::new(Inner { keys, tree: Tree::default(), refetch: false }), kept, saved: Mutex::default(), forgotten: AtomicBool::new(false), mark, from_cache: AtomicBool::new(false) };
+        let account = Account { email: session::normal_email(email), api, session, inner: Mutex::new(Inner { keys, tree: Tree::default(), refetch: false }), kept, saved: Mutex::default(), forgotten: AtomicBool::new(false), mark, from_cache: AtomicBool::new(false), stream_urls: Mutex::default() };
         if !account.resume_kept()? {
             account.fetch()?;
         }
@@ -169,8 +180,14 @@ impl Account {
     /// An account over a tree given whole, for tests.
     #[cfg(test)]
     pub(crate) fn offline(keys: Keys, tree: Tree) -> Account {
+        Account::offline_at(keys, tree, Api::unreachable())
+    }
+
+    /// An account over a tree given whole, talking to `api`, for tests.
+    #[cfg(test)]
+    pub(crate) fn offline_at(keys: Keys, tree: Tree, api: Api) -> Account {
         let session = Session { user: keys.user.clone(), master: keys.master, sek: [0; 16], sid: String::new(), rsa: None };
-        Account { email: "ana@exemplo.com".into(), api: Api::unreachable(), session, inner: Mutex::new(Inner { keys, tree, refetch: false }), kept: None, saved: Mutex::default(), forgotten: AtomicBool::new(false), mark: cache::mark(), from_cache: AtomicBool::new(false) }
+        Account { email: "ana@exemplo.com".into(), api, session, inner: Mutex::new(Inner { keys, tree, refetch: false }), kept: None, saved: Mutex::default(), forgotten: AtomicBool::new(false), mark: cache::mark(), from_cache: AtomicBool::new(false), stream_urls: Mutex::default() }
     }
 
     /// Whether this start read the kept tree and only the changes since, not the whole tree.

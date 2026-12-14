@@ -86,7 +86,7 @@ impl Entry {
             _ => {}
         }
         match self.ext().as_deref() {
-            Some("jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "heic" | "heif" | "svg" | "tif" | "tiff" | "raw" | "ico" | "avif" | "jxl" | "cr2" | "cr3" | "nef" | "arw" | "dng" | "raf" | "orf" | "rw2") => Kind::Image,
+            Some("jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "heic" | "heif" | "svg" | "tif" | "tiff" | "raw" | "ico" | "avif" | "jxl" | "exr" | "cr2" | "cr3" | "nef" | "arw" | "dng" | "raf" | "orf" | "rw2") => Kind::Image,
             Some("mp4" | "mkv" | "avi" | "mov" | "wmv" | "webm" | "m4v" | "flv" | "mpg" | "mpeg" | "m2ts") => Kind::Video,
             Some("mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" | "opus" | "wma") => Kind::Audio,
             Some("pdf") => Kind::Pdf,
@@ -1220,6 +1220,9 @@ mod tests {
     fn kinds_come_from_the_extension_or_google_mime() {
         assert_eq!(file("photo_2025.JPG").kind(), Kind::Image);
         assert_eq!(file("photo_2025.JPG").kind_label(), "Arquivo JPG");
+        assert_eq!(file("IMG_2041.HEIC").kind(), Kind::Image);
+        assert_eq!(file("photo.heif").kind(), Kind::Image);
+        assert_eq!(file("render.exr").kind(), Kind::Image);
         assert_eq!(file("Life.Is.Beautiful.mkv").kind(), Kind::Video);
         assert_eq!(file("Assinantes Plex").kind_label(), "Arquivo");
         assert_eq!(file(".bashrc").kind_label(), "Arquivo");

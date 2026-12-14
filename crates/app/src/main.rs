@@ -213,6 +213,9 @@ enum Msg {
     /// The bytes of video or audio file number `seq` for the preview, ready for the player (see
     /// [`preview::arrived_media`]), or why not.
     PreviewMedia { seq: u64, result: Result<Arc<[u8]>, String> },
+    /// A streaming media source opened for video or audio file number `seq` (see
+    /// [`preview::arrived_stream`]), or why not.
+    PreviewStream { seq: u64, result: Result<rune::MediaStream, String> },
 }
 
 /// Which part of a listing a [`Msg::Listed`] is.
@@ -2008,6 +2011,20 @@ fn main_power(s: &mut State, event: rune::PowerEvent, tx: &mut Tx) {
     }
 }
 
+/// The system is tight on memory (`App::on_memory_warning`): drop icons of folders no longer
+/// shown and downloaded batch-rename posters when that window is closed.
+fn main_memory_warning(s: &mut State, _: &mut Tx) -> bool {
+    if s.is_placeholder {
+        return false;
+    }
+    let keep = s.panes.iter().flat_map(|p| sysicons::keys_of(&p.entries, &p.loc)).collect();
+    s.icons.trim_memory(keep);
+    if !s.batch_rename_shown && s.batch_rename.is_none() {
+        s.posters.clear();
+    }
+    false
+}
+
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.is_placeholder {
         return false;
@@ -2389,6 +2406,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             Msg::PreviewDoc { seq, result } => preview::arrived_doc(s, seq, result),
             Msg::PreviewPdf { seq, got } => preview::arrived_pdf(s, seq, got),
             Msg::PreviewMedia { seq, result } => preview::arrived_media(s, seq, result),
+            Msg::PreviewStream { seq, result } => preview::arrived_stream(s, seq, result),
             Msg::Found { pane, request, result, info } => {
                 if s.live[pane].load(Ordering::Relaxed) != request {
                     continue;
@@ -2773,19 +2791,19 @@ fn open_drive(email: &str) -> Result<Arc<Drive>, String> {
 
 /// An account as a background job reaches it: by e-mail, with the [`Drive`] the app already
 /// keeps for it, if any. Taken on the UI thread, opened on the job's.
-struct AccountRef {
+pub(crate) struct AccountRef {
     email: String,
     kept: Option<Arc<Drive>>,
 }
 
 impl AccountRef {
-    fn of(s: &State, email: &str) -> AccountRef {
+    pub(crate) fn of(s: &State, email: &str) -> AccountRef {
         AccountRef { email: email.to_string(), kept: s.drives.get(email).cloned() }
     }
 
     /// The account's Drive: the one kept, or one opened now and handed to `poll` through
     /// `emit` to keep, so the next job finds it.
-    fn open(self, emit: &dyn Fn(Msg)) -> Result<Arc<Drive>, String> {
+    pub(crate) fn open(self, emit: &dyn Fn(Msg)) -> Result<Arc<Drive>, String> {
         if let Some(drive) = self.kept {
             return Ok(drive);
         }
@@ -5564,7 +5582,7 @@ fn preview_scene(s: &mut State) {
     );
     let _ = std::fs::write(dir.join("fachada_render_final.svg"), landscape);
     let _ = std::fs::copy(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/icon.png"), dir.join("logo.png"));
-    let _ = std::fs::write(dir.join("IMG_2041.HEIC"), "heic");
+    let _ = std::fs::write(dir.join("IMG_2041.DNG"), "dng");
     let _ = std::fs::write(dir.join("notas da reunião.txt"), "txt");
     switch(s, 0, Location::Local(dir));
     click(s, 0, "fachada_render_final.svg", Mods::default());
@@ -6026,7 +6044,26 @@ mod tests {
     }
 }
 ";
+    let rich_md = "# Fluxo da arquitetura
+
+Veja a referência da API em `https://exemplo.com/arquitetura/api` para os endpoints.
+
+```mermaid
+flowchart LR
+    Cliente --> API[Gateway API]
+    API --> Cache[(Cache local)]
+    API --> Banco[(Banco principal)]
+```
+
+## Serviços
+
+| Serviço | Endpoint principal | Responsável | Latência p95 | Observações técnicas |
+|---|---|---|---|---|
+| gateway-auth | https://auth.exemplo.com/v2/token | Plataforma | 18 ms | Assinatura Ed25519 verificada localmente |
+| sync-worker | https://sync.exemplo.com/v1/deltas | Arquivos | 42 ms | Lote incremental com reenvio automático |
+";
     let _ = std::fs::write(dir.join("README.md"), readme);
+    let _ = std::fs::write(dir.join("Arquitetura.md"), rich_md);
     let _ = std::fs::write(dir.join("budget.rs"), code);
     let _ = std::fs::write(dir.join("custos.csv"), "etapa;fornecedor;quantidade;preço\nFundação;Concreta;12;150,00\n");
     let notes = "Reunião de obra, 28/11\n\nPresentes: cliente, arquiteta e mestre de obras.\n\n1. Fundação: o fornecedor de concreto subiu o preço em 8%. Pedir mais dois orçamentos antes de fechar e conferir se o prazo de entrega muda com a troca.\n2. Esquadrias: medidas conferidas na planta revisada.\n\tFalta a da janela do banheiro.\n3. Próxima reunião na sexta, às 9h.\n";
@@ -6183,6 +6220,14 @@ fn rune_labels_on(label: rune::Label<'_>, mac: bool) -> Option<String> {
 }
 
 fn main() {
+    // Exclude CWD and PATH from flagless LoadLibraryW calls (such as Rune's optional runtime
+    // `libheif` probe), leaving System32 and the application directory.
+    #[cfg(windows)]
+    // SAFETY: valid process-wide DLL search flags, set before any dynamic library is loaded.
+    unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, SetDefaultDllDirectories};
+        SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    }
     // Where the sign-in secrets live (on Linux), before anything reads one: the command line
     // below does too.
     keystore::install();
@@ -6207,6 +6252,8 @@ fn main() {
             }
         });
     }
+    // macOS: run the window's start on the fast cores (no-op on Windows and Linux).
+    rune::promote_launch_qos();
     let (args, autostart) = take_autostart(args);
     AUTOSTARTED.store(autostart, Ordering::Relaxed);
     let (args, new_window_at) = take_new_window(args);
@@ -6915,8 +6962,8 @@ fn main() {
             // An image this build can't decode: no preview, and a way to open it.
             ("image-preview-fallback", |s| {
                 let e = |name: &str, size: u64| Entry { size: Some(size), modified: Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_762_000_000)), ..preview_entry(name) };
-                let list = vec![e("IMG_2041.HEIC", 3_250_000), e("IMG_2042.jpg", 2_900_000), e("notas.txt", 3_100)];
-                mock_scene(s, list, "IMG_2041.HEIC");
+                let list = vec![e("IMG_2041.DNG", 3_250_000), e("IMG_2042.jpg", 2_900_000), e("notas.txt", 3_100)];
+                mock_scene(s, list, "IMG_2041.DNG");
             }),
             // A README in the preview, formatted, at reading width (`setup` reads it).
             ("text-preview-markdown", |s| text_preview_scene(s, "README.md")),
@@ -6930,6 +6977,8 @@ fn main() {
                 text_preview_scene(s, "README.md");
                 s.settings.theme = settings::Theme::Dark;
             }),
+            // A Markdown file with a Mermaid diagram, a wide table and a link inside inline code.
+            ("text-preview-markdown-rich", |s| text_preview_scene(s, "Arquitetura.md")),
             // Meeting notes in the preview: numbered lines wrapped at reading width.
             ("text-preview-plain", |s| text_preview_scene(s, "notas da reunião.txt")),
             // A Rust file in the preview: coloured, numbered, full width.
@@ -7161,6 +7210,7 @@ fn main() {
         ..AppSpec::new("Registrar conta", (980.0, 640.0), init_account_window, ui::account_window_view)
     })
     .windowless()
+    .release_gpu_when_closed()
     .titlebar(rune::Titlebar::new(36.0))
     .wheel_glide(initial.wheel_scroll.glides())
     .wheel_curve(initial.wheel_scroll.curve())
@@ -7200,6 +7250,10 @@ fn main() {
         .wheel_glide(initial.wheel_scroll.glides())
         .wheel_curve(initial.wheel_scroll.curve())
         .font_smoothing(initial.text_render.smoothing())
+        .image_gpu_budget(Some(rune::GpuBudget {
+            resident: 32 * 1024 * 1024,
+            volatile: 64 * 1024 * 1024,
+        }))
         .args(rune_args(cli.args.into_iter()))
         .turn_scope(enter_main_turn, leave_main_turn)
         // B2 folders and Telegram accounts on screen look for changes only while the window is in
@@ -7219,6 +7273,7 @@ fn main() {
         // the cloud folders on screen catch up; the screen locked pauses what B2 and Telegram
         // look for, as another window in front does.
         .on_power(main_power)
+        .on_memory_warning(main_memory_warning)
         // The app ends without returning from `run`: what the cloud accounts changed since their
         // trees and listings were last kept is kept here, so the next start has less to catch up on.
         .on_quit(|s, _| {
@@ -7366,6 +7421,7 @@ fn main() {
         ..AppSpec::new(batch_rename::window_title(), (860.0, 620.0), init_batch_rename_window, batch_rename::batch_rename_window_view)
     })
     .windowless()
+    .release_gpu_when_closed()
     .titlebar(rune::Titlebar::new(36.0))
     .wheel_glide(initial.wheel_scroll.glides())
     .wheel_curve(initial.wheel_scroll.curve())
@@ -7431,6 +7487,7 @@ fn main() {
         ..AppSpec::new(rule_editor::editor_window_title(None), ed_init_size, init_rule_editor_window, rule_editor::rule_editor_window_view)
     })
     .windowless()
+    .release_gpu_when_closed()
     .titlebar(rune::Titlebar::new(36.0))
     .wheel_glide(initial.wheel_scroll.glides())
     .wheel_curve(initial.wheel_scroll.curve())
@@ -7456,6 +7513,7 @@ fn main() {
         ..AppSpec::new(t!("sync_ui.select_folder"), (layout::BROWSE[0], layout::BROWSE[1]), State::placeholder, picker_window_view)
     })
     .windowless()
+    .release_gpu_when_closed()
     .titlebar(rune::Titlebar::new(36.0))
     .wheel_glide(initial.wheel_scroll.glides())
     .wheel_curve(initial.wheel_scroll.curve())
@@ -12259,5 +12317,38 @@ mod tests {
             assert_eq!(s.panes[p].loc, Location::Local(here.clone()), "pane {p}");
         }
         assert_eq!(s.panes[PICKER_PANE].loc, picker);
+    }
+
+    #[test]
+    fn memory_warning_trims_unused_icons_and_closed_posters() {
+        let mut s = init();
+        let (out, _rx) = channel();
+        s.icons.start(rune::ImageCache::new(Arc::new(|| {})), out, Arc::new(|| {}), []);
+        s.posters.start(rune::ImageCache::new(Arc::new(|| {})));
+
+        let kept = Entry { id: "a.mp4".into(), name: "a.mp4".into(), is_dir: false, size: None, modified: None, target: None, mime: None, md5: None, starred: false, drive_origin: None };
+        let kept_key = sysicons::IconKey::Ext("mp4".into());
+        let drop_key = sysicons::IconKey::Ext("mkv".into());
+        s.panes[0].loc = Location::Mock(Vec::new());
+        s.panes[0].entries = vec![kept];
+        s.icons.show(vec![kept_key.clone(), drop_key.clone()]);
+        let bmp = || sysicons::IconBitmaps { small: (1, 1, vec![0; 4]), large: None, jumbo: None };
+        s.icons.arrived(kept_key.clone(), Some(bmp()));
+        s.icons.arrived(drop_key.clone(), Some(bmp()));
+
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#000"/></svg>"##;
+        assert!(s.posters.want("https://example.invalid/a.jpg"));
+        s.posters.arrived("https://example.invalid/a.jpg".into(), Some(svg.to_vec()));
+
+        let mut tx = Tx::default();
+        assert!(!main_memory_warning(&mut s, &mut tx));
+        assert!(s.icons.get_sized(&kept_key, 16.0, 1.0).is_some());
+        assert!(s.icons.get_sized(&drop_key, 16.0, 1.0).is_none());
+        assert!(s.posters.want("https://example.invalid/a.jpg"), "closed batch-rename posters were cleared");
+
+        s.batch_rename_shown = true;
+        assert!(s.posters.want("https://example.invalid/b.jpg"));
+        assert!(!main_memory_warning(&mut s, &mut tx));
+        assert!(!s.posters.want("https://example.invalid/b.jpg"), "open batch-rename posters stay");
     }
 }

@@ -30,7 +30,7 @@ use std::time::Duration;
 use openexplorer_i18n::{t, tn, tr};
 use serde_json::{Value, json};
 
-use crate::account::Account;
+use crate::account::{Account, StreamRev};
 use crate::api::{Body, Fail};
 use crate::content::Hasher;
 use crate::meta::{Change, Entry, api_path, entry, last};
@@ -294,6 +294,71 @@ impl Account {
                 None => return Err(t!("dropbox.the_download_stopped_before_its").into()),
             }
         }
+    }
+
+    /// Reads bytes `[start, end)` of `path`, pinned to its `rev` for `session` so updates never
+    /// splice two versions. Stops with [`CANCELLED`] when `keep_going` turns false.
+    pub fn read_range(&self, path: &str, session: u64, start: u64, end: u64, keep_going: &dyn Fn() -> bool) -> Result<Vec<u8>> {
+        if !keep_going() {
+            return Err(CANCELLED.into());
+        }
+        if start >= end {
+            return Ok(Vec::new());
+        }
+        let api_target = api_path(path);
+        let key = api_target.to_lowercase();
+        let cached = self.stream_revs.lock().unwrap_or_else(PoisonError::into_inner).get(&key).filter(|c| c.session == session).cloned();
+        let end = cached.as_ref().map_or(end, |c| end.min(c.size));
+        if start >= end {
+            return Ok(Vec::new());
+        }
+        let target = match &cached {
+            Some(c) if !c.rev.is_empty() => format!("rev:{}", c.rev),
+            _ => api_target.clone(),
+        };
+        let (meta, resp) = self.api.download_range("files/download", &json!({"path": target}), start, end, keep_going).map_err(|f| match f {
+            Fail::Route { .. } => {
+                self.stream_revs.lock().unwrap_or_else(PoisonError::into_inner).remove(&key);
+                format!("“{}”: {}", last(&api_target), f.text())
+            }
+            f => f.text(),
+        })?;
+        let actual_size = meta.get("size").and_then(Value::as_u64).or_else(|| cached.as_ref().map(|c| c.size));
+        if cached.is_none()
+            && let Some(pinned_rev) = meta.get("rev").and_then(Value::as_str).filter(|r| !r.is_empty())
+            && let Some(pinned_size) = actual_size
+        {
+            let mut map = self.stream_revs.lock().unwrap_or_else(PoisonError::into_inner);
+            if map.len() >= 8 {
+                map.retain(|_, v| v.session == session);
+            }
+            map.insert(key, StreamRev { session, rev: pinned_rev.to_string(), size: pinned_size });
+        }
+        let effective_end = actual_size.map_or(end, |s| end.min(s));
+        if start >= effective_end {
+            return Ok(Vec::new());
+        }
+        let want = usize::try_from(effective_end - start).map_err(|_| t!("dropbox.the_download_stopped_before_its").to_string())?;
+        let status = resp.status().as_u16();
+        if status != 206 && !(status == 200 && start == 0 && actual_size.is_some_and(|s| s <= end)) {
+            return Err(t!("dropbox.dropbox_didnt_send_only_the").into());
+        }
+        let mut body = resp.into_body().into_reader();
+        let mut out = Vec::with_capacity(want.min(64 << 10));
+        let mut buf = [0u8; 64 << 10];
+        while out.len() < want {
+            if !keep_going() {
+                return Err(CANCELLED.into());
+            }
+            let take = buf.len().min(want - out.len());
+            match body.read(&mut buf[..take]) {
+                Ok(0) => return Err(t!("common.the_connection_ended_early").into()),
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(tr!("dropbox.the_download_stopped_error", error = e)),
+            }
+        }
+        Ok(out)
     }
 
     /// Creates or replaces the file at `path` with the `len` bytes of `src`.
@@ -710,5 +775,32 @@ mod tests {
         a.upload_limited("/grande.bin", &mut &big[..], big.len() as u64, 0, &mut |_| true).unwrap();
         assert_eq!(fake.content("/grande.bin"), big);
         assert_eq!(fake.throttled(), 3);
+    }
+
+    #[test]
+    fn read_range_pins_revision_and_uses_closed_range() {
+        let fake = Fake::start();
+        let data_v1 = bytes(200_000);
+        fake.put_file("/clip.mp4", &data_v1);
+        let a = fake.account();
+        assert_eq!(a.read_range("/clip.mp4", 1, 1000, 5000, &|| true).unwrap(), &data_v1[1000..5000]);
+
+        // Overwriting the file with new bytes creates a new revision; session 1 stays pinned to rev v1.
+        let data_v2 = vec![0xAAu8; 200_000];
+        fake.put_file("/clip.mp4", &data_v2);
+        assert_eq!(a.read_range("/clip.mp4", 1, 5000, 9000, &|| true).unwrap(), &data_v1[5000..9000]);
+
+        // Opening a new preview stream (session 2) resolves the overwritten v2 revision and pins it.
+        assert_eq!(a.read_range("/clip.mp4", 2, 1000, 5000, &|| true).unwrap(), &data_v2[1000..5000]);
+        assert_eq!(a.read_range("/clip.mp4", 2, 5000, 9000, &|| true).unwrap(), &data_v2[5000..9000]);
+
+        let spans = fake.range_spans();
+        assert_eq!(spans.len(), 4);
+        assert!(spans[0].0 == "/clip.mp4" && spans[0].1 == 1000 && spans[0].2 == Some(4999), "{spans:?}");
+        assert!(spans[1].0.starts_with("rev:") && spans[1].1 == 5000 && spans[1].2 == Some(8999), "{spans:?}");
+        assert!(spans[2].0 == "/clip.mp4" && spans[2].1 == 1000 && spans[2].2 == Some(4999), "{spans:?}");
+        assert!(spans[3].0.starts_with("rev:") && spans[3].0 != spans[1].0 && spans[3].1 == 5000 && spans[3].2 == Some(8999), "{spans:?}");
+
+        assert_eq!(a.read_range("/clip.mp4", 2, 0, 100, &|| false).unwrap_err(), crate::CANCELLED);
     }
 }
