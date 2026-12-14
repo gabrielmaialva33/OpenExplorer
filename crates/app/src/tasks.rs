@@ -1066,8 +1066,21 @@ pub fn arrived(s: &mut State, answer: Answer) -> bool {
             changed
         }
         Answer::Ended { job, record, did } => {
+            let task_name = s
+                .tasks
+                .sched
+                .running
+                .as_ref()
+                .filter(|r| r.job == job)
+                .and_then(|run| s.tasks.file.tasks.iter().find(|t| t.id == run.id))
+                .map(|t| t.name.clone());
             // A run stopped as the app began to quit was recorded then.
             let Some(run) = s.tasks.sched.running.take_if(|r| r.job == job) else { return false };
+            if !s.headless
+                && let Some(name) = task_name.as_deref()
+            {
+                crate::notify_badge::on_task_ended(s, name, &record);
+            }
             // The task may have been deleted meanwhile.
             if let Some(task) = s.tasks.file.tasks.iter_mut().find(|t| t.id == run.id) {
                 task.record(record);

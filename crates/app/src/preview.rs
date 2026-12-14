@@ -77,12 +77,16 @@ pub struct Previews {
     latest: Arc<AtomicU64>,
     /// System `libheif` was already seen missing in this process, so subsequent HEIF/HEIC files
     /// skip decoding/downloading and go straight to Windows' thumbnail or the fallback card.
-    heif_unavailable: bool,
+    pub(crate) heif_unavailable: bool,
 }
 
 impl Previews {
     pub fn start(&mut self, images: ImageCache) {
         self.images = Some(images);
+    }
+
+    pub(crate) fn images(&self) -> Option<&ImageCache> {
+        self.images.as_ref()
     }
 
     /// A new number for a document shown on the text sheet without a file (see
@@ -147,13 +151,20 @@ enum Shown {
     Pdf(Box<preview_pdf::Doc>),
     /// A video or an audio file, opening or playing (`is_audio` tells which).
     Media(Player),
+    /// A macOS Quick Look preview of `.docx`, `.xlsx`, or `.pages`.
+    Office(Box<crate::preview_office::OfficePreview>),
     /// No picture, and why.
     Failed(String),
 }
 
-/// Whether Space previews `e`: an image, a text file, a PDF, a video or an audio file.
+/// Whether Space previews `e`: an image, a text file, a PDF, a video or audio file, or (on macOS)
+/// an Office document (`.docx`, `.xlsx`, `.pages`).
 fn previewable(e: &Entry) -> bool {
-    e.kind() == Kind::Image || preview_text::form(e).is_some() || preview_pdf::is_pdf(e) || is_media(e)
+    e.kind() == Kind::Image
+        || preview_text::form(e).is_some()
+        || preview_pdf::is_pdf(e)
+        || is_media(e)
+        || (crate::preview_office::is_supported() && crate::preview_office::is_office_entry(e))
 }
 
 /// Whether `e` is a video or an audio file.
@@ -310,6 +321,9 @@ pub fn start(s: &mut State) {
     if let Shown::Media(player) = &lb.shown {
         player.pause();
     }
+    if let Shown::Office(office) = &mut lb.shown {
+        office.cleanup();
+    }
     lb.seq = seq;
     lb.landed = false;
     lb.reading = false;
@@ -325,6 +339,9 @@ pub fn start(s: &mut State) {
     }
     if is_media(&e) {
         return start_media(s, e, loc, seq);
+    }
+    if crate::preview_office::is_supported() && crate::preview_office::is_office_entry(&e) {
+        return start_office(s, e, loc, seq);
     }
     let can_decode = decodes(&e) && !(s.previews.heif_unavailable && is_heif(&e));
     let Some(lb) = &mut s.preview else { return };
@@ -412,6 +429,88 @@ fn start_text(s: &mut State, e: Entry, form: Form, loc: Location, seq: u64) {
     if let Some(lb) = &mut s.preview {
         lb.reading = true;
     }
+}
+
+/// Starts a macOS Quick Look preview for `.docx`, `.xlsx`, or `.pages` (local path directly, or
+/// remote Drive/server bytes written to a temporary [`crate::preview_office::TempOfficeFile`]).
+fn start_office(s: &mut State, e: Entry, loc: Location, seq: u64) {
+    let Some(lb) = &mut s.preview else { return };
+    if e.size.is_some_and(|n| n > crate::preview_office::CAP) {
+        lb.shown = Shown::Failed(too_large(crate::preview_office::CAP));
+        return;
+    }
+    if !crate::preview_office::is_supported() {
+        lb.shown = Shown::Failed(t!("preview.office_unavailable").into());
+        return;
+    }
+    match &loc {
+        Location::Local(_) | Location::Found(_) => {
+            let Some(path) = loc.local_path(&e) else { return };
+            lb.shown = Shown::Office(Box::new(crate::preview_office::OfficePreview::new(
+                crate::preview_office::OfficeSource::Local(path),
+            )));
+            return;
+        }
+        Location::Mock(_) | Location::Computer => {
+            lb.shown = Shown::Failed(t!("preview.office_unavailable").into());
+            return;
+        }
+        Location::Drive { .. } | Location::DriveSearch(_) | Location::Server { .. } => {
+            lb.shown = Shown::Loading;
+            if s.previews.images.is_none() {
+                return;
+            }
+        }
+    }
+    let (latest, doing, ext) = (
+        s.previews.latest.clone(),
+        t!("preview.read_the_file"),
+        e.ext().unwrap_or_default(),
+    );
+    match &loc {
+        Location::Drive { .. } | Location::DriveSearch(_) => {
+            let Some(email) = crate::actions::item_account(&loc, &e).map(str::to_string) else { return };
+            let file = crate::actions::drive_file(&e);
+            let work = move |d: &openexplorer_gdrive::Drive| {
+                let bytes = read_drive(d, &file, &latest, seq, crate::preview_office::CAP)?;
+                crate::preview_office::TempOfficeFile::write(seq, &ext, &bytes)
+            };
+            crate::drive_task(s, &email, doing, work, move |result| Msg::PreviewOffice { seq, result });
+        }
+        Location::Server { server, .. } => {
+            let Some(path) = crate::servers::path_of(&loc, &e) else { return };
+            let (pool, server) = (s.servers.pool.clone(), (**server).clone());
+            crate::background(s, move |emit| {
+                let result = crate::catch_panic(doing, || {
+                    let bytes = read_server(&pool, &server, &path, &latest, seq, crate::preview_office::CAP)?;
+                    crate::preview_office::TempOfficeFile::write(seq, &ext, &bytes)
+                });
+                emit(Msg::PreviewOffice { seq, result });
+            });
+        }
+        Location::Local(_) | Location::Found(_) | Location::Mock(_) | Location::Computer => return,
+    }
+    if let Some(lb) = &mut s.preview {
+        lb.reading = true;
+    }
+}
+
+/// Installs a downloaded temporary Office document into the active Quick Look preview, or drops
+/// the temporary file immediately if the preview moved on or closed.
+pub fn arrived_office(s: &mut State, seq: u64, result: Result<crate::preview_office::TempOfficeFile, String>) {
+    let Some(lb) = &mut s.preview else { return };
+    if lb.seq != seq {
+        drop(result);
+        return;
+    }
+    lb.reading = false;
+    lb.shown = match result {
+        Ok(temp) => Shown::Office(Box::new(crate::preview_office::OfficePreview::new(
+            crate::preview_office::OfficeSource::Temp(temp),
+        ))),
+        Err(why) if why.is_empty() => Shown::Loading,
+        Err(why) => Shown::Failed(why),
+    };
 }
 
 /// Reads PDF `e` in `loc` on a thread, at most [`CAP`]: its bytes come as [`Msg::Preview`], and
@@ -1136,9 +1235,12 @@ fn step(s: &mut State, by: isize) {
 /// Closes the preview, stopping a read still on its way and the sound of what plays, and gives
 /// the keys back to its pane with the cursor's item in view.
 pub fn close(s: &mut State, tx: &mut Tx) {
-    let Some(lb) = s.preview.take() else { return };
+    let Some(mut lb) = s.preview.take() else { return };
     if let Shown::Media(player) = &lb.shown {
         player.pause();
+    }
+    if let Shown::Office(office) = &mut lb.shown {
+        office.cleanup();
     }
     s.previews.latest.fetch_add(1, Ordering::Relaxed);
     let p = lb.pane;
@@ -1155,11 +1257,171 @@ pub fn close(s: &mut State, tx: &mut Tx) {
 /// ending. What plays stops at once, since the last frame drawn may still hold the video, and a
 /// read on its way stops.
 pub fn end(s: &mut State) {
-    let Some(lb) = s.preview.take() else { return };
+    let Some(mut lb) = s.preview.take() else { return };
     if let Shown::Media(player) = &lb.shown {
         player.pause();
     }
+    if let Shown::Office(office) = &mut lb.shown {
+        office.cleanup();
+    }
     s.previews.latest.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Whether the active preview item can be exported or copied as WebP (`Shown::Image` ready or
+/// `Shown::Pdf` opened).
+pub(crate) fn can_export_webp(lb: &Lightbox) -> bool {
+    match &lb.shown {
+        Shown::Image(image) => image.is_ready() && image.error().is_none(),
+        Shown::Pdf(doc) => doc.opened(),
+        _ => false,
+    }
+}
+
+/// Encodes the currently previewed image or PDF page as WebP (+ PNG fallback) off the UI thread
+/// and emits [`Msg::WebpReadyForCopy`].
+pub(crate) fn copy_as_webp(s: &mut State) {
+    let Some(lb) = &s.preview else { return };
+    let seq = lb.seq;
+    match &lb.shown {
+        Shown::Image(image) if image.is_ready() && image.error().is_none() => {
+            let Some((w, h, rgba)) = image.pixels().to_rgba() else {
+                crate::fail(s, tr!("preview.webp_error", error = t!("preview.couldnt_read_this_image")));
+                return;
+            };
+            crate::background(s, move |emit| {
+                let result = crate::catch_panic(t!("preview.copy_as_webp"), || {
+                    crate::preview_webp::encode_rgba_to_webp_and_png(w, h, &rgba)
+                });
+                emit(Msg::WebpReadyForCopy { seq, result });
+            });
+        }
+        Shown::Pdf(doc) if doc.opened() => {
+            let page = doc.current_page();
+            let rx = doc.export_page(page);
+            crate::background(s, move |emit| {
+                let result = crate::catch_panic(t!("preview.copy_as_webp"), || {
+                    let (w, h, rgba) = rx.recv().map_err(|_| t!("preview.couldnt_read_this_pdf").to_string())??;
+                    crate::preview_webp::encode_rgba_to_webp_and_png(w, h, &rgba)
+                });
+                emit(Msg::WebpReadyForCopy { seq, result });
+            });
+        }
+        _ => {}
+    }
+}
+
+/// Prompts for a `.webp` destination path and saves the currently previewed image or PDF page off
+/// the UI thread, emitting [`Msg::WebpSaved`].
+pub(crate) fn save_as_webp(s: &mut State, tx: &mut Tx) {
+    let Some(lb) = &s.preview else { return };
+    let seq = lb.seq;
+    let entry = &lb.items[lb.at];
+    let pdf_page = match &lb.shown {
+        Shown::Image(image) if image.is_ready() && image.error().is_none() => None,
+        Shown::Pdf(doc) if doc.opened() => Some(doc.current_page() + 1),
+        _ => return,
+    };
+    let suggested = crate::preview_webp::suggested_webp_name(&entry.name, pdf_page);
+    let dir = match &lb.loc {
+        Location::Local(d) => Some(d.clone()),
+        Location::Found(_) => lb.loc.local_path(entry).and_then(|p| p.parent().map(Path::to_path_buf)),
+        _ => None,
+    };
+    let options = rune::FileDialogOptions {
+        title: t!("preview.save_as_webp_title").into(),
+        directory: dir,
+        file_name: Some(suggested),
+        ..Default::default()
+    }
+    .filter(t!("preview.webp_filter"), &["webp"]);
+    tx.save_file(options, move |s: &mut State, res, _| {
+        let path = match res {
+            Ok(Some(path)) => path,
+            Ok(None) => return,
+            Err(err) => {
+                crate::fail(s, tr!("preview.webp_error", error = err));
+                return;
+            }
+        };
+        let Some(lb) = &s.preview else { return };
+        if lb.seq != seq {
+            return;
+        }
+        match &lb.shown {
+            Shown::Image(image) if image.is_ready() && image.error().is_none() => {
+                let Some((w, h, rgba)) = image.pixels().to_rgba() else {
+                    crate::fail(s, tr!("preview.webp_error", error = t!("preview.couldnt_read_this_image")));
+                    return;
+                };
+                crate::background(s, move |emit| {
+                    let result = crate::catch_panic(t!("preview.save_as_webp"), || {
+                        let webp = crate::preview_webp::encode_rgba_to_webp(w, h, &rgba)?;
+                        crate::preview_webp::write_webp_file(&path, &webp)
+                    });
+                    emit(Msg::WebpSaved { seq, path, result });
+                });
+            }
+            Shown::Pdf(doc) if doc.opened() => {
+                let page = doc.current_page();
+                let rx = doc.export_page(page);
+                crate::background(s, move |emit| {
+                    let result = crate::catch_panic(t!("preview.save_as_webp"), || {
+                        let (w, h, rgba) = rx.recv().map_err(|_| t!("preview.couldnt_read_this_pdf").to_string())??;
+                        let webp = crate::preview_webp::encode_rgba_to_webp(w, h, &rgba)?;
+                        crate::preview_webp::write_webp_file(&path, &webp)
+                    });
+                    emit(Msg::WebpSaved { seq, path, result });
+                });
+            }
+            _ => {}
+        }
+    });
+}
+
+/// Applies the background WebP file save outcome ([`Msg::WebpSaved`]).
+pub fn webp_saved(s: &mut State, seq: u64, path: PathBuf, result: Result<(), String>) {
+    if s.preview.as_ref().is_none_or(|lb| lb.seq != seq) {
+        return;
+    }
+    match result {
+        Ok(()) => {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            s.status = tr!("preview.saved_webp", name);
+        }
+        Err(err) => crate::fail(s, err),
+    }
+}
+
+/// Writes the background-encoded WebP (+ optional PNG fallback) clipboard offer ([`Msg::WebpReadyForCopy`]).
+pub fn webp_ready_for_copy(
+    s: &mut State,
+    seq: u64,
+    result: Result<(Vec<u8>, Option<Vec<u8>>), String>,
+    tx: &mut Tx,
+) {
+    if s.preview.as_ref().is_none_or(|lb| lb.seq != seq) {
+        return;
+    }
+    match result {
+        Ok((webp, png)) => {
+            match crate::preview_webp::build_clipboard_offer(Arc::from(webp), png.map(Arc::from)) {
+                Ok(offer) => tx.copy_formats_then(offer, move |s: &mut State, res, _| {
+                    if s.preview.as_ref().is_none_or(|lb| lb.seq != seq) {
+                        return;
+                    }
+                    match res {
+                        Ok(()) => s.status = t!("preview.copied_as_webp").into(),
+                        Err(err) => crate::fail(s, tr!("preview.webp_error", error = err)),
+                    }
+                }),
+                Err(err) => crate::fail(s, err),
+            }
+        }
+        Err(err) => crate::fail(s, err),
+    }
 }
 
 /// Abrir and Enter: the file in its program, as the pane's Abrir does, and the preview closes.
@@ -1347,6 +1609,7 @@ pub fn settled(s: &State) -> bool {
         Some(Lightbox { shown: Shown::Image(image), .. }) => image.is_ready(),
         Some(Lightbox { shown: Shown::Pdf(doc), pdf_zoom, .. }) => doc.settled(*pdf_zoom),
         Some(Lightbox { shown: Shown::Media(player), .. }) => !matches!(player.state(), PlayerState::Loading | PlayerState::Failed(_)),
+        Some(Lightbox { shown: Shown::Office(_), .. }) => true,
         Some(Lightbox { shown: Shown::Shell(_), .. }) => false,
         Some(Lightbox { shown: Shown::Loading, reading, .. }) => !reading,
         _ => true,
@@ -1423,10 +1686,29 @@ pub fn layer(s: &State, k: &Kit, window: [f32; 2], scale: f32, layer: &mut Vec<E
             root = root.child(counter(k, lb, window, None, MEDIA_BAR_W));
         }
         root
+    } else if let Shown::Office(office) = &lb.shown {
+        match office.attach_once() {
+            Ok(()) => {
+                let sheet = col()
+                    .key(format!("preview-office-card-{}", lb.seq))
+                    .w_full()
+                    .h_full()
+                    .padding(8.0)
+                    .on_background_press(|_: &mut State| {})
+                    .child(el().key(format!("preview-office-{}", lb.seq)).w_full().h_full().native_view(office.view()));
+                let card = ui::popup_surface(k, sheet).pin(Some(44.0), Some(56.0), Some(44.0), Some(56.0));
+                let mut root = waiting_root(None).child(card).child(header(s, k, lb, e));
+                if many {
+                    root = root.child(counter(k, lb, window, None, 0.0));
+                }
+                root
+            }
+            Err(why) => waiting_root(None).child(fallback(k, e, &why)),
+        }
     } else {
         let card = match &lb.shown {
             Shown::Image(image) if image.is_ready() => fallback(k, e, t!("preview.couldnt_read_this_image")),
-            Shown::Loading | Shown::Shell(_) | Shown::Image(_) | Shown::Doc(_) | Shown::Pdf(_) | Shown::Media(_) => loading(k, e),
+            Shown::Loading | Shown::Shell(_) | Shown::Image(_) | Shown::Doc(_) | Shown::Pdf(_) | Shown::Media(_) | Shown::Office(_) => loading(k, e),
             Shown::Failed(why) => fallback(k, e, why),
         };
         waiting_root(None).child(card)
@@ -1484,6 +1766,37 @@ fn header(s: &State, k: &Kit, lb: &Lightbox, e: &Entry) -> El {
         .on_background_press(|_: &mut State| {})
         .child(words)
         .child(el().size(1.0, 16.0).mx(2.0).fill(k.c.border_base));
+    let bar = if can_export_webp(lb) {
+        let copy_btn = crate::rules_ui::icon_btn(
+            k,
+            "image-preview-copy-webp".into(),
+            &icons::M_COPY,
+            t!("preview.copy_as_webp"),
+            true,
+            false,
+            copy_as_webp,
+        )
+        .size(24.0, 24.0);
+        let save_btn = row()
+            .key("image-preview-save-webp")
+            .role("button")
+            .label(t!("preview.save_as_webp").to_string())
+            .help(t!("preview.save_as_webp").to_string())
+            .size(24.0, 24.0)
+            .center()
+            .radius(7.0)
+            .instant_changes()
+            .transition_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, k.c.border_focus)
+            .cursor(Cursor::Pointer)
+            .hover_fill(k.alpha(k.c.text_base, 0.08))
+            .on_press(save_as_webp)
+            .child(icon(&icons::DOWNLOAD, 15.0).color(k.c.icon_muted));
+        bar.child(copy_btn).child(save_btn)
+    } else {
+        bar
+    };
     let bar = if preview_text::form(e).is_some() || preview_pdf::is_pdf(e) {
         let wide = if preview_pdf::is_pdf(e) { lb.pdf_zoom == Zoom::Width } else { wide(lb) };
         let (glyph, label) = if wide { (&icons::FOLD_HORIZONTAL, t!("preview.reading_width")) } else { (&icons::UNFOLD_HORIZONTAL, t!("preview.full_width")) };
@@ -4212,5 +4525,64 @@ mod tests {
         player.play();
         assert!(!player.is_audio());
         player.pause();
+    }
+
+    #[test]
+    fn stale_webp_export_or_copy_does_not_surface_error_or_copy_after_close_or_step() {
+        let valid_webp = crate::preview_webp::encode_rgba_to_webp(2, 2, &[255u8; 16]).unwrap();
+
+        // 1. Preview closed (`s.preview = None`): stale errors and stale copy payload are ignored.
+        let mut rt = rune::Runtime::new(init(), ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+        rt.update(|s, tx| {
+            assert!(s.preview.is_none());
+            webp_saved(s, 1, PathBuf::from("closed.webp"), Err("cancelled".into()));
+            assert!(s.status.is_empty(), "stale save error must not set status after close: {}", s.status);
+            assert!(s.status_alert.is_empty(), "stale save error must not set status_alert after close: {}", s.status_alert);
+
+            webp_ready_for_copy(s, 1, Err("cancelled".into()), tx);
+            assert!(s.status.is_empty(), "stale copy error must not set status after close: {}", s.status);
+            assert!(s.status_alert.is_empty(), "stale copy error must not set status_alert after close: {}", s.status_alert);
+
+            webp_ready_for_copy(s, 1, Ok((valid_webp.clone(), None)), tx);
+        });
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, _| {
+            assert!(
+                s.status.is_empty(),
+                "stale copy payload must not emit clipboard copy after close: {}",
+                s.status
+            );
+        });
+
+        // 2. Preview stepped to another file (`lb.seq != stale_seq`): stale errors and copy are ignored.
+        let mut s = state_on(0, &["a.pdf", "b.txt"], "a.pdf");
+        open(&mut s, 0);
+        let first_seq = s.preview.as_ref().unwrap().seq;
+        step(&mut s, 1);
+        let second_seq = s.preview.as_ref().unwrap().seq;
+        assert_ne!(first_seq, second_seq);
+        s.status.clear();
+        s.status_alert.clear();
+
+        let mut rt = rune::Runtime::new(s, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+        rt.update(|s, tx| {
+            webp_saved(s, first_seq, PathBuf::from("stepped.webp"), Err("cancelled".into()));
+            assert!(s.status.is_empty(), "stale save error must not set status after step: {}", s.status);
+            assert!(s.status_alert.is_empty(), "stale save error must not set status_alert after step: {}", s.status_alert);
+
+            webp_ready_for_copy(s, first_seq, Err("cancelled".into()), tx);
+            assert!(s.status.is_empty(), "stale copy error must not set status after step: {}", s.status);
+            assert!(s.status_alert.is_empty(), "stale copy error must not set status_alert after step: {}", s.status_alert);
+
+            webp_ready_for_copy(s, first_seq, Ok((valid_webp, None)), tx);
+        });
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, _| {
+            assert!(
+                s.status.is_empty(),
+                "stale copy payload must not emit clipboard copy after step: {}",
+                s.status
+            );
+        });
     }
 }

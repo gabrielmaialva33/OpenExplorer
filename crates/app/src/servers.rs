@@ -541,6 +541,7 @@ fn child_place(place: &str, name: &str) -> String {
 /// each in the queue, several at once; then `then` (Recortar: deleting them from the server).
 pub fn download(s: &mut State, from: &Location, items: Vec<Entry>, dst: PathBuf, then: Then, reload: Vec<Location>) {
     let Location::Server { server, .. } = from else { return };
+    let src_server = (**server).clone();
     let paths: Vec<String> = items.iter().filter_map(|e| path_of(from, e)).collect();
     let to = End::local(&dst);
     let batch = transfers::queue(&mut s.transfers, s.waker.clone(), Op::Download, items.iter().map(|e| (end(from, Some(&e.name)), to.clone())));
@@ -648,7 +649,12 @@ pub fn download(s: &mut State, from: &Location, items: Vec<Entry>, dst: PathBuf,
                                 modified: None,
                                 kind: conflict::kind_of(&raw_name, false, None),
                             });
-                            match res.resolve(FileInfo::entry(e, src_root.clone()), dst_info, renamed_name, || p.cancelled()) {
+                            let src_ref = (!e.is_dir).then(|| crate::compare::CompareRef::Server {
+                                server: Box::new(src_server.clone()),
+                                path: paths[i].clone(),
+                            });
+                            let dst_ref = (!desired.is_dir()).then(|| crate::compare::CompareRef::Local(desired.clone()));
+                            match res.resolve_with_refs(FileInfo::entry(e, src_root.clone()), dst_info, src_ref, dst_ref, renamed_name, || p.cancelled()) {
                                 Decision::Cancel => return Err(CANCELLED.into()),
                                 Decision::Skip => {
                                     p.skip();
@@ -681,7 +687,7 @@ pub fn download(s: &mut State, from: &Location, items: Vec<Entry>, dst: PathBuf,
         };
         let mut kept = false;
         let place = if e.is_dir { child_place(&src_root, &e.name) } else { src_root.clone() };
-        if let Err(err) = fetch(c, &paths[i], e.is_dir, e.modified, &local, created, &place, resolver.as_ref(), &mut kept, p, 0) {
+        if let Err(err) = fetch(c, &src_server, &paths[i], e.is_dir, e.modified, &local, created, &place, resolver.as_ref(), &mut kept, p, 0) {
             // What arrived of an item cancelled midway is no use (never remove pre-existing files/folders).
             if err == CANCELLED && created {
                 let _ = if e.is_dir { std::fs::remove_dir_all(&local) } else { std::fs::remove_file(&local) };
@@ -704,6 +710,7 @@ pub fn download(s: &mut State, from: &Location, items: Vec<Entry>, dst: PathBuf,
 #[allow(clippy::too_many_arguments)]
 fn fetch(
     c: &mut dyn Conn,
+    server: &Server,
     path: &str,
     is_dir: bool,
     modified: Option<SystemTime>,
@@ -753,7 +760,12 @@ fn fetch(
                             modified: None,
                             kind: conflict::kind_of(&raw_name, desired.is_dir(), None),
                         });
-                        match res.resolve(FileInfo::remote(&it, src_place.to_string()), dst_info, renamed, || p.cancelled()) {
+                        let src_ref = (!it.is_dir).then(|| crate::compare::CompareRef::Server {
+                            server: Box::new(server.clone()),
+                            path: child(path, &it.name),
+                        });
+                        let dst_ref = (!desired.is_dir()).then(|| crate::compare::CompareRef::Local(desired.clone()));
+                        match res.resolve_with_refs(FileInfo::remote(&it, src_place.to_string()), dst_info, src_ref, dst_ref, renamed, || p.cancelled()) {
                             Decision::Cancel => return Err(CANCELLED.into()),
                             Decision::Skip => {
                                 *kept = true;
@@ -781,7 +793,7 @@ fn fetch(
                 }
             };
             let next_place = if it.is_dir { child_place(src_place, &it.name) } else { src_place.to_string() };
-            fetch(c, &child(path, &it.name), it.is_dir, it.modified, &to, child_created, &next_place, resolver, kept, p, depth + 1)?;
+            fetch(c, server, &child(path, &it.name), it.is_dir, it.modified, &to, child_created, &next_place, resolver, kept, p, depth + 1)?;
         }
         return Ok(());
     }
@@ -835,6 +847,7 @@ pub fn upload(s: &mut State, sources: Vec<PathBuf>, to: &Location, remove: bool,
     let may_have_more = sources.len() > 1 || sources.iter().any(|p| p.is_dir());
     let resolver = crate::actions::make_resolver(s, op, may_have_more, &batch);
     let dst_place = dest.text;
+    let dst_server = server.clone();
     let measured = sources.clone();
     let listed = dir.clone();
     let (by_path, files): (bool, Vec<bool>) = (server.protocol.by_path(), sources.iter().map(|p| !p.is_dir()).collect());
@@ -904,7 +917,12 @@ pub fn upload(s: &mut State, sources: Vec<PathBuf>, to: &Location, remove: bool,
                                 modified: None,
                                 kind: conflict::kind_of(&name, is_dir, None),
                             });
-                            match resolver.resolve(src_info, FileInfo::remote(&ex, dst_place.clone()), renamed, || p.cancelled()) {
+                            let src_ref = (!is_dir).then(|| crate::compare::CompareRef::Local(src.to_path_buf()));
+                            let dst_ref = (!ex.is_dir).then(|| crate::compare::CompareRef::Server {
+                                server: Box::new(dst_server.clone()),
+                                path: child(&dir, &ex.name),
+                            });
+                            match resolver.resolve_with_refs(src_info, FileInfo::remote(&ex, dst_place.clone()), src_ref, dst_ref, renamed, || p.cancelled()) {
                                 Decision::Cancel => Action::Cancel,
                                 Decision::Skip => Action::Skip,
                                 Decision::Replace if !is_dir && !ex.is_dir => {
@@ -972,7 +990,7 @@ pub fn upload(s: &mut State, sources: Vec<PathBuf>, to: &Location, remove: bool,
                 Action::Send { target, is_dir, merge, replace, .. } => {
                     let mut kept = false;
                     let place = if is_dir { child_place(&dst_place, &sources[*i].file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()) } else { dst_place.clone() };
-                    let r = send(c, &sources[*i], &target, merge, &place, &resolver, &mut kept, p);
+                    let r = send(c, &dst_server, &sources[*i], &target, merge, &place, &resolver, &mut kept, p);
                     if let Err(e) = r {
                         // What a cancelled send left is removed, unless it was there before: a
                         // folder merged into, or a file this one replaces.
@@ -1010,7 +1028,7 @@ pub(crate) fn free_name(name: &str, is_dir: bool, taken: &HashSet<String>) -> St
 
 /// A file or a folder and all it holds, from the computer to `target` on the server.
 #[allow(clippy::too_many_arguments)]
-fn send(c: &mut dyn Conn, src: &Path, target: &str, merge: bool, dst_place: &str, resolver: &Resolver, kept: &mut bool, p: &Progress) -> Result<(), String> {
+fn send(c: &mut dyn Conn, server: &Server, src: &Path, target: &str, merge: bool, dst_place: &str, resolver: &Resolver, kept: &mut bool, p: &Progress) -> Result<(), String> {
     if p.cancelled() {
         return Err(CANCELLED.into());
     }
@@ -1049,7 +1067,12 @@ fn send(c: &mut dyn Conn, src: &Path, target: &str, merge: bool, dst_place: &str
                         modified: None,
                         kind: conflict::kind_of(&raw_name, is_dir, None),
                     });
-                    match resolver.resolve(src_info, FileInfo::remote(ex, dst_place.to_string()), renamed, || p.cancelled()) {
+                    let src_ref = (!is_dir).then(|| crate::compare::CompareRef::Local(from.clone()));
+                    let dst_ref = (!ex.is_dir).then(|| crate::compare::CompareRef::Server {
+                        server: Box::new(server.clone()),
+                        path: child(target, &ex.name),
+                    });
+                    match resolver.resolve_with_refs(src_info, FileInfo::remote(ex, dst_place.to_string()), src_ref, dst_ref, renamed, || p.cancelled()) {
                         Decision::Cancel => return Err(CANCELLED.into()),
                         Decision::Skip => {
                             *kept = true;
@@ -1070,7 +1093,7 @@ fn send(c: &mut dyn Conn, src: &Path, target: &str, merge: bool, dst_place: &str
                 Ok(m) if !is_dir && most > 1 && m.is_file() && m.len() <= largest => small.push((to, from)),
                 _ => {
                     let next_place = if is_dir { child_place(dst_place, &child_name) } else { dst_place.to_string() };
-                    send(c, &from, &to, child_merge, &next_place, resolver, kept, p)?;
+                    send(c, server, &from, &to, child_merge, &next_place, resolver, kept, p)?;
                 }
             }
         }
@@ -2839,11 +2862,12 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let local = dir.join("x.bin");
         std::fs::write(&local, [0u8; 30]).unwrap();
+        let server = Server { id: "s".into(), name: "S".into(), protocol: Protocol::Dav, brand: None, host: "127.0.0.1".into(), port: 8080, user: String::new(), root: "/".into(), key: None, host_key: None, cert: None, connections: 1, implicit: false, base_id: String::new(), base_path: Vec::new(), base: None };
         let p = Progress::new(None);
-        send(&mut Resends(vec![10, 20, 5, 30]), &local, "/x.bin", false, "", &Resolver::fixed(conflict::Choice::Replace), &mut false, &p).unwrap();
+        send(&mut Resends(vec![10, 20, 5, 30]), &server, &local, "/x.bin", false, "", &Resolver::fixed(conflict::Choice::Replace), &mut false, &p).unwrap();
         assert_eq!(p.bytes.load(Ordering::Relaxed), 30);
         let p = Progress::new(None);
-        fetch(&mut Resends(vec![10, 20, 5, 30]), "/x.bin", false, None, &dir.join("y.bin"), true, "", None, &mut false, &p, 0).unwrap();
+        fetch(&mut Resends(vec![10, 20, 5, 30]), &server, "/x.bin", false, None, &dir.join("y.bin"), true, "", None, &mut false, &p, 0).unwrap();
         assert_eq!(p.bytes.load(Ordering::Relaxed), 30);
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -4488,6 +4488,7 @@ mod tests {
             // moveto to a new name in the same folder renames in place.
             Act::Rename => Cli(&["moveto"]),
             Act::BatchRename => GuiOnly("rules and a preview in a dialog"),
+            Act::Compare => GuiOnly("opens visual side-by-side/swipe image comparison or text diff in a dialog; `check` compares folders and hashes on the command line"),
             Act::AddStar | Act::RemoveStar => GuiOnly("Drive's stars have no command"),
             Act::CopyLink => GuiOnly("puts a sharing or public link on the clipboard; no command makes links"),
             Act::Share => GuiOnly("Drive's sharing dialog"),

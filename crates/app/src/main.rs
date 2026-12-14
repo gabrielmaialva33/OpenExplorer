@@ -18,6 +18,7 @@ mod batch_rename;
 mod cache;
 mod caches;
 mod cli;
+mod compare;
 mod conflict;
 mod downloads;
 mod dropbox;
@@ -39,6 +40,7 @@ mod mega;
 mod model;
 mod mounts;
 mod network;
+mod notify_badge;
 mod onedrive;
 mod ops;
 mod settings;
@@ -49,8 +51,10 @@ mod plugin_catalog;
 mod plugins;
 mod power;
 mod preview;
+mod preview_office;
 mod preview_pdf;
 mod preview_text;
+mod preview_webp;
 mod relay;
 mod rule_editor;
 mod rules_meta;
@@ -69,6 +73,7 @@ mod tasks_os;
 mod tasks_ui;
 mod tips;
 mod telegram;
+mod thumbnails;
 mod transfers;
 mod tray;
 mod tree;
@@ -216,6 +221,14 @@ enum Msg {
     /// A streaming media source opened for video or audio file number `seq` (see
     /// [`preview::arrived_stream`]), or why not.
     PreviewStream { seq: u64, result: Result<rune::MediaStream, String> },
+    /// An Office document downloaded to a temporary file for Quick Look preview.
+    PreviewOffice { seq: u64, result: Result<preview_office::TempOfficeFile, String> },
+    /// Background file fetch / diff result for the Compare modal.
+    CompareLoaded { seq: u64, result: Result<compare::CompareLoaded, String> },
+    /// Background WebP file export completed.
+    WebpSaved { seq: u64, path: PathBuf, result: Result<(), String> },
+    /// Background WebP (+ optional PNG fallback) encoding completed for clipboard copy.
+    WebpReadyForCopy { seq: u64, result: Result<(Vec<u8>, Option<Vec<u8>>), String> },
 }
 
 /// Which part of a listing a [`Msg::Listed`] is.
@@ -560,6 +573,12 @@ struct State {
     preview_zoom: rune_kit::ImageZoom,
     /// What every preview shares: the decoder and which image was asked for last.
     previews: preview::Previews,
+    /// Taskbar/Dock active transfer badge and desktop notification tracker.
+    notify: notify_badge::Tracker,
+    /// Grid view local photo and video thumbnail cache and demand tracker.
+    thumbs: thumbnails::ThumbStore,
+    /// Active visual image/text comparison modal (rendered above dialogs).
+    compare: Option<compare::CompareModal>,
     /// Opções' Licenças de terceiros, open over it (see [`licenses`]).
     licenses: Option<licenses::Licenses>,
     /// Loaded community JS plugins (`plugins/<id>/init.js`).
@@ -964,6 +983,9 @@ impl State {
             preview: None,
             preview_zoom: Default::default(),
             previews: Default::default(),
+            notify: Default::default(),
+            thumbs: Default::default(),
+            compare: None,
             licenses: None,
             plugins: Default::default(),
             plugin_catalog: Default::default(),
@@ -1541,6 +1563,9 @@ fn init() -> State {
         preview: None,
         preview_zoom: Default::default(),
         previews: Default::default(),
+        notify: Default::default(),
+        thumbs: Default::default(),
+        compare: None,
         licenses: None,
         plugins: Default::default(),
         plugin_catalog: Default::default(),
@@ -1565,6 +1590,7 @@ fn setup(s: &mut State, waker: Waker) {
     let fixed = tree::fixed_icons(&s.places, &s.local_drives).into_iter().chain(sysicons::home_key());
     s.icons.start(rune::ImageCache::new(waker.clone()), s.outbox.clone(), waker.clone(), fixed);
     s.previews.start(rune::ImageCache::new(waker.clone()));
+    s.thumbs.start(rune::ImageCache::new(waker.clone()), waker.clone());
     let combined: Waker = Arc::new(move || {
         waker();
         if let Some(aw) = ACCOUNT_WAKER.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -1598,6 +1624,15 @@ fn setup(s: &mut State, waker: Waker) {
     // A preview a scene opened, before there was a decoder.
     if s.preview.is_some() {
         preview::start(s);
+    }
+    if let Some(cmp) = &mut s.compare
+        && cmp.kind == compare::CompareKind::Image
+        && cmp.left.image.is_none()
+        && let compare::CompareRef::Mock { bytes: left_bytes } = cmp.left.target.clone()
+        && let compare::CompareRef::Mock { bytes: right_bytes } = cmp.right.target.clone()
+        && let Some(images) = s.previews.images()
+    {
+        cmp.apply_images(images, left_bytes, right_bytes);
     }
     // Disks mounted or removed while the app runs show in Este Computador at once.
     if !rune::is_headless() {
@@ -2049,6 +2084,8 @@ fn main_memory_warning(s: &mut State, _: &mut Tx) -> bool {
     }
     let keep = s.panes.iter().flat_map(|p| sysicons::keys_of(&p.entries, &p.loc)).collect();
     s.icons.trim_memory(keep);
+    let keep_thumbs = s.thumbs.active_keys();
+    s.thumbs.trim(&keep_thumbs);
     if !s.batch_rename_shown && s.batch_rename.is_none() {
         s.posters.clear();
     }
@@ -2303,6 +2340,10 @@ fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed: &mut bool
         Msg::PreviewPdf { seq, got } => preview::arrived_pdf(s, seq, got),
         Msg::PreviewMedia { seq, result } => preview::arrived_media(s, seq, result),
         Msg::PreviewStream { seq, result } => preview::arrived_stream(s, seq, result),
+        Msg::PreviewOffice { seq, result } => preview::arrived_office(s, seq, result),
+        Msg::CompareLoaded { seq, result } => compare::arrived(s, seq, result),
+        Msg::WebpSaved { seq, path, result } => preview::webp_saved(s, seq, path, result),
+        Msg::WebpReadyForCopy { seq, result } => preview::webp_ready_for_copy(s, seq, result, tx),
         Msg::Found { pane, request, result, info } => {
             if s.live[pane].load(Ordering::Relaxed) != request {
                 return;
@@ -2645,12 +2686,23 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     changed |= dragged_away(s, now, tx);
     changed |= preview::tick(s, now, tx);
+    s.thumbs.sync_panes(&s.panes, s.previews.heif_unavailable);
+    let thumbs_came = s.thumbs.tick();
+    changed |= thumbs_came;
+    for_picker |= thumbs_came;
+    if s.thumbs.heif_unavailable() {
+        s.previews.heif_unavailable = true;
+    }
+    if let Some(cmp) = &mut s.compare {
+        changed |= cmp.tick();
+    }
     refresh_drive_map(s);
     // A drag of files held near the edge of a list or tree scrolls it.
     if autoscroll::tick(&mut s.autoscroll, &s.edges, |p| (ui::list_key(p), ui::tree_key(p)), ui::HEADER_H, now, tx) {
         changed |= drag_scrolled(s);
     }
     dismiss_and_advance_dialogs(s, &mut changed);
+    notify_badge::poll(s);
     if for_picker && s.picker_shown {
         s.notify_picker();
     }
@@ -4001,8 +4053,35 @@ fn digit_key(ev: &KeyEvent, tx: &Tx) -> Option<usize> {
 /// (`pane_keys_anywhere`), while Explorar shows with nothing over it. They go to the pane the
 /// focus is in (its tree, its tabs, its bars), else the active one (a toolbar button, nothing).
 fn main_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if !s.is_placeholder && s.licenses.is_none() && !s.quit_asked && s.compare.is_some() {
+        if ev.key == Key::Escape {
+            compare::close(s);
+            return true;
+        }
+        if !ev.mods.cmd
+            && !ev.mods.ctrl
+            && !ev.mods.alt
+            && let Some(cmp) = &mut s.compare
+            && cmp.kind == compare::CompareKind::Image
+            && cmp.image_mode == compare::ImageCompareMode::Swipe
+        {
+            let step = if ev.mods.shift { compare::SWIPE_FINE_STEP } else { compare::SWIPE_STEP };
+            match ev.key {
+                Key::Left => {
+                    cmp.step_swipe(-step);
+                    return true;
+                }
+                Key::Right => {
+                    cmp.step_swipe(step);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        return false;
+    }
     // A menu or a question showing acts on the pane under it: its keys come first.
-    let covered = s.dialog.is_some() || s.preview.is_some() || s.licenses.is_some() || s.quit_asked
+    let covered = s.dialog.is_some() || s.compare.is_some() || s.preview.is_some() || s.licenses.is_some() || s.quit_asked
         || s.menu.is_some() || s.tree_menu.is_some() || s.address_menu.is_some() || s.address_field_menu.is_some()
         || s.popup.is_some() || s.transfer_menu.is_some() || s.more_menu_open || s.tab_menu.is_some()
         // A tab's name being typed keeps every key.
@@ -5465,6 +5544,8 @@ fn clash_scene(s: &mut State, many: bool) {
         op: transfers::Op::Download,
         src,
         dst,
+        src_ref: None,
+        dst_ref: None,
         renamed: "100.Code.S01E12.1080p.AMZN.WEB-DL.DD2.0.H.264.DUAL-alfaHD-Dinho (2).mp4".into(),
         may_have_more: many,
         apply_all: false,
@@ -6018,6 +6099,186 @@ fn plugins_flatten_confirm_scene(s: &mut State) {
         128,
         folders,
     ))));
+}
+
+fn scene_png_bytes(w: u32, h: u32, sun: bool) -> Vec<u8> {
+    let img = image::RgbaImage::from_fn(w, h, |x, y| {
+        let horizon = (h * 58) / 100;
+        let cx = (w * 78) / 100;
+        let cy = (h * 24) / 100;
+        let r = (w.min(h) / 9).max(6);
+        let dx = x.abs_diff(cx);
+        let dy = y.abs_diff(cy);
+        if sun && dx * dx + dy * dy <= r * r {
+            return image::Rgba([255, 243, 196, 255]);
+        }
+        let house_l = (w * 32) / 100;
+        let house_r = (w * 68) / 100;
+        let house_t = (h * 46) / 100;
+        let house_b = (h * 78) / 100;
+        let roof_t = (h * 26) / 100;
+        if x >= house_l && x <= house_r && y >= house_t && y <= house_b {
+            return if sun { image::Rgba([247, 239, 226, 255]) } else { image::Rgba([229, 217, 195, 255]) };
+        }
+        if y >= roof_t && y < house_t && house_t > roof_t {
+            let frac = (y - roof_t) as f32 / (house_t - roof_t) as f32;
+            let mid = (w as f32) * 0.5;
+            let half = ((house_r - house_l) as f32 * 0.56) * frac;
+            if (x as f32) >= mid - half && (x as f32) <= mid + half {
+                return if sun { image::Rgba([201, 70, 56, 255]) } else { image::Rgba([168, 86, 72, 255]) };
+            }
+        }
+        if y < horizon {
+            if sun { image::Rgba([83, 138, 216, 255]) } else { image::Rgba([122, 166, 224, 255]) }
+        } else if sun {
+            image::Rgba([72, 132, 55, 255])
+        } else {
+            image::Rgba([94, 148, 73, 255])
+        }
+    });
+    let mut buf = std::io::Cursor::new(Vec::new());
+    let _ = img.write_to(&mut buf, image::ImageFormat::Png);
+    buf.into_inner()
+}
+
+fn grid_scene(s: &mut State, mode: model::ViewMode) {
+    showcase::main_scene(s);
+    s.transfers.clear();
+    s.settings.pane_layout = settings::PaneLayout::One;
+    let dir = std::env::temp_dir().join("openexplorer-grid-scene");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::create_dir_all(dir.join("Plantas"));
+    let _ = std::fs::create_dir_all(dir.join("Contratos"));
+    let _ = std::fs::write(dir.join("retrato_fachada.png"), scene_png_bytes(160, 220, false));
+    let _ = std::fs::write(dir.join("panoramica_lote.png"), scene_png_bytes(280, 156, true));
+    let _ = std::fs::write(dir.join("fachada_v2.png"), scene_png_bytes(220, 165, true));
+    let _ = std::fs::write(
+        dir.join("planta_corte.svg"),
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><rect width="200" height="200" fill="#eef4fb"/><rect x="28" y="36" width="144" height="128" fill="none" stroke="#2563eb" stroke-width="6"/><line x1="28" y1="100" x2="172" y2="100" stroke="#2563eb" stroke-width="4"/></svg>"##,
+    );
+    let _ = std::fs::write(dir.join("Orçamento_revisado.pdf"), b"%PDF-1.4\n");
+    let _ = std::fs::write(dir.join("notas_obra.txt"), b"Checklist da obra\n");
+    let _ = std::fs::write(dir.join("visita_obra.mp4"), include_bytes!("../tests/data/clip.mp4"));
+
+    let ago = |hours: u64| Some(SystemTime::now() - std::time::Duration::from_secs(hours * 3600));
+    let item = |name: &str, is_dir: bool, hours: u64| -> Entry {
+        let path = dir.join(name);
+        let size = (!is_dir).then(|| std::fs::metadata(&path).map(|m| m.len()).unwrap_or(1024));
+        Entry {
+            id: name.into(),
+            name: name.into(),
+            is_dir,
+            size,
+            modified: ago(hours),
+            target: None,
+            mime: None,
+            md5: None,
+            starred: false,
+            drive_origin: None,
+        }
+    };
+    let entries = vec![
+        item("Contratos", true, 48),
+        item("Plantas", true, 20),
+        item("fachada_v2.png", false, 1),
+        item("Orçamento_revisado.pdf", false, 6),
+        item("notas_obra.txt", false, 8),
+        item("panoramica_lote.png", false, 2),
+        item("planta_corte.svg", false, 4),
+        item("retrato_fachada.png", false, 3),
+        item("visita_obra.mp4", false, 5),
+    ];
+    s.panes[0].go(Location::Local(dir));
+    s.panes[0].set_entries(Ok(entries));
+    s.panes[0].view_mode = mode;
+    s.panes[0].selected = ["panoramica_lote.png".to_string()].into();
+    s.panes[0].free = Some(684_500_000_000);
+}
+
+fn compare_images_scene(s: &mut State, swipe: bool) {
+    showcase::main_scene(s);
+    s.transfers.clear();
+    let left_bytes: Arc<[u8]> = Arc::from(scene_png_bytes(480, 320, false));
+    let right_bytes: Arc<[u8]> = Arc::from(scene_png_bytes(480, 320, true));
+    let mut left = compare::CompareSide::new(
+        "fachada_v1.png".into(),
+        r"D:\Projetos\Casa Jardins".into(),
+        Some(left_bytes.len() as u64),
+        compare::CompareRef::Mock { bytes: left_bytes },
+    );
+    let mut right = compare::CompareSide::new(
+        "fachada_v2.png".into(),
+        r"Meu Drive\Projetos\Casa Jardins".into(),
+        Some(right_bytes.len() as u64),
+        compare::CompareRef::Mock { bytes: right_bytes },
+    );
+    left.dimensions = Some([480, 320]);
+    right.dimensions = Some([480, 320]);
+    let mut modal = compare::CompareModal::new(
+        1,
+        compare::ComparePair { kind: compare::CompareKind::Image, left, right },
+    );
+    if swipe {
+        modal.set_image_mode(compare::ImageCompareMode::Swipe);
+        modal.set_split(0.5);
+    }
+    s.compare = Some(modal);
+}
+
+fn compare_text_scene(s: &mut State) {
+    showcase::main_scene(s);
+    s.transfers.clear();
+    let before = "[transfers]\nuploads = 2\ndownloads = 4\nsegmented_downloads = false\n\n[ui]\ntheme = \"Light\"\n";
+    let after = "[transfers]\nuploads = 4\ndownloads = 6\nsegmented_downloads = true\nsystem_notifications = true\n\n[ui]\ntheme = \"Light\"\n";
+    let left = compare::CompareSide::new(
+        "config_v1.toml".into(),
+        r"D:\Projetos\Casa Jardins".into(),
+        Some(before.len() as u64),
+        compare::CompareRef::Mock { bytes: Arc::from(before.as_bytes()) },
+    );
+    let right = compare::CompareSide::new(
+        "config_v2.toml".into(),
+        r"Meu Drive\Projetos\Casa Jardins".into(),
+        Some(after.len() as u64),
+        compare::CompareRef::Mock { bytes: Arc::from(after.as_bytes()) },
+    );
+    let diff = rune_kit::diff::FileDiff::between_with(
+        Some(left.display_label()),
+        Some(right.display_label()),
+        before,
+        after,
+        rune_kit::diff::DiffOptions::new(),
+    );
+    let mut modal = compare::CompareModal::new(
+        1,
+        compare::ComparePair { kind: compare::CompareKind::Text, left, right },
+    );
+    modal.apply_text_diff(diff, before.len() as u64, after.len() as u64);
+    s.compare = Some(modal);
+}
+
+fn clash_compare_scene(s: &mut State) {
+    showcase::conflict_scene(s);
+    let dir = std::env::temp_dir().join("openexplorer-clash-compare-scene");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let src_path = dir.join("src_fachada.png");
+    let dst_path = dir.join("dst_fachada.png");
+    let src_bytes = scene_png_bytes(480, 320, true);
+    let dst_bytes = scene_png_bytes(480, 320, false);
+    let _ = std::fs::write(&src_path, &src_bytes);
+    let _ = std::fs::write(&dst_path, &dst_bytes);
+    if let Some(actions::Dialog::Conflict(prompt)) = &mut s.dialog {
+        prompt.src.name = "fachada_render_final.png".into();
+        prompt.src.kind = model::Kind::Image;
+        prompt.src.size = Some(6_812_004);
+        prompt.dst.name = "fachada_render_final.png".into();
+        prompt.dst.kind = model::Kind::Image;
+        prompt.dst.size = Some(6_502_110);
+        prompt.renamed = "fachada_render_final (2).png".into();
+        prompt.src_ref = Some(compare::CompareRef::Local(src_path));
+        prompt.dst_ref = Some(compare::CompareRef::Local(dst_path));
+    }
 }
 
 /// A folder of sample files in %TEMP% (a README, a Rust file, a spreadsheet as CSV, notes, a
@@ -6590,7 +6851,11 @@ fn main() {
                 view.menu = Some("wheel");
                 s.dialog = Some(actions::Dialog::Options(Box::new(view)));
             }),
-            ("options-transfers", |s| s.dialog = Some(actions::Dialog::Options(Box::new(settings::OptionsView::open(settings::OptionsTab::Transfers, &s.settings))))),
+            ("options-transfers", |s| {
+                let mut view = settings::OptionsView::open(settings::OptionsTab::Transfers, &s.settings);
+                view.at_end = true;
+                s.dialog = Some(actions::Dialog::Options(Box::new(view)));
+            }),
             ("options-experimental", |s| s.dialog = Some(actions::Dialog::Options(Box::new(settings::OptionsView::open(settings::OptionsTab::Experimental, &s.settings))))),
             // Opções › Geral at its end, where Sobre holds Licenças de terceiros.
             ("options-about", |s| about_scene(s, false, false)),
@@ -7106,6 +7371,12 @@ fn main() {
             }),
             ("plugins-games", plugins_games_scene),
             ("plugins-flatten-confirm", plugins_flatten_confirm_scene),
+            ("grid-medium", |s| grid_scene(s, model::ViewMode::MediumIcons)),
+            ("grid-large", |s| grid_scene(s, model::ViewMode::LargeIcons)),
+            ("compare-images", |s| compare_images_scene(s, false)),
+            ("compare-images-swipe", |s| compare_images_scene(s, true)),
+            ("compare-text", compare_text_scene),
+            ("clash-compare", clash_compare_scene),
         ],
         ..AppSpec::new("Open Explorer", (1280.0, 760.0), init, ui::view)
     };
@@ -7304,9 +7575,13 @@ fn main() {
         // A headless capture waits for the preview's picture to decode.
         .settle_ready(std::time::Duration::from_secs(5), |s: &State| {
             if s.is_placeholder {
-                SHARED_STATE.with(|c| c.borrow().as_ref().is_none_or(|st| preview::settled(st) && st.plugins.settled()))
+                SHARED_STATE.with(|c| {
+                    c.borrow().as_ref().is_none_or(|st| {
+                        preview::settled(st) && st.plugins.settled() && st.thumbs.settled() && compare::settled(st)
+                    })
+                })
             } else {
-                preview::settled(s) && s.plugins.settled()
+                preview::settled(s) && s.plugins.settled() && s.thumbs.settled() && compare::settled(s)
             }
         })
         .titlebar(rune::Titlebar::new(34.0))
@@ -7609,6 +7884,7 @@ fn main() {
             s.rule_editor_win = Some(rule_editor_handle);
             s.picker_win = Some(picker_handle);
             s.main_win = Some(main_handle.clone());
+            notify_badge::init(main_handle.clone());
             // The first copy's tray icon is the app's (see `NEW_WINDOW_AT`).
             s.tray = if new_window() { None } else { tray::start(main_handle.clone()) };
             // No tray came: nothing could bring a hidden window back.
@@ -12606,5 +12882,340 @@ mod tests {
         assert!(s.posters.want("https://example.invalid/b.jpg"));
         assert!(!main_memory_warning(&mut s, &mut tx));
         assert!(!s.posters.want("https://example.invalid/b.jpg"), "open batch-rename posters stay");
+    }
+
+    #[test]
+    fn context_menu_includes_compare_enabled_only_when_pair_is_valid() {
+        let dir = std::env::temp_dir().join(format!("oe-ctx-compare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Pasta")).unwrap();
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "two\n").unwrap();
+
+        let mk_entry = |name: &str, is_dir: bool| Entry {
+            id: name.into(),
+            name: name.into(),
+            is_dir,
+            size: (!is_dir).then_some(4),
+            modified: None,
+            target: None,
+            mime: None,
+            md5: None,
+            starred: false,
+            drive_origin: None,
+        };
+
+        let mut s = init();
+        s.panes[0].go(Location::Local(dir.clone()));
+        s.panes[0].set_entries(Ok(vec![
+            mk_entry("Pasta", true),
+            mk_entry("a.txt", false),
+            mk_entry("b.txt", false),
+        ]));
+        s.panes[0].selected = ["a.txt".to_string(), "b.txt".to_string()].into();
+        s.menu = Some((0, rune::PointerPress { x: 140.0, y: 180.0 }));
+
+        let mut rt = rune::Runtime::new(s, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        let compare_label = actions::Act::Compare.label();
+        let find_compare = |els: &[rune::ElementInfo]| {
+            els.iter()
+                .find(|e| {
+                    !e.exiting
+                        && (e.text.as_deref() == Some(compare_label) || e.label.as_deref() == Some(compare_label))
+                })
+                .cloned()
+        };
+        let enabled_item = find_compare(&rt.elements()).expect("Compare item in context menu");
+        assert!(!enabled_item.disabled, "Compare must be enabled for two comparable files");
+
+        // Switch selection to a folder -> Compare remains listed but disabled.
+        rt.update(|s, _| {
+            s.panes[0].selected = ["Pasta".to_string()].into();
+        });
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        let disabled_item = find_compare(&rt.elements()).expect("Compare item remains in menu");
+        assert!(disabled_item.disabled, "Compare must be disabled for a folder selection");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conflict_compare_opens_above_conflict_and_esc_keeps_conflict_open() {
+        for (w, h) in [(1280.0_f32, 800.0_f32), (900.0, 700.0)] {
+            let mut s = init();
+            clash_compare_scene(&mut s);
+            let mut rt = rune::Runtime::new(s, ui::view, (w, h), rune::Env::new(false, 1.0));
+            for _ in 0..3 {
+                rt.frame(1.0 / 60.0);
+            }
+            for key in ["conflict-compare", "conflict-cancel", "conflict-replace", "sw-conflict-all"] {
+                let el = rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("missing {key} at {w}x{h}"));
+                assert!(el.rect[2] > 0.0 && el.rect[3] > 0.0, "{key} empty at {w}x{h}: {:?}", el.rect);
+                assert!(
+                    el.rect[0] >= 0.0 && el.rect[1] >= 0.0 && el.rect[0] + el.rect[2] <= w + 0.5 && el.rect[1] + el.rect[3] <= h + 0.5,
+                    "{key} clipped at {w}x{h}: {:?}",
+                    el.rect
+                );
+            }
+
+            // Opening Compare from conflict keeps Dialog::Conflict open underneath, and Esc closes only Compare.
+            rt.update(|s, _| {
+                compare::open_from_conflict(s);
+                assert!(s.compare.is_some());
+                assert!(matches!(s.dialog, Some(actions::Dialog::Conflict(_))));
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(rt.presented("compare-dialog").is_some(), "compare-dialog shown above conflict");
+
+            rt.update(|s, tx| {
+                assert!(main_key_capture(
+                    s,
+                    &KeyEvent { key: Key::Escape, mods: Mods::default() },
+                    tx,
+                ));
+                assert!(s.compare.is_none(), "Esc closes only compare modal");
+                assert!(matches!(s.dialog, Some(actions::Dialog::Conflict(_))), "Conflict dialog stays open");
+            });
+        }
+
+        // A conflict without comparable refs (folders) hides conflict-compare.
+        let mut s = init();
+        clash_scene(&mut s, false);
+        let mut rt = rune::Runtime::new(s, ui::view, (900.0, 700.0), rune::Env::new(false, 1.0));
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.presented("conflict-compare").is_none(), "folder conflict must not show Compare button");
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("openexplorer-clash-compare-scene"));
+    }
+
+    #[test]
+    fn compare_modal_images_and_text_lay_out_at_desktop_and_narrow_sizes() {
+        for (w, h) in [(1280.0_f32, 800.0_f32), (900.0, 700.0)] {
+            for dark in [false, true] {
+                let mut s = init();
+                s.settings.theme = if dark { settings::Theme::Dark } else { settings::Theme::Light };
+                compare_images_scene(&mut s, false);
+                let cache = rune::ImageCache::new(Arc::new(|| {}));
+                if let Some(cmp) = &mut s.compare
+                    && let compare::CompareRef::Mock { bytes: l } = cmp.left.target.clone()
+                    && let compare::CompareRef::Mock { bytes: r } = cmp.right.target.clone()
+                {
+                    cmp.apply_images(&cache, l, r);
+                    let _ = cmp.left.image.as_ref().unwrap().wait();
+                    let _ = cmp.right.image.as_ref().unwrap().wait();
+                    cmp.tick();
+                }
+
+                let mut rt = rune::Runtime::new(s, ui::view, (w, h), rune::Env::new(dark, 1.0));
+                for _ in 0..3 {
+                    rt.frame(1.0 / 60.0);
+                }
+                for key in ["compare-dialog", "compare-image-mode", "compare-side-before", "compare-side-after", "dialog-close"] {
+                    let (rect, _) = rt.presented(key).unwrap_or_else(|| panic!("missing {key} ({w}x{h}, dark={dark})"));
+                    assert!(rect[2] > 0.0 && rect[3] > 0.0, "{key} empty: {rect:?}");
+                    assert!(rect[0] >= 0.0 && rect[1] >= 0.0 && rect[0] + rect[2] <= w + 0.5 && rect[1] + rect[3] <= h + 0.5, "{key} clipped at {w}x{h}: {rect:?}");
+                }
+
+                // Switch to Swipe mode and verify divider/handle/pills & split step width change.
+                rt.update(|s, _| {
+                    s.compare.as_mut().unwrap().set_image_mode(compare::ImageCompareMode::Swipe);
+                });
+                for _ in 0..3 {
+                    rt.frame(1.0 / 60.0);
+                }
+                for key in [
+                    "compare-swipe-stage",
+                    "compare-swipe-before-clip",
+                    "compare-swipe-divider",
+                    "compare-swipe-handle",
+                    "compare-swipe-before-pill",
+                    "compare-swipe-after-pill",
+                ] {
+                    let (rect, _) = rt.presented(key).unwrap_or_else(|| panic!("missing {key} in swipe ({w}x{h}, dark={dark})"));
+                    assert!(rect[2] > 0.0 && rect[3] > 0.0, "{key} empty: {rect:?}");
+                }
+                let before_w = rt.presented("compare-swipe-before-clip").unwrap().0[2];
+                rt.update(|s, _| s.compare.as_mut().unwrap().step_swipe(0.15));
+                rt.frame(1.0 / 60.0);
+                let after_w = rt.presented("compare-swipe-before-clip").unwrap().0[2];
+                assert!(after_w > before_w + 20.0, "step_swipe widened clip: {before_w} -> {after_w}");
+            }
+        }
+
+        // Text diff (changed + identical) at narrow 900x700 and desktop 1280x800.
+        for (w, h) in [(1280.0_f32, 800.0_f32), (900.0, 700.0)] {
+            let mut s = init();
+            compare_text_scene(&mut s);
+            let mut rt = rune::Runtime::new(s, ui::view, (w, h), rune::Env::new(false, 1.0));
+            for _ in 0..3 {
+                rt.frame(1.0 / 60.0);
+            }
+            for key in ["compare-dialog", "compare-text-bar", "compare-text-mode", "compare-added-pill", "compare-removed-pill", "compare-diff-frame"] {
+                let (rect, _) = rt.presented(key).unwrap_or_else(|| panic!("missing {key} ({w}x{h})"));
+                assert!(rect[2] > 0.0 && rect[3] > 0.0 && rect[0] + rect[2] <= w + 0.5 && rect[1] + rect[3] <= h + 0.5, "{key} out of bounds at {w}x{h}: {rect:?}");
+            }
+
+            // Identical files show the blue identical pill instead of +/- chips.
+            rt.update(|s, _| {
+                let left = compare::CompareSide::new("same.txt".into(), String::new(), Some(4), compare::CompareRef::Mock { bytes: Arc::from(b"same".as_slice()) });
+                let right = compare::CompareSide::new("same.txt".into(), String::new(), Some(4), compare::CompareRef::Mock { bytes: Arc::from(b"same".as_slice()) });
+                let diff = rune_kit::diff::FileDiff::between_with(Some("same.txt".into()), Some("same.txt".into()), "same", "same", rune_kit::diff::DiffOptions::new());
+                let mut modal = compare::CompareModal::new(9, compare::ComparePair { kind: compare::CompareKind::Text, left, right });
+                modal.apply_text_diff(diff, 4, 4);
+                s.compare = Some(modal);
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(rt.presented("compare-identical-pill").is_some());
+            assert!(
+                !rt.elements().iter().any(|e| !e.exiting && e.key.as_deref() == Some("compare-added-pill")),
+                "active tree must not show +N pill when files are identical"
+            );
+        }
+    }
+
+    #[test]
+    fn preview_webp_buttons_appear_for_ready_image_and_pdf_and_fit_narrow_window() {
+        let mut s = init();
+        s.previews.start(rune::ImageCache::new(Arc::new(|| {})));
+        preview_scene(&mut s);
+        let mut rt = rune::Runtime::new(s, ui::view, (900.0, 700.0), rune::Env::new(false, 1.0));
+        let pump_settled = |rt: &mut rune::Runtime<State>| {
+            let start = std::time::Instant::now();
+            let mut settled = false;
+            loop {
+                rt.update(|s, tx| {
+                    poll(s, 0.2, tx);
+                });
+                rt.frame(1.0 / 60.0);
+                rt.update(|s, _| settled = preview::settled(s));
+                if settled || start.elapsed() > std::time::Duration::from_secs(5) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            for _ in 0..3 {
+                rt.frame(1.0 / 60.0);
+            }
+            settled
+        };
+
+        assert!(pump_settled(&mut rt), "image preview settled");
+        for key in ["image-preview-header", "image-preview-copy-webp", "image-preview-save-webp", "image-preview-open"] {
+            let (rect, _) = rt.presented(key).unwrap_or_else(|| panic!("missing {key} in image preview"));
+            assert!(rect[2] > 0.0 && rect[3] > 0.0, "{key} empty: {rect:?}");
+            assert!(rect[0] >= 0.0 && rect[0] + rect[2] <= 900.0, "{key} clipped at 900w: {rect:?}");
+        }
+
+        // Switching to text preview omits WebP export buttons.
+        rt.update(|s, _| {
+            text_preview_scene(s, "README.md");
+            preview::start(s);
+        });
+        assert!(pump_settled(&mut rt), "text preview settled");
+        assert!(rt.presented("image-preview-copy-webp").is_none());
+        assert!(rt.presented("image-preview-save-webp").is_none());
+
+        // PDF preview includes WebP buttons as soon as PDF is opened and fits inside 900x700.
+        rt.update(|s, _| {
+            text_preview_scene(s, "Manual do usuário.pdf");
+            preview::start(s);
+        });
+        assert!(pump_settled(&mut rt), "pdf preview settled");
+        for key in ["image-preview-header", "image-preview-copy-webp", "image-preview-save-webp", "image-preview-width", "image-preview-open"] {
+            let (rect, _) = rt.presented(key).unwrap_or_else(|| panic!("missing {key} in pdf preview"));
+            assert!(rect[2] > 0.0 && rect[3] > 0.0, "{key} empty in pdf preview: {rect:?}");
+            assert!(rect[0] >= 0.0 && rect[0] + rect[2] <= 900.0, "{key} clipped in pdf preview at 900w: {rect:?}");
+        }
+
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("openexplorer-preview-scene"));
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("openexplorer-text-preview-scene"));
+    }
+
+    #[test]
+    fn options_transfers_shows_desktop_notifications_toggle_and_searches_it() {
+        for (w, h) in [(1280.0_f32, 800.0_f32), (900.0, 700.0)] {
+            let mut s = init();
+            let mut view = settings::OptionsView::open(settings::OptionsTab::Transfers, &s.settings);
+            view.search = rune::TextEdit::new("notific");
+            view.at_end = true;
+            s.dialog = Some(actions::Dialog::Options(Box::new(view)));
+            let mut rt = rune::Runtime::new(s, ui::view, (w, h), rune::Env::new(false, 1.0));
+            for _ in 0..5 {
+                rt.frame(1.0 / 60.0);
+            }
+            let (sw_rect, _) = rt
+                .presented("opt-system-notifications")
+                .unwrap_or_else(|| panic!("opt-system-notifications missing at {w}x{h}"));
+            assert!(sw_rect[2] > 0.0 && sw_rect[3] > 0.0, "empty switch rect: {sw_rect:?}");
+            assert!(
+                sw_rect[0] >= 0.0 && sw_rect[1] >= 0.0 && sw_rect[0] + sw_rect[2] <= w + 0.5 && sw_rect[1] + sw_rect[3] <= h + 0.5,
+                "opt-system-notifications clipped at {w}x{h}: {sw_rect:?}"
+            );
+            assert!(
+                rt.presented("opt-tab-Transfers").is_some(),
+                "Transfers tab must match 'notific' search query at {w}x{h}"
+            );
+        }
+    }
+
+    #[test]
+    fn grid_scene_settles_with_visible_thumbnails_and_artwork_cards() {
+        let mut s = init();
+        s.thumbs.start(rune::ImageCache::new(Arc::new(|| {})), Arc::new(|| {}));
+        grid_scene(&mut s, model::ViewMode::LargeIcons);
+        let mut rt = rune::Runtime::new(s, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+        // Let the pane layout settle its real width/columns before polling `thumbs.settled()`.
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        let start = std::time::Instant::now();
+        let mut done = false;
+        loop {
+            rt.frame(1.0 / 60.0);
+            rt.update(|s, tx| {
+                poll(s, 0.1, tx);
+                s.thumbs.sync_panes(&s.panes, s.previews.heif_unavailable);
+                s.thumbs.tick();
+                done = s.thumbs.settled();
+            });
+            if done || start.elapsed() > std::time::Duration::from_secs(5) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let thumb_px = thumbnails::scaled_px(model::ViewMode::LargeIcons.thumbnail_px(), 1.0);
+        rt.update(|s, _| {
+            assert!(s.thumbs.settled(), "grid thumbnails settled");
+            let loc = s.panes[0].loc.clone();
+            let ready_count = s.panes[0]
+                .entries
+                .iter()
+                .filter_map(|e| thumbnails::local_thumb_target(&loc, e, false).map(|(p, _)| thumbnails::key_for(e, p, thumb_px)))
+                .filter(|k| matches!(s.thumbs.lookup(k), thumbnails::ThumbLookup::Ready(_)))
+                .count();
+            assert!(ready_count >= 4, "expected at least 4 ready grid thumbnails (pngs + svg), got {ready_count}");
+            #[cfg(any(windows, target_os = "macos"))]
+            {
+                let video_entry = s.panes[0].entries.iter().find(|e| e.name == "visita_obra.mp4").expect("visita_obra.mp4 entry");
+                let (v_path, _) = thumbnails::local_thumb_target(&loc, video_entry, false).expect("video thumb target");
+                let v_key = thumbnails::key_for(video_entry, v_path, thumb_px);
+                assert!(
+                    matches!(s.thumbs.lookup(&v_key), thumbnails::ThumbLookup::Ready(art) if art.kind == thumbnails::ThumbKind::Video),
+                    "expected ready video thumbnail for visita_obra.mp4"
+                );
+            }
+        });
+        assert!(rt.presented("rows-grid").is_some(), "rows-grid rendered");
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("openexplorer-grid-scene"));
     }
 }
