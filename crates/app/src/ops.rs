@@ -1516,10 +1516,10 @@ fn copy_file_to_inner(src: &Path, to: &Path, overwrite: bool, known_size: Option
         None => std::fs::metadata(src).is_ok_and(|m| m.len() < PART_FROM),
     };
     if !overwrite && small {
-        return copy_bytes(src, to, prog, stop);
+        return copy_bytes(src, to, known_size, prog, stop);
     }
     let part = part_path(to);
-    let res = copy_bytes(src, &part, prog, stop).and_then(|()| if overwrite { std::fs::rename(&part, to) } else { take_free_name(&part, to) });
+    let res = copy_bytes(src, &part, known_size, prog, stop).and_then(|()| if overwrite { std::fs::rename(&part, to) } else { take_free_name(&part, to) });
     if res.is_err() {
         let _ = std::fs::remove_file(&part);
     }
@@ -1560,10 +1560,11 @@ fn take_free_name(part: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// One file, through Windows' `CopyFile2` (as Explorer does: attributes, dates, ReFS/Dev Drive
-/// block cloning, and SMB server-side copy come along), batching progress updates to >=1 MiB
-/// while checking Cancelar / `stop` on every callback.
+/// block cloning, and SMB server-side copy come along), skipping the FFI progress callback for
+/// known small files (< 1 MiB) and batching progress updates to >=1 MiB on larger files while
+/// checking Cancelar / `stop` on every callback.
 #[cfg(windows)]
-fn copy_bytes(src: &Path, to: &Path, prog: &Progress, stop: Option<&AtomicBool>) -> std::io::Result<()> {
+fn copy_bytes(src: &Path, to: &Path, known_size: Option<u64>, prog: &Progress, stop: Option<&AtomicBool>) -> std::io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::{
         COPY_FILE_FAIL_IF_EXISTS, COPYFILE2_CALLBACK_CHUNK_FINISHED, COPYFILE2_CALLBACK_STREAM_FINISHED, COPYFILE2_EXTENDED_PARAMETERS, COPYFILE2_MESSAGE,
         COPYFILE2_MESSAGE_ACTION, COPYFILE2_PROGRESS_CANCEL, COPYFILE2_PROGRESS_CONTINUE, CopyFile2,
@@ -1611,6 +1612,28 @@ fn copy_bytes(src: &Path, to: &Path, prog: &Progress, stop: Option<&AtomicBool>)
         return Err(std::io::ErrorKind::Interrupted.into());
     }
     let (from, into) = (wide_path(src), wide_path(to));
+    // Known small regular files (< 1 MiB) finish in microseconds; skipping `pProgressRoutine`
+    // avoids 3-4 Win32 FFI callbacks per file while still checking `aborted()` before each file.
+    if let Some(len) = known_size.filter(|&s| s < REPORT_STEP) {
+        let params = COPYFILE2_EXTENDED_PARAMETERS {
+            dwSize: size_of::<COPYFILE2_EXTENDED_PARAMETERS>() as u32,
+            dwCopyFlags: COPY_FILE_FAIL_IF_EXISTS,
+            pfCancel: std::ptr::null_mut(),
+            pProgressRoutine: None,
+            pvCallbackContext: std::ptr::null_mut(),
+        };
+        // SAFETY: NUL-terminated UTF-16 paths and a valid parameters struct.
+        let hr = unsafe { CopyFile2(from.as_ptr(), into.as_ptr(), &params) };
+        if hr >= 0 {
+            prog.add_bytes(len);
+            return Ok(());
+        } else if aborted() {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        } else {
+            let code = if (hr as u32 & 0xFFFF_0000) == 0x8007_0000 { (hr & 0xFFFF) as i32 } else { hr };
+            return Err(std::io::Error::from_raw_os_error(code));
+        }
+    }
     let mut sent = Sent { prog, stop, reported: 0, seen: 0 };
     let params = COPYFILE2_EXTENDED_PARAMETERS {
         dwSize: size_of::<COPYFILE2_EXTENDED_PARAMETERS>() as u32,
@@ -1664,7 +1687,7 @@ fn wide_path(p: &Path) -> Vec<u16> {
 /// attributes and dates come along), reporting each chunk and stopping, with the partial file
 /// removed, on Cancelar or `stop`. A name taken meanwhile fails, as on Windows.
 #[cfg(target_os = "macos")]
-fn copy_bytes(src: &Path, to: &Path, prog: &Progress, stop: Option<&AtomicBool>) -> std::io::Result<()> {
+fn copy_bytes(src: &Path, to: &Path, _known_size: Option<u64>, prog: &Progress, stop: Option<&AtomicBool>) -> std::io::Result<()> {
     use libc::{c_char, c_int, c_void, copyfile_state_t};
     use std::os::unix::ffi::OsStrExt;
     struct Sent<'a> {
@@ -1744,7 +1767,7 @@ fn copy_bytes(src: &Path, to: &Path, prog: &Progress, stop: Option<&AtomicBool>)
 /// meanwhile fails, as on Windows. Its permissions and date come along: the copy would otherwise
 /// be dated now and read as newer than what it was copied from.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn copy_bytes(src: &Path, to: &Path, prog: &Progress, stop: Option<&AtomicBool>) -> std::io::Result<()> {
+fn copy_bytes(src: &Path, to: &Path, _known_size: Option<u64>, prog: &Progress, stop: Option<&AtomicBool>) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::fs::PermissionsExt;
     let from = std::fs::File::open(src)?;
@@ -2013,107 +2036,131 @@ fn merge_local_dir(
     merge_local_dir_in_turn(src, to, move_item, prog, resolver, max_threads, kept)
 }
 
-/// Merges `src` into existing folder `to` using `n` threads in one shared [`copy_files`] pool:
-/// collects fresh files, fresh subdirectories, and conflicting items across the merge tree (using
-/// bounded `read_dir` checks on each destination directory), resolves conflicts sequentially in
-/// deterministic order (so interactive dialogs still arrive one by one and Cancel aborts before
-/// writing), then copies all fresh files, fresh subtrees, and approved file replacements together.
-/// On `move_item`, sources are removed only after the parallel copy succeeds whole.
-fn merge_local_dir_parallel(
-    src: &Path,
-    to: &Path,
-    move_item: bool,
+/// Splits `in_turn` (rows not eligible for [`transfer_fresh`]) into existing-folder merges that
+/// can share one parallel [`transfer_merged`] pool, and all remaining rows that must still run
+/// one at a time in selection order. A row joins `merges` only when its name is unique across all
+/// `sources`, it isn't nested with another row in `sources`, it isn't already in `dst` or holding
+/// `dst`, and both `src` and `dst.join(name)` are directories.
+pub(crate) fn split_merge_rows(sources: &[PathBuf], in_turn: &[usize], dst: &Path) -> (Vec<usize>, Vec<usize>) {
+    if in_turn.len() <= 1 {
+        return (Vec::new(), in_turn.to_vec());
+    }
+    let names: Vec<Option<String>> = sources.iter().map(|p| p.file_name().map(|n| path_key(Path::new(n)))).collect();
+    let mut count: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for name in names.iter().flatten() {
+        *count.entry(name).or_default() += 1;
+    }
+    let same_parent_all = sources.first().is_none_or(|first| sources.iter().all(|s| s.parent() == first.parent()));
+    if !same_parent_all {
+        // Multi-parent selections (search results) keep existing-folder merges sequential so
+        // nested ancestor/descendant rows stay strictly ordered.
+        return (Vec::new(), in_turn.to_vec());
+    }
+    in_turn.iter().copied().partition(|&i| {
+        let src = &sources[i];
+        let Some(key) = names[i].as_deref() else { return false };
+        let Some(name) = src.file_name() else { return false };
+        count[key] == 1
+            && !src.parent().is_some_and(|p| same_path(p, dst))
+            && src.is_dir()
+            && !path_within(dst, src)
+            && dst.join(name).is_dir()
+    })
+}
+
+/// Shared plan for merging one existing folder `src` into `to` in parallel.
+struct MergeConflict {
+    src_dir: PathBuf,
+    child_src: PathBuf,
+    child_name: String,
+    to_dir: PathBuf,
+    child_to: PathBuf,
+    child_is_dir: bool,
+    known_size: Option<u64>,
+}
+
+#[derive(Default)]
+struct MergePlan {
+    files: Vec<FileTask>,
+    fresh_dirs: Vec<(PathBuf, PathBuf)>,
+    move_files: Vec<PathBuf>,
+    merged_dirs: Vec<PathBuf>,
+    conflicts: Vec<MergeConflict>,
+    total_bytes: u64,
+}
+
+fn collect_merge(src_dir: &Path, to_dir: &Path, prog: &Progress, plan: &mut MergePlan) -> Result<(), String> {
+    let mut raw = Vec::new();
+    let entries = std::fs::read_dir(src_dir).map_err(|e| tr!("ops.couldnt_read_src_error", src = src_dir.display(), error = e))?;
+    for entry in entries {
+        if prog.cancelled() {
+            return Err(CANCELLED.into());
+        }
+        let entry = entry.map_err(|e| tr!("ops.couldnt_read_src_error", src = src_dir.display(), error = e))?;
+        raw.push(entry);
+    }
+    let occupied = dest_names_bounded(to_dir, raw.len());
+    for entry in raw {
+        if prog.cancelled() {
+            return Err(CANCELLED.into());
+        }
+        let child_src = entry.path();
+        let os_name = entry.file_name();
+        let child_name = os_name.to_string_lossy().into_owned();
+        let child_to = to_dir.join(&os_name);
+        let ft = entry.file_type().ok();
+        let is_symlink = ft.as_ref().is_some_and(|t| t.is_symlink());
+        let child_is_dir = match ft {
+            Some(t) if !is_symlink => t.is_dir(),
+            _ => child_src.is_dir(),
+        };
+        let is_taken = match &occupied {
+            Some(set) => set.contains(&path_key(Path::new(&os_name))),
+            None => crate::conflict::path_occupied(&child_to),
+        };
+        if !is_taken {
+            if child_is_dir {
+                plan.fresh_dirs.push((child_src, child_to));
+            } else {
+                let known_size = if is_symlink { None } else { entry.metadata().map(|m| m.len()).ok() };
+                plan.total_bytes = plan.total_bytes.saturating_add(known_size.unwrap_or(0));
+                plan.move_files.push(child_src.clone());
+                plan.files.push(FileTask { src: child_src, to: child_to, known_size, overwrite: false });
+            }
+            continue;
+        }
+        if child_is_dir && child_to.is_dir() {
+            collect_merge(&child_src, &child_to, prog, plan)?;
+            plan.merged_dirs.push(child_src);
+            continue;
+        }
+        let known_size = if child_is_dir || is_symlink { None } else { entry.metadata().map(|m| m.len()).ok() };
+        plan.total_bytes = plan.total_bytes.saturating_add(known_size.unwrap_or(0));
+        plan.conflicts.push(MergeConflict {
+            src_dir: src_dir.to_path_buf(),
+            child_src,
+            child_name,
+            to_dir: to_dir.to_path_buf(),
+            child_to,
+            child_is_dir,
+            known_size,
+        });
+    }
+    Ok(())
+}
+
+fn resolve_merge_conflicts(
+    plan: &mut MergePlan,
     prog: &Progress,
     resolver: Option<&crate::conflict::Resolver>,
-    n: usize,
     kept: &mut bool,
+    unsize_on_skip: bool,
 ) -> Result<(), String> {
-    use crate::conflict::{self, Decision, FileInfo};
-    struct ConflictItem {
-        src_dir: PathBuf,
-        child_src: PathBuf,
-        child_name: String,
-        to_dir: PathBuf,
-        child_to: PathBuf,
-        child_is_dir: bool,
-    }
-    #[derive(Default)]
-    struct Plan {
-        /// Fresh files and approved `Replace` file overwrites to run in one shared pool.
-        files: Vec<FileTask>,
-        /// Fresh directories `(src_dir, dst_dir)` to gather and copy in the same pool.
-        fresh_dirs: Vec<(PathBuf, PathBuf)>,
-        /// Source files (outside `fresh_dirs`) to remove once the parallel pool succeeds on Move.
-        move_files: Vec<PathBuf>,
-        /// Existing merged subdirectories recorded post-order for empty-dir cleanup on Move.
-        merged_dirs: Vec<PathBuf>,
-        /// Occupied destination entries (excluding dir+dir merges) resolved sequentially first.
-        conflicts: Vec<ConflictItem>,
-    }
-    fn collect(src_dir: &Path, to_dir: &Path, prog: &Progress, plan: &mut Plan) -> Result<(), String> {
-        let mut raw = Vec::new();
-        let entries = std::fs::read_dir(src_dir).map_err(|e| tr!("ops.couldnt_read_src_error", src = src_dir.display(), error = e))?;
-        for entry in entries {
-            if prog.cancelled() {
-                return Err(CANCELLED.into());
-            }
-            let entry = entry.map_err(|e| tr!("ops.couldnt_read_src_error", src = src_dir.display(), error = e))?;
-            raw.push(entry);
-        }
-        let occupied = dest_names_bounded(to_dir, raw.len());
-        for entry in raw {
-            if prog.cancelled() {
-                return Err(CANCELLED.into());
-            }
-            let child_src = entry.path();
-            let os_name = entry.file_name();
-            let child_name = os_name.to_string_lossy().into_owned();
-            let child_to = to_dir.join(&os_name);
-            let ft = entry.file_type().ok();
-            let is_symlink = ft.as_ref().is_some_and(|t| t.is_symlink());
-            let child_is_dir = match ft {
-                Some(t) if !is_symlink => t.is_dir(),
-                _ => child_src.is_dir(),
-            };
-            let is_taken = match &occupied {
-                Some(set) => set.contains(&path_key(Path::new(&os_name))),
-                None => crate::conflict::path_occupied(&child_to),
-            };
-            if !is_taken {
-                if child_is_dir {
-                    plan.fresh_dirs.push((child_src, child_to));
-                } else {
-                    let known_size = if is_symlink { None } else { entry.metadata().map(|m| m.len()).ok() };
-                    plan.move_files.push(child_src.clone());
-                    plan.files.push(FileTask { src: child_src, to: child_to, known_size, overwrite: false });
-                }
-                continue;
-            }
-            if child_is_dir && child_to.is_dir() {
-                collect(&child_src, &child_to, prog, plan)?;
-                plan.merged_dirs.push(child_src);
-                continue;
-            }
-            plan.conflicts.push(ConflictItem {
-                src_dir: src_dir.to_path_buf(),
-                child_src,
-                child_name,
-                to_dir: to_dir.to_path_buf(),
-                child_to,
-                child_is_dir,
-            });
-        }
-        Ok(())
-    }
-
-    let mut plan = Plan::default();
-    collect(src, to, prog, &mut plan)?;
-
-    // Resolve conflicts sequentially before writing fresh items so prompts arrive one by one and
-    // Cancel aborts immediately without touching fresh subtrees.
-    let mut deferred_keep_both: Vec<(ConflictItem, PathBuf)> = Vec::new();
+    use crate::conflict::{self, Choice, Decision, FileInfo};
+    let conflicts = std::mem::take(&mut plan.conflicts);
+    let mut deferred_keep_both: Vec<(MergeConflict, PathBuf)> = Vec::new();
     let mut reserved: HashSet<String> = HashSet::new();
-    for item in plan.conflicts {
+    for item in conflicts {
         if prog.cancelled() {
             return Err(CANCELLED.into());
         }
@@ -2124,15 +2171,34 @@ fn merge_local_dir_parallel(
                 plan.fresh_dirs.push((item.child_src, free));
             } else {
                 plan.move_files.push(item.child_src.clone());
-                plan.files.push(FileTask { src: item.child_src, to: free, known_size: None, overwrite: false });
+                plan.files.push(FileTask { src: item.child_src, to: free, known_size: item.known_size, overwrite: false });
             }
             continue;
         };
+        // Fast path when a batch-wide policy is already active: avoid per-item `FileInfo::local`
+        // and `numbered_local` metadata probes on thousands of skipped/replaced files.
+        match res.policy() {
+            Some(Choice::Skip) => {
+                *kept = true;
+                let skip_bytes = item.known_size.unwrap_or_else(|| if unsize_on_skip { measure(&item.child_src, &|| prog.cancelled()) } else { 0 });
+                plan.total_bytes = plan.total_bytes.saturating_sub(item.known_size.unwrap_or(0));
+                if unsize_on_skip {
+                    prog.unsize(skip_bytes);
+                }
+                continue;
+            }
+            Some(Choice::Replace) if !item.child_is_dir && !item.child_to.is_dir() => {
+                plan.move_files.push(item.child_src.clone());
+                plan.files.push(FileTask { src: item.child_src, to: item.child_to, known_size: item.known_size, overwrite: true });
+                continue;
+            }
+            _ => {}
+        }
         let src_info = FileInfo::local(&item.child_src).unwrap_or_else(|| FileInfo {
             name: item.child_name.clone(),
             place: item.src_dir.display().to_string(),
             is_dir: item.child_is_dir,
-            size: None,
+            size: item.known_size,
             modified: None,
             kind: conflict::kind_of(&item.child_name, item.child_is_dir, None),
         });
@@ -2150,12 +2216,15 @@ fn merge_local_dir_parallel(
             Decision::Cancel => return Err(CANCELLED.into()),
             Decision::Skip => {
                 *kept = true;
-                prog.unsize(measure(&item.child_src, &|| prog.cancelled()));
+                let skip_bytes = item.known_size.unwrap_or_else(|| if unsize_on_skip { measure(&item.child_src, &|| prog.cancelled()) } else { 0 });
+                plan.total_bytes = plan.total_bytes.saturating_sub(item.known_size.unwrap_or(0));
+                if unsize_on_skip {
+                    prog.unsize(skip_bytes);
+                }
             }
             Decision::Replace if !item.child_is_dir && !item.child_to.is_dir() => {
-                // Approved file-over-file replacement joins the shared pool via `.openexplorer-part`.
                 plan.move_files.push(item.child_src.clone());
-                plan.files.push(FileTask { src: item.child_src, to: item.child_to, known_size: None, overwrite: true });
+                plan.files.push(FileTask { src: item.child_src, to: item.child_to, known_size: item.known_size, overwrite: true });
             }
             Decision::KeepBoth | Decision::Replace => {
                 reserved.insert(path_key(&free));
@@ -2168,9 +2237,246 @@ fn merge_local_dir_parallel(
             plan.fresh_dirs.push((item.child_src, free));
         } else {
             plan.move_files.push(item.child_src.clone());
-            plan.files.push(FileTask { src: item.child_src, to: free, known_size: None, overwrite: false });
+            plan.files.push(FileTask { src: item.child_src, to: free, known_size: item.known_size, overwrite: false });
         }
     }
+    Ok(())
+}
+
+/// Merges multiple existing-folder rows into `dst` using one shared `n`-thread [`copy_files`] pool
+/// (analogous to [`transfer_fresh`], preserving cross-folder NTFS interleaving across all merged
+/// folders instead of serializing one folder after another).
+pub(crate) fn transfer_merged(
+    rows: &[(&Path, &Progress)],
+    dst: &Path,
+    move_item: bool,
+    resolver: Option<&crate::conflict::Resolver>,
+    n: usize,
+    done: &(dyn Fn(usize, Result<TransferOutcome, String>) + Sync),
+) {
+    let pooled = rows.len() > 1;
+    struct Prepared<'a> {
+        row_idx: usize,
+        src: &'a Path,
+        prog: &'a Progress,
+        plan: MergePlan,
+        kept: bool,
+        created_dirs: Vec<PathBuf>,
+    }
+    let cleanup_created = |dirs: &[PathBuf]| {
+        for dir in dirs {
+            if dir.is_dir() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    };
+    // Phase 1: walk each folder's existing merge structure in parallel.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = n.min(rows.len()).max(1);
+    let collected: Mutex<Vec<(usize, Result<MergePlan, String>)>> = Mutex::new(Vec::with_capacity(rows.len()));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let mut local = Vec::new();
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= rows.len() {
+                        break;
+                    }
+                    let (src, prog) = rows[i];
+                    let res = if prog.cancelled() {
+                        Err(CANCELLED.into())
+                    } else if let Some(name) = src.file_name() {
+                        let to = dst.join(name);
+                        let mut plan = MergePlan::default();
+                        collect_merge(src, &to, prog, &mut plan).map(|()| plan)
+                    } else {
+                        Err(t!("ops.item_has_no_name").into())
+                    };
+                    local.push((i, res));
+                }
+                if !local.is_empty() {
+                    collected.lock().unwrap_or_else(|e| e.into_inner()).extend(local);
+                }
+            });
+        }
+    });
+    let mut walked = collected.into_inner().unwrap_or_else(|e| e.into_inner());
+    walked.sort_by_key(|(i, _)| *i);
+
+    // Phase 2: resolve conflicts sequentially in selection order before creating/writing files.
+    let mut prepared: Vec<Prepared<'_>> = Vec::with_capacity(walked.len());
+    for (i, res) in walked {
+        let (src, prog) = rows[i];
+        let mut plan = match res {
+            Ok(p) => p,
+            Err(e) => {
+                done(i, Err(e));
+                continue;
+            }
+        };
+        let mut kept = false;
+        if let Err(e) = resolve_merge_conflicts(&mut plan, prog, resolver, &mut kept, false) {
+            done(i, Err(e));
+            continue;
+        }
+        prepared.push(Prepared { row_idx: i, src, prog, plan, kept, created_dirs: Vec::new() });
+    }
+
+    // Phase 3: gather any fresh subdirectories across rows (creating their folder skeletons and
+    // adding their sizes), then set each row's total size once.
+    let mut pool: Vec<(&Progress, Vec<FileTask>)> = Vec::with_capacity(prepared.len());
+    let mut meta_pool: Vec<Prepared<'_>> = Vec::with_capacity(prepared.len());
+    for mut item in prepared {
+        let mut failed_gather: Option<String> = None;
+        let fresh_dirs = item.plan.fresh_dirs.clone();
+        for (s, d) in &fresh_dirs {
+            let mut bytes = 0u64;
+            let mut made = false;
+            let res = gather(s, d, item.prog, &mut item.plan.files, &mut bytes, &mut made, 1);
+            if made {
+                item.created_dirs.push(d.clone());
+            }
+            item.plan.total_bytes = item.plan.total_bytes.saturating_add(bytes);
+            if let Err(e) = res {
+                if e.kind() == std::io::ErrorKind::Interrupted || item.prog.cancelled() {
+                    cleanup_created(&item.created_dirs);
+                    failed_gather = Some(CANCELLED.into());
+                } else {
+                    let child_name = s.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    let what = if move_item {
+                        tr!("ops.couldnt_move_child_name", child_name)
+                    } else {
+                        tr!("ops.couldnt_copy_child_name", child_name)
+                    };
+                    failed_gather = Some(format!("{what}: {e}"));
+                }
+                break;
+            }
+        }
+        if let Some(err) = failed_gather {
+            done(item.row_idx, Err(err));
+            continue;
+        }
+        item.prog.size(item.plan.total_bytes);
+        if item.plan.files.is_empty() {
+            let began = (if pooled { item.prog.begin_pooled() } else { item.prog.begin() }) && !item.prog.cancelled();
+            if !began {
+                cleanup_created(&item.created_dirs);
+                done(item.row_idx, Err(CANCELLED.into()));
+                continue;
+            }
+            if move_item {
+                let mut err = None;
+                for (s, _) in &item.plan.fresh_dirs {
+                    if let Err(e) = std::fs::remove_dir_all(s) {
+                        let child_name = s.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                        err = Some(tr!("ops.child_name_was_copied_but", child_name, error = e));
+                        break;
+                    }
+                }
+                if let Some(e) = err {
+                    done(item.row_idx, Err(e));
+                    continue;
+                }
+                for dir in &item.plan.merged_dirs {
+                    let _ = std::fs::remove_dir(dir);
+                }
+                if !item.kept {
+                    let _ = std::fs::remove_dir(item.src);
+                }
+            }
+            done(item.row_idx, Ok(TransferOutcome::Merged));
+            continue;
+        }
+        let files = std::mem::take(&mut item.plan.files);
+        pool.push((item.prog, files));
+        meta_pool.push(item);
+    }
+
+    // Phase 4: copy every merged folder's files in one shared interleaved pool.
+    copy_files(
+        &pool,
+        n,
+        &|r| {
+            if pooled {
+                pool[r].0.begin_pooled();
+            } else {
+                pool[r].0.begin();
+            }
+        },
+        &|r, res| {
+            let item = &meta_pool[r];
+            let outcome = match res {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted || item.prog.cancelled() => {
+                    cleanup_created(&item.created_dirs);
+                    Err(CANCELLED.into())
+                }
+                Err(e) => {
+                    let name = item.src.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    let what = if move_item { tr!("ops.couldnt_move_name", name) } else { tr!("ops.couldnt_copy_name", name) };
+                    Err(format!("{what}: {e}"))
+                }
+                Ok(()) => {
+                    let mut move_err = None;
+                    if move_item {
+                        for f in &item.plan.move_files {
+                            if let Err(e) = std::fs::remove_file(f) {
+                                let child_name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                                move_err = Some(tr!("ops.child_name_was_copied_but", child_name, error = e));
+                                break;
+                            }
+                        }
+                        if move_err.is_none() {
+                            for (s, _) in &item.plan.fresh_dirs {
+                                if let Err(e) = std::fs::remove_dir_all(s) {
+                                    let child_name = s.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                                    move_err = Some(tr!("ops.child_name_was_copied_but", child_name, error = e));
+                                    break;
+                                }
+                            }
+                        }
+                        if move_err.is_none() {
+                            for dir in &item.plan.merged_dirs {
+                                let _ = std::fs::remove_dir(dir);
+                            }
+                            if !item.kept {
+                                let _ = std::fs::remove_dir(item.src);
+                            }
+                        }
+                    }
+                    match move_err {
+                        Some(e) => Err(e),
+                        None => Ok(TransferOutcome::Merged),
+                    }
+                }
+            };
+            done(item.row_idx, outcome);
+        },
+    );
+    if pooled && let Some((_, prog)) = rows.iter().find(|(_, p)| p.has_wake()) {
+        prog.wake_now();
+    }
+}
+
+/// Merges `src` into existing folder `to` using `n` threads in one shared [`copy_files`] pool:
+/// collects fresh files, fresh subdirectories, and conflicting items across the merge tree (using
+/// bounded `read_dir` checks on each destination directory), resolves conflicts sequentially in
+/// deterministic order (so interactive dialogs still arrive one by one and Cancel aborts before
+/// writing), then copies all fresh files, fresh subtrees, and approved file replacements together.
+/// On `move_item`, sources are removed only after the parallel copy succeeds whole.
+fn merge_local_dir_parallel(
+    src: &Path,
+    to: &Path,
+    move_item: bool,
+    prog: &Progress,
+    resolver: Option<&crate::conflict::Resolver>,
+    n: usize,
+    kept: &mut bool,
+) -> Result<(), String> {
+    let mut plan = MergePlan::default();
+    collect_merge(src, to, prog, &mut plan)?;
+    resolve_merge_conflicts(&mut plan, prog, resolver, kept, true)?;
 
     // Gather fresh subdirectories (creating their folder skeletons) in parallel when multiple exist.
     let mut created_dirs: Vec<PathBuf> = Vec::with_capacity(plan.fresh_dirs.len());
@@ -3650,6 +3956,56 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dst.join("existing.txt")).unwrap(), "keep-me");
         assert!(!dst.join("new_dir").exists(), "cancelled merge must not leave fresh subdirs behind");
         assert!(src.join("new_dir/f00.txt").exists(), "cancelled merge move keeps source intact");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn pooled_multi_folder_merge_shares_pool_and_honours_policy() {
+        use crate::conflict::{Choice, Resolver};
+        let d = scratch("pooled-merge");
+        let (src, dst) = (d.join("src"), d.join("dst"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let mut sources = Vec::new();
+        for dir_i in 0..10 {
+            let name = format!("d{dir_i:02}");
+            let s = src.join(&name);
+            let t = dst.join(&name);
+            std::fs::create_dir_all(&s).unwrap();
+            std::fs::create_dir_all(&t).unwrap();
+            for f in 0..10 {
+                std::fs::write(s.join(format!("f{f:02}.txt")), format!("src-{dir_i}-{f}")).unwrap();
+            }
+            std::fs::write(t.join("f00.txt"), format!("old-{dir_i}")).unwrap();
+            sources.push(s);
+        }
+        // Also include one loose conflicting file that must stay in `rest`.
+        std::fs::write(src.join("file.txt"), "src-file").unwrap();
+        std::fs::write(dst.join("file.txt"), "dst-file").unwrap();
+        sources.push(src.join("file.txt"));
+
+        let (together, in_turn) = split_rows(&sources, &dst);
+        assert!(together.is_empty());
+        let (merges, rest) = split_merge_rows(&sources, &in_turn, &dst);
+        assert_eq!(merges, (0..10).collect::<Vec<_>>());
+        assert_eq!(rest, vec![10]);
+
+        let progs: Vec<Progress> = merges.iter().map(|_| Progress::new(None)).collect();
+        let rows: Vec<(&Path, &Progress)> = merges.iter().zip(&progs).map(|(&i, p)| (sources[i].as_path(), p)).collect();
+        let outcomes: Mutex<Vec<(usize, Result<TransferOutcome, String>)>> = Mutex::default();
+        transfer_merged(&rows, &dst, false, Some(&Resolver::fixed(Choice::Skip)), 4, &|k, r| {
+            outcomes.lock().unwrap().push((k, r));
+        });
+        let outcomes = outcomes.into_inner().unwrap();
+        assert_eq!(outcomes.len(), 10);
+        assert!(outcomes.iter().all(|(_, r)| matches!(r, Ok(TransferOutcome::Merged))));
+        for dir_i in 0..10 {
+            let t = dst.join(format!("d{dir_i:02}"));
+            assert_eq!(std::fs::read_to_string(t.join("f00.txt")).unwrap(), format!("old-{dir_i}"), "skipped file kept");
+            for f in 1..10 {
+                assert_eq!(std::fs::read_to_string(t.join(format!("f{f:02}.txt"))).unwrap(), format!("src-{dir_i}-{f}"));
+            }
+        }
         let _ = std::fs::remove_dir_all(d);
     }
 

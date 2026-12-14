@@ -1382,11 +1382,33 @@ pub fn local_transfer(
         if pooled && let Some(&first) = together.first() {
             batch.rows()[first].wake_now();
         }
-        for &i in &in_turn {
-            let p = &batch.rows()[i];
-            p.size(ops::measure(&sources[i], &|| p.cancelled()));
+        // Multiple existing-folder merges share one pool of `n` copies too, preserving cross-folder
+        // interleaving instead of running one merged folder after another.
+        let (merges, rest) = ops::split_merge_rows(&sources, &in_turn, &dst);
+        if merges.len() > 1 {
+            let merge_rows: Vec<(&std::path::Path, &ops::Progress)> = merges.iter().map(|&i| (sources[i].as_path(), &*batch.rows()[i])).collect();
+            ops::transfer_merged(&merge_rows, &dst, move_item, Some(&resolver), n, &|k, result| {
+                let p = &batch.rows()[merges[k]];
+                let result = result.map(record);
+                if p.stage() != ops::Stage::Skipped {
+                    p.end_pooled(result);
+                }
+            });
+            if let Some(&first) = merges.first() {
+                batch.rows()[first].wake_now();
+            }
+            for &i in &rest {
+                let p = &batch.rows()[i];
+                p.size(ops::measure(&sources[i], &|| p.cancelled()));
+            }
+            batch.run_rows(&rest, each);
+        } else {
+            for &i in &in_turn {
+                let p = &batch.rows()[i];
+                p.size(ops::measure(&sources[i], &|| p.cancelled()));
+            }
+            batch.run_rows(&in_turn, each);
         }
-        batch.run_rows(&in_turn, each);
         batch.summary()
     });
 }

@@ -233,6 +233,13 @@ impl Resolver {
         }
     }
 
+    /// The batch-wide policy if already active (`Apply to all` or [`Resolver::fixed`]), or `None`
+    /// if the next conflict must still prompt the user.
+    pub fn policy(&self) -> Option<Choice> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.cancelled { None } else { g.policy }
+    }
+
     /// Resolves a conflict for one item, blocking until the user answers if no batch policy
     /// is active yet. Concurrent workers serialize cleanly so only one prompt opens at a time.
     pub fn resolve(&self, src: FileInfo, dst: FileInfo, renamed: String, is_cancelled: impl Fn() -> bool) -> Decision {
