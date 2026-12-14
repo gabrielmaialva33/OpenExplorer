@@ -204,6 +204,26 @@ impl SysIcons {
         self.want(keys);
     }
 
+    /// Drops cached icons no longer shown in any pane when the system asks for memory, keeping
+    /// the tree's fixed icons, generic folder/computer icons, and `keep`. Also drops 256 px
+    /// (`jumbo`) bitmaps while no pane needs them.
+    pub fn trim_memory(&mut self, keep: Vec<IconKey>) {
+        let listed: HashSet<&IconKey> = keep.iter().collect();
+        let fixed = &self.fixed;
+        self.known.retain(|k, _| matches!(k, IconKey::Folder | IconKey::Computer) || fixed.contains(k) || listed.contains(k));
+        if !self.big {
+            for icon in self.known.values_mut().flatten() {
+                icon.jumbo = None;
+            }
+            self.asked_big.clear();
+        } else {
+            let known = &self.known;
+            self.asked_big.retain(|k| known.contains_key(k));
+        }
+        let known = &self.known;
+        self.decoding.retain(|k| known.contains_key(k));
+    }
+
     pub fn arrived(&mut self, key: IconKey, rgba: Option<IconBitmaps>) {
         // One let go of while it was being looked up stays gone.
         let (Some(slot), Some(images)) = (self.known.get_mut(&key), &self.images) else { return };
@@ -632,5 +652,37 @@ mod tests {
         assert_eq!(cut[(31 * 32 + 31) * 4 + 3], 255);
         px[(40 * 48 + 40) * 4 + 3] = 255;
         assert_eq!(trim_small((48, 48, px)).0, 48);
+    }
+
+    #[test]
+    fn trim_memory_drops_unlisted_and_unused_jumbo_icons() {
+        let cache = ImageCache::new(std::sync::Arc::new(|| {}));
+        let make = || StoredIcon {
+            small: cache.rgba(1, 1, vec![0; 4]),
+            large: Some(cache.rgba(1, 1, vec![0; 4])),
+            jumbo: Some(cache.rgba(1, 1, vec![0; 4])),
+        };
+        let mut icons = SysIcons::default();
+        let kept_ext = IconKey::Ext("mp4".into());
+        let drop_ext = IconKey::Ext("mkv".into());
+        let fixed_dir = IconKey::Dir(PathBuf::from("fixed"));
+        let drop_path = IconKey::Path(PathBuf::from("drop.exe"));
+        icons.fixed.insert(fixed_dir.clone());
+        for key in [IconKey::Folder, IconKey::Computer, kept_ext.clone(), drop_ext.clone(), fixed_dir.clone(), drop_path.clone()] {
+            icons.known.insert(key.clone(), Some(make()));
+            icons.asked_big.insert(key.clone());
+            icons.decoding.push(key);
+        }
+
+        icons.trim_memory(vec![kept_ext.clone()]);
+
+        for key in [&IconKey::Folder, &IconKey::Computer, &fixed_dir, &kept_ext] {
+            let stored = icons.known.get(key).and_then(|s| s.as_ref()).expect("kept icon remains");
+            assert!(stored.jumbo.is_none(), "jumbo dropped while big == false");
+        }
+        assert!(!icons.known.contains_key(&drop_ext));
+        assert!(!icons.known.contains_key(&drop_path));
+        assert!(icons.asked_big.is_empty());
+        assert_eq!(icons.decoding.len(), 4);
     }
 }

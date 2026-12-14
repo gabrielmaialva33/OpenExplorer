@@ -86,7 +86,7 @@ impl Entry {
             _ => {}
         }
         match self.ext().as_deref() {
-            Some("jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "heic" | "heif" | "svg" | "tif" | "tiff" | "raw" | "ico" | "avif" | "jxl" | "cr2" | "cr3" | "nef" | "arw" | "dng" | "raf" | "orf" | "rw2") => Kind::Image,
+            Some("jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "heic" | "heif" | "svg" | "tif" | "tiff" | "raw" | "ico" | "avif" | "jxl" | "exr" | "cr2" | "cr3" | "nef" | "arw" | "dng" | "raf" | "orf" | "rw2") => Kind::Image,
             Some("mp4" | "mkv" | "avi" | "mov" | "wmv" | "webm" | "m4v" | "flv" | "mpg" | "mpeg" | "m2ts") => Kind::Video,
             Some("mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" | "opus" | "wma") => Kind::Audio,
             Some("pdf") => Kind::Pdf,
@@ -298,6 +298,9 @@ pub enum ViewMode {
     List,
     Cards(u8),
     Grid(u8),
+    /// Este Computador's disks, each with its free space, as Explorer's Devices and drives.
+    /// Never a pane's chosen mode, only the one it shows there (see [`Pane::shown_mode`]).
+    Tiles,
 }
 
 /// `(tile_w, tile_h, icon_size)` of each Grid size. Stops 0, 2 and 4 are Windows Explorer's
@@ -334,6 +337,7 @@ impl ViewMode {
             ViewMode::List => t!("model.list"),
             ViewMode::Cards(_) => t!("model.cards"),
             ViewMode::Grid(_) => t!("model.grid"),
+            ViewMode::Tiles => t!("ui.devices_and_drives"),
         }
     }
 
@@ -343,6 +347,7 @@ impl ViewMode {
             ViewMode::List => &crate::icons::VM_LIST,
             ViewMode::Cards(_) => &crate::icons::VM_CARDS,
             ViewMode::Grid(_) => &crate::icons::VM_GRID,
+            ViewMode::Tiles => &crate::icons::VM_CARDS,
         }
     }
 
@@ -350,16 +355,26 @@ impl ViewMode {
         matches!(self, ViewMode::Grid(_))
     }
 
-    /// Tiles laid out in rows, as many to a row as fit: Grid and Cards.
-    pub fn is_tiled(self) -> bool {
-        matches!(self, ViewMode::Grid(_) | ViewMode::Cards(_))
+    /// Whether this view mode shows content thumbnails for local photos and videos.
+    pub fn shows_thumbnails(self) -> bool {
+        matches!(self, ViewMode::Grid(_))
     }
 
-    /// The size of Grid or Cards; Details' is its zoom, and List has none.
+    /// Logical square thumbnail icon size in points for this view mode.
+    pub fn thumbnail_px(self) -> u32 {
+        self.tile_metrics().2.round() as u32
+    }
+
+    /// Tiles laid out in rows, as many to a row as fit: Grid, Cards, and Este Computador's Tiles.
+    pub fn is_tiled(self) -> bool {
+        matches!(self, ViewMode::Grid(_) | ViewMode::Cards(_) | ViewMode::Tiles)
+    }
+
+    /// The size of Grid or Cards; Details' is its zoom, and List and Tiles have none.
     pub fn stop(self) -> Option<u8> {
         match self {
             ViewMode::Grid(stop) | ViewMode::Cards(stop) => Some(stop),
-            ViewMode::Details | ViewMode::List => None,
+            ViewMode::Details | ViewMode::List | ViewMode::Tiles => None,
         }
     }
 
@@ -379,6 +394,7 @@ impl ViewMode {
         match self {
             ViewMode::Grid(stop) => GRID_TILES[usize::from(stop).min(Self::GRID_STOPS - 1)],
             ViewMode::Cards(stop) => CARD_TILES[usize::from(stop).min(Self::GRID_STOPS - 1)],
+            ViewMode::Tiles => (264.0, 66.0, 48.0),
             ViewMode::List | ViewMode::Details => (0.0, 0.0, 16.0),
         }
     }
@@ -418,6 +434,15 @@ pub struct Pane {
     /// The visit (`moves`) whose layout Adaptive layout already chose: a folder is decided once
     /// as it opens, and its reloads, or the pages after a cached listing, never change it again.
     pub adapted: Option<u64>,
+    /// The local folder the listing was read from, and its modified time taken just before
+    /// (None when it couldn't be read): once a second the panes compare it with the folder's
+    /// time now, and list it again when another program changed what it holds. None while the
+    /// listing wasn't read from the disk (another place, or rows put there by hand), and for a
+    /// folder a server answers for (see [`crate::mounts::on_local_disk`]): Atualizar only there.
+    /// Time of the local folder when last listed, if read from disk.
+    pub folder_time: Option<(PathBuf, Option<SystemTime>)>,
+    /// Active plugin view on this pane: `(plugin_index, command_index, pane_moves)`.
+    pub plugin_view: Option<(usize, usize, u64)>,
 }
 
 /// How a pane orders entries: folders first, as in Explorer, then by the column (`by`), ties
@@ -451,6 +476,19 @@ fn by_column(col: SortCol, a: &Entry, b: &Entry) -> Ordering {
 }
 
 impl Pane {
+    /// Whether this pane is currently showing a plugin's custom view for its local folder.
+    pub fn has_active_plugin_view(&self) -> bool {
+        self.plugin_view.is_some_and(|(_, _, moves)| moves == self.moves)
+            && self.error.is_none()
+            && matches!(self.loc, Location::Local(_))
+    }
+
+    /// How the pane lays out its items: Este Computador's disks always as tiles with their
+    /// free space, as Explorer shows them; any other folder as the pane's chosen mode.
+    pub fn shown_mode(&self) -> ViewMode {
+        if self.loc == Location::Computer { ViewMode::Tiles } else { self.view_mode }
+    }
+
     pub fn new(loc: Location) -> Pane {
         Pane {
             loc,
@@ -471,6 +509,8 @@ impl Pane {
             moves: 0,
             cursor_was: None,
             adapted: None,
+            folder_time: None,
+            plugin_view: None,
         }
     }
 
@@ -491,8 +531,10 @@ impl Pane {
         self.reveal = None;
         self.cursor_was = None;
         self.moves += 1;
+        self.plugin_view = None;
         self.entries.clear();
         self.version += 1;
+        self.folder_time = None;
     }
 
     /// Lists a local or simulated folder in place. Drive folders, and the network's, load in the
@@ -500,6 +542,12 @@ impl Pane {
     pub fn load_now(&mut self, mock: &MockDrive, show_hidden: bool) {
         self.free = match &self.loc {
             Location::Local(dir) => free_space(dir),
+            _ => None,
+        };
+        // Taken before the entries: a change made while they're read then shows at the next
+        // check rather than being missed.
+        self.folder_time = match &self.loc {
+            Location::Local(dir) if crate::mounts::on_local_disk(dir) => Some((dir.clone(), folder_time(dir))),
             _ => None,
         };
         let entries = match &self.loc {
@@ -663,6 +711,12 @@ pub fn is_hidden(name: &str, meta: Option<&std::fs::Metadata>) -> bool {
     false
 }
 
+/// When a folder on the computer was last changed: adding, renaming or deleting an entry in it
+/// moves this time on NTFS, ext4 and APFS. None when it can't be read (the folder is gone).
+pub fn folder_time(dir: &Path) -> Option<SystemTime> {
+    std::fs::metadata(dir).and_then(|m| m.modified()).ok()
+}
+
 /// What a folder on the computer holds; a computer on the network (`\\servidor`) holds its
 /// shared folders.
 pub fn read_local(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
@@ -777,7 +831,7 @@ impl MockDrive {
 }
 
 pub fn format_size(b: u64) -> String {
-    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    const UNITS: [&str; 5] = ["KB", "MB", "GB", "TB", "PB"];
     if b < 1024 {
         return format!("{b} B");
     }
@@ -821,7 +875,7 @@ pub fn format_bytes(b: u64) -> String {
     if b < 1024 {
         return format!("{grouped} bytes");
     }
-    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    const UNITS: [&str; 5] = ["KB", "MB", "GB", "TB", "PB"];
     let (mut v, mut u) = (b as f64 / 1024.0, 0);
     while v >= 1024.0 && u < UNITS.len() - 1 {
         v /= 1024.0;
@@ -842,7 +896,7 @@ pub fn format_date(t: SystemTime) -> String {
 
 /// A size with two decimal places ("807,33 MB"), or `"512 B"` below 1 KB.
 pub fn format_size_exact(b: u64) -> String {
-    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    const UNITS: [&str; 5] = ["KB", "MB", "GB", "TB", "PB"];
     if b < 1024 {
         return format!("{b} B");
     }
@@ -859,7 +913,7 @@ pub fn format_size_exact(b: u64) -> String {
 /// write ("12,5 MB", "512 B", "1.024 bytes", "3,0 MB/s"), as byte ranges: a wrapped line keeps
 /// each number with its unit (`El::no_wrap_ranges`), and the text itself stays as written.
 pub fn size_spans(text: &str) -> Vec<std::ops::Range<usize>> {
-    const UNITS: [&str; 7] = ["bytes", "byte", "KB", "MB", "GB", "TB", "B"];
+    const UNITS: [&str; 8] = ["bytes", "byte", "KB", "MB", "GB", "TB", "PB", "B"];
     let b = text.as_bytes();
     let mut spans = Vec::new();
     let mut i = 0;
@@ -1094,26 +1148,15 @@ pub fn drive_kind(dir: &Path) -> DriveKind {
     }
 }
 
-/// Free bytes on the disk holding `dir`. Only asked of fixed disks: on a network share the
-/// call can block the window for as long as the server takes to answer.
+/// Free bytes on the disk holding `dir`, for the status bar. Only asked of fixed disks on
+/// Windows, as it runs on the window's thread: on a network share (and on Linux and macOS,
+/// where any folder may be a network mount) it could block the window for as long as the
+/// server takes to answer.
 pub fn free_space(dir: &Path) -> Option<u64> {
-    if drive_kind(dir) != DriveKind::Fixed {
+    if !cfg!(windows) || drive_kind(dir) != DriveKind::Fixed {
         return None;
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
-        let mut free = 0u64;
-        // SAFETY: a NUL-terminated path and a valid out pointer; the other outs may be null.
-        let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
-        (ok != 0).then_some(free)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = dir;
-        None
-    }
+    crate::mounts::space(dir).map(|s| s.free)
 }
 
 #[cfg(test)]
@@ -1220,6 +1263,9 @@ mod tests {
     fn kinds_come_from_the_extension_or_google_mime() {
         assert_eq!(file("photo_2025.JPG").kind(), Kind::Image);
         assert_eq!(file("photo_2025.JPG").kind_label(), "Arquivo JPG");
+        assert_eq!(file("IMG_2041.HEIC").kind(), Kind::Image);
+        assert_eq!(file("photo.heif").kind(), Kind::Image);
+        assert_eq!(file("render.exr").kind(), Kind::Image);
         assert_eq!(file("Life.Is.Beautiful.mkv").kind(), Kind::Video);
         assert_eq!(file("Assinantes Plex").kind_label(), "Arquivo");
         assert_eq!(file(".bashrc").kind_label(), "Arquivo");
@@ -1307,6 +1353,16 @@ mod tests {
         assert!(ViewMode::Grid(0).is_grid() && ViewMode::Grid(4).is_grid());
         assert!(!ViewMode::List.is_grid());
         assert!(!ViewMode::Details.is_grid());
+        assert!(ViewMode::Grid(0).shows_thumbnails());
+        assert!(ViewMode::Grid(2).shows_thumbnails());
+        assert!(ViewMode::Grid(4).shows_thumbnails());
+        assert!(!ViewMode::Cards(2).shows_thumbnails());
+        assert!(!ViewMode::List.shows_thumbnails());
+        assert!(!ViewMode::Details.shows_thumbnails());
+        assert!(!ViewMode::Tiles.shows_thumbnails());
+        assert_eq!(ViewMode::Grid(0).thumbnail_px(), 48);
+        assert_eq!(ViewMode::Grid(2).thumbnail_px(), 96);
+        assert_eq!(ViewMode::Grid(4).thumbnail_px(), 200);
     }
 
     #[test]

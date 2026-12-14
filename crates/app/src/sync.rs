@@ -1531,15 +1531,14 @@ impl SyncState {
         shown
     }
 
-    pub fn load() -> Self {
-        let saved = load_saved_syncs();
+    pub fn empty() -> Self {
         Self {
             active_saved_id: None,
             active_name: String::new(),
             pairs: vec![FolderPair { id: 1, left: None, right: None }],
             next_pair_id: 2,
             options: SyncOptions::default(),
-            saved,
+            saved: Vec::new(),
             rows: Vec::new(),
             filtered_out_count: 0,
             hit_max_depth: false,
@@ -1566,6 +1565,10 @@ impl SyncState {
             paths: RefCell::new(None),
             tags: Vec::new(),
         }
+    }
+
+    pub fn load() -> Self {
+        Self { saved: load_saved_syncs(), ..Self::empty() }
     }
 
     pub fn is_busy(&self) -> bool {
@@ -1705,6 +1708,9 @@ pub fn arrived(s: &mut State, ans: Answer) -> bool {
                 crate::fail(s, msg);
             } else {
                 s.status = msg;
+            }
+            if !s.headless {
+                crate::notify_badge::on_sync_finished(s, ok, failed, cancelled);
             }
             // Reload Explorer panes in case synced folders are currently visible.
             for p in 0..2 {
@@ -3534,7 +3540,7 @@ impl Run<'_> {
         let there: Vec<PathBuf> = rows.iter().filter_map(|row| Some(local_join_rel(self.bin_of(row)?, &row.rel_path))).filter(|path| path.exists()).collect();
         let together = catch_panic(t!("sync.move_to_the_recycle_bin"), || match there.is_empty() {
             true => Ok(()),
-            false => trash::delete_all(&there).map_err(|e| e.to_string()),
+            false => crate::ops::trash_context().delete_all(&there).map_err(|e| e.to_string()),
         });
         match together {
             Ok(()) => rows.iter().map(|_| Ok(true)).collect(),
@@ -3979,7 +3985,7 @@ fn delete_item(
                 return Ok(false);
             }
             let gone = if !skip_recycle_bin && !crate::network::is_remote(&target) {
-                trash::delete(&target).map_err(|e| e.to_string())
+                crate::ops::trash_context().delete(&target).map_err(|e| e.to_string())
             } else if whole {
                 // Not `remove_dir_all`: should something arrive after the look above, this fails.
                 std::fs::remove_dir(&target).map_err(|e| e.to_string())

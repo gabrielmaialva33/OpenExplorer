@@ -14,7 +14,7 @@
 //! it to the room between the arrows instead, until − or + picks a size.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -90,10 +90,17 @@ pub enum Zoom {
     Percent(u32),
 }
 
-/// What the window asks the thread for: these pages, drawn at `scale` pixels a PDF point.
-pub struct Ask {
-    scale: f32,
-    pages: Vec<usize>,
+/// Exported PDF page dimensions and straight RGBA8 bytes `(width, height, rgba)`.
+pub type ExportRgba = (u32, u32, Arc<[u8]>);
+
+/// What the window asks the PDF worker thread for: viewing pages at `scale` pixels a PDF point,
+/// or exporting one full-resolution page at `2.0 * PT` (capped via [`capped`]).
+pub enum Ask {
+    View { scale: f32, pages: Vec<usize> },
+    Export {
+        page: usize,
+        reply: Sender<Result<ExportRgba, String>>,
+    },
 }
 
 /// What the thread brings.
@@ -170,33 +177,60 @@ fn serve(bytes: Vec<u8>, seq: u64, asks: Receiver<Ask>, emit: &dyn Fn(Msg)) {
     let pages = pdf.pages();
     let settings = settings();
     let mut cache = RenderCache::new();
-    let mut next: Option<Ask> = None;
+    let mut next_view: Option<(f32, Vec<usize>)> = None;
+    let mut exports: VecDeque<(usize, Sender<Result<ExportRgba, String>>)> = VecDeque::new();
+    let push_ask = |ask: Ask, view_slot: &mut Option<(f32, Vec<usize>)>, exports: &mut VecDeque<_>| match ask {
+        Ask::View { scale, pages } => *view_slot = Some((scale, pages)),
+        Ask::Export { page, reply } => exports.push_back((page, reply)),
+    };
     loop {
-        let mut ask = match next.take() {
-            Some(ask) => ask,
-            None => match asks.recv() {
-                Ok(ask) => ask,
+        if exports.is_empty() && next_view.is_none() {
+            match asks.recv() {
+                Ok(ask) => push_ask(ask, &mut next_view, &mut exports),
                 Err(_) => return,
-            },
-        };
+            }
+        }
         loop {
             match asks.try_recv() {
-                Ok(newer) => ask = newer,
+                Ok(newer) => push_ask(newer, &mut next_view, &mut exports),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
             }
         }
-        for &i in &ask.pages {
-            match asks.try_recv() {
-                Ok(newer) => {
-                    next = Some(newer);
-                    break;
+        while let Some((page_idx, reply)) = exports.pop_front() {
+            let res = match pages.get(page_idx) {
+                Some(page) => {
+                    let scale = capped(page.render_dimensions().into(), 2.0 * PT);
+                    match crate::catch_panic(doing, || Ok(draw(page, &cache, &settings, scale))) {
+                        Ok((w, h, rgba)) if w > 0 && h > 0 => Ok((w, h, rgba)),
+                        Ok(_) => Err(t!("preview.couldnt_read_this_pdf").to_string()),
+                        Err(why) => {
+                            cache = RenderCache::new();
+                            Err(why)
+                        }
+                    }
                 }
-                Err(TryRecvError::Disconnected) => return,
-                Err(TryRecvError::Empty) => {}
+                None => Err(t!("preview.couldnt_read_this_pdf").to_string()),
+            };
+            let _ = reply.send(res);
+        }
+        let Some((scale, view_pages)) = next_view.take() else { continue };
+        for (pos, &i) in view_pages.iter().enumerate() {
+            loop {
+                match asks.try_recv() {
+                    Ok(newer) => push_ask(newer, &mut next_view, &mut exports),
+                    Err(TryRecvError::Disconnected) => return,
+                    Err(TryRecvError::Empty) => break,
+                }
+            }
+            if !exports.is_empty() || next_view.is_some() {
+                if !exports.is_empty() && next_view.is_none() {
+                    next_view = Some((scale, view_pages[pos..].to_vec()));
+                }
+                break;
             }
             let Some(page) = pages.get(i) else { continue };
-            let (w, h, rgba) = match crate::catch_panic(doing, || Ok(draw(page, &cache, &settings, ask.scale))) {
+            let (w, h, rgba) = match crate::catch_panic(doing, || Ok(draw(page, &cache, &settings, scale))) {
                 Ok(drawn) => drawn,
                 Err(_) => {
                     // A panic may have left the cache half-filled.
@@ -204,7 +238,7 @@ fn serve(bytes: Vec<u8>, seq: u64, asks: Receiver<Ask>, emit: &dyn Fn(Msg)) {
                     (0, 0, Arc::from(Vec::new()))
                 }
             };
-            send(Got::Page { page: i, scale: ask.scale, w, h, rgba });
+            send(Got::Page { page: i, scale, w, h, rgba });
         }
     }
 }
@@ -357,6 +391,18 @@ impl Doc {
         self.sizes.len()
     }
 
+    /// The 0-based index of the page currently most in view.
+    pub fn current_page(&self) -> usize {
+        self.at
+    }
+
+    /// Requests an off-thread `2.0 * PT` (capped) RGBA render of 0-based `page` for WebP export/copy.
+    pub fn export_page(&self, page: usize) -> Receiver<Result<ExportRgba, String>> {
+        let (reply, rx) = channel();
+        let _ = self.ask.send(Ask::Export { page, reply });
+        rx
+    }
+
     /// What the thread brought: the pages' sizes, or a page drawn. Why it can't be shown, when
     /// it didn't open.
     pub fn arrived(&mut self, got: Got, images: &ImageCache) -> Result<(), String> {
@@ -472,7 +518,7 @@ impl Doc {
         if self.asked.as_ref().is_some_and(|(at, asked)| *at == scale && pages.iter().all(|p| asked.contains(p))) {
             return;
         }
-        let _ = self.ask.send(Ask { scale, pages: pages.clone() });
+        let _ = self.ask.send(Ask::View { scale, pages: pages.clone() });
         self.asked = Some((scale, pages));
     }
 
@@ -519,6 +565,13 @@ impl Doc {
     #[cfg(test)]
     pub fn at(&self) -> usize {
         self.at
+    }
+
+    /// The pages' height one under the other at `zoom`, gaps included, in the window last shown.
+    #[cfg(test)]
+    pub fn total_height(&self, zoom: Zoom) -> f32 {
+        let z = self.factor(zoom, VIEW.with(Cell::get).0[0]);
+        self.sizes.iter().map(|s| s[1] * PT * z).sum::<f32>() + GAP * self.sizes.len().saturating_sub(1) as f32
     }
 
     /// What the page chip says.
@@ -642,11 +695,23 @@ pub fn pages(k: &Kit, doc: &Doc, zoom: Zoom, window: [f32; 2], scale: f32, waker
         .growth(GrowthSpec::default())
         .virtual_rows(n, heights.first().copied().unwrap_or(0.0) + GAP, move |_: &State, i| row_key(z, i).into(), build)
         .virtual_rows_version((seq, zkey))
+        // Each page's own height, so the scroll bar, End and a jump know where every page is
+        // before the window lays it out, in a PDF of mixed page sizes too.
+        .virtual_row_heights(move |_: &State, i| heights[i] + if i < last { GAP } else { 0.0 })
+        .virtual_row_heights_version((seq, zkey))
         .on_visible_rows(move |s: &mut State, pages| {
             crate::preview::pdf_visible(s, seq, pages);
             false
         });
-    let viewport = col().key(key.clone()).w_full().h_full().scroll_xy().on_scroll_offset(follow).child(rows).on_layout_tx(move |s: &mut State, r: [f32; 4], tx: &mut rune::Tx| {
+    // Pages sized by the window's width (fitted to it, or opened in a window too narrow for
+    // their opening width) keep the same place in view as it's made wider or narrower; at a set
+    // zoom the pages stay where they are.
+    let follows = match zoom {
+        Zoom::Width => true,
+        Zoom::Open => room < OPEN_W,
+        Zoom::Percent(_) => false,
+    };
+    let viewport = col().key(key.clone()).w_full().h_full().scroll_xy().scroll_resize_proportion(follows).on_scroll_offset(follow).child(rows).on_layout_tx(move |s: &mut State, r: [f32; 4], tx: &mut rune::Tx| {
         if let Some(doc) = crate::preview::pdf_mut(s, seq) {
             doc.viewed(r[1], r[3]);
         }
@@ -901,6 +966,88 @@ mod tests {
             eprintln!("page {}: {w}×{h} in {:.0} ms, again {:.0} ms ({:.0} ms since the file was read)", i + 1, first.as_secs_f64() * 1e3, at.elapsed().as_secs_f64() * 1e3, started.elapsed().as_secs_f64() * 1e3);
             image::RgbaImage::from_raw(w, h, rgba.to_vec()).unwrap().save(format!("{png}-{}.png", i + 1)).unwrap();
         }
+    }
+
+    #[test]
+    fn current_page_and_export_render_at_two_x_without_dropping_on_view_asks() {
+        let (ask_tx, ask_rx) = channel();
+        let (msg_tx, _msg_rx) = channel();
+        let handle = std::thread::spawn(move || {
+            serve(THREE.to_vec(), 42, ask_rx, &|m| {
+                let _ = msg_tx.send(m);
+            });
+        });
+        let doc = Doc { seq: 42, ask: ask_tx, sizes: vec![[595.0, 842.0]; 3], widest: 595.0, shots: Vec::new(), visible: None, asked: None, page_words: LiveText::new(""), at: 1, placed: Vec::new(), view: [0.0; 2], anchor: None };
+        assert_eq!(doc.current_page(), 1);
+        let rx = doc.export_page(2);
+        // Send a View ask immediately after Export; Export must still be answered.
+        let _ = doc.ask.send(Ask::View { scale: 1.0, pages: vec![0] });
+        let (w, h, rgba) = rx.recv().unwrap().unwrap();
+        let (expected_w, expected_h, _) = drawn(THREE, 2, 2.0 * PT);
+        assert_eq!((w, h), (expected_w, expected_h));
+        assert!(w > 842 && h > 595, "must render at 2x PT, not 1.0 View scale");
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        drop(doc);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn view_batch_preempted_by_export_resumes_all_remaining_pages() {
+        const MANUAL: &[u8] = include_bytes!("../tests/data/manual.pdf");
+        let (ask_tx, ask_rx) = channel();
+        let (msg_tx, msg_rx) = channel();
+        let (export_rx_tx, export_rx_rx) = channel();
+
+        let ask_slot = Arc::new(Mutex::new(Some(ask_tx.clone())));
+        let ask_for_emit = Arc::clone(&ask_slot);
+        let handle = std::thread::spawn(move || {
+            serve(MANUAL.to_vec(), 77, ask_rx, &|m| {
+                if let crate::Msg::PreviewPdf { got: Got::Page { page: 0, .. }, .. } = &m
+                    && let Some(tx) = ask_for_emit.lock().unwrap().take()
+                {
+                    let (reply, rx) = channel();
+                    let _ = tx.send(Ask::Export { page: 8, reply });
+                    let _ = export_rx_tx.send(rx);
+                }
+                let _ = msg_tx.send(m);
+            });
+        });
+
+        let requested: Vec<usize> = (0..8).collect();
+        ask_tx.send(Ask::View { scale: 1.0, pages: requested.clone() }).unwrap();
+
+        let export_rx = export_rx_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("export triggered on page 0");
+        let (ew, eh, ergba) = export_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("export reply received")
+            .expect("export rendered cleanly");
+        assert!(ew > 0 && eh > 0 && ergba.len() == (ew * eh * 4) as usize);
+
+        let mut rendered_pages = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while rendered_pages.len() < requested.len() {
+            let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            match msg_rx.recv_timeout(left) {
+                Ok(crate::Msg::PreviewPdf { seq: 77, got: Got::Page { page, .. } }) => {
+                    rendered_pages.push(page);
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        let _ = ask_slot.lock().unwrap().take();
+        drop(ask_tx);
+        handle.join().unwrap();
+
+        rendered_pages.sort_unstable();
+        assert_eq!(
+            rendered_pages, requested,
+            "preempting an 8-page Ask::View with Ask::Export must resume and finish all remaining view pages"
+        );
     }
 
     fn open_doc() -> Doc {

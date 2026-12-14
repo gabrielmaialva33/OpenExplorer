@@ -64,6 +64,8 @@ acts! {
         Rename,
         /// Renomear em massa…, for more than one.
         BatchRename,
+        /// Comparar, for two files of the same kind (images or text).
+        Compare,
         AddStar,
         RemoveStar,
         /// Copiar link: Drive's sharing link, or the public link of a MEGA, Dropbox or OneDrive
@@ -91,6 +93,9 @@ acts! {
         /// A tree folder's Expandir, or Recolher when it is open.
         Expand,
         Collapse,
+        /// Mostrar em Unidades, ticked or not, on a cloud account in the tree: whether it shows
+        /// among Este Computador's Clouds.
+        ShowInDrives,
     }
 }
 
@@ -106,6 +111,7 @@ impl Act {
             Act::Delete => t!("common.delete"),
             Act::Rename => t!("common.rename"),
             Act::BatchRename => t!("ui.batch_rename"),
+            Act::Compare => t!("compare.compare"),
             Act::AddStar => t!("common.add_star"),
             Act::RemoveStar => t!("common.remove_star"),
             Act::CopyLink => t!("common.copy_link"),
@@ -118,6 +124,7 @@ impl Act {
             Act::OpenAsEncryptedFolder => t!("encrypted.open_as_encrypted_folder"),
             Act::DeletedItems => t!("ui.deleted_items"),
             Act::Properties => t!("common.properties"),
+            Act::ShowInDrives => t!("tree.show_in_drives"),
             Act::Restore => t!("common.restore"),
             Act::DeletePermanently => t!("ui.delete_permanently"),
             Act::EmptyTrash => t!("common.empty_trash"),
@@ -166,6 +173,8 @@ pub enum Dialog {
     Options(Box<crate::settings::OptionsView>),
     /// File/folder destination conflict prompt during any transfer.
     Conflict(Box<Prompt>),
+    /// Confirmation prompt before a community plugin moves files between local folders.
+    PluginMove(Box<crate::plugins::MovePrompt>),
     /// Compartilhar: who has access to a Drive item.
     Share(Box<crate::sharing::Share>),
     /// Copiar link on a private item: open it to anyone with the link first?
@@ -984,7 +993,7 @@ pub(crate) fn transfer_to(s: &mut State, mut mode: ClipMode, from: Location, ite
     match (&from, &to) {
         (Location::Local(_) | Location::Found(_), Location::Local(dst)) => {
             let sources = items.iter().filter_map(|e| from.local_path(e)).collect();
-            local_transfer(s, op, sources, dst.clone(), reload);
+            local_transfer(s, op, sources, dst.clone(), reload, None);
         }
         (Location::Local(_) | Location::Found(_), Location::Drive { .. }) => {
             let sources = items.iter().filter_map(|e| from.local_path(e)).collect();
@@ -1220,9 +1229,19 @@ fn drive_within(s: &mut State, mode: ClipMode, from: &Location, items: Vec<Entry
             }
             let res = resolver.as_ref().expect("resolver when src != dst");
             let free = conflict::numbered_name(&e.name, file.is_dir, |n| taken.contains(n));
-            let decision = res.resolve(
+            let src_ref = (!file.is_dir).then(|| crate::compare::CompareRef::Drive {
+                email: who.clone(),
+                file: drive_file(e),
+            });
+            let dst_ref = (!ex.is_dir).then(|| crate::compare::CompareRef::Drive {
+                email: who.clone(),
+                file: ex.clone(),
+            });
+            let decision = res.resolve_with_refs(
                 conflict::FileInfo::entry(e, src_place.clone()),
                 conflict::FileInfo::drive(&ex, dst_place.clone()),
+                src_ref,
+                dst_ref,
                 free.clone(),
                 || p.cancelled(),
             );
@@ -1318,32 +1337,92 @@ pub(crate) fn rename_settled(loc: &Location) -> Option<Msg> {
 
 /// Copies or moves `sources` into the folder `dst` on a background thread, a row each in the
 /// transfer queue: first every size is added up, then each item goes, chunk by chunk.
-pub fn local_transfer(s: &mut State, op: Op, sources: Vec<PathBuf>, dst: PathBuf, reload: Vec<Location>) {
+pub fn local_transfer(
+    s: &mut State,
+    op: Op,
+    sources: Vec<PathBuf>,
+    dst: PathBuf,
+    reload: Vec<Location>,
+    resolver: Option<Resolver>,
+) {
     let to = End::local(&dst);
     let batch = transfers::queue(&mut s.transfers, s.waker.clone(), op, sources.iter().map(|p| (End::local(p), to.clone())));
-    let may_have_more = sources.len() > 1 || sources.iter().any(|p| p.is_dir());
-    let resolver = make_resolver(s, op, may_have_more, &batch);
+    let resolver = resolver.unwrap_or_else(|| {
+        let may_have_more = sources.len() > 1 || sources.iter().any(|p| p.is_dir());
+        make_resolver(s, op, may_have_more, &batch)
+    });
     // Copies where there's no Recycle Bin (a shared folder, WSL, a USB stick) aren't kept for Desfazer,
     // which would have to delete them for good.
     let recyclable = undo::has_recycle_bin(&dst);
+    let max_threads = s.local_transfers_cap;
     undo::local_job(s, reload, move |n| transfer_words(op, n), move |rec| {
-        for (p, path) in batch.rows().iter().zip(&sources) {
-            p.size(ops::measure(path, &|| p.cancelled()));
-        }
-        batch.run(|i, p| {
-            let src = &sources[i];
-            let move_item = op == Op::Move;
-            match ops::transfer_local(src, &dst, move_item, p, Some(&resolver))? {
-                ops::TransferOutcome::Copied { made, replaced: false } if recyclable => {
-                    rec.add([Step::Recycle { path: made }]);
-                }
-                ops::TransferOutcome::Moved { from, to, replaced: false } if to != from => {
-                    rec.add([Step::Move { from: to, to: from }]);
-                }
-                _ => {}
+        let move_item = op == Op::Move;
+        let n = ops::copy_threads_capped(move_item, &sources, &dst, max_threads);
+        // What Desfazer keeps of a row that went.
+        let record = |outcome: ops::TransferOutcome| match outcome {
+            ops::TransferOutcome::Copied { made, replaced: false } if recyclable => {
+                rec.add([Step::Recycle { path: made }]);
             }
-            Ok(())
-        })
+            ops::TransferOutcome::Moved { from, to, replaced: false } if to != from => {
+                rec.add([Step::Move { from: to, to: from }]);
+            }
+            _ => {}
+        };
+        let each = |i: usize, p: &ops::Progress| -> Result<(), String> { ops::transfer_local_capped(&sources[i], &dst, move_item, p, Some(&resolver), max_threads).map(record) };
+        if n <= 1 {
+            for (p, path) in batch.rows().iter().zip(&sources) {
+                p.size(ops::measure(path, &|| p.cancelled()));
+            }
+            return batch.run(each);
+        }
+        // Files and folders whose name is free share one pool of `n` copies; names that may
+        // clash go after, one at a time, in selection order. `transfer_fresh` sizes each pooled
+        // row while gathering its files (one walk instead of two).
+        let (together, in_turn) = ops::split_rows(&sources, &dst);
+        let rows: Vec<(&std::path::Path, &ops::Progress)> = together.iter().map(|&i| (sources[i].as_path(), &*batch.rows()[i])).collect();
+        let pooled = rows.len() > 1;
+        ops::transfer_fresh(&rows, &dst, move_item, n, &|k, result| {
+            let p = &batch.rows()[together[k]];
+            let result = result.map(record);
+            if p.stage() != ops::Stage::Skipped {
+                if pooled {
+                    p.end_pooled(result);
+                } else {
+                    p.end(result);
+                }
+            }
+        });
+        if pooled && let Some(&first) = together.first() {
+            batch.rows()[first].wake_now();
+        }
+        // Multiple existing-folder merges share one pool of `n` copies too, preserving cross-folder
+        // interleaving instead of running one merged folder after another.
+        let (merges, rest) = ops::split_merge_rows(&sources, &in_turn, &dst);
+        if merges.len() > 1 {
+            let merge_rows: Vec<(&std::path::Path, &ops::Progress)> = merges.iter().map(|&i| (sources[i].as_path(), &*batch.rows()[i])).collect();
+            ops::transfer_merged(&merge_rows, &dst, move_item, Some(&resolver), n, &|k, result| {
+                let p = &batch.rows()[merges[k]];
+                let result = result.map(record);
+                if p.stage() != ops::Stage::Skipped {
+                    p.end_pooled(result);
+                }
+            });
+            if let Some(&first) = merges.first() {
+                batch.rows()[first].wake_now();
+            }
+            for &i in &rest {
+                let p = &batch.rows()[i];
+                p.size(ops::measure(&sources[i], &|| p.cancelled()));
+            }
+            batch.run_rows(&rest, each);
+        } else {
+            for &i in &in_turn {
+                let p = &batch.rows()[i];
+                p.size(ops::measure(&sources[i], &|| p.cancelled()));
+            }
+            batch.run_rows(&in_turn, each);
+        }
+        batch.summary()
     });
 }
 
@@ -1408,6 +1487,7 @@ pub fn answer_conflict(s: &mut State, choice: Option<Choice>) {
         let _ = tx.send(reply);
     }
     next_conflict(s);
+    next_plugin_move(s);
 }
 
 /// Opens the next queued conflict prompt once no dialog is open (skipping stale ones).
@@ -1420,6 +1500,83 @@ pub fn next_conflict(s: &mut State) {
     }
 }
 
+/// Shows a plugin move confirmation prompt immediately if no dialog is open, else queues it.
+pub fn enqueue_plugin_move(s: &mut State, prompt: crate::plugins::MovePrompt) {
+    if prompt.is_stale() {
+        return;
+    }
+    if s.dialog.is_none() {
+        s.dialog = Some(Dialog::PluginMove(Box::new(prompt)));
+    } else {
+        s.plugin_move_waiting.push_back(prompt);
+    }
+}
+
+/// Starts the queued plugin move with `KeepBoth`, resolves its JS Promise, and advances any waiting dialog.
+pub fn confirm_plugin_move(s: &mut State) {
+    let Some(Dialog::PluginMove(mut prompt)) = s.dialog.take() else { return };
+    if prompt.is_stale() {
+        next_conflict(s);
+        next_plugin_move(s);
+        return;
+    }
+    let raw_sources = std::mem::take(&mut prompt.sources);
+    let dst = prompt.dst.clone();
+    let reload = std::mem::take(&mut prompt.reload);
+    if !raw_sources.is_empty() {
+        match s.plugins.revalidate_move(&raw_sources, &dst) {
+            Ok(sources) => {
+                let n = sources.len();
+                if !sources.is_empty() {
+                    local_transfer(s, Op::Move, sources, dst, reload, Some(Resolver::fixed(Choice::KeepBoth)));
+                }
+                prompt.settle_queued(n);
+            }
+            Err(err) => {
+                crate::fail(s, err);
+                prompt.settle_cancelled();
+            }
+        }
+    } else {
+        prompt.settle_queued(0);
+    }
+    next_conflict(s);
+    next_plugin_move(s);
+}
+
+/// Cancels the open plugin move dialog, settles its JS Promise with `{ cancelled: true }`, and
+/// advances any waiting dialog.
+pub fn cancel_plugin_move(s: &mut State) {
+    let Some(Dialog::PluginMove(mut prompt)) = s.dialog.take() else { return };
+    prompt.settle_cancelled();
+    next_conflict(s);
+    next_plugin_move(s);
+}
+
+/// Opens the next queued plugin move prompt once no dialog is open (skipping stale ones).
+pub fn next_plugin_move(s: &mut State) {
+    while s.dialog.is_none() {
+        let Some(prompt) = s.plugin_move_waiting.pop_front() else { break };
+        if !prompt.is_stale() {
+            s.dialog = Some(Dialog::PluginMove(Box::new(prompt)));
+        }
+    }
+}
+
+/// What a pane showing Drive folder `to` lists, for an upload into it to check names against
+/// without asking Google. `None` (the job lists the folder) while another send into it is
+/// under way: the pane is read again only when that send ends, so it lacks the files it
+/// already put there, and they would go up twice.
+fn known_listing(s: &State, to: &Location, dest: &End) -> Option<Vec<crate::uploads::Existing>> {
+    if s.transfers.iter().any(|t| t.to == *dest && !t.progress.over()) {
+        return None;
+    }
+    s.panes
+        .iter()
+        .find(|p| p.loc == *to && !p.loading && p.error.is_none())
+        .map(|p| p.entries.iter().map(crate::uploads::Existing::of_entry).collect())
+}
+
 /// Uploads `sources` (files and folders on the computer) into the Drive folder `to` shows, a
 /// row each in the queue. With `remove` (Recortar), each original goes to the Recycle Bin once
 /// all of it arrived.
@@ -1428,12 +1585,15 @@ pub fn upload(s: &mut State, sources: Vec<PathBuf>, to: &Location, remove: bool,
         s.status = open_drive_folder();
         return;
     };
-    let initial_existing = s
-        .panes
-        .iter()
-        .find(|p| p.loc == *to && !p.loading && p.error.is_none())
-        .map(|p| p.entries.iter().map(crate::uploads::Existing::of_entry).collect::<Vec<_>>());
     let dest = End::drive(to, None);
+    let initial_existing = known_listing(s, to, &dest);
+    let (sources, under_way) = transfers::not_under_way(&s.transfers, sources, &dest);
+    if under_way > 0 {
+        s.status = tn!("transfers.already_under_way", under_way);
+    }
+    if sources.is_empty() {
+        return;
+    }
     let op = if remove { Op::Move } else { Op::Upload };
     let batch = transfers::queue(&mut s.transfers, s.waker.clone(), op, sources.iter().map(|p| (End::local(p), dest.clone())));
     let at_once = s.settings.uploads.into();
@@ -1442,8 +1602,8 @@ pub fn upload(s: &mut State, sources: Vec<PathBuf>, to: &Location, remove: bool,
     let may_have_more = sources.len() > 1 || sources.iter().any(|p| p.is_dir());
     let resolver = make_resolver(s, op, may_have_more, &batch);
     let dst_place = dest.text;
-    drive_job(s, &email, reload, move |d| {
-        crate::uploads::run_with_conflict(d, &batch, &sources, &parent, &dst_place, initial_existing, remove, at_once, &slots, Some(&resolver))
+    drive_job(s, &email.clone(), reload, move |d| {
+        crate::uploads::run_with_conflict(d, &email, &batch, &sources, &parent, &dst_place, initial_existing, remove, at_once, &slots, Some(&resolver))
     });
 }
 
@@ -1510,9 +1670,19 @@ fn merge_drive_into(
             continue;
         }
         let free = conflict::numbered_name(&child.name, child.is_dir, |n| taken.contains(n));
-        let decision = resolver.resolve(
+        let src_ref = (!child.is_dir).then(|| crate::compare::CompareRef::Drive {
+            email: who.to_string(),
+            file: child.clone(),
+        });
+        let dst_ref = (!ex.is_dir).then(|| crate::compare::CompareRef::Drive {
+            email: who.to_string(),
+            file: ex.clone(),
+        });
+        let decision = resolver.resolve_with_refs(
             conflict::FileInfo::drive(&child, src_place.to_string()),
             conflict::FileInfo::drive(&ex, dst_place.to_string()),
+            src_ref,
+            dst_ref,
             free,
             cancelled,
         );
@@ -1640,7 +1810,7 @@ pub fn download(s: &mut State, from: &Location, items: Vec<Entry>, dst: PathBuf,
                     Then::Open => ops::open(path),
                 }
             };
-            crate::downloads::run(d, &batch, &files, &dst, &src_root, at_once, segmented, &slots, resolver.as_ref(), &finish)
+            crate::downloads::run(d, &who, &batch, &files, &dst, &src_root, at_once, segmented, &slots, resolver.as_ref(), &finish)
         });
     }
 }
@@ -1653,6 +1823,9 @@ pub fn download(s: &mut State, from: &Location, items: Vec<Entry>, dst: PathBuf,
 pub fn search(s: &mut State, p: usize) {
     let words = s.search[p].text.clone();
     s.history.add_search(&words);
+    // A search ran: ↑ starts again from its words, even when they were the newest already
+    // (brought back with ↑ itself) and the list didn't change.
+    s.history.search[p].reset();
     if s.panes[p].loc.is_local() || s.panes[p].loc == Location::Computer {
         return search_computer(s, p);
     }
@@ -2211,6 +2384,29 @@ pub fn restore(s: &mut State, p: usize) {
     s.status = tr!("common.restoring_items", items = count(n));
 }
 
+/// Shift+Del: the selection deleted for good after asking, not sent to Lixeira, as in Explorer:
+/// on this computer and on Google Drive. Elsewhere it is Del, which asks the same where Del
+/// already deletes for good (a server, a bin): a cloud account's own bin can't be skipped the
+/// same way on every service, nor a search across every Drive account.
+pub fn ask_delete_forever(s: &mut State, p: usize) {
+    let loc = &s.panes[p].loc;
+    if !(loc.is_local() || matches!(loc, Location::Drive { .. })) || in_trash(loc) {
+        return ask_delete(s, p);
+    }
+    let items = selected(s, p);
+    if items.is_empty() {
+        return;
+    }
+    if !items_editable(&s.panes[p].loc) {
+        return not_here(s, p);
+    }
+    if holds_a_share(&s.panes[p].loc, &items) {
+        s.status = share_stays().into();
+        return;
+    }
+    s.dialog = Some(Dialog::Purge { loc: s.panes[p].loc.clone(), items });
+}
+
 /// Excluir permanentemente: asks first, as it can't be undone.
 pub fn ask_purge(s: &mut State, p: usize) {
     let items = selected(s, p);
@@ -2725,6 +2921,11 @@ pub fn close_properties(s: &mut State) {
     }
 }
 
+/// Opens the Compare modal for two selected files in `pane` or across dual panes.
+pub fn compare(s: &mut State, pane: usize) {
+    crate::compare::open_from_panes(s, pane);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3179,6 +3380,58 @@ sftp ["x"] find=true: editable=0 items=1 trash=0 why="Os resultados da pesquisa 
         assert!(!moves_in_place(&s, &mega_a, &Location::Local("C:\\".into())));
     }
 
+    /// Sending from the computer into a Drive or server folder a file a row is still taking
+    /// there queues nothing new, and the status line says it was left out. Every source here
+    /// is left out, so no job starts and no account is opened.
+    #[test]
+    fn a_second_send_into_a_folder_leaves_out_what_is_on_its_way() {
+        let mut s = crate::init();
+        s.cache = crate::cache::Cache::memory_only();
+        let file = crate::test_path("Episódio 01.mkv");
+        let folder = drive(Space::MyDrive, &["f1"]);
+        let mega = Location::Server { server: Box::new(openexplorer_remote::Server::mega("a@b")), path: vec!["Fotos".into()], find: None };
+        for (to, dest) in [(folder.clone(), End::drive(&folder, None)), (mega.clone(), crate::servers::end(&mega, None))] {
+            s.transfers.clear();
+            std::mem::forget(transfers::queue(&mut s.transfers, None, Op::Move, [(End::local(&file), dest)]));
+            s.status.clear();
+            if matches!(to, Location::Drive { .. }) {
+                upload(&mut s, vec![file.clone()], &to, false, vec![]);
+            } else {
+                crate::servers::upload(&mut s, vec![file.clone()], &to, false, vec![]);
+            }
+            assert_eq!(s.transfers.len(), 1, "{to:?}");
+            assert_eq!(s.status, "1 item já está a caminho desta pasta e ficou de fora.", "{to:?}");
+        }
+    }
+
+    /// An upload into a Drive folder checks names against the pane's list, unless another send
+    /// into that folder is under way (running, even cancelled): the pane lacks what it put
+    /// there, so the job lists the folder itself.
+    #[test]
+    fn an_upload_lists_the_drive_folder_while_another_send_goes_there() {
+        let mut s = crate::init();
+        s.cache = crate::cache::Cache::memory_only();
+        let to = drive(Space::MyDrive, &["f1"]);
+        let dest = End::drive(&to, None);
+        s.panes[1].go(to.clone());
+        let e = Entry { id: "e1".into(), name: "Episódio 01.mkv".into(), is_dir: false, size: None, modified: None, target: None, mime: None, md5: None, starred: false, drive_origin: None };
+        s.panes[1].set_entries(Ok(vec![e]));
+        let listed = |s: &State| known_listing(s, &to, &dest).map(|l| l.len());
+        assert_eq!(listed(&s), Some(1));
+        let elsewhere = transfers::queue(&mut s.transfers, None, Op::Upload, [(End::local(&crate::test_path("Episódio 03.mkv")), End::drive(&drive(Space::MyDrive, &["f2"]), None))]);
+        assert_eq!(listed(&s), Some(1), "a send into another folder doesn't count");
+        drop(elsewhere);
+        s.transfers.clear();
+
+        let other = transfers::queue(&mut s.transfers, None, Op::Upload, [(End::local(&crate::test_path("Episódio 02.mkv")), dest.clone())]);
+        assert_eq!(listed(&s), None, "waiting");
+        s.transfers[0].progress.begin();
+        s.transfers[0].progress.cancel();
+        assert_eq!(listed(&s), None, "cancelled while running, it may still arrive");
+        drop(other);
+        assert_eq!(listed(&s), Some(1), "over");
+    }
+
     /// Jobs into one folder go one after another, in their order, whatever order their threads
     /// start in; one dropped without running lets the next go.
     #[test]
@@ -3232,6 +3485,25 @@ sftp ["x"] find=true: editable=0 items=1 trash=0 why="Os resultados da pesquisa 
         assert!(!a.join("nota.txt").exists(), "a move takes the original");
         assert!(matches!(&s.clip, Some(Clip { mode: ClipMode::Copy, .. })), "what Copiar picked up stays");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A search of the newest words, brought back with ↑, starts ↑ again: words typed after it
+    /// don't take the newest entry's place, and ↑ brings it back.
+    #[test]
+    fn a_search_starts_the_history_again() {
+        let mut s = crate::init();
+        s.cache = crate::cache::Cache::memory_only();
+        s.panes[0].go(drive(Space::MyDrive, &["f1"]));
+        s.history.add_search("dois");
+        s.history.add_search("três");
+        s.search[0] = TextEdit::new("x");
+        let up = rune::KeyEvent { key: rune::Key::Up, mods: Default::default() };
+        assert!(crate::history::search_key(&mut s, 0, &up));
+        assert_eq!(s.search[0].text, "três");
+        search(&mut s, 0);
+        s.search[0].insert(" abc");
+        assert!(crate::history::search_key(&mut s, 0, &up));
+        assert_eq!(s.search[0].text, "três", "↑ after a search: the newest words");
     }
 
     #[test]

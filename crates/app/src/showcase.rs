@@ -226,6 +226,8 @@ pub fn conflict_scene(s: &mut State) {
         op: Op::Upload,
         src,
         dst,
+        src_ref: None,
+        dst_ref: None,
         renamed: t!("showcase.revised_budget_2_pdf").into(),
         may_have_more: true,
         apply_all: false,

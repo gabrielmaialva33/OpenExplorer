@@ -1,7 +1,8 @@
-//! The quick look at an image, a text file or a PDF: Space on an image in a pane shows it over
-//! the whole window, as large as it fits, with Rune's zoom bar under it; on a text, code or
-//! Markdown file, it shows the file on a sheet (see [`crate::preview_text`]); on a PDF, its pages
-//! (see [`crate::preview_pdf`]). Left and Right, and the arrows at the sides, step through the
+//! The quick look at an image, a text file, a PDF, a video or an audio file: Space on an image
+//! in a pane shows it over the whole window, as large as it fits, with Rune's zoom bar under it;
+//! on a text, code or Markdown file, it shows the file on a sheet (see [`crate::preview_text`]);
+//! on a PDF, its pages (see [`crate::preview_pdf`]); on a video, the video playing; on an audio
+//! file, its name, playing. Left and Right, and the arrows at the sides, step through the
 //! pane's files that have a preview (only the selected ones when the cursor is in a selection of
 //! several); Space and Esc close it, Enter and Abrir open the file in its program.
 //!
@@ -11,18 +12,25 @@
 //! drawn on a thread of its own. The newest file asked for wins: a read for one left behind
 //! stops, and what it brings is dropped.
 //!
-//! On Windows, an image on this computer Rune can't show (HEIC, camera RAW, over 8192 pixels a
-//! side) shows the large thumbnail Windows makes of it instead, when Windows can make one.
+//! On Windows, an image on this computer Rune can't show (HEIC without system libheif, camera
+//! RAW, over 8192 pixels a side) shows the large thumbnail Windows makes of it instead, when
+//! Windows can make one.
+//!
+//! A video or an audio file plays with Rune's player (Media Foundation on Windows, AVFoundation
+//! on macOS, GStreamer on Linux), with sound, as it opens: one on this computer from its path,
+//! one in a cloud or on a server read into memory first, up to [`CAP`]. Closing the preview or
+//! stepping away stops it.
 
 use std::cell::Cell;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use openexplorer_i18n::{t, tr};
-use rune::{Align, El, Image, ImageCache, Key, KeyEvent, Mods, Tx, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, ImageZoom, Kit, Preview, Spinner, image_zoom};
+use rune::{Align, ByteStream, Cursor, El, Image, ImageCache, ImageLimits, Key, KeyEvent, MediaStream, Mods, Player, PlayerState, SurfaceFit, Tx, Waker, col, el, icon, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, ImageZoom, Kit, Preview, Slider, Spinner, image_zoom};
 
 use crate::layout::PICKER_PANE;
 use crate::model::{Entry, Kind, Location, format_date, format_size, shown};
@@ -35,11 +43,20 @@ use crate::{Msg, State, icons, ui};
 /// [`preview_text::CAP`].
 pub const CAP: u64 = 64 << 20;
 
+/// Block size fetched on demand and cached for remote media streaming (`512 KiB`).
+const STREAM_BLOCK: u64 = 512 << 10;
+/// Maximum cached blocks per open remote media stream (`24 × 512 KiB = 12 MiB`).
+const STREAM_CACHE_BLOCKS: usize = 24;
+
 /// Width of Rune's zoom bar under the image (`image_zoom::Preview`), which it centres on its own:
-/// 2 pt of padding each side, three 24 pt icon buttons (−, +, close), the level's 58 pt, a 1 pt
+/// 2 pt of padding each side, three 24 pt icon buttons (−, +, close), the level's 68 pt, a 1 pt
 /// divider with 2 pt each side and four 2 pt gaps between its five parts:
-/// 4 + 72 + 58 + 5 + 8 = 147. The counter sits left of it.
-const ZOOM_BAR_W: f32 = 147.0;
+/// 4 + 72 + 68 + 5 + 8 = 157. The counter sits left of it.
+const ZOOM_BAR_W: f32 = 157.0;
+/// Width of the video and audio control bar under the preview, which sits centred like Rune's
+/// zoom bar: play/pause, elapsed time, seek slider, duration, divider, mute, volume slider,
+/// divider and close. The counter sits left of it.
+const MEDIA_BAR_W: f32 = 460.0;
 /// From the window's top to the header, and from the bottom to the counter (Rune's zoom bar sits
 /// as far up from the bottom).
 pub(crate) const EDGE: f32 = 12.0;
@@ -58,66 +75,24 @@ thread_local! {
 pub struct Previews {
     images: Option<ImageCache>,
     latest: Arc<AtomicU64>,
+    /// System `libheif` was already seen missing in this process, so subsequent HEIF/HEIC files
+    /// skip decoding/downloading and go straight to Windows' thumbnail or the fallback card.
+    pub(crate) heif_unavailable: bool,
 }
 
 impl Previews {
     pub fn start(&mut self, images: ImageCache) {
-        // JPEG XL, for every decoder: `image` keeps its decoders for the whole process, and a
-        // second call adds nothing (its signatures, a list, are added only the first time).
-        if image::hooks::register_decoding_hook("jxl".into(), Box::new(|r| Ok(Box::new(Jxl(jxl_oxide::integration::JxlDecoder::new(r)?))))) {
-            image::hooks::register_format_detection_hook("jxl".into(), &[0xff, 0x0a], None);
-            image::hooks::register_format_detection_hook("jxl".into(), b"\0\0\0\x0cJXL \r\n\x87\n", None);
-        }
         self.images = Some(images);
+    }
+
+    pub(crate) fn images(&self) -> Option<&ImageCache> {
+        self.images.as_ref()
     }
 
     /// A new number for a document shown on the text sheet without a file (see
     /// [`crate::licenses`]): a read on its way for a file stops.
     pub fn number(&self) -> u64 {
         self.latest.fetch_add(1, Ordering::Relaxed) + 1
-    }
-}
-
-/// jxl-oxide's JPEG XL decoder, saying its pixels need no turning: it hands them upright
-/// already, by the orientation in the file's header. Rune reads the orientation from the Exif,
-/// and a file whose Exif says it again would be turned twice.
-struct Jxl<R>(jxl_oxide::integration::JxlDecoder<R>);
-
-/// The memory jxl-oxide may take a pixel, when that's more than Rune's budget. Rune's is for the
-/// decoded picture alone (256 MiB, less the picture), and jxl-oxide counts its working planes in
-/// it too: a 12 MP photo needs about 26 bytes a pixel, 30 with transparency, so with Rune's it
-/// fails. Never past [`JXL_MOST`]: a photo of up to about 44 MP decodes, a larger one (or a
-/// file claiming to be) says it couldn't be read instead of taking gigabytes.
-const JXL_BYTES_PER_PIXEL: u64 = 36;
-/// The most memory jxl-oxide may take for one image: 1.5 GiB.
-const JXL_MOST: u64 = 3 << 29;
-
-impl<R: Read> image::ImageDecoder for Jxl<R> {
-    fn dimensions(&self) -> (u32, u32) {
-        self.0.dimensions()
-    }
-    fn color_type(&self) -> image::ColorType {
-        self.0.color_type()
-    }
-    fn icc_profile(&mut self) -> image::ImageResult<Option<Vec<u8>>> {
-        self.0.icc_profile()
-    }
-    fn orientation(&mut self) -> image::ImageResult<image::metadata::Orientation> {
-        Ok(image::metadata::Orientation::NoTransforms)
-    }
-    fn set_limits(&mut self, mut limits: image::Limits) -> image::ImageResult<()> {
-        let (w, h) = self.0.dimensions();
-        if let Some(most) = &mut limits.max_alloc {
-            let need = u64::from(w).saturating_mul(u64::from(h)).saturating_mul(JXL_BYTES_PER_PIXEL);
-            *most = (*most).max(need.min(JXL_MOST));
-        }
-        self.0.set_limits(limits)
-    }
-    fn read_image(self, buf: &mut [u8]) -> image::ImageResult<()> {
-        self.0.read_image(buf)
-    }
-    fn read_image_boxed(self: Box<Self>, buf: &mut [u8]) -> image::ImageResult<()> {
-        self.0.read_image(buf)
     }
 }
 
@@ -140,6 +115,9 @@ pub struct Lightbox {
     landed: bool,
     /// Windows was asked for this image's thumbnail: it isn't asked twice.
     asked_shell: bool,
+    /// Rune was asked for this image scaled down to [`MAX_SIDE`] (see [`BIG`]): it isn't asked
+    /// twice.
+    scaled: bool,
     /// A text file's read is on its way (not on the simulated drive, which reads none).
     reading: bool,
     /// Whether text files show full width, once the header's button chose; until then, as
@@ -152,6 +130,12 @@ pub struct Lightbox {
     /// Every file it steps through is an image: the arrows say image, as before text files had
     /// a preview.
     images: bool,
+    /// Sound level chosen in the media bar (`0.0..=1.0`), kept while stepping through files.
+    volume: f32,
+    /// Whether sound was muted in the media bar, kept while stepping through files.
+    muted: bool,
+    /// Last playing state, quantized position (1/30 s), duration (1/10 s) and sound presence drawn.
+    media_stamp: (bool, i64, Option<i64>, Option<bool>),
 }
 
 enum Shown {
@@ -165,21 +149,87 @@ enum Shown {
     Doc(Doc),
     /// A PDF, opening on its thread or open.
     Pdf(Box<preview_pdf::Doc>),
+    /// A video or an audio file, opening or playing (`is_audio` tells which).
+    Media(Player),
+    /// A macOS Quick Look preview of `.docx`, `.xlsx`, or `.pages`.
+    Office(Box<crate::preview_office::OfficePreview>),
     /// No picture, and why.
     Failed(String),
 }
 
-/// Whether Space previews `e`: an image, a text file or a PDF.
+/// Whether Space previews `e`: an image, a text file, a PDF, a video or audio file, or (on macOS)
+/// an Office document (`.docx`, `.xlsx`, `.pages`).
 fn previewable(e: &Entry) -> bool {
-    e.kind() == Kind::Image || preview_text::form(e).is_some() || preview_pdf::is_pdf(e)
+    e.kind() == Kind::Image
+        || preview_text::form(e).is_some()
+        || preview_pdf::is_pdf(e)
+        || is_media(e)
+        || (crate::preview_office::is_supported() && crate::preview_office::is_office_entry(e))
 }
 
-/// The formats this build decodes. Other images (HEIC, RAW) show why there's no preview, and
-/// nothing is downloaded for them; on Windows, one here shows Windows' thumbnail. RAW files stay
-/// away from the decoder even when shaped like a TIFF (NEF, ARW, DNG): it would show the small
-/// picture inside, or the sensor's data, as if it were the photo.
+/// Whether `e` is a video or an audio file.
+fn is_media(e: &Entry) -> bool {
+    matches!(e.kind(), Kind::Video | Kind::Audio)
+}
+
+/// The video and audio formats this system's player is tried on: others show why there's no
+/// preview, and nothing is downloaded for them. On macOS, only the formats AVFoundation is known
+/// to read (Rune refuses Ogg, WebM and Matroska there; AVI, Windows Media and MPEG files aren't
+/// AVFoundation's either); on Windows, Media Foundation opens all but Flash video; on Linux,
+/// GStreamer opens what its plugins installed do, and says so when it can't.
+fn plays(e: &Entry) -> bool {
+    if !is_media(e) {
+        return false;
+    }
+    let ext = e.ext();
+    let ext = ext.as_deref();
+    if cfg!(target_os = "macos") {
+        matches!(ext, Some("mp4" | "m4v" | "mov" | "mp3" | "m4a" | "aac" | "wav" | "flac"))
+    } else if cfg!(windows) {
+        ext != Some("flv")
+    } else {
+        true
+    }
+}
+
+/// The MIME type of a video or audio file named with `ext`, which the player is handed with
+/// the bytes read into memory.
+fn media_mime(ext: &str) -> &'static str {
+    match ext {
+        "mp4" => "video/mp4",
+        "m4v" => "video/x-m4v",
+        "mov" => "video/quicktime",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "avi" => "video/x-msvideo",
+        "wmv" => "video/x-ms-wmv",
+        "flv" => "video/x-flv",
+        "mpg" | "mpeg" => "video/mpeg",
+        "m2ts" => "video/mp2t",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "aac" => "audio/aac",
+        "ogg" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "opus" => "audio/opus",
+        "wma" => "audio/x-ms-wma",
+        _ => "application/octet-stream",
+    }
+}
+
+/// The formats this build decodes: standard web/desktop images, AVIF, JPEG XL, OpenEXR, and
+/// HEIF/HEIC (via system `libheif` loaded at runtime; when it isn't installed, `tick` falls back
+/// to Windows' thumbnail on a local file or says the format has no preview). Other images (RAW)
+/// show why there's no preview, and nothing is downloaded for them; on Windows, one here shows
+/// Windows' thumbnail. RAW files stay away from the decoder even when shaped like a TIFF (NEF, ARW,
+/// DNG): it would show the small picture inside, or the sensor's data, as if it were the photo.
 fn decodes(e: &Entry) -> bool {
-    matches!(e.ext().as_deref(), Some("jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "ico" | "svg" | "tif" | "tiff" | "avif" | "jxl"))
+    matches!(e.ext().as_deref(), Some("jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "heic" | "heif" | "ico" | "svg" | "tif" | "tiff" | "avif" | "jxl" | "exr"))
+}
+
+fn is_heif(e: &Entry) -> bool {
+    matches!(e.ext().as_deref(), Some("heic" | "heif"))
 }
 
 /// Why a file over `cap` bytes has no preview.
@@ -187,19 +237,26 @@ pub(crate) fn too_large(cap: u64) -> String {
     tr!("preview.too_large", size = cap >> 20)
 }
 
-/// Rune decodes no image wider or taller than this (rune-image's `MAX_SIDE`): a photo of a
-/// 100 MP camera or a panorama is fine, just too large to show.
+/// Rune decodes no image wider or taller than this whole (rune-image's `MAX_SIDE`): a larger one
+/// it scales down to it as it decodes (see [`BIG`]).
 const MAX_SIDE: usize = 8192;
 
 /// Why an image that didn't decode has no preview, from the size its header gives: too many
 /// pixels, or unreadable.
 fn undecoded(size: imagesize::ImageResult<imagesize::ImageSize>) -> String {
-    if too_wide(&size) { tr!("preview.too_many_pixels", side = MAX_SIDE) } else { t!("preview.couldnt_read_this_image").into() }
+    if too_wide(&size) { t!("preview.too_many_pixels").into() } else { t!("preview.couldnt_read_this_image").into() }
 }
 
 fn too_wide(size: &imagesize::ImageResult<imagesize::ImageSize>) -> bool {
     size.as_ref().is_ok_and(|s| s.width > MAX_SIDE || s.height > MAX_SIDE)
 }
+
+/// What Rune may read of an image too wide for it, to show it scaled down to [`MAX_SIDE`]: a JPEG
+/// or a PNG of up to 1 GP, which it scales as it decodes; the formats it decodes whole first
+/// (WebP, AVIF, BMP, interlaced PNG) stay within its 256 MiB, 64 MP. Only files up to [`CAP`]
+/// get here. Larger still: Windows' thumbnail, or why not. Scaled, an animation shows its first
+/// frame, so only an image too wide comes here.
+const BIG: ImageLimits = ImageLimits::new().with_max_source_side(1 << 20).with_max_source_pixels(1 << 30);
 
 /// Whether a read for file `seq` goes on with `bytes` read: not once a newer file was asked
 /// for (or the preview closed), nor past `cap`.
@@ -212,8 +269,8 @@ fn stopped(latest: &AtomicU64, seq: u64, cap: u64) -> String {
     if latest.load(Ordering::Relaxed) == seq { too_large(cap) } else { String::new() }
 }
 
-/// Space on pane `p`: the preview of the image, text file or PDF its cursor is on. False when
-/// the cursor isn't on one, and in Procurar pasta's pane, which has no room for it.
+/// Space on pane `p`: the preview of the image, text file, PDF, video or audio file its cursor is
+/// on. False when the cursor isn't on one, and in Procurar pasta's pane, which has no room for it.
 pub fn open(s: &mut State, p: usize) -> bool {
     if p == PICKER_PANE {
         return false;
@@ -237,11 +294,15 @@ pub fn open(s: &mut State, p: usize) -> bool {
         shown: Shown::Loading,
         landed: false,
         asked_shell: false,
+        scaled: false,
         reading: false,
         wide: None,
         level: preview_text::NORMAL,
         pdf_zoom: Zoom::Open,
         images,
+        volume: 1.0,
+        muted: false,
+        media_stamp: (false, 0, None, None),
     };
     s.preview = Some(lightbox);
     s.preview_zoom.reset();
@@ -250,14 +311,24 @@ pub fn open(s: &mut State, p: usize) -> bool {
 }
 
 /// Asks for the file the preview is on: an image from its path on this computer, read from its
-/// cloud or server elsewhere; a text file or a PDF read wherever it is. Before `setup` there's
-/// no decoder yet, nor a waker for a read's answer (a scene): it waits, and `setup` asks again.
+/// cloud or server elsewhere; a text file or a PDF read wherever it is; a video or an audio file
+/// played. Before `setup` there's no decoder yet, nor a waker for a read's answer (a scene): it
+/// waits, and `setup` asks again.
 pub fn start(s: &mut State) {
     let seq = s.previews.latest.fetch_add(1, Ordering::Relaxed) + 1;
     let Some(lb) = &mut s.preview else { return };
+    // The sound of the file left behind stops at once, whatever still holds its player.
+    if let Shown::Media(player) = &lb.shown {
+        player.pause();
+    }
+    if let Shown::Office(office) = &mut lb.shown {
+        office.cleanup();
+    }
     lb.seq = seq;
     lb.landed = false;
     lb.reading = false;
+    lb.scaled = false;
+    lb.media_stamp = (false, 0, None, None);
     let e = lb.items[lb.at].clone();
     let loc = lb.loc.clone();
     if let Some(form) = preview_text::form(&e) {
@@ -266,9 +337,16 @@ pub fn start(s: &mut State) {
     if preview_pdf::is_pdf(&e) {
         return start_pdf(s, e, loc, seq);
     }
+    if is_media(&e) {
+        return start_media(s, e, loc, seq);
+    }
+    if crate::preview_office::is_supported() && crate::preview_office::is_office_entry(&e) {
+        return start_office(s, e, loc, seq);
+    }
+    let can_decode = decodes(&e) && !(s.previews.heif_unavailable && is_heif(&e));
     let Some(lb) = &mut s.preview else { return };
     let here = matches!(loc, Location::Local(_) | Location::Found(_));
-    lb.shown = if !decodes(&e) {
+    lb.shown = if !can_decode {
         let why = t!("preview.no_preview_for_this_format").into();
         if cfg!(windows) && here { Shown::Shell(why) } else { Shown::Failed(why) }
     } else if e.size.is_some_and(|n| n > CAP) {
@@ -353,6 +431,88 @@ fn start_text(s: &mut State, e: Entry, form: Form, loc: Location, seq: u64) {
     }
 }
 
+/// Starts a macOS Quick Look preview for `.docx`, `.xlsx`, or `.pages` (local path directly, or
+/// remote Drive/server bytes written to a temporary [`crate::preview_office::TempOfficeFile`]).
+fn start_office(s: &mut State, e: Entry, loc: Location, seq: u64) {
+    let Some(lb) = &mut s.preview else { return };
+    if e.size.is_some_and(|n| n > crate::preview_office::CAP) {
+        lb.shown = Shown::Failed(too_large(crate::preview_office::CAP));
+        return;
+    }
+    if !crate::preview_office::is_supported() {
+        lb.shown = Shown::Failed(t!("preview.office_unavailable").into());
+        return;
+    }
+    match &loc {
+        Location::Local(_) | Location::Found(_) => {
+            let Some(path) = loc.local_path(&e) else { return };
+            lb.shown = Shown::Office(Box::new(crate::preview_office::OfficePreview::new(
+                crate::preview_office::OfficeSource::Local(path),
+            )));
+            return;
+        }
+        Location::Mock(_) | Location::Computer => {
+            lb.shown = Shown::Failed(t!("preview.office_unavailable").into());
+            return;
+        }
+        Location::Drive { .. } | Location::DriveSearch(_) | Location::Server { .. } => {
+            lb.shown = Shown::Loading;
+            if s.previews.images.is_none() {
+                return;
+            }
+        }
+    }
+    let (latest, doing, ext) = (
+        s.previews.latest.clone(),
+        t!("preview.read_the_file"),
+        e.ext().unwrap_or_default(),
+    );
+    match &loc {
+        Location::Drive { .. } | Location::DriveSearch(_) => {
+            let Some(email) = crate::actions::item_account(&loc, &e).map(str::to_string) else { return };
+            let file = crate::actions::drive_file(&e);
+            let work = move |d: &openexplorer_gdrive::Drive| {
+                let bytes = read_drive(d, &file, &latest, seq, crate::preview_office::CAP)?;
+                crate::preview_office::TempOfficeFile::write(seq, &ext, &bytes)
+            };
+            crate::drive_task(s, &email, doing, work, move |result| Msg::PreviewOffice { seq, result });
+        }
+        Location::Server { server, .. } => {
+            let Some(path) = crate::servers::path_of(&loc, &e) else { return };
+            let (pool, server) = (s.servers.pool.clone(), (**server).clone());
+            crate::background(s, move |emit| {
+                let result = crate::catch_panic(doing, || {
+                    let bytes = read_server(&pool, &server, &path, &latest, seq, crate::preview_office::CAP)?;
+                    crate::preview_office::TempOfficeFile::write(seq, &ext, &bytes)
+                });
+                emit(Msg::PreviewOffice { seq, result });
+            });
+        }
+        Location::Local(_) | Location::Found(_) | Location::Mock(_) | Location::Computer => return,
+    }
+    if let Some(lb) = &mut s.preview {
+        lb.reading = true;
+    }
+}
+
+/// Installs a downloaded temporary Office document into the active Quick Look preview, or drops
+/// the temporary file immediately if the preview moved on or closed.
+pub fn arrived_office(s: &mut State, seq: u64, result: Result<crate::preview_office::TempOfficeFile, String>) {
+    let Some(lb) = &mut s.preview else { return };
+    if lb.seq != seq {
+        drop(result);
+        return;
+    }
+    lb.reading = false;
+    lb.shown = match result {
+        Ok(temp) => Shown::Office(Box::new(crate::preview_office::OfficePreview::new(
+            crate::preview_office::OfficeSource::Temp(temp),
+        ))),
+        Err(why) if why.is_empty() => Shown::Loading,
+        Err(why) => Shown::Failed(why),
+    };
+}
+
 /// Reads PDF `e` in `loc` on a thread, at most [`CAP`]: its bytes come as [`Msg::Preview`], and
 /// [`arrived`] opens them. Never Windows' thumbnail.
 fn start_pdf(s: &mut State, e: Entry, loc: Location, seq: u64) {
@@ -392,6 +552,401 @@ fn start_pdf(s: &mut State, e: Entry, loc: Location, seq: u64) {
     }
     if let Some(lb) = &mut s.preview {
         lb.reading = true;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MediaPlan {
+    Local,
+    Stream(u64),
+    Buffered,
+    TooLarge,
+}
+
+fn is_google_doc(e: &Entry) -> bool {
+    e.mime.as_deref().is_some_and(|m| m.starts_with("application/vnd.google-apps."))
+}
+
+/// Decides how video or audio file `e` in `loc` is opened: local path, on-demand range stream
+/// (when over [`CAP`], sized, and supported by the provider), buffered into memory up to [`CAP`],
+/// or refused as too large.
+fn media_plan(e: &Entry, loc: &Location) -> MediaPlan {
+    if matches!(loc, Location::Local(_) | Location::Found(_)) {
+        return MediaPlan::Local;
+    }
+    let streamable = match loc {
+        Location::Drive { .. } | Location::DriveSearch(_) => !is_google_doc(e),
+        Location::Server { server, .. } => server.supports_stream(),
+        Location::Local(_) | Location::Found(_) | Location::Mock(_) | Location::Computer => false,
+    };
+    match e.size {
+        Some(len) if len > CAP && streamable => MediaPlan::Stream(len),
+        Some(len) if len > CAP => MediaPlan::TooLarge,
+        _ => MediaPlan::Buffered,
+    }
+}
+
+#[cfg(test)]
+type RangeReader = Arc<dyn Fn(u64, u64, &dyn Fn() -> bool) -> Result<Vec<u8>, String> + Send + Sync>;
+
+#[derive(Clone)]
+enum MediaRangeSource {
+    Drive { drive: Arc<openexplorer_gdrive::Drive>, file: openexplorer_gdrive::DriveFile },
+    Server { pool: Arc<openexplorer_remote::Pool>, server: openexplorer_remote::Server, path: String },
+    #[cfg(test)]
+    Custom(RangeReader),
+}
+
+struct BlockCache {
+    entries: Vec<(u64, Arc<[u8]>)>,
+    max_blocks: usize,
+}
+
+impl BlockCache {
+    fn new(max_blocks: usize) -> Self {
+        Self { entries: Vec::with_capacity(max_blocks), max_blocks }
+    }
+
+    fn get(&mut self, block: u64) -> Option<Arc<[u8]>> {
+        let pos = self.entries.iter().position(|(idx, _)| *idx == block)?;
+        let item = self.entries.remove(pos);
+        let bytes = item.1.clone();
+        self.entries.push(item);
+        Some(bytes)
+    }
+
+    fn put(&mut self, block: u64, bytes: Arc<[u8]>) {
+        if self.max_blocks == 0 {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|(idx, _)| *idx == block) {
+            self.entries.remove(pos);
+        } else if self.entries.len() >= self.max_blocks {
+            self.entries.remove(0);
+        }
+        self.entries.push((block, bytes));
+    }
+}
+
+/// On-demand range-backed [`ByteStream`] for cloud and server media files over [`CAP`], with a
+/// bounded block LRU cache and immediate cancellation when `latest != seq`.
+struct RemoteMediaStream {
+    source: MediaRangeSource,
+    len: u64,
+    mime: String,
+    ext: String,
+    latest: Arc<AtomicU64>,
+    seq: u64,
+    block_size: u64,
+    cache: Mutex<BlockCache>,
+}
+
+impl std::fmt::Debug for RemoteMediaStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let cached = self.cache.lock().map(|c| c.entries.len()).unwrap_or(0);
+        f.debug_struct("RemoteMediaStream")
+            .field("len", &self.len)
+            .field("mime", &self.mime)
+            .field("ext", &self.ext)
+            .field("seq", &self.seq)
+            .field("block_size", &self.block_size)
+            .field("cached_blocks", &cached)
+            .finish()
+    }
+}
+
+fn interrupted() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "")
+}
+
+impl RemoteMediaStream {
+    fn new(source: MediaRangeSource, len: u64, ext: String, latest: Arc<AtomicU64>, seq: u64, block_size: u64, max_blocks: usize) -> Self {
+        let mime = media_mime(&ext).to_string();
+        Self { source, len, mime, ext, latest, seq, block_size: block_size.max(1), cache: Mutex::new(BlockCache::new(max_blocks)) }
+    }
+
+    fn for_drive(drive: Arc<openexplorer_gdrive::Drive>, file: openexplorer_gdrive::DriveFile, len: u64, ext: String, latest: Arc<AtomicU64>, seq: u64) -> Self {
+        Self::new(MediaRangeSource::Drive { drive, file }, len, ext, latest, seq, STREAM_BLOCK, STREAM_CACHE_BLOCKS)
+    }
+
+    fn for_server(pool: Arc<openexplorer_remote::Pool>, server: openexplorer_remote::Server, path: String, len: u64, ext: String, latest: Arc<AtomicU64>, seq: u64) -> Self {
+        Self::new(MediaRangeSource::Server { pool, server, path }, len, ext, latest, seq, STREAM_BLOCK, STREAM_CACHE_BLOCKS)
+    }
+
+    fn alive(&self) -> bool {
+        self.latest.load(Ordering::Relaxed) == self.seq
+    }
+
+    fn cache_get(&self, block: u64) -> Option<Arc<[u8]>> {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(block)
+    }
+
+    fn cache_put(&self, block: u64, bytes: Arc<[u8]>) {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).put(block, bytes);
+    }
+
+    fn fetch_block(&self, start: u64, end: u64) -> io::Result<Vec<u8>> {
+        if !self.alive() {
+            return Err(interrupted());
+        }
+        let keep_going = || self.latest.load(Ordering::Relaxed) == self.seq;
+        let res = match &self.source {
+            MediaRangeSource::Drive { drive, file } => drive.read_range(file, start, end, &keep_going),
+            MediaRangeSource::Server { pool, server, path } => {
+                let mut conn = pool
+                    .take(server, || openexplorer_remote::store::secret(&server.id))
+                    .map_err(|e| if !self.alive() { interrupted() } else { io::Error::other(e) })?;
+                if !self.alive() {
+                    conn.done();
+                    return Err(interrupted());
+                }
+                let out = conn.read_range(path, self.seq, start, end, &keep_going);
+                conn.done();
+                out
+            }
+            #[cfg(test)]
+            MediaRangeSource::Custom(f) => f(start, end, &keep_going),
+        };
+        res.map_err(|e| {
+            if !self.alive() || e == openexplorer_remote::CANCELLED || e == openexplorer_gdrive::CANCELLED {
+                interrupted()
+            } else {
+                io::Error::other(e)
+            }
+        })
+    }
+}
+
+impl ByteStream for RemoteMediaStream {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn mime(&self) -> &str {
+        &self.mime
+    }
+
+    fn ext(&self) -> &str {
+        &self.ext
+    }
+
+    fn read_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<usize> {
+        if !self.alive() {
+            return Err(interrupted());
+        }
+        if dst.is_empty() || offset >= self.len {
+            return Ok(0);
+        }
+        let target_end = offset.saturating_add(dst.len() as u64).min(self.len);
+        let target_len = (target_end - offset) as usize;
+        let mut cursor = offset;
+        let mut written = 0usize;
+        while cursor < target_end {
+            if !self.alive() {
+                return Err(interrupted());
+            }
+            let block_idx = cursor / self.block_size;
+            let block_start = block_idx * self.block_size;
+            let in_block = (cursor - block_start) as usize;
+            let block = match self.cache_get(block_idx) {
+                Some(b) => b,
+                None => {
+                    let block_end = (block_start + self.block_size).min(self.len);
+                    let bytes = self.fetch_block(block_start, block_end)?;
+                    if !self.alive() {
+                        return Err(interrupted());
+                    }
+                    let arc: Arc<[u8]> = Arc::from(bytes);
+                    self.cache_put(block_idx, arc.clone());
+                    arc
+                }
+            };
+            if in_block >= block.len() {
+                break;
+            }
+            let take = (block.len() - in_block).min(target_len - written);
+            dst[written..written + take].copy_from_slice(&block[in_block..in_block + take]);
+            written += take;
+            cursor += take as u64;
+        }
+        Ok(written)
+    }
+}
+
+/// Plays video or audio file `e` in `loc`: one here from its path, whatever its size; one in a
+/// cloud or on a server either streamed on demand when over [`CAP`] and supported by the provider,
+/// or read into memory up to [`CAP`] (its bytes come as [`Msg::PreviewMedia`], and [`arrived_media`]
+/// plays them). A format the system's player doesn't open, or one elsewhere over the cap without
+/// streaming support, says why at once, nothing read.
+fn start_media(s: &mut State, e: Entry, loc: Location, seq: u64) {
+    let Some(lb) = &mut s.preview else { return };
+    let plan = media_plan(&e, &loc);
+    lb.shown = if !plays(&e) {
+        Shown::Failed(t!("preview.no_preview_for_this_format").into())
+    } else if plan == MediaPlan::TooLarge {
+        Shown::Failed(too_large(CAP))
+    } else {
+        Shown::Loading
+    };
+    if !matches!(lb.shown, Shown::Loading) || s.previews.images.is_none() {
+        return;
+    }
+    let Some(waker) = s.waker.clone() else { return };
+    let (latest, doing, volume, muted) = (s.previews.latest.clone(), t!("preview.read_the_file"), lb.volume, lb.muted);
+    match (&loc, plan) {
+        (_, MediaPlan::Local) => {
+            let Some(path) = loc.local_path(&e) else { return };
+            let player = if e.kind() == Kind::Audio { Player::audio(path) } else { Player::file(path) };
+            lb.shown = Shown::Media(play(player, waker, volume, muted));
+            return;
+        }
+        (Location::Drive { .. } | Location::DriveSearch(_), MediaPlan::Stream(len)) => {
+            let Some(email) = crate::actions::item_account(&loc, &e).map(str::to_string) else { return };
+            let file = crate::actions::drive_file(&e);
+            let ext = e.ext().unwrap_or_default();
+            if let Some(drive) = s.drives.get(&email).cloned() {
+                let stream = MediaStream::new(Arc::new(RemoteMediaStream::for_drive(drive, file, len, ext, latest, seq)));
+                lb.shown = Shown::Media(play_stream(&e, stream, waker, volume, muted));
+                return;
+            }
+            let account = crate::AccountRef::of(s, &email);
+            crate::background(s, move |emit| {
+                let result = account.open(emit).map(|drive| MediaStream::new(Arc::new(RemoteMediaStream::for_drive(drive, file, len, ext, latest, seq))));
+                emit(Msg::PreviewStream { seq, result });
+            });
+        }
+        (Location::Server { server, .. }, MediaPlan::Stream(len)) => {
+            let Some(path) = crate::servers::path_of(&loc, &e) else { return };
+            let ext = e.ext().unwrap_or_default();
+            let stream = MediaStream::new(Arc::new(RemoteMediaStream::for_server(s.servers.pool.clone(), (**server).clone(), path, len, ext, latest, seq)));
+            lb.shown = Shown::Media(play_stream(&e, stream, waker, volume, muted));
+            return;
+        }
+        // The bytes go to the window's thread ready for the player: a copy of up to 64 MB
+        // made here, not there.
+        (Location::Drive { .. } | Location::DriveSearch(_), MediaPlan::Buffered) => {
+            let Some(email) = crate::actions::item_account(&loc, &e).map(str::to_string) else { return };
+            let file = crate::actions::drive_file(&e);
+            let work = move |d: &openexplorer_gdrive::Drive| read_drive(d, &file, &latest, seq, CAP).map(Arc::<[u8]>::from);
+            crate::drive_task(s, &email, doing, work, move |result| Msg::PreviewMedia { seq, result });
+        }
+        (Location::Server { server, .. }, MediaPlan::Buffered) => {
+            let Some(path) = crate::servers::path_of(&loc, &e) else { return };
+            let (pool, server) = (s.servers.pool.clone(), (**server).clone());
+            crate::background(s, move |emit| {
+                let result = crate::catch_panic(doing, || read_server(&pool, &server, &path, &latest, seq, CAP).map(Arc::<[u8]>::from));
+                emit(Msg::PreviewMedia { seq, result });
+            });
+        }
+        (Location::Local(_) | Location::Found(_) | Location::Mock(_) | Location::Computer, _) | (_, MediaPlan::TooLarge) => return,
+    }
+    if let Some(lb) = &mut s.preview {
+        lb.reading = true;
+    }
+}
+
+/// `player` started, at `volume` and `muted` (a video otherwise starts muted), telling `waker`
+/// when it loads, ends or fails.
+fn play(player: Player, waker: Waker, volume: f32, muted: bool) -> Player {
+    player.set_volume(volume);
+    player.set_muted(muted);
+    player.set_waker(waker);
+    player.play();
+    player
+}
+
+fn play_stream(e: &Entry, stream: MediaStream, waker: Waker, volume: f32, muted: bool) -> Player {
+    let player = if e.kind() == Kind::Audio { Player::audio_stream(stream) } else { Player::stream(stream) };
+    play(player, waker, volume, muted)
+}
+
+/// What a read on a thread brought for video or audio file `seq`: its bytes, played from
+/// memory, or why not. One for a file left behind is dropped.
+pub fn arrived_media(s: &mut State, seq: u64, result: Result<Arc<[u8]>, String>) {
+    let Some(lb) = &mut s.preview else { return };
+    if lb.seq != seq {
+        return;
+    }
+    let Some(waker) = s.waker.clone() else { return };
+    lb.reading = false;
+    let e = &lb.items[lb.at];
+    let (volume, muted) = (lb.volume, lb.muted);
+    lb.shown = match result {
+        Ok(bytes) => {
+            let ext = e.ext().unwrap_or_default();
+            let stream = MediaStream::from_bytes(bytes, media_mime(&ext), ext);
+            Shown::Media(play_stream(e, stream, waker, volume, muted))
+        }
+        Err(why) => Shown::Failed(why),
+    };
+}
+
+/// What opening a streaming account brought for video or audio file `seq`: its stream, played on
+/// demand, or why not. One for a file left behind is dropped.
+pub fn arrived_stream(s: &mut State, seq: u64, result: Result<MediaStream, String>) {
+    let Some(lb) = &mut s.preview else { return };
+    if lb.seq != seq {
+        return;
+    }
+    let Some(waker) = s.waker.clone() else { return };
+    lb.reading = false;
+    let e = &lb.items[lb.at];
+    let (volume, muted) = (lb.volume, lb.muted);
+    lb.shown = match result {
+        Ok(stream) => Shown::Media(play_stream(e, stream, waker, volume, muted)),
+        Err(why) => Shown::Failed(why),
+    };
+}
+
+/// The video or audio file the preview shows.
+fn player(s: &State) -> Option<&Player> {
+    match &s.preview {
+        Some(Lightbox { shown: Shown::Media(player), .. }) => Some(player),
+        _ => None,
+    }
+}
+
+/// Play, or pause: a press on the video, the audio file's card, or the bar's play button.
+pub(crate) fn toggle_play(s: &mut State) {
+    if let Some(player) = player(s) {
+        if player.is_playing() { player.pause() } else { player.play() }
+    }
+}
+
+/// To `seconds` in: to the nearest keyframe while a scrub bar is dragged, to the exact frame
+/// once `done`.
+pub(crate) fn seek(s: &mut State, seconds: f64, done: bool) {
+    if let Some(player) = player(s) {
+        if done { player.seek(seconds) } else { player.seek_fast(seconds) }
+    }
+}
+
+/// Sound off, or back on at [`Lightbox::volume`].
+pub(crate) fn toggle_mute(s: &mut State) {
+    let Some(lb) = &mut s.preview else { return };
+    lb.muted = !lb.muted;
+    if !lb.muted && lb.volume <= 0.001 {
+        lb.volume = 1.0;
+    }
+    if let Shown::Media(player) = &lb.shown {
+        player.set_muted(lb.muted);
+        if !lb.muted {
+            player.set_volume(lb.volume);
+        }
+    }
+}
+
+/// Sound level from `0.0` (muted) to `1.0` (full).
+pub(crate) fn set_volume(s: &mut State, volume: f32) {
+    let Some(lb) = &mut s.preview else { return };
+    let v = if volume.is_finite() { volume.clamp(0.0, 1.0) } else { return };
+    lb.muted = v <= 0.001;
+    if !lb.muted {
+        lb.volume = v;
+    }
+    if let Shown::Media(player) = &lb.shown {
+        player.set_volume(v);
+        player.set_muted(lb.muted);
     }
 }
 
@@ -569,8 +1124,11 @@ pub fn arrived(s: &mut State, seq: u64, result: Result<Vec<u8>, String>) {
     }
     lb.shown = match result {
         Ok(bytes) => match (&s.previews.images, imagesize::blob_size(&bytes)) {
-            // Too many pixels to decode: said before trying, from the header.
-            (Some(_), size) if too_wide(&size) => Shown::Failed(undecoded(size)),
+            // Too many pixels to decode whole, from the header: scaled down instead.
+            (Some(images), size) if too_wide(&size) => {
+                lb.scaled = true;
+                Shown::Image(images.load_scaled_with_limits(bytes, MAX_SIDE as f32, 1.0, BIG))
+            }
             (Some(images), _) => Shown::Image(images.load(bytes)),
             (None, _) => return,
         },
@@ -674,10 +1232,16 @@ fn step(s: &mut State, by: isize) {
     start(s);
 }
 
-/// Closes the preview, stopping a read still on its way, and gives the keys back to its pane
-/// with the cursor's item in view.
+/// Closes the preview, stopping a read still on its way and the sound of what plays, and gives
+/// the keys back to its pane with the cursor's item in view.
 pub fn close(s: &mut State, tx: &mut Tx) {
-    let Some(lb) = s.preview.take() else { return };
+    let Some(mut lb) = s.preview.take() else { return };
+    if let Shown::Media(player) = &lb.shown {
+        player.pause();
+    }
+    if let Shown::Office(office) = &mut lb.shown {
+        office.cleanup();
+    }
     s.previews.latest.fetch_add(1, Ordering::Relaxed);
     let p = lb.pane;
     if s.panes[p].moves == lb.moves
@@ -687,6 +1251,177 @@ pub fn close(s: &mut State, tx: &mut Tx) {
         crate::reveal(s, p, i, &id, tx);
     }
     tx.focus(crate::pane_key(p), false);
+}
+
+/// Ends the preview where no keys go back to a pane: the window hiding in the tray, or the app
+/// ending. What plays stops at once, since the last frame drawn may still hold the video, and a
+/// read on its way stops.
+pub fn end(s: &mut State) {
+    let Some(mut lb) = s.preview.take() else { return };
+    if let Shown::Media(player) = &lb.shown {
+        player.pause();
+    }
+    if let Shown::Office(office) = &mut lb.shown {
+        office.cleanup();
+    }
+    s.previews.latest.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Whether the active preview item can be exported or copied as WebP (`Shown::Image` ready or
+/// `Shown::Pdf` opened).
+pub(crate) fn can_export_webp(lb: &Lightbox) -> bool {
+    match &lb.shown {
+        Shown::Image(image) => image.is_ready() && image.error().is_none(),
+        Shown::Pdf(doc) => doc.opened(),
+        _ => false,
+    }
+}
+
+/// Encodes the currently previewed image or PDF page as WebP (+ PNG fallback) off the UI thread
+/// and emits [`Msg::WebpReadyForCopy`].
+pub(crate) fn copy_as_webp(s: &mut State) {
+    let Some(lb) = &s.preview else { return };
+    let seq = lb.seq;
+    match &lb.shown {
+        Shown::Image(image) if image.is_ready() && image.error().is_none() => {
+            let Some((w, h, rgba)) = image.pixels().to_rgba() else {
+                crate::fail(s, tr!("preview.webp_error", error = t!("preview.couldnt_read_this_image")));
+                return;
+            };
+            crate::background(s, move |emit| {
+                let result = crate::catch_panic(t!("preview.copy_as_webp"), || {
+                    crate::preview_webp::encode_rgba_to_webp_and_png(w, h, &rgba)
+                });
+                emit(Msg::WebpReadyForCopy { seq, result });
+            });
+        }
+        Shown::Pdf(doc) if doc.opened() => {
+            let page = doc.current_page();
+            let rx = doc.export_page(page);
+            crate::background(s, move |emit| {
+                let result = crate::catch_panic(t!("preview.copy_as_webp"), || {
+                    let (w, h, rgba) = rx.recv().map_err(|_| t!("preview.couldnt_read_this_pdf").to_string())??;
+                    crate::preview_webp::encode_rgba_to_webp_and_png(w, h, &rgba)
+                });
+                emit(Msg::WebpReadyForCopy { seq, result });
+            });
+        }
+        _ => {}
+    }
+}
+
+/// Prompts for a `.webp` destination path and saves the currently previewed image or PDF page off
+/// the UI thread, emitting [`Msg::WebpSaved`].
+pub(crate) fn save_as_webp(s: &mut State, tx: &mut Tx) {
+    let Some(lb) = &s.preview else { return };
+    let seq = lb.seq;
+    let entry = &lb.items[lb.at];
+    let pdf_page = match &lb.shown {
+        Shown::Image(image) if image.is_ready() && image.error().is_none() => None,
+        Shown::Pdf(doc) if doc.opened() => Some(doc.current_page() + 1),
+        _ => return,
+    };
+    let suggested = crate::preview_webp::suggested_webp_name(&entry.name, pdf_page);
+    let dir = match &lb.loc {
+        Location::Local(d) => Some(d.clone()),
+        Location::Found(_) => lb.loc.local_path(entry).and_then(|p| p.parent().map(Path::to_path_buf)),
+        _ => None,
+    };
+    let options = rune::FileDialogOptions {
+        title: t!("preview.save_as_webp_title").into(),
+        directory: dir,
+        file_name: Some(suggested),
+        ..Default::default()
+    }
+    .filter(t!("preview.webp_filter"), &["webp"]);
+    tx.save_file(options, move |s: &mut State, res, _| {
+        let path = match res {
+            Ok(Some(path)) => path,
+            Ok(None) => return,
+            Err(err) => {
+                crate::fail(s, tr!("preview.webp_error", error = err));
+                return;
+            }
+        };
+        let Some(lb) = &s.preview else { return };
+        if lb.seq != seq {
+            return;
+        }
+        match &lb.shown {
+            Shown::Image(image) if image.is_ready() && image.error().is_none() => {
+                let Some((w, h, rgba)) = image.pixels().to_rgba() else {
+                    crate::fail(s, tr!("preview.webp_error", error = t!("preview.couldnt_read_this_image")));
+                    return;
+                };
+                crate::background(s, move |emit| {
+                    let result = crate::catch_panic(t!("preview.save_as_webp"), || {
+                        let webp = crate::preview_webp::encode_rgba_to_webp(w, h, &rgba)?;
+                        crate::preview_webp::write_webp_file(&path, &webp)
+                    });
+                    emit(Msg::WebpSaved { seq, path, result });
+                });
+            }
+            Shown::Pdf(doc) if doc.opened() => {
+                let page = doc.current_page();
+                let rx = doc.export_page(page);
+                crate::background(s, move |emit| {
+                    let result = crate::catch_panic(t!("preview.save_as_webp"), || {
+                        let (w, h, rgba) = rx.recv().map_err(|_| t!("preview.couldnt_read_this_pdf").to_string())??;
+                        let webp = crate::preview_webp::encode_rgba_to_webp(w, h, &rgba)?;
+                        crate::preview_webp::write_webp_file(&path, &webp)
+                    });
+                    emit(Msg::WebpSaved { seq, path, result });
+                });
+            }
+            _ => {}
+        }
+    });
+}
+
+/// Applies the background WebP file save outcome ([`Msg::WebpSaved`]).
+pub fn webp_saved(s: &mut State, seq: u64, path: PathBuf, result: Result<(), String>) {
+    if s.preview.as_ref().is_none_or(|lb| lb.seq != seq) {
+        return;
+    }
+    match result {
+        Ok(()) => {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            s.status = tr!("preview.saved_webp", name);
+        }
+        Err(err) => crate::fail(s, err),
+    }
+}
+
+/// Writes the background-encoded WebP (+ optional PNG fallback) clipboard offer ([`Msg::WebpReadyForCopy`]).
+pub fn webp_ready_for_copy(
+    s: &mut State,
+    seq: u64,
+    result: Result<(Vec<u8>, Option<Vec<u8>>), String>,
+    tx: &mut Tx,
+) {
+    if s.preview.as_ref().is_none_or(|lb| lb.seq != seq) {
+        return;
+    }
+    match result {
+        Ok((webp, png)) => {
+            match crate::preview_webp::build_clipboard_offer(Arc::from(webp), png.map(Arc::from)) {
+                Ok(offer) => tx.copy_formats_then(offer, move |s: &mut State, res, _| {
+                    if s.preview.as_ref().is_none_or(|lb| lb.seq != seq) {
+                        return;
+                    }
+                    match res {
+                        Ok(()) => s.status = t!("preview.copied_as_webp").into(),
+                        Err(err) => crate::fail(s, tr!("preview.webp_error", error = err)),
+                    }
+                }),
+                Err(err) => crate::fail(s, err),
+            }
+        }
+        Err(err) => crate::fail(s, err),
+    }
 }
 
 /// Abrir and Enter: the file in its program, as the pane's Abrir does, and the preview closes.
@@ -755,28 +1490,18 @@ pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         return true;
     }
     let mut changed = false;
-    if let Shown::Image(image) = &lb.shown
+    let image_error = if let Shown::Image(image) = &lb.shown
         && !lb.landed
         && image.is_ready()
     {
         lb.landed = true;
         changed = true;
-        // A file here that didn't decode: its header says whether it's too large or unreadable
-        // (just read by the decoder, so this read comes from the system's cache). Too large, on
-        // Windows, it shows Windows' thumbnail when there's one.
-        if image.error().is_some()
-            && let Some(path) = lb.loc.local_path(&lb.items[lb.at])
-        {
-            let size = imagesize::size(&path);
-            if cfg!(windows) && !lb.asked_shell && too_wide(&size) {
-                lb.shown = Shown::Shell(undecoded(size));
-                lb.asked_shell = true;
-                let seq = lb.seq;
-                from_shell(s, path, seq);
-            } else {
-                lb.shown = Shown::Failed(undecoded(size));
-            }
-        }
+        image.error().map(|e| (is_heif_unavailable(&e.0), is_over_budget(&e.0)))
+    } else {
+        None
+    };
+    if let Some((no_heif, over_budget)) = image_error {
+        handle_image_error(s, no_heif, over_budget);
     }
     // A PDF asks for what its pages lack at the zoom shown (it changed, or the window did),
     // and keeps its place through a zoom.
@@ -787,18 +1512,104 @@ pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         doc.follow_zoom(lb.pdf_zoom, tx);
         doc.scroll_sideways(tx);
     }
+    // A video or audio file the player can't open shows why, in our words (the player's are
+    // English and technical). While it plays or seeks, `poll` comes back about 30 times a
+    // second, as the time it has played moves on; the view is built again when the clock,
+    // duration, sound availability or playing state moves.
+    if let Some(lb) = &mut s.preview
+        && let Shown::Media(player) = &lb.shown
+    {
+        if matches!(player.state(), PlayerState::Failed(_)) {
+            lb.shown = Shown::Failed(t!("preview.couldnt_play").into());
+            changed = true;
+        } else {
+            let playing = player.is_playing();
+            if playing || player.is_seeking() {
+                tx.wake_after(Duration::from_millis(33));
+            }
+            let tick_pos = (player.time().max(0.0) * 30.0).floor() as i64;
+            let dur_tenths = player.duration().filter(|d| d.is_finite() && *d >= 0.0).map(|d| (d * 10.0).round() as i64);
+            let stamp = (playing, tick_pos, dur_tenths, player.has_sound());
+            changed |= stamp != lb.media_stamp;
+            lb.media_stamp = stamp;
+        }
+    }
     if s.preview_zoom.gliding() {
         changed |= s.preview_zoom.poll(now, tx);
     }
     changed
 }
 
+/// Whether Rune failed to decode a HEIF/HEIC image because system `libheif` isn't installed.
+fn is_heif_unavailable(err: &str) -> bool {
+    err.starts_with("HEIF/HEIC codec unavailable")
+}
+
+/// Whether Rune refused an image because its decoded or float-source buffer exceeds the pixel
+/// budget (e.g. a 12/16 bpp OpenEXR under 8192 px a side but over 256 MiB).
+fn is_over_budget(err: &str) -> bool {
+    err.contains("exceeds pixel budget")
+}
+
+/// Replaces an image Rune couldn't decode: when `libheif` isn't installed (`no_heif`), remembers
+/// that for the session, asks Windows' shell thumbnail for a local file, and elsewhere or in a
+/// cloud says the format has no preview; otherwise a local file too wide or heavy for Rune is
+/// scaled down or sent to Windows, or marked unreadable / too many pixels.
+fn handle_image_error(s: &mut State, no_heif: bool, over_budget: bool) {
+    if no_heif {
+        s.previews.heif_unavailable = true;
+    }
+    let Some(lb) = &mut s.preview else { return };
+    if no_heif {
+        if cfg!(windows)
+            && !lb.asked_shell
+            && let Some(path) = lb.loc.local_path(&lb.items[lb.at])
+        {
+            lb.shown = Shown::Shell(t!("preview.no_preview_for_this_format").into());
+            lb.asked_shell = true;
+            let seq = lb.seq;
+            from_shell(s, path, seq);
+        } else {
+            lb.shown = Shown::Failed(t!("preview.no_preview_for_this_format").into());
+        }
+    } else if let Some(path) = lb.loc.local_path(&lb.items[lb.at]) {
+        // A file here that didn't decode: its header says whether it's too large or unreadable
+        // (just read by the decoder, so this read comes from the system's cache). Too large, Rune
+        // scales it down; failing that, on Windows, it shows Windows' thumbnail when there's one.
+        let size = imagesize::size(&path);
+        if !lb.scaled
+            && !lb.asked_shell
+            && too_wide(&size)
+            && let Some(images) = &s.previews.images
+        {
+            lb.scaled = true;
+            lb.landed = false;
+            lb.shown = Shown::Image(images.file_scaled_with_limits(path, MAX_SIDE as f32, 1.0, BIG));
+        } else if cfg!(windows) && !lb.asked_shell && (too_wide(&size) || over_budget) {
+            let why = if over_budget { t!("preview.too_many_pixels").into() } else { undecoded(size) };
+            lb.shown = Shown::Shell(why);
+            lb.asked_shell = true;
+            let seq = lb.seq;
+            from_shell(s, path, seq);
+        } else {
+            let why = if over_budget { t!("preview.too_many_pixels").into() } else { undecoded(size) };
+            lb.shown = Shown::Failed(why);
+        }
+    } else if lb.scaled || over_budget {
+        // Read from elsewhere: scaled down or exceeded pixel budget.
+        lb.shown = Shown::Failed(t!("preview.too_many_pixels").into());
+    }
+}
+
 /// Whether a headless `--settle` capture can be taken: no image is still decoding, nor Windows'
-/// thumbnail or a text file on its way, and a PDF's pages in view are drawn.
+/// thumbnail or a text file on its way, a PDF's pages in view are drawn, and a video or audio
+/// file has opened (a video once a frame drew it), or `tick` has shown why it can't.
 pub fn settled(s: &State) -> bool {
     match &s.preview {
         Some(Lightbox { shown: Shown::Image(image), .. }) => image.is_ready(),
         Some(Lightbox { shown: Shown::Pdf(doc), pdf_zoom, .. }) => doc.settled(*pdf_zoom),
+        Some(Lightbox { shown: Shown::Media(player), .. }) => !matches!(player.state(), PlayerState::Loading | PlayerState::Failed(_)),
+        Some(Lightbox { shown: Shown::Office(_), .. }) => true,
         Some(Lightbox { shown: Shown::Shell(_), .. }) => false,
         Some(Lightbox { shown: Shown::Loading, reading, .. }) => !reading,
         _ => true,
@@ -839,7 +1650,7 @@ pub fn layer(s: &State, k: &Kit, window: [f32; 2], scale: f32, layer: &mut Vec<E
             .build(&s.preview_zoom, &bar, window, !s.settings.zoom_animated())
             .child(header(s, k, lb, e));
         if many {
-            preview = preview.child(counter(k, lb, window, None));
+            preview = preview.child(counter(k, lb, window, None, ZOOM_BAR_W));
         }
         preview
     } else if matches!(lb.shown, Shown::Doc(_)) {
@@ -849,7 +1660,7 @@ pub fn layer(s: &State, k: &Kit, window: [f32; 2], scale: f32, layer: &mut Vec<E
             .child(header(s, k, lb, e))
             .child(preview_text::zoom_bar(k, level, zoom_text, close));
         if many {
-            root = root.child(counter(k, lb, window, None));
+            root = root.child(counter(k, lb, window, None, ZOOM_BAR_W));
         }
         root
     } else if let Shown::Pdf(doc) = &lb.shown
@@ -864,13 +1675,40 @@ pub fn layer(s: &State, k: &Kit, window: [f32; 2], scale: f32, layer: &mut Vec<E
             .child(header(s, k, lb, e))
             .child(preview_text::zoom_bar(k, level, zoom_pdf, close));
         if many || page.is_some() {
-            root = root.child(counter(k, lb, window, page));
+            root = root.child(counter(k, lb, window, page, ZOOM_BAR_W));
         }
         root
+    } else if let Shown::Media(player) = &lb.shown {
+        // A video draws even while it opens: it only opens once a frame draws it.
+        let shown = if player.is_audio() { audio_card(k, e, player) } else { video(player) };
+        let mut root = waiting_root(None).child(shown).child(header(s, k, lb, e)).child(media_bar(k, lb, player));
+        if many {
+            root = root.child(counter(k, lb, window, None, MEDIA_BAR_W));
+        }
+        root
+    } else if let Shown::Office(office) = &lb.shown {
+        match office.attach_once() {
+            Ok(()) => {
+                let sheet = col()
+                    .key(format!("preview-office-card-{}", lb.seq))
+                    .w_full()
+                    .h_full()
+                    .padding(8.0)
+                    .on_background_press(|_: &mut State| {})
+                    .child(el().key(format!("preview-office-{}", lb.seq)).w_full().h_full().native_view(office.view()));
+                let card = ui::popup_surface(k, sheet).pin(Some(44.0), Some(56.0), Some(44.0), Some(56.0));
+                let mut root = waiting_root(None).child(card).child(header(s, k, lb, e));
+                if many {
+                    root = root.child(counter(k, lb, window, None, 0.0));
+                }
+                root
+            }
+            Err(why) => waiting_root(None).child(fallback(k, e, &why)),
+        }
     } else {
         let card = match &lb.shown {
             Shown::Image(image) if image.is_ready() => fallback(k, e, t!("preview.couldnt_read_this_image")),
-            Shown::Loading | Shown::Shell(_) | Shown::Image(_) | Shown::Doc(_) | Shown::Pdf(_) => loading(k, e),
+            Shown::Loading | Shown::Shell(_) | Shown::Image(_) | Shown::Doc(_) | Shown::Pdf(_) | Shown::Media(_) | Shown::Office(_) => loading(k, e),
             Shown::Failed(why) => fallback(k, e, why),
         };
         waiting_root(None).child(card)
@@ -892,7 +1730,7 @@ fn waiting_root(scroll: Option<String>) -> El {
         .h_full()
         .modal_tx(false, close)
         // A press on the backdrop closes it; the cards keep theirs.
-        .on_background_press_tx(close)
+        .on_background_press(close)
         .focusable(true)
         .no_focus_ring()
         .on_key(waiting_key);
@@ -916,7 +1754,7 @@ fn header(s: &State, k: &Kit, lb: &Lightbox, e: &Entry) -> El {
         .child(text(shown(&e.name)).font(k.ty.text_small_medium).color(k.c.text_base).truncate().shrink().min_w(0.0).max_w(320.0))
         .child(text(facts(e, false)).font(k.ty.text_xsmall).color(k.c.text_muted));
     // The size Rune's zoom bar gives its own buttons: 24 pt high, close sides.
-    let open = Button::new(t!("common.open")).icon(&icons::EXTERNAL_LINK).variant(ButtonVariant::Neutral).size(rune_kit::ButtonSize::Small).on_press_tx(open_in_app).build(k).key("image-preview-open");
+    let open = Button::new(t!("common.open")).icon(&icons::EXTERNAL_LINK).variant(ButtonVariant::Neutral).size(rune_kit::ButtonSize::Small).on_press(open_in_app).build(k).key("image-preview-open");
     let bar = row()
         .key("image-preview-header")
         .h(28.0)
@@ -928,6 +1766,37 @@ fn header(s: &State, k: &Kit, lb: &Lightbox, e: &Entry) -> El {
         .on_background_press(|_: &mut State| {})
         .child(words)
         .child(el().size(1.0, 16.0).mx(2.0).fill(k.c.border_base));
+    let bar = if can_export_webp(lb) {
+        let copy_btn = crate::rules_ui::icon_btn(
+            k,
+            "image-preview-copy-webp".into(),
+            &icons::M_COPY,
+            t!("preview.copy_as_webp"),
+            true,
+            false,
+            copy_as_webp,
+        )
+        .size(24.0, 24.0);
+        let save_btn = row()
+            .key("image-preview-save-webp")
+            .role("button")
+            .label(t!("preview.save_as_webp").to_string())
+            .help(t!("preview.save_as_webp").to_string())
+            .size(24.0, 24.0)
+            .center()
+            .radius(7.0)
+            .instant_changes()
+            .transition_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, k.c.border_focus)
+            .cursor(Cursor::Pointer)
+            .hover_fill(k.alpha(k.c.text_base, 0.08))
+            .on_press(save_as_webp)
+            .child(icon(&icons::DOWNLOAD, 15.0).color(k.c.icon_muted));
+        bar.child(copy_btn).child(save_btn)
+    } else {
+        bar
+    };
     let bar = if preview_text::form(e).is_some() || preview_pdf::is_pdf(e) {
         let wide = if preview_pdf::is_pdf(e) { lb.pdf_zoom == Zoom::Width } else { wide(lb) };
         let (glyph, label) = if wide { (&icons::FOLD_HORIZONTAL, t!("preview.reading_width")) } else { (&icons::UNFOLD_HORIZONTAL, t!("preview.full_width")) };
@@ -939,10 +1808,10 @@ fn header(s: &State, k: &Kit, lb: &Lightbox, e: &Entry) -> El {
     row().key("image-preview-top").pin(Some(EDGE), Some(EDGE), Some(EDGE), None).justify_center().child(ui::popup_surface(k, bar))
 }
 
-/// "3 of 12", left of the zoom bar and level with it (when there are several files); then
-/// `page`, a PDF's page chip, when there's one.
-fn counter(k: &Kit, lb: &Lightbox, window: [f32; 2], page: Option<El>) -> El {
-    let right = window[0] / 2.0 + ZOOM_BAR_W / 2.0 + 8.0;
+/// "3 of 12", left of the bottom bar of `bar_w` points and level with it (when there are
+/// several files); then `page`, a PDF's page chip, when there's one.
+fn counter(k: &Kit, lb: &Lightbox, window: [f32; 2], page: Option<El>, bar_w: f32) -> El {
+    let right = window[0] / 2.0 + bar_w / 2.0 + 8.0;
     let mut chips = row().key("image-preview-count-row").pin(Some(0.0), None, Some(right), Some(EDGE)).justify_end().gap(8.0);
     if lb.items.len() >= 2 {
         let words = tr!("preview.position", at = lb.at + 1, total = lb.items.len());
@@ -990,10 +1859,170 @@ fn loading(k: &Kit, e: &Entry) -> El {
     col().key("image-preview-loading-area").pin(Some(EDGE), Some(44.0), Some(EDGE), Some(44.0)).center().child(ui::popup_surface(k, card))
 }
 
+/// `m:ss` (or `h:mm:ss` past an hour), rounded down to whole seconds.
+fn format_media_time(seconds: f64) -> String {
+    let total = if seconds.is_finite() { seconds.max(0.0).floor() as u64 } else { 0 };
+    let hours = total / 3600;
+    let mins = (total % 3600) / 60;
+    let secs = total % 60;
+    if hours > 0 { format!("{hours}:{mins:02}:{secs:02}") } else { format!("{mins}:{secs:02}") }
+}
+
+/// What a press on the video or the audio file's card says it does: play, or pause.
+fn play_label(player: &Player) -> &'static str {
+    if player.is_playing() { t!("preview.pause") } else { t!("preview.play") }
+}
+
+/// The video, as large as it fits between the header and the bottom, and the arrows (where a
+/// text file's sheet sits). A press on it plays or pauses.
+fn video(player: &Player) -> El {
+    el().key("preview-media-video")
+        .pin(Some(44.0), Some(56.0), Some(44.0), Some(56.0))
+        .video(player, SurfaceFit::Fit)
+        .role("button")
+        .label(play_label(player))
+        .on_press(toggle_play)
+}
+
+/// Floating bottom bar shared by video and audio: play/pause, position scrub slider with tabular
+/// timestamps, mute button, volume slider and close.
+fn media_bar(k: &Kit, lb: &Lightbox, player: &Player) -> El {
+    let playing = player.is_playing();
+    let play_glyph = if playing { &icons::MEDIA_PAUSE } else { &icons::MEDIA_PLAY };
+    let play_words = play_label(player);
+    let play_btn = IconButton::new(play_glyph).variant(IconButtonVariant::Ghost).label(play_words).help(play_words).on_press(toggle_play).build(k).key("preview-media-play");
+
+    let dur = player.duration().filter(|d| d.is_finite() && *d > 0.0);
+    let pos = dur.map_or(0.0, |d| player.time().clamp(0.0, d));
+    let elapsed_txt = format_media_time(pos);
+    let total_txt = dur.map(format_media_time).unwrap_or_else(|| "--:--".into());
+    let tnum = k.ty.text_xsmall.features("'tnum' 1");
+    let elapsed = text(elapsed_txt.clone()).font(tnum).color(k.c.text_muted).px(4.0);
+    let total = text(total_txt).font(tnum).color(k.c.text_muted).px(4.0);
+
+    let scrub = Slider::new("preview-media-seek", pos as f32)
+        .range(0.0..=dur.unwrap_or(1.0) as f32)
+        .control_size(ControlSize::Small)
+        .fill()
+        .label(t!("preview.seek"))
+        .hide_label()
+        .value_text(elapsed_txt)
+        .keyboard_step(5.0)
+        .disabled(dur.is_none())
+        .on_change(|s: &mut State, v, done| seek(s, f64::from(v), done))
+        .build(k);
+    let scrub_wrap = row().grow(1.0).min_w(80.0).center_y().child(scrub);
+
+    let has_sound = player.has_sound().unwrap_or(true);
+    let effective_vol = if !has_sound || lb.muted { 0.0 } else { lb.volume };
+    let vol_glyph = if effective_vol <= 0.001 {
+        &icons::VOLUME_OFF
+    } else if effective_vol <= 0.5 {
+        &icons::VOLUME_LOW
+    } else {
+        &icons::VOLUME_HIGH
+    };
+    let vol_label = if lb.muted { t!("preview.unmute") } else { t!("preview.mute") };
+    let mute_btn = IconButton::new(vol_glyph)
+        .variant(IconButtonVariant::Ghost)
+        .label(vol_label)
+        .help(vol_label)
+        .disabled(!has_sound)
+        .on_press(toggle_mute)
+        .build(k)
+        .key("preview-media-mute");
+    let vol_slider = Slider::new("preview-media-volume", effective_vol)
+        .range(0.0..=1.0)
+        .control_size(ControlSize::Mini)
+        .width(64.0)
+        .label(t!("preview.volume"))
+        .hide_label()
+        .value_text(format!("{}%", (effective_vol * 100.0).round() as u32))
+        .keyboard_step(0.1)
+        .disabled(!has_sound)
+        .on_change(|s: &mut State, v, _| set_volume(s, v))
+        .build(k)
+        .mr(2.0);
+
+    let close_btn = IconButton::new(k.glyph.close).variant(IconButtonVariant::Ghost).label(rune::labels::label(rune::Label::Close)).on_press(close).build(k).key(rune_kit::image_zoom::CLOSE_KEY);
+
+    let divider = |key: &'static str| el().key(key).size(1.0, 16.0).mx(2.0).fill(k.c.border_base);
+    let bar = row()
+        .key("image-preview-controls")
+        .w(MEDIA_BAR_W)
+        .h(28.0)
+        .padding(2.0)
+        .gap(2.0)
+        .center_y()
+        .radius(8.0)
+        .fill(ui::popup_fill(k))
+        .on_background_press(|_: &mut State| {})
+        .child(play_btn)
+        .child(elapsed)
+        .child(scrub_wrap)
+        .child(total)
+        .child(divider("preview-media-divider-1"))
+        .child(mute_btn)
+        .child(vol_slider)
+        .child(divider("image-preview-divider"))
+        .child(close_btn);
+    row().pin(Some(0.0), None, Some(0.0), Some(EDGE)).justify_center().child(k.elevate(bar, &k.elevation.floating))
+}
+
+/// Clean card for an audio file, paired with the shared bottom [`media_bar`]. A press on the card
+/// plays or pauses.
+fn audio_card(k: &Kit, e: &Entry, player: &Player) -> El {
+    let (_, badge_fill, badge_ink) = crate::ui::tone(k, crate::ui::Tone::Orange);
+    let playing = player.is_playing();
+    let status = if playing { t!("preview.playing") } else { t!("preview.paused") };
+    let dur = player.duration().filter(|d| d.is_finite() && *d > 0.0);
+    let pill_text = if let Some(d) = dur {
+        format!("{status} · {} / {}", format_media_time(player.time().clamp(0.0, d)), format_media_time(d))
+    } else {
+        status.to_string()
+    };
+    let pill = row()
+        .h(22.0)
+        .px(10.0)
+        .center()
+        .radius(11.0)
+        .fill(if playing { badge_fill } else { k.c.layer_02 })
+        .child(text(pill_text).font(k.ty.text_xsmall.features("'tnum' 1")).color(if playing { badge_ink } else { k.c.text_muted }));
+    let badge = row().size(56.0, 56.0).center().radius(28.0).fill(badge_fill).child(icon(&icons::MUSIC, 26.0).color(badge_ink));
+    let meta = facts(e, false);
+    let mut card = col()
+        .key("preview-media-audio")
+        .w(320.0)
+        .px(24.0)
+        .py(24.0)
+        .gap(10.0)
+        .items_center()
+        .role("button")
+        .label(play_label(player))
+        .cursor(Cursor::Pointer)
+        .on_press(toggle_play)
+        .child(badge)
+        .child(text(shown(&e.name)).font(k.ty.text_small_medium).color(k.c.text_base).align(Align::Center).truncate().w_full().min_w(0.0));
+    if !meta.is_empty() {
+        card = card.child(text(meta).font(k.ty.text_xsmall).color(k.c.text_muted).align(Align::Center).truncate().w_full().min_w(0.0));
+    }
+    card = card.child(pill);
+    col().key("preview-media-audio-area").pin(Some(EDGE), Some(56.0), Some(EDGE), Some(56.0)).center().child(ui::popup_surface(k, card))
+}
+
 /// No picture: the file, `why`, and a way to open it in its program.
 fn fallback(k: &Kit, e: &Entry, why: &str) -> El {
     let small = |words: String| text(words).font(k.ty.text_xsmall).color(k.c.text_muted).align(Align::Center).wrap().w_full().min_w(0.0);
-    let open = Button::new(t!("preview.open_in_default_app")).variant(ButtonVariant::Neutral).control_size(ControlSize::Regular).on_press_tx(open_in_app).build(k).key("image-preview-open");
+    let open = Button::new(t!("preview.open_in_default_app")).variant(ButtonVariant::Neutral).control_size(ControlSize::Regular).on_press(open_in_app).build(k).key("image-preview-open");
+    let glyph = if e.kind() == Kind::Audio {
+        &icons::MUSIC
+    } else if e.kind() == Kind::Video {
+        &icons::FILM
+    } else if preview_text::form(e).is_some() || preview_pdf::is_pdf(e) {
+        &icons::FILE_TEXT
+    } else {
+        &icons::PICTURE
+    };
     let card = col()
         .key("image-preview-fallback")
         .w(340.0)
@@ -1002,7 +2031,7 @@ fn fallback(k: &Kit, e: &Entry, why: &str) -> El {
         .pb(20.0)
         .items_center()
         .on_background_press(|_: &mut State| {})
-        .child(icon(if preview_text::form(e).is_some() || preview_pdf::is_pdf(e) { &icons::FILE_TEXT } else { &icons::PICTURE }, 32.0).color(k.c.icon_muted))
+        .child(icon(glyph, 32.0).color(k.c.icon_muted))
         .child(text(shown(&e.name)).font(k.ty.text_small_medium).color(k.c.text_base).align(Align::Center).truncate().w_full().min_w(0.0).mt(12.0))
         .child(small(facts(e, true)))
         .child(small(why.to_string()).mt(2.0))
@@ -1080,8 +2109,9 @@ mod tests {
         b
     }
 
-    /// An image with more pixels a side than Rune decodes says it's too large, not unreadable;
-    /// one within the limit goes to the decoder.
+    /// An image with more pixels a side than Rune decodes whole goes to it to be scaled down;
+    /// when that fails too, it says it's too large, not unreadable. One within the limit goes to
+    /// the decoder as it is.
     #[test]
     fn too_many_pixels_says_so() {
         let mut s = state_on(0, &["big.png", "ok.png"], "big.png");
@@ -1089,10 +2119,15 @@ mod tests {
         assert!(open(&mut s, 0));
         let seq = s.preview.as_ref().unwrap().seq;
         arrived(&mut s, seq, Ok(png_head(9000, 6000)));
-        let too_many = tr!("preview.too_many_pixels", side = MAX_SIDE);
+        assert!(matches!(s.preview.as_ref().unwrap(), Lightbox { shown: Shown::Image(_), scaled: true, .. }));
+        pump(&mut s);
+        let too_many: String = t!("preview.too_many_pixels").into();
         assert!(matches!(&s.preview.as_ref().unwrap().shown, Shown::Failed(why) if *why == too_many));
+        // Opened again, one within the limit is decoded whole.
+        start(&mut s);
+        let seq = s.preview.as_ref().unwrap().seq;
         arrived(&mut s, seq, Ok(png_head(4000, 3000)));
-        assert!(matches!(&s.preview.as_ref().unwrap().shown, Shown::Image(_)));
+        assert!(matches!(s.preview.as_ref().unwrap(), Lightbox { shown: Shown::Image(_), scaled: false, .. }));
         assert_eq!(undecoded(imagesize::blob_size(b"not an image")), t!("preview.couldnt_read_this_image"));
     }
 
@@ -1122,9 +2157,9 @@ mod tests {
         panic!("the preview never got its answer");
     }
 
-    /// A file here with too many pixels: the decoder refuses it, and the preview then says why
-    /// from its header (on Windows, once Windows has no thumbnail of it either: this one is only
-    /// a header).
+    /// A file here with too many pixels: the decoder refuses it whole and scaled down, and the
+    /// preview then says why from its header (on Windows, once Windows has no thumbnail of it
+    /// either: this one is only a header).
     #[test]
     fn a_file_here_with_too_many_pixels_says_so() {
         let dir = std::env::temp_dir().join("openexplorer-preview-test-big");
@@ -1132,38 +2167,131 @@ mod tests {
         std::fs::write(dir.join("big.png"), png_head(9000, 6000)).unwrap();
         let mut s = opened_here(dir, "big.png");
         pump(&mut s);
-        let too_many = tr!("preview.too_many_pixels", side = MAX_SIDE);
+        let too_many: String = t!("preview.too_many_pixels").into();
         assert!(matches!(&s.preview.as_ref().unwrap().shown, Shown::Failed(why) if *why == too_many));
-        assert_eq!(s.preview.as_ref().unwrap().asked_shell, cfg!(windows));
+        let lb = s.preview.as_ref().unwrap();
+        assert!(lb.scaled, "Rune was asked to scale it down first");
+        assert_eq!(lb.asked_shell, cfg!(windows));
     }
 
-    /// A real 9000×6000 PNG here, too large for Rune: on Windows it shows Windows' thumbnail,
-    /// upright and in its colours (red on top, blue below), at most [`SHELL_SIDE`] a side.
-    #[cfg(windows)]
+    /// A real 9000×6000 PNG, red on top and blue below: more pixels a side than Rune decodes whole.
+    fn huge_png() -> Vec<u8> {
+        let picture = image::RgbImage::from_fn(9000, 6000, |_, y| image::Rgb(if y < 3000 { [255, 0, 0] } else { [0, 0, 255] }));
+        let mut png = Vec::new();
+        picture.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        png
+    }
+
+    /// The preview shows [`huge_png`] scaled down by Rune to [`MAX_SIDE`] its long side, 3:2 as
+    /// the file, upright and in its colours, without asking Windows.
+    fn shows_huge_png_scaled(s: &State) {
+        let Some(Lightbox { shown: Shown::Image(image), scaled: true, asked_shell: false, .. }) = &s.preview else { panic!("not scaled down by Rune") };
+        assert!(image.error().is_none(), "{:?}", image.error());
+        let (w, h, rgba) = image.to_rgba().expect("decoded");
+        assert_eq!(w, MAX_SIDE as u32, "the long side, as wide as Rune draws");
+        assert!(h.abs_diff(w * 2 / 3) <= 1, "3:2 as the file: {w}×{h}");
+        let at = |x: u32, y: u32| &rgba[((y * w + x) * 4) as usize..][..4];
+        assert_eq!(at(w / 2, h / 8), [255, 0, 0, 255], "red on top");
+        assert_eq!(at(w / 2, h * 7 / 8), [0, 0, 255, 255], "blue below");
+    }
+
+    /// A GIF of two frames, 1×1 px: black, then white.
+    fn two_frame_gif() -> Vec<u8> {
+        let mut gif = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff".to_vec();
+        gif.extend(b"\x21\xff\x0bNETSCAPE2.0\x03\x01\0\0\0");
+        for pixel in [0x44, 0x4c] {
+            gif.extend(b"\x21\xf9\x04\0\x0a\0\0\0\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02");
+            gif.extend([pixel, 0x01, 0x00]);
+        }
+        gif.push(0x3b);
+        gif
+    }
+
+    /// A small animation here or read from elsewhere decodes as it is, every frame: it isn't
+    /// scaled down, which keeps only the first.
     #[test]
-    fn a_huge_png_here_shows_windows_thumbnail() {
+    fn a_small_animation_stays_animated() {
+        let shows_animated = |s: &State| {
+            let Some(Lightbox { shown: Shown::Image(image), scaled: false, .. }) = &s.preview else { panic!("not decoded as it is") };
+            assert!(image.error().is_none(), "{:?}", image.error());
+            assert!(image.is_animated(), "both frames");
+        };
+        let mut s = state_on(0, &["a.gif"], "a.gif");
+        s.previews.start(ImageCache::new(Arc::new(|| {})));
+        assert!(open(&mut s, 0));
+        let seq = s.preview.as_ref().unwrap().seq;
+        arrived(&mut s, seq, Ok(two_frame_gif()));
+        pump(&mut s);
+        shows_animated(&s);
+
+        let dir = std::env::temp_dir().join("openexplorer-preview-test-gif");
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("a.gif"), two_frame_gif()).unwrap();
+        let mut s = opened_here(dir, "a.gif");
+        pump(&mut s);
+        shows_animated(&s);
+    }
+
+    /// A 9000×6000 PNG here shows, scaled down.
+    #[test]
+    fn a_huge_png_here_shows_scaled_down() {
         let dir = std::env::temp_dir().join("openexplorer-preview-test-huge");
         let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("huge.png");
-        let picture = image::RgbImage::from_fn(9000, 6000, |_, y| image::Rgb(if y < 3000 { [255, 0, 0] } else { [0, 0, 255] }));
-        picture.save_with_format(&path, image::ImageFormat::Png).unwrap();
-
-        // Once straight, timed: a new file (just written), so Windows makes its thumbnail.
-        let started = std::time::Instant::now();
-        let (w, h, _) = shell_thumbnail(&path, || true).expect("Windows has a thumbnail of a PNG");
-        eprintln!("Windows' thumbnail of 9000×6000: {w}×{h} in {:?}", started.elapsed());
-
+        std::fs::write(dir.join("huge.png"), huge_png()).unwrap();
         let mut s = opened_here(dir, "huge.png");
         pump(&mut s);
-        let Some(Lightbox { shown: Shown::Image(image), asked_shell: true, .. }) = &s.preview else { panic!("no thumbnail shown") };
-        assert!(image.error().is_none());
-        let (tw, th, rgba) = image.to_rgba().expect("decoded");
-        assert_eq!((tw, th), (w, h), "the preview shows what Windows made");
-        assert_eq!(tw.max(th), 3840, "the long side asked for");
-        assert_eq!(tw * 2, th * 3, "3:2 as the file");
-        let at = |x: u32, y: u32| &rgba[((y * tw + x) * 4) as usize..][..4];
-        assert_eq!(at(tw / 2, th / 8), [255, 0, 0, 255], "red on top");
-        assert_eq!(at(tw / 2, th * 7 / 8), [0, 0, 255, 255], "blue below");
+        shows_huge_png_scaled(&s);
+    }
+
+    /// A file here that Windows' thumbnail was asked for first (over CAP, or a format Rune doesn't
+    /// read): a thumbnail Rune refuses says why, and Rune doesn't read the file after it.
+    #[test]
+    fn a_refused_thumbnail_isnt_followed_by_reading_the_file() {
+        let dir = std::env::temp_dir().join("openexplorer-preview-test-refused-thumbnail");
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("huge.png"), huge_png()).unwrap();
+        let mut s = opened_here(dir, "huge.png");
+        let images = s.previews.images.as_ref().unwrap();
+        let lb = s.preview.as_mut().unwrap();
+        lb.asked_shell = true;
+        lb.landed = false;
+        lb.shown = Shown::Image(images.load(b"not an image".to_vec()));
+        pump(&mut s);
+        let too_many: String = t!("preview.too_many_pixels").into();
+        let lb = s.preview.as_ref().unwrap();
+        assert!(!lb.scaled, "Rune read the file after the thumbnail");
+        assert!(matches!(&lb.shown, Shown::Failed(why) if *why == too_many));
+    }
+
+    /// A 9000×6000 PNG read from a cloud or a server shows, scaled down.
+    #[test]
+    fn a_huge_png_from_elsewhere_shows_scaled_down() {
+        let mut s = state_on(0, &["huge.png"], "huge.png");
+        s.previews.start(ImageCache::new(Arc::new(|| {})));
+        assert!(open(&mut s, 0));
+        let seq = s.preview.as_ref().unwrap().seq;
+        arrived(&mut s, seq, Ok(huge_png()));
+        pump(&mut s);
+        shows_huge_png_scaled(&s);
+    }
+
+    /// Windows' thumbnail of a huge PNG, what shows when Rune can't scale an image down: upright
+    /// and in its colours, at most [`SHELL_SIDE`] a side.
+    #[cfg(windows)]
+    #[test]
+    fn windows_thumbnail_of_a_huge_png_is_upright() {
+        let dir = std::env::temp_dir().join("openexplorer-preview-test-shell");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("huge.png");
+        std::fs::write(&path, huge_png()).unwrap();
+        let started = std::time::Instant::now();
+        let (w, h, rgba) = shell_thumbnail(&path, || true).expect("Windows has a thumbnail of a PNG");
+        eprintln!("Windows' thumbnail of 9000×6000: {w}×{h} in {:?}", started.elapsed());
+        assert_eq!(w.max(h), 3840, "the long side asked for");
+        assert_eq!(w * 2, h * 3, "3:2 as the file");
+        let at = |x: u32, y: u32| &rgba[((y * w + x) * 4) as usize..][..4];
+        assert_eq!(at(w / 2, h / 8), [255, 0, 0, 255], "red on top");
+        assert_eq!(at(w / 2, h * 7 / 8), [0, 0, 255, 255], "blue below");
     }
 
     /// Windows' thumbnail comes as RGBA with its width and height after: those that add up come
@@ -1185,8 +2313,8 @@ mod tests {
         assert!(unpack(vec![1, 2, 3]).is_none(), "shorter than the sizes");
     }
 
-    /// A file here that only claims to be a HEIC (noise, the same each run): no thumbnail from
-    /// Windows either, so the preview says the format has none.
+    /// A file here that only claims to be a HEIC (noise, the same each run): Rune's decoder tries
+    /// it and refuses it as unreadable.
     #[test]
     fn a_broken_heic_here_has_no_preview() {
         let dir = std::env::temp_dir().join("openexplorer-preview-test-heic");
@@ -1195,7 +2323,7 @@ mod tests {
         std::fs::write(dir.join("broken.heic"), noise).unwrap();
         let mut s = opened_here(dir, "broken.heic");
         pump(&mut s);
-        assert!(matches!(&s.preview.as_ref().unwrap().shown, Shown::Failed(why) if why == t!("preview.no_preview_for_this_format")));
+        assert!(matches!(&s.preview.as_ref().unwrap().shown, Shown::Failed(why) if why == t!("preview.couldnt_read_this_image")));
     }
 
     /// A camera RAW shaped like a TIFF (as NEF and DNG are) never reaches Rune's decoder, which
@@ -1495,10 +2623,90 @@ mod tests {
 
     /// Formats this build can't decode go straight to why, nothing read.
     #[test]
-    fn heic_has_no_preview() {
-        let mut s = state_on(0, &["IMG_2041.HEIC", "b.png"], "IMG_2041.HEIC");
+    fn dng_has_no_preview() {
+        let mut s = state_on(0, &["IMG_2041.DNG", "b.png"], "IMG_2041.DNG");
         assert!(open(&mut s, 0));
         assert!(matches!(&s.preview.as_ref().unwrap().shown, Shown::Failed(why) if why == t!("preview.no_preview_for_this_format")));
+    }
+
+    /// When system `libheif` is missing (`HeifError::CodecUnavailable`), `tick` asks Windows for
+    /// a shell thumbnail on a local file (if not yet asked) and says the format has no preview
+    /// elsewhere or on a cloud/server file.
+    #[test]
+    fn heic_without_libheif_falls_back_cleanly() {
+        assert!(is_heif_unavailable("HEIF/HEIC codec unavailable: could not load system libheif"));
+        assert!(!is_heif_unavailable("HEIF/HEIC decode failed: corrupt bitstream"));
+
+        // Local file: on Windows it asks the shell thumbnail once; elsewhere it fails with
+        // no_preview_for_this_format.
+        let dir = std::env::temp_dir().join("openexplorer-preview-test-no-libheif");
+        let _ = std::fs::create_dir_all(&dir);
+        let heic_ftyp = b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic";
+        std::fs::write(dir.join("photo.heic"), heic_ftyp).unwrap();
+        let mut s = opened_here(dir.clone(), "photo.heic");
+        handle_image_error(&mut s, true, false);
+        assert!(s.previews.heif_unavailable, "remembered for the session");
+        let lb = s.preview.as_ref().unwrap();
+        let expected: String = t!("preview.no_preview_for_this_format").into();
+        if cfg!(windows) {
+            assert!(lb.asked_shell);
+            assert!(matches!(&lb.shown, Shown::Shell(why) if *why == expected));
+            // Second failure after shell already asked falls through to Failed, never looping.
+            handle_image_error(&mut s, true, false);
+            assert!(matches!(&s.preview.as_ref().unwrap().shown, Shown::Failed(why) if *why == expected));
+        } else {
+            assert!(!lb.asked_shell);
+            assert!(matches!(&lb.shown, Shown::Failed(why) if *why == expected));
+        }
+
+        // Cloud / remote file (no local path): always Failed with no_preview_for_this_format, and
+        // once `heif_unavailable` is remembered, subsequent `start()` skips loading/downloading.
+        let mut s = state_on(0, &["photo.heic", "next.heif"], "photo.heic");
+        s.previews.start(ImageCache::new(Arc::new(|| {})));
+        assert!(open(&mut s, 0));
+        let seq = s.preview.as_ref().unwrap().seq;
+        arrived(&mut s, seq, Ok(heic_ftyp.to_vec()));
+        handle_image_error(&mut s, true, false);
+        assert!(s.previews.heif_unavailable);
+        assert!(matches!(&s.preview.as_ref().unwrap().shown, Shown::Failed(why) if *why == expected));
+        step(&mut s, 1);
+        assert!(matches!(&s.preview.as_ref().unwrap().shown, Shown::Failed(why) if *why == expected));
+
+        // Subsequent local HEIC once `heif_unavailable` is set goes straight to shell/failed
+        // without asking Rune to read the file again.
+        let mut s2 = init();
+        s2.previews.heif_unavailable = true;
+        s2.panes[0] = Pane::new(Location::Local(dir.clone()));
+        crate::load(&mut s2, 0);
+        s2.panes[0].cursor = Some("photo.heic".into());
+        assert!(open(&mut s2, 0));
+        let lb2 = s2.preview.as_ref().unwrap();
+        if cfg!(windows) {
+            assert!(lb2.asked_shell);
+            assert!(matches!(&lb2.shown, Shown::Shell(why) if *why == expected));
+        } else {
+            assert!(!lb2.asked_shell);
+            assert!(matches!(&lb2.shown, Shown::Failed(why) if *why == expected));
+        }
+
+        // End-to-end through `tick()` when `libheif` is not installed on this machine.
+        let probe = s.previews.images.as_ref().unwrap().load(heic_ftyp.to_vec());
+        let _ = probe.wait();
+        if probe.error().is_some_and(|e| is_heif_unavailable(&e.0)) {
+            let mut s = state_on(0, &["photo.heic"], "photo.heic");
+            s.previews.start(ImageCache::new(Arc::new(|| {})));
+            assert!(open(&mut s, 0));
+            let seq = s.preview.as_ref().unwrap().seq;
+            arrived(&mut s, seq, Ok(heic_ftyp.to_vec()));
+            pump(&mut s);
+            assert!(matches!(&s.preview.as_ref().unwrap().shown, Shown::Failed(why) if *why == expected));
+
+            let mut s = opened_here(dir.clone(), "photo.heic");
+            pump(&mut s);
+            let lb = s.preview.as_ref().unwrap();
+            assert_eq!(lb.asked_shell, cfg!(windows));
+            assert!(matches!(&lb.shown, Shown::Failed(why) if *why == expected));
+        }
     }
 
     /// `bytes` as Space previews them, decoded: as file `name` in a folder here, and as the
@@ -1559,6 +2767,32 @@ mod tests {
         let image = previewed("a.tif", tiff.get_ref());
         assert_eq!(image.intrinsic_size(), Some([4.0, 2.0]));
         assert_eq!(colours(&image), FOUR_BY_TWO);
+    }
+
+    /// An OpenEXR decodes (both from disk and from a cloud).
+    #[test]
+    fn an_exr_decodes() {
+        let pixels = |x: u32, y: u32| image::Rgb(match (x < 2, y == 0) {
+            (true, true) => [1.0, 0.0, 0.0],
+            (false, true) => [0.0, 1.0, 0.0],
+            (true, false) => [0.0, 0.0, 1.0],
+            (false, false) => [1.0, 1.0, 1.0],
+        });
+        let mut exr = std::io::Cursor::new(Vec::new());
+        image::Rgb32FImage::from_fn(4, 2, pixels).write_to(&mut exr, image::ImageFormat::OpenExr).unwrap();
+        let image = previewed("a.exr", exr.get_ref());
+        assert_eq!(image.intrinsic_size(), Some([4.0, 2.0]));
+        assert_eq!(colours(&image), FOUR_BY_TWO);
+
+        // Over-budget OpenEXR (<= 8192 px a side, > 256 MiB float buffer) says too many pixels.
+        assert!(is_over_budget("OpenEXR image exceeds pixel budget"));
+        assert!(!is_over_budget("OpenEXR: truncated header"));
+        let mut s = state_on(0, &["huge.exr"], "huge.exr");
+        s.previews.start(ImageCache::new(Arc::new(|| {})));
+        assert!(open(&mut s, 0));
+        handle_image_error(&mut s, false, true);
+        let too_many: String = t!("preview.too_many_pixels").into();
+        assert!(matches!(&s.preview.as_ref().unwrap().shown, Shown::Failed(why) if *why == too_many));
     }
 
     /// An AVIF decodes (the file is Rune's, MIT: `tests/data/README.md`).
@@ -1872,10 +3106,16 @@ mod tests {
         let dir = std::env::temp_dir().join("openexplorer-preview-timings");
         let _ = std::fs::create_dir_all(&dir);
         let section = "## Section\n\nA paragraph with *emphasis*, `code` and a [link](https://example.com), long enough to wrap once or twice at reading width in the preview.\n\n- one item\n- another item\n\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n";
-        let cases: [(&str, String); 4] = [
+        let table = format!(
+            "| ID | Description | Status | Duration |\n| ---: | :--- | :--- | ---: |\n{}",
+            (0..60_000).map(|n| format!("| {n} | Item row {n} with enough text to size | ok | {n} ms |\n")).collect::<String>()
+        );
+        let cases: [(&str, String); 6] = [
             ("big.rs", (0..100_000).map(|n| format!("    let v{n} = f({n}) + 1; // note\n")).collect()),
             ("min.json", "{\"a\":1},".repeat((preview_text::CAP / 8) as usize)),
             ("doc.md", section.repeat(preview_text::MARKDOWN_CAP / section.len())),
+            ("table.md", table),
+            ("long.md", section.repeat((3 << 20) / section.len())),
             // The most rows shown: a million empty lines (a 4 MB file of them has no preview).
             ("blank.txt", "\n".repeat(preview_text::MAX_ROWS)),
         ];
@@ -2027,25 +3267,157 @@ mod tests {
 
     /// Markdown opens at reading width; the header's button widens it, and its words say what
     /// it does next.
-    /// A click on a Markdown file's link opens it only when it's a web page's: one to an email
-    /// address, a file or another file beside it opens nothing (the test window records what
-    /// would open instead of opening it).
+    /// A click on a Markdown file's link (including URLs inside inline code) opens it only when
+    /// it's a web page's: one to an email address, a file or another file beside it opens nothing
+    /// (the test window records what would open instead of opening it).
     #[test]
     fn only_a_web_link_opens() {
-        let links = [("web", "https://example.com/notes"), ("mail", "mailto:someone@example.com"), ("program", "file:///C:/Windows/System32/calc.exe"), ("beside", "other.md")];
-        let md: String = links.iter().map(|(name, url)| format!("[{name}]({url})\n\n")).collect();
+        let links = [
+            ("web", "[web](https://example.com/notes)", "https://example.com/notes"),
+            ("mail", "[mail](mailto:someone@example.com)", ""),
+            ("program", "[program](file:///C:/Windows/System32/calc.exe)", ""),
+            ("beside", "[beside](other.md)", ""),
+            ("https://example.com/inline", "`https://example.com/inline`", "https://example.com/inline"),
+            ("http://example.com/plain", "`http://example.com/plain`", "http://example.com/plain"),
+            ("mailto:inline@example.com", "`mailto:inline@example.com`", ""),
+            ("file:///C:/Windows/System32/notepad.exe", "`file:///C:/Windows/System32/notepad.exe`", ""),
+        ];
+        let md: String = links.iter().map(|(_, line, _)| format!("{line}\n\n")).collect();
         let dir = folder("openexplorer-preview-test-links", &[("links.md".to_string(), md)]);
         let mut rt = windowed(dir, "links.md");
         hit(&mut rt, space());
         doc_ready(&mut rt);
         let mut opened = Vec::new();
-        for (name, _) in links {
-            let at = rt.elements().into_iter().find(|e| !e.exiting && e.text.as_deref() == Some(name)).unwrap_or_else(|| panic!("the {name} link shows")).rect;
-            click_at(&mut rt, at[0] + 4.0, at[1] + at[3] / 2.0);
-            opened.extend(rt.take_url_requests().into_iter().map(|url| (name, url)));
+        for (needle, _, _) in links {
+            let at = rt
+                .elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.text.as_deref().is_some_and(|t| t.trim_matches(|c| matches!(c, '\u{202f}' | '\u{2066}' | '\u{2069}' | '\u{200b}')) == needle))
+                .unwrap_or_else(|| panic!("the {needle} link shows"))
+                .rect;
+            click_at(&mut rt, at[0] + 12.0, at[1] + at[3] / 2.0);
+            opened.extend(rt.take_url_requests().into_iter().map(|url| (needle, url)));
         }
-        assert_eq!(opened, [("web", "https://example.com/notes".to_string())]);
+        assert_eq!(
+            opened,
+            [
+                ("web", "https://example.com/notes".to_string()),
+                ("https://example.com/inline", "https://example.com/inline".to_string()),
+                ("http://example.com/plain", "http://example.com/plain".to_string()),
+            ]
+        );
         assert!(is_open(&mut rt));
+    }
+
+    /// A single large Markdown table past [`preview_text::MARKDOWN_CAP`] formats row by row,
+    /// virtualises distant rows, scrolls vertically, reaches the last row on `End`, widens on
+    /// `toggle_width`, and scrolls horizontally when wider than the sheet.
+    #[test]
+    fn large_markdown_table_virtualizes_scrolls_widens_and_scrolls_wide() {
+        use std::fmt::Write;
+        const ROWS: usize = 1_500;
+        let mut table = String::from(
+            "| ID | EndpointPrincipalSemQuebraMuitoLongo | Responsavel | ObservacaoTecnicaSemQuebraMuitoLongaParaEstourarLargura | DetalheAdicionalSemQuebraMuitoLongoParaPassarLarguraTotal |\n| ---: | :--- | :--- | :--- | :--- |\n",
+        );
+        for i in 0..ROWS {
+            writeln!(
+                table,
+                "| {i} | https://servico-{i:04}.exemplo.com/api/v2/operacoes/sincronizacao/lote | Equipe-{i} | IdentificadorUnicoExtensoParaManterLarguraNaturalDaColuna-{i:04} | BlocoComplementarDeLarguraFixaSemEspacosParaGarantirOverflow-{i:04} |"
+            )
+            .unwrap();
+        }
+        assert!(table.len() > preview_text::MARKDOWN_CAP);
+
+        let dir = folder("openexplorer-preview-test-big-table", &[("table.md".to_string(), table)]);
+        let mut rt = windowed(dir, "table.md");
+        hit(&mut rt, space());
+        doc_ready(&mut rt);
+        settle(&mut rt);
+        rt.update(|s, tx| {
+            crate::poll(s, 0.0, tx);
+        });
+        frames(&mut rt);
+
+        rt.update(|s, _| assert!(doc(s).is_some_and(|d| d.formatted())));
+        let sheet = rect(&rt, "preview-doc-sheet");
+        assert_eq!(sheet[2], 640.0, "opens at reading width");
+
+        let mounted_rows = rt.elements().into_iter().filter(|e| !e.exiting && e.role == "row").count();
+        assert!((2..ROWS).contains(&mounted_rows), "virtualised rows: {mounted_rows}");
+        assert!(row_at(&rt, "r0").is_some(), "first body row mounted");
+        assert!(row_at(&rt, "r1499").is_none(), "last body row not mounted yet");
+
+        let first = row_at(&rt, "r0").unwrap();
+        assert!(first[2] > sheet[2], "wide table overflows reading width ({} > {})", first[2], sheet[2]);
+        assert!(row_at(&rt, "h-gutter").is_some(), "horizontal scrollbar gutter shows for wide table");
+
+        // Horizontal scroll shifts the wide row left.
+        let scroll = scroll_of(&mut rt);
+        let x_before = first[0];
+        rt.update(|_, tx| tx.scroll_to_x(&scroll, 240.0));
+        settle(&mut rt);
+        let x_after = row_at(&rt, "r0").unwrap()[0];
+        assert!(x_after < x_before - 100.0, "horizontal scroll moved row left: {x_before} -> {x_after}");
+
+        // Vertical scroll and Key::End reach the bottom row, Key::Home returns to top.
+        rt.wheel(640.0, 400.0, -120.0);
+        settle(&mut rt);
+        let moved_y = row_at(&rt, "r0").map(|r| r[1]);
+        assert!(moved_y.is_none_or(|y| y < first[1] - 20.0), "wheel scrolls table: {moved_y:?} from {first:?}");
+
+        hit(&mut rt, Key::End);
+        for _ in 0..4 {
+            settle(&mut rt);
+        }
+        assert_eq!(rt.scroll_at_bottom(&scroll), Some(true), "End reaches bottom");
+        let last = row_at(&rt, "r1499").expect("last row mounted at End");
+        assert!(last[1] >= sheet[1] && last[1] + last[3] <= sheet[1] + sheet[3] + 0.5, "{last:?} inside {sheet:?}");
+
+        hit(&mut rt, Key::Home);
+        for _ in 0..4 {
+            settle(&mut rt);
+        }
+        assert!(row_at(&rt, "r0").is_some(), "Home returns to top");
+
+        // Width toggle widens sheet to full width and keeps wide table scrolling horizontally.
+        let (wx, wy) = rt.find("image-preview-width").expect("the width button");
+        click_at(&mut rt, wx, wy);
+        settle(&mut rt);
+        rt.update(|s, tx| {
+            crate::poll(s, 0.0, tx);
+        });
+        frames(&mut rt);
+        let wide_sheet = rect(&rt, "preview-doc-sheet");
+        assert_eq!(wide_sheet[2], 1280.0 - 88.0, "full width");
+        let wide_row = row_at(&rt, "r0").expect("first row mounted at full width");
+        assert!(wide_row[2] > wide_sheet[2], "wide table still overflows full width");
+        assert!(row_at(&rt, "h-gutter").is_some(), "horizontal scrollbar gutter stays for wide table");
+        assert!(is_open(&mut rt));
+    }
+
+    /// A wide Mermaid flowchart fits inside the reading-width sheet without overflowing its card.
+    #[test]
+    fn mermaid_diagram_fits_inside_sheet() {
+        let md = "```mermaid\nflowchart LR\n    AlphaService[Alpha Service Node] --> BetaGateway[Beta Gateway Node] --> GammaWorker[Gamma Worker Node] --> DeltaStore[Delta Store Node]\n```\n";
+        let dir = folder("openexplorer-preview-test-mermaid", &[("flow.md".to_string(), md.to_string())]);
+        let mut rt = windowed(dir, "flow.md");
+        hit(&mut rt, space());
+        doc_ready(&mut rt);
+        settle(&mut rt);
+        let sheet = rect(&rt, "preview-doc-sheet");
+        assert_eq!(sheet[2], 640.0, "reading width");
+        let figure = rt.elements().into_iter().find(|e| !e.exiting && e.role == "figure").expect("Mermaid figure");
+        let diagram = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("diagram"))
+            .expect("Mermaid diagram drawing");
+        assert!(
+            diagram.rect[0] >= figure.rect[0] + 15.5 && diagram.rect[0] + diagram.rect[2] <= figure.rect[0] + figure.rect[2] - 15.5,
+            "Mermaid diagram {:?} fits inside padded card {:?}",
+            diagram.rect,
+            figure.rect
+        );
     }
 
     #[test]
@@ -2572,6 +3944,66 @@ mod tests {
         assert!(spinners(&rt).is_empty(), "drawn");
     }
 
+    /// Pages of mixed sizes: from the start, with only the first pages laid out, the pages' list
+    /// is as tall as all of them, so the scroll bar's thumb is already its right size.
+    #[test]
+    fn a_pdf_of_mixed_pages_is_as_tall_as_its_pages_from_the_start() {
+        let mut rt = mixed_window("mixed-height");
+        let total: f32 = pdf_of(&mut rt, |d, z| d.total_height(z).to_string()).parse().unwrap();
+        let shown = pages_in_view(&mut rt);
+        assert!(shown.iter().all(|&(i, _)| i < 10), "only the first pages are laid out: {shown:?}");
+        let list = rect(&rt, "preview-pdf-pages");
+        assert!((list[3] - total).abs() < 1.0, "the list is {} tall, the pages {total}", list[3]);
+    }
+
+    /// Fitted to the width, a window made narrower keeps the same page at the top of the view,
+    /// though every page grows shorter, near the same place on it: Rune keeps the scroll's share
+    /// of the way down, within 5 % of a page here (without it, the next page came up).
+    #[test]
+    fn a_pdf_keeps_its_place_when_the_window_narrows() {
+        let mut rt = pdf_window("narrows");
+        let (x, y) = rt.find("image-preview-width").expect("the width button");
+        click_at(&mut rt, x, y);
+        rt.update(|s, tx| {
+            crate::poll(s, 0.0, tx);
+        });
+        pdf_settled(&mut rt);
+        for _ in 0..9 {
+            hit(&mut rt, Key::PageDown);
+        }
+        settle(&mut rt);
+        pdf_settled(&mut rt);
+        let (page, into) = page_at_top(&mut rt);
+        assert!(page > 3 && into > 0.05, "Page Down went down into a page: page {page} {into:.3}");
+        let wide = rect(&rt, &format!("pdf-page-{}", page - 1))[2];
+        rt.set_viewport((1000.0, 800.0), 1.0);
+        frames(&mut rt);
+        pdf_settled(&mut rt);
+        assert!(rect(&rt, &format!("pdf-page-{}", page - 1))[2] < wide - 100.0, "the pages narrowed with the window");
+        let (now, now_into) = page_at_top(&mut rt);
+        assert!(now == page && (now_into - into).abs() < 0.05, "page {page} {into:.3} at the top before, page {now} {now_into:.3} after");
+    }
+
+    /// At a set zoom, a window made shorter leaves the pages where they were: the place at the
+    /// top of the view doesn't move.
+    #[test]
+    fn a_pdf_at_a_set_zoom_stays_put_when_the_window_shortens() {
+        let mut rt = pdf_window("shortens");
+        for _ in 0..9 {
+            hit(&mut rt, Key::PageDown);
+        }
+        settle(&mut rt);
+        pdf_settled(&mut rt);
+        let (page, into) = page_at_top(&mut rt);
+        assert!(page > 3, "Page Down went down: page {page}");
+        rt.set_viewport((1280.0, 640.0), 1.0);
+        frames(&mut rt);
+        pdf_settled(&mut rt);
+        assert_eq!(pdf_of(&mut rt, |d, z| format!("{}", d.percent(z).round())), "91");
+        let (now, now_into) = page_at_top(&mut rt);
+        assert!(now == page && (now_into - into).abs() < 0.005, "page {page} {into:.3} at the top before, page {now} {now_into:.3} after");
+    }
+
     /// Pages of mixed sizes: + keeps the page at the top of the view there, the same way down
     /// it, and the chip names the page the view shows most of.
     #[test]
@@ -2591,5 +4023,566 @@ mod tests {
         assert!(now == page && (now_into - into).abs() < 0.02, "page {page} {into:.3} at the top before, page {now} {now_into:.3} after: {:?}", pages_in_view(&mut rt));
         let most = most_shown(&mut rt);
         assert_eq!(pdf_of(&mut rt, |d, _| d.page_said()), format!("Página {most} de 40"));
+    }
+
+    // Video and audio. Nothing here waits for a player to open: a plain test run draws no
+    // frame, and a headless audio clip opens its file the first time its state is read.
+
+    /// A folder here named `name` of the test clip (`a.mp4`), a second of tone (`b.wav`), a
+    /// picture and a text file, made afresh.
+    fn media_folder(name: &str) -> PathBuf {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30"/>"##;
+        let dir = folder(name, &[("c.svg".into(), svg.into()), ("d.txt".into(), "notes\n".into())]);
+        std::fs::write(dir.join("a.mp4"), include_bytes!("../tests/data/clip.mp4")).unwrap();
+        std::fs::write(dir.join("b.wav"), crate::tone_wav(1)).unwrap();
+        dir
+    }
+
+    /// A state whose left pane lists folder `dir` here, the cursor on `name`, with the decoder
+    /// and the waker `setup` gives.
+    fn set_up_here(dir: PathBuf, name: &str) -> State {
+        let mut s = init();
+        s.panes[0] = Pane::new(Location::Local(dir));
+        crate::load(&mut s, 0);
+        s.panes[0].cursor = Some(name.into());
+        s.panes[0].selected = [name.to_string()].into();
+        s.previews.start(ImageCache::new(Arc::new(|| {})));
+        s.waker = Some(Arc::new(|| {}));
+        s
+    }
+
+    /// The video or audio file the preview shows: whether it's audio, or `None` when it shows
+    /// something else.
+    fn media(s: &State) -> Option<bool> {
+        player(s).map(Player::is_audio)
+    }
+
+    /// Space opens the preview on a video and on an audio file here, playing each from its path,
+    /// nothing read on a thread nor asked of Windows; the arrows reach the picture and the text
+    /// file too.
+    #[test]
+    fn space_opens_on_a_video_and_an_audio_file() {
+        let dir = media_folder("openexplorer-preview-test-media");
+        for (name, audio) in [("a.mp4", false), ("b.wav", true)] {
+            let mut s = set_up_here(dir.clone(), name);
+            assert!(press(&mut s, 0, space()), "Space opens on {name}");
+            assert_eq!(media(&s), Some(audio), "{name}");
+            let lb = s.preview.as_ref().unwrap();
+            assert_eq!(lb.items.len(), 4);
+            assert!(!lb.reading && !lb.asked_shell && !lb.images, "{name}");
+            assert!(player(&s).unwrap().is_playing(), "{name} plays as it opens");
+            assert!(!player(&s).unwrap().muted(), "{name} plays with sound");
+        }
+        // Opened before `setup` (a scene): it waits for the waker, and `setup` plays it.
+        let mut s = set_up_here(dir, "a.mp4");
+        s.waker = None;
+        assert!(open(&mut s, 0));
+        assert!(matches!(&s.preview.as_ref().unwrap().shown, Shown::Loading));
+        s.waker = Some(Arc::new(|| {}));
+        start(&mut s);
+        assert_eq!(media(&s), Some(false));
+    }
+
+    /// The steps go through images, videos, audio files, text files and PDFs alike, in the pane's
+    /// order; the arrows then say file, not image. Each video or audio file plays in turn, and
+    /// the one left behind stops.
+    #[test]
+    fn steps_pass_through_videos_and_audio_files() {
+        let mut s = state_on(0, &["a.png", "b.mp4", "c.zip", "d.mp3", "e.txt", "f.pdf"], "a.png");
+        assert!(open(&mut s, 0));
+        assert!(!s.preview.as_ref().unwrap().images);
+        let mut at = Vec::new();
+        for _ in 0..5 {
+            step(&mut s, 1);
+            at.push(cursor(&s).to_string());
+        }
+        assert_eq!(at, ["b.mp4", "d.mp3", "e.txt", "f.pdf", "a.png"]);
+
+        let mut s = set_up_here(media_folder("openexplorer-preview-test-media-steps"), "a.mp4");
+        assert!(open(&mut s, 0));
+        let video = player(&s).unwrap().clone();
+        step(&mut s, 1);
+        assert_eq!((cursor(&s), media(&s)), ("b.wav", Some(true)));
+        assert!(!video.is_playing(), "the video left behind stopped");
+        let audio = player(&s).unwrap().clone();
+        step(&mut s, 1);
+        assert_eq!(cursor(&s), "c.svg");
+        assert!(matches!(&s.preview.as_ref().unwrap().shown, Shown::Image(_)));
+        assert!(!audio.is_playing(), "the audio file left behind stopped");
+        step(&mut s, 1);
+        assert_eq!(cursor(&s), "d.txt");
+        assert!(s.preview.as_ref().unwrap().reading, "the text file is read");
+        step(&mut s, 1);
+        assert_eq!((cursor(&s), media(&s)), ("a.mp4", Some(false)));
+        step(&mut s, -1);
+        assert_eq!(cursor(&s), "d.txt", "and back");
+    }
+
+    /// With a video playing, the keys keep their meaning: Space closes the preview, Enter opens
+    /// the file in its program (the simulated drive says it can't), Right steps to the next file;
+    /// each stops the video.
+    #[test]
+    fn the_keys_keep_their_meaning_over_a_video() {
+        let clip = media_folder("openexplorer-preview-test-media-keys").join("a.mp4");
+        for k in [space(), Key::Enter, Key::Right] {
+            let mut s = state_on(0, &["a.mp4", "b.wav"], "a.mp4");
+            assert!(open(&mut s, 0));
+            let video = Player::file(&clip);
+            video.play();
+            s.preview.as_mut().unwrap().shown = Shown::Media(video.clone());
+            assert!(waiting_key(&mut s, &KeyEvent { key: k.clone(), mods: Mods::default() }, &mut Tx::default()), "{k:?}");
+            assert!(!video.is_playing(), "{k:?} stops the video");
+            match k {
+                Key::Right => assert_eq!((cursor(&s), s.preview.is_some()), ("b.wav", true)),
+                Key::Enter => {
+                    assert!(s.preview.is_none());
+                    assert_eq!(s.status, t!("actions.the_simulated_drive_is_only"), "Enter asked to open it");
+                }
+                _ => assert!(s.preview.is_none() && s.status.is_empty(), "Space closes it, and only that"),
+            }
+        }
+    }
+
+    /// The window hiding in the tray or the app ending: the preview goes, and what it played stops
+    /// though the last frame drawn may still hold the video.
+    #[test]
+    fn ending_the_preview_stops_what_plays() {
+        let clip = media_folder("openexplorer-preview-test-media-end").join("a.mp4");
+        let mut s = state_on(0, &["a.mp4", "b.wav"], "a.mp4");
+        assert!(open(&mut s, 0));
+        let video = Player::file(&clip);
+        video.play();
+        s.preview.as_mut().unwrap().shown = Shown::Media(video.clone());
+        let before = s.previews.latest.load(Ordering::Relaxed);
+        end(&mut s);
+        assert!(s.preview.is_none());
+        assert!(!video.is_playing(), "the video stops");
+        assert!(s.previews.latest.load(Ordering::Relaxed) > before, "a read on its way stops");
+    }
+
+    /// A video or audio file in a cloud over the cap says it's too large, nothing read; one here
+    /// as large plays from its path.
+    #[test]
+    fn a_cloud_video_over_the_cap_isnt_read() {
+        let mut s = state_on(0, &["big.mp4"], "big.mp4");
+        s.panes[0].set_entries(Ok(vec![Entry { size: Some(CAP + 1), ..entry("big.mp4") }, Entry { size: Some(CAP + 1), ..entry("big.wav") }]));
+        s.previews.start(ImageCache::new(Arc::new(|| {})));
+        s.waker = Some(Arc::new(|| {}));
+        assert!(open(&mut s, 0));
+        for name in ["big.mp4", "big.wav"] {
+            let lb = s.preview.as_ref().unwrap();
+            assert_eq!(cursor(&s), name);
+            assert!(matches!(&lb.shown, Shown::Failed(why) if *why == too_large(CAP)), "{name}");
+            assert!(!lb.reading, "{name}");
+            step(&mut s, 1);
+        }
+
+        let dir = media_folder("openexplorer-preview-test-media-big");
+        std::fs::File::create(dir.join("big.mp4")).unwrap().set_len(CAP + 1).unwrap();
+        let mut s = set_up_here(dir, "big.mp4");
+        assert!(open(&mut s, 0));
+        assert_eq!(media(&s), Some(false), "here, it plays");
+    }
+
+    /// The bytes read of a video or an audio file elsewhere play from memory, the video's as a
+    /// video and the audio file's as audio; what comes for a file left behind is dropped, and a
+    /// read that failed says why.
+    #[test]
+    fn bytes_from_a_cloud_play_from_memory() {
+        let clip: Arc<[u8]> = Arc::from(&include_bytes!("../tests/data/clip.mp4")[..]);
+        let tone: Arc<[u8]> = Arc::from(crate::tone_wav(1));
+        let mut s = state_on(0, &["a.mp4", "b.wav"], "a.mp4");
+        s.previews.start(ImageCache::new(Arc::new(|| {})));
+        s.waker = Some(Arc::new(|| {}));
+        assert!(open(&mut s, 0));
+        let video = s.preview.as_ref().unwrap().seq;
+        arrived_media(&mut s, video, Ok(clip.clone()));
+        assert_eq!(media(&s), Some(false));
+        assert!(player(&s).unwrap().is_playing() && !player(&s).unwrap().muted());
+        step(&mut s, 1);
+        let audio = s.preview.as_ref().unwrap().seq;
+        arrived_media(&mut s, video, Ok(clip));
+        assert!(matches!(&s.preview.as_ref().unwrap().shown, Shown::Loading), "a.mp4's bytes, late, show nothing");
+        arrived_media(&mut s, audio, Ok(tone));
+        assert_eq!(media(&s), Some(true));
+        start(&mut s);
+        let again = s.preview.as_ref().unwrap().seq;
+        arrived_media(&mut s, again, Err("the server said no".into()));
+        assert!(matches!(&s.preview.as_ref().unwrap().shown, Shown::Failed(why) if why == "the server said no"));
+    }
+
+    /// A video or audio format this system's player doesn't open says so, nothing read or played:
+    /// Flash video everywhere but Linux; on macOS, WebM, Windows Media and Ogg too.
+    #[test]
+    fn a_format_the_player_doesnt_open_says_so() {
+        let names = ["a.flv", "a.webm", "a.wma", "a.ogg"];
+        let rejected: Vec<&str> = names.into_iter().filter(|n| !plays(&entry(n))).collect();
+        let expected: &[&str] = if cfg!(target_os = "macos") {
+            &names
+        } else if cfg!(windows) {
+            &["a.flv"]
+        } else {
+            &[]
+        };
+        assert_eq!(rejected, expected);
+        assert!(plays(&entry("a.mp4")) && plays(&entry("a.mp3")) && !plays(&entry("a.png")) && !plays(&entry("a.zip")));
+        let dir = media_folder("openexplorer-preview-test-media-formats");
+        for name in rejected {
+            std::fs::write(dir.join(name), "not played").unwrap();
+            let mut s = set_up_here(dir.clone(), name);
+            assert!(press(&mut s, 0, space()), "Space opens on {name}");
+            let lb = s.preview.as_ref().unwrap();
+            assert!(matches!(&lb.shown, Shown::Failed(why) if why == t!("preview.no_preview_for_this_format")), "{name}");
+            assert!(!lb.reading && !lb.asked_shell, "{name}");
+        }
+    }
+
+    /// A press on the video plays or pauses it and keeps the preview, and the keys stay with it:
+    /// Space then closes it.
+    #[test]
+    fn a_press_on_the_video_keeps_the_keys() {
+        let mut rt = windowed(media_folder("openexplorer-preview-test-media-press"), "a.mp4");
+        rt.update(|s, _| s.waker = Some(Arc::new(|| {})));
+        hit(&mut rt, space());
+        let state = |rt: &mut Rt| {
+            let mut out = (false, false);
+            rt.update(|s, _| out = player(s).map(|p| (p.is_playing(), matches!(p.state(), PlayerState::Failed(_)))).expect("the video shows"));
+            out
+        };
+        let (before, _) = state(&mut rt);
+        let (x, y) = rt.find("preview-media-video").expect("the video shows");
+        click_at(&mut rt, x, y);
+        assert!(is_open(&mut rt), "a press on the video keeps it");
+        let (after, failed) = state(&mut rt);
+        // Elsewhere the test machine may lack the system's player (GStreamer in WSL): the clip
+        // then can't open, and play or pause changes nothing.
+        assert!(before != after || (failed && !cfg!(windows)), "the press plays or pauses it (failed: {failed})");
+        hit(&mut rt, space());
+        assert!(!is_open(&mut rt), "Space closes it");
+    }
+
+    #[test]
+    fn media_time_formats_cleanly() {
+        assert_eq!(format_media_time(0.0), "0:00");
+        assert_eq!(format_media_time(2.9), "0:02");
+        assert_eq!(format_media_time(65.0), "1:05");
+        assert_eq!(format_media_time(3661.0), "1:01:01");
+        assert_eq!(format_media_time(-5.0), "0:00");
+        assert_eq!(format_media_time(f64::NAN), "0:00");
+    }
+
+    /// Volume and mute act on the player right away and carry across arrow steps.
+    #[test]
+    fn volume_and_mute_controls_and_carry_across_steps() {
+        let dir = media_folder("openexplorer-preview-test-volume");
+        let mut s = set_up_here(dir, "a.mp4");
+        assert!(press(&mut s, 0, space()));
+        let p = player(&s).unwrap();
+        assert!((p.volume() - 1.0).abs() < 1e-4 && !p.muted());
+
+        set_volume(&mut s, 0.35);
+        assert!((player(&s).unwrap().volume() - 0.35).abs() < 1e-4);
+        assert!(!player(&s).unwrap().muted());
+
+        toggle_mute(&mut s);
+        assert!(player(&s).unwrap().muted());
+
+        toggle_mute(&mut s);
+        assert!(!player(&s).unwrap().muted());
+        assert!((player(&s).unwrap().volume() - 0.35).abs() < 1e-4);
+
+        set_volume(&mut s, 0.0);
+        assert!(player(&s).unwrap().muted(), "sliding to 0 mutes");
+
+        toggle_mute(&mut s);
+        assert!(!player(&s).unwrap().muted() && player(&s).unwrap().volume() > 0.0, "unmuting from 0 restores sound");
+
+        set_volume(&mut s, 0.6);
+        step(&mut s, 1);
+        assert_eq!(cursor(&s), "b.wav");
+        let audio = player(&s).unwrap();
+        assert!((audio.volume() - 0.6).abs() < 1e-4 && !audio.muted(), "volume carries to next file");
+    }
+
+    /// An audio file opens on its clean card with the bottom bar (play, seek, mute, volume, close),
+    /// and its mute and close buttons work without dismissing unexpectedly.
+    #[test]
+    fn media_bar_and_audio_card_controls_work() {
+        let mut rt = windowed(media_folder("openexplorer-preview-test-audio-bar"), "b.wav");
+        rt.update(|s, _| s.waker = Some(Arc::new(|| {})));
+        hit(&mut rt, space());
+        frames(&mut rt);
+        for key in ["preview-media-audio", "preview-media-play", "preview-media-seek", "preview-media-mute", "preview-media-volume", rune_kit::image_zoom::CLOSE_KEY] {
+            assert!(rt.find(key).is_some(), "missing media bar / card element {key}");
+        }
+        let (mx, my) = rt.find("preview-media-mute").unwrap();
+        click_at(&mut rt, mx, my);
+        assert!(is_open(&mut rt));
+        let mut muted = false;
+        rt.update(|s, _| muted = player(s).unwrap().muted());
+        assert!(muted, "mute button mutes the player");
+        click_at(&mut rt, mx, my);
+        rt.update(|s, _| muted = player(s).unwrap().muted());
+        assert!(!muted, "mute button unmutes the player");
+
+        let (cx, cy) = rt.find(rune_kit::image_zoom::CLOSE_KEY).unwrap();
+        click_at(&mut rt, cx, cy);
+        assert!(!is_open(&mut rt), "close button closes preview");
+    }
+
+    #[test]
+    fn remote_media_stream_coalesces_short_probes_seeks_and_handles_eof() {
+        let data: Vec<u8> = (0..1500u32).map(|i| (i * 29 % 251) as u8).collect();
+        let fetched = Arc::new(Mutex::new(Vec::<(u64, u64)>::new()));
+        let (data_srv, fetched_srv) = (data.clone(), fetched.clone());
+        let latest = Arc::new(AtomicU64::new(7));
+        let stream = RemoteMediaStream::new(
+            MediaRangeSource::Custom(Arc::new(move |start, end, keep_going| {
+                assert!(keep_going());
+                fetched_srv.lock().unwrap().push((start, end));
+                Ok(data_srv[start as usize..end as usize].to_vec())
+            })),
+            data.len() as u64,
+            "mp4".into(),
+            latest,
+            7,
+            512,
+            4,
+        );
+
+        // Multiple short probes inside block 0 trigger only 1 fetch.
+        let mut buf = [0u8; 8];
+        assert_eq!(stream.read_at(0, &mut buf).unwrap(), 8);
+        assert_eq!(&buf, &data[0..8]);
+        assert_eq!(stream.read_at(16, &mut buf).unwrap(), 8);
+        assert_eq!(&buf, &data[16..24]);
+        assert_eq!(stream.read_at(400, &mut buf).unwrap(), 8);
+        assert_eq!(&buf, &data[400..408]);
+        assert_eq!(fetched.lock().unwrap().as_slice(), &[(0, 512)]);
+
+        // Out-of-order seek to tail block (clamped to len) and back to block 0 (still cached).
+        let mut tail = [0u8; 64];
+        assert_eq!(stream.read_at(1480, &mut tail).unwrap(), 20);
+        assert_eq!(&tail[..20], &data[1480..1500]);
+        assert_eq!(stream.read_at(100, &mut buf).unwrap(), 8);
+        assert_eq!(&buf, &data[100..108]);
+        assert_eq!(fetched.lock().unwrap().as_slice(), &[(0, 512), (1024, 1500)]);
+
+        // Cross-block read spanning block 0 and block 1.
+        let mut span = [0u8; 32];
+        assert_eq!(stream.read_at(500, &mut span).unwrap(), 32);
+        assert_eq!(&span, &data[500..532]);
+        assert_eq!(fetched.lock().unwrap().as_slice(), &[(0, 512), (1024, 1500), (512, 1024)]);
+
+        // EOF and beyond-EOF return 0; empty dst returns 0.
+        assert_eq!(stream.read_at(1500, &mut buf).unwrap(), 0);
+        assert_eq!(stream.read_at(99_999, &mut buf).unwrap(), 0);
+        assert_eq!(stream.read_at(0, &mut []).unwrap(), 0);
+    }
+
+    #[test]
+    fn remote_media_stream_evicts_lru_bounded_cache() {
+        let data: Vec<u8> = (0..512u32).map(|i| i as u8).collect();
+        let fetches = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let (data_srv, fetches_srv) = (data.clone(), fetches.clone());
+        let stream = RemoteMediaStream::new(
+            MediaRangeSource::Custom(Arc::new(move |start, end, _| {
+                fetches_srv.lock().unwrap().push(start);
+                Ok(data_srv[start as usize..end as usize].to_vec())
+            })),
+            data.len() as u64,
+            "mp4".into(),
+            Arc::new(AtomicU64::new(1)),
+            1,
+            64,
+            2,
+        );
+
+        let mut b = [0u8; 4];
+        // Fill cache with blocks 0 and 1.
+        stream.read_at(0, &mut b).unwrap();
+        stream.read_at(64, &mut b).unwrap();
+        // Touch block 0 again so block 1 becomes least recently used.
+        stream.read_at(8, &mut b).unwrap();
+        // Read block 2 -> evicts block 1, keeps block 0 and block 2.
+        stream.read_at(128, &mut b).unwrap();
+        assert_eq!(stream.cache.lock().unwrap().entries.len(), 2);
+        // Block 0 is still cached (no new fetch), block 1 must be fetched again.
+        let before = fetches.lock().unwrap().len();
+        stream.read_at(12, &mut b).unwrap();
+        assert_eq!(fetches.lock().unwrap().len(), before);
+        stream.read_at(68, &mut b).unwrap();
+        assert_eq!(fetches.lock().unwrap().len(), before + 1);
+    }
+
+    #[test]
+    fn remote_media_stream_cancels_immediately_when_latest_changes() {
+        let latest = Arc::new(AtomicU64::new(10));
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_srv = calls.clone();
+        let latest_srv = latest.clone();
+        let stream = RemoteMediaStream::new(
+            MediaRangeSource::Custom(Arc::new(move |_, _, keep_going| {
+                calls_srv.fetch_add(1, Ordering::Relaxed);
+                latest_srv.store(11, Ordering::Relaxed);
+                if !keep_going() {
+                    return Err(openexplorer_remote::CANCELLED.into());
+                }
+                Ok(vec![1; 64])
+            })),
+            1024,
+            "mp4".into(),
+            latest.clone(),
+            10,
+            64,
+            4,
+        );
+
+        // Cancelled during fetch -> Interrupted, nothing cached.
+        let mut buf = [0u8; 16];
+        let err = stream.read_at(0, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(stream.cache.lock().unwrap().entries.is_empty());
+
+        // Subsequent read_at while latest != seq fails immediately without calling source.
+        let err = stream.read_at(0, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn provider_routing_over_and_under_cap() {
+        use openexplorer_remote::{Protocol, Server};
+        let server = |protocol: Protocol| Server {
+            id: "s".into(),
+            name: "s".into(),
+            protocol,
+            brand: None,
+            host: "h".into(),
+            port: protocol.default_port(),
+            user: String::new(),
+            root: "/".into(),
+            key: None,
+            host_key: None,
+            cert: None,
+            connections: 4,
+            implicit: false,
+            base_id: String::new(),
+            base_path: Vec::new(),
+            base: None,
+        };
+        let sized = |name: &str, size: Option<u64>| Entry { size, ..entry(name) };
+        let over = sized("movie.mp4", Some(CAP + 1));
+        let under = sized("clip.mp4", Some(CAP));
+        let no_size = sized("stream.mp4", None);
+
+        assert_eq!(media_plan(&over, &Location::Local(PathBuf::from("C:\\v"))), MediaPlan::Local);
+        assert_eq!(media_plan(&over, &Location::Mock(Vec::new())), MediaPlan::TooLarge);
+        assert_eq!(media_plan(&under, &Location::Mock(Vec::new())), MediaPlan::Buffered);
+
+        // Google Drive: binary files > CAP stream; <= CAP or None buffer; Google Docs > CAP refuse.
+        let drive = Location::drive("ana@gmail.com", crate::model::Space::MyDrive);
+        assert_eq!(media_plan(&over, &drive), MediaPlan::Stream(CAP + 1));
+        assert_eq!(media_plan(&under, &drive), MediaPlan::Buffered);
+        assert_eq!(media_plan(&no_size, &drive), MediaPlan::Buffered);
+        let gdoc = Entry { mime: Some("application/vnd.google-apps.document".into()), ..over.clone() };
+        assert_eq!(media_plan(&gdoc, &drive), MediaPlan::TooLarge);
+
+        // Streaming servers/clouds: > CAP stream; <= CAP or None buffer.
+        for p in [Protocol::Sftp, Protocol::Dav, Protocol::Davs, Protocol::Mega, Protocol::Dropbox, Protocol::B2, Protocol::OneDrive] {
+            let loc = Location::Server { server: Box::new(server(p)), path: Vec::new(), find: None };
+            assert_eq!(media_plan(&over, &loc), MediaPlan::Stream(CAP + 1), "{p:?}");
+            assert_eq!(media_plan(&under, &loc), MediaPlan::Buffered, "{p:?}");
+            assert_eq!(media_plan(&no_size, &loc), MediaPlan::Buffered, "{p:?}");
+        }
+
+        // Non-streaming servers/wrappers: keep CAP = 64 MB limit.
+        for p in [Protocol::Crypt, Protocol::Ftp, Protocol::Ftps, Protocol::Telegram] {
+            let loc = Location::Server { server: Box::new(server(p)), path: Vec::new(), find: None };
+            assert_eq!(media_plan(&over, &loc), MediaPlan::TooLarge, "{p:?}");
+            assert_eq!(media_plan(&under, &loc), MediaPlan::Buffered, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn player_stream_smoke_over_clip_mp4_and_debug_redacts_secrets() {
+        let clip = include_bytes!("../tests/data/clip.mp4");
+        let stream_impl = Arc::new(RemoteMediaStream::new(
+            MediaRangeSource::Custom(Arc::new(move |start, end, _| Ok(clip[start as usize..end as usize].to_vec()))),
+            clip.len() as u64,
+            "mp4".into(),
+            Arc::new(AtomicU64::new(1)),
+            1,
+            4096,
+            8,
+        ));
+        let dbg = format!("{stream_impl:?}");
+        assert!(dbg.contains("RemoteMediaStream") && !dbg.contains("Bearer") && !dbg.contains("Basic"), "{dbg}");
+        let ms = MediaStream::new(stream_impl);
+        assert_eq!((ms.len(), ms.mime(), ms.ext()), (clip.len() as u64, "video/mp4", "mp4"));
+        let player = Player::stream(ms);
+        player.play();
+        assert!(!player.is_audio());
+        player.pause();
+    }
+
+    #[test]
+    fn stale_webp_export_or_copy_does_not_surface_error_or_copy_after_close_or_step() {
+        let valid_webp = crate::preview_webp::encode_rgba_to_webp(2, 2, &[255u8; 16]).unwrap();
+
+        // 1. Preview closed (`s.preview = None`): stale errors and stale copy payload are ignored.
+        let mut rt = rune::Runtime::new(init(), ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+        rt.update(|s, tx| {
+            assert!(s.preview.is_none());
+            webp_saved(s, 1, PathBuf::from("closed.webp"), Err("cancelled".into()));
+            assert!(s.status.is_empty(), "stale save error must not set status after close: {}", s.status);
+            assert!(s.status_alert.is_empty(), "stale save error must not set status_alert after close: {}", s.status_alert);
+
+            webp_ready_for_copy(s, 1, Err("cancelled".into()), tx);
+            assert!(s.status.is_empty(), "stale copy error must not set status after close: {}", s.status);
+            assert!(s.status_alert.is_empty(), "stale copy error must not set status_alert after close: {}", s.status_alert);
+
+            webp_ready_for_copy(s, 1, Ok((valid_webp.clone(), None)), tx);
+        });
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, _| {
+            assert!(
+                s.status.is_empty(),
+                "stale copy payload must not emit clipboard copy after close: {}",
+                s.status
+            );
+        });
+
+        // 2. Preview stepped to another file (`lb.seq != stale_seq`): stale errors and copy are ignored.
+        let mut s = state_on(0, &["a.pdf", "b.txt"], "a.pdf");
+        open(&mut s, 0);
+        let first_seq = s.preview.as_ref().unwrap().seq;
+        step(&mut s, 1);
+        let second_seq = s.preview.as_ref().unwrap().seq;
+        assert_ne!(first_seq, second_seq);
+        s.status.clear();
+        s.status_alert.clear();
+
+        let mut rt = rune::Runtime::new(s, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+        rt.update(|s, tx| {
+            webp_saved(s, first_seq, PathBuf::from("stepped.webp"), Err("cancelled".into()));
+            assert!(s.status.is_empty(), "stale save error must not set status after step: {}", s.status);
+            assert!(s.status_alert.is_empty(), "stale save error must not set status_alert after step: {}", s.status_alert);
+
+            webp_ready_for_copy(s, first_seq, Err("cancelled".into()), tx);
+            assert!(s.status.is_empty(), "stale copy error must not set status after step: {}", s.status);
+            assert!(s.status_alert.is_empty(), "stale copy error must not set status_alert after step: {}", s.status_alert);
+
+            webp_ready_for_copy(s, first_seq, Ok((valid_webp, None)), tx);
+        });
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, _| {
+            assert!(
+                s.status.is_empty(),
+                "stale copy payload must not emit clipboard copy after step: {}",
+                s.status
+            );
+        });
     }
 }

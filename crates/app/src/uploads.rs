@@ -57,6 +57,7 @@ pub struct Existing {
     pub kind: Kind,
     pub size: Option<u64>,
     pub modified: Option<SystemTime>,
+    pub file: Option<DriveFile>,
 }
 
 fn kind_of(mime: &str, is_shortcut: bool) -> Kind {
@@ -77,6 +78,7 @@ impl Existing {
             kind: kind_of(mime, e.target.is_some()),
             size: if e.is_dir { None } else { e.size },
             modified: e.modified,
+            file: Some(crate::actions::drive_file(e)),
         }
     }
 
@@ -87,6 +89,7 @@ impl Existing {
             kind: kind_of(&f.mime, f.target.is_some()),
             size: if f.is_dir { None } else { f.size },
             modified: f.modified,
+            file: Some(f.clone()),
         }
     }
 
@@ -378,7 +381,7 @@ enum CWork {
         path: PathBuf,
         name: String,
         parent: String,
-        existing: Option<Existing>,
+        existing: Option<Box<Existing>>,
         taken: Arc<Mutex<HashSet<String>>>,
         dst_place: String,
         is_top: bool,
@@ -407,6 +410,7 @@ struct CRow {
 #[allow(clippy::too_many_arguments)]
 pub fn run_with_conflict(
     d: &Drive,
+    email: &str,
     batch: &Batch,
     sources: &[PathBuf],
     parent: &str,
@@ -528,7 +532,7 @@ pub fn run_with_conflict(
                 path: src.clone(),
                 name: name.clone(),
                 parent: parent.to_string(),
-                existing: there.get(&name).cloned(),
+                existing: there.get(&name).cloned().map(Box::new),
                 taken: taken.clone(),
                 dst_place: dst_place.to_string(),
                 is_top: true,
@@ -565,7 +569,16 @@ pub fn run_with_conflict(
                                         modified: None,
                                         kind: conflict::kind_of(&name, false, None),
                                     });
-                                    res.resolve(src_info, ex.to_file_info(dst_place), free, skip)
+                                    let src_ref = Some(crate::compare::CompareRef::Local(path.clone()));
+                                    let dst_ref = ex
+                                        .file
+                                        .as_ref()
+                                        .filter(|_| ex.kind != Kind::Folder && !email.is_empty())
+                                        .map(|f| crate::compare::CompareRef::Drive {
+                                            email: email.to_string(),
+                                            file: f.clone(),
+                                        });
+                                    res.resolve_with_refs(src_info, ex.to_file_info(dst_place), src_ref, dst_ref, free, skip)
                                 } else {
                                     Decision::KeepBoth
                                 };
@@ -768,7 +781,7 @@ fn open_folder_conflict(
                 path,
                 name: item_name.clone(),
                 parent: id.clone(),
-                existing: there.get(&item_name).cloned(),
+                existing: there.get(&item_name).cloned().map(Box::new),
                 taken: taken.clone(),
                 dst_place: dst_place.to_string(),
                 is_top: false,
@@ -783,7 +796,7 @@ mod tests {
     use super::*;
 
     fn there(name: &str, id: &str, kind: Kind) -> Existing {
-        Existing { name: name.into(), id: id.into(), kind, size: None, modified: None }
+        Existing { name: name.into(), id: id.into(), kind, size: None, modified: None, file: None }
     }
 
     fn local(items: &[(&str, bool)]) -> Vec<(String, bool)> {

@@ -78,6 +78,7 @@ impl Layouts {
             ViewMode::List => (Layout::List, 0),
             ViewMode::Cards(stop) => (Layout::Cards, stop),
             ViewMode::Grid(stop) => (Layout::Grid, stop),
+            ViewMode::Tiles => return,
         };
         let kept = Kept { folder: folder.to_string(), layout, stop };
         if self.kept.first() == Some(&kept) {

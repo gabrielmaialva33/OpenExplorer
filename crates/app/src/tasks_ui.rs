@@ -1172,7 +1172,7 @@ fn editor_dialog(s: &State, k: &Kit, ed: &Editor, window_h: Option<f32>, layer: 
             .checked(on)
             .focusable(true)
             .focus_ring(2.0, 1.0, k.c.border_focus)
-            .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+            .on_press(move |s: &mut State, tx: &mut Tx| {
                 tx.instant();
                 set_section(s, section);
             })
@@ -1487,8 +1487,8 @@ pub fn picker_window_view(s: &State, cx: &mut rune::Cx<State>) -> El {
     let address_menu = ui::address_context(s, &k, true, &mut layer);
     let address_field_menu = ui::address_field_context(s, &k, true, &mut layer);
     if s.dialog_in_picker {
-        let window_h = cx.layout_with("picker-window", |r| r[3]);
-        ui::dialog(s, &k, window_h, false, &mut layer);
+        let window = cx.layout_with("picker-window", |r| [r[2], r[3]]);
+        ui::dialog(s, &k, window, false, &mut layer);
     }
     let pane = ui::pane(s, &k, crate::layout::PICKER_PANE, false, &mut layer);
     ui::notice_toast(s, &k, &mut layer);

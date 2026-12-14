@@ -168,6 +168,8 @@ fn child_place(place: &str, name: &str) -> String {
 #[allow(clippy::too_many_arguments)]
 fn copy_tree(
     ends: &mut Ends,
+    src_server: &Server,
+    dst_server: &Server,
     from: &str,
     to: &str,
     is_dir: bool,
@@ -208,7 +210,15 @@ fn copy_tree(
             Some(ex) => match resolver {
                 Some(res) => {
                     let renamed = free_name(&it.name, it.is_dir, &taken);
-                    match res.resolve(FileInfo::remote(&it, src_place.to_string()), FileInfo::remote(ex, dst_place.to_string()), renamed, || p.cancelled()) {
+                    let src_ref = (!it.is_dir).then(|| crate::compare::CompareRef::Server {
+                        server: Box::new(src_server.clone()),
+                        path: child(from, &it.name),
+                    });
+                    let dst_ref = (!ex.is_dir).then(|| crate::compare::CompareRef::Server {
+                        server: Box::new(dst_server.clone()),
+                        path: child(to, &ex.name),
+                    });
+                    match res.resolve_with_refs(FileInfo::remote(&it, src_place.to_string()), FileInfo::remote(ex, dst_place.to_string()), src_ref, dst_ref, renamed, || p.cancelled()) {
                         Decision::Cancel => return Err(CANCELLED.into()),
                         Decision::Skip => {
                             *kept = true;
@@ -234,6 +244,8 @@ fn copy_tree(
         let next_dst = if it.is_dir { child_place(dst_place, &dst_name) } else { dst_place.to_string() };
         copy_tree(
             ends,
+            src_server,
+            dst_server,
             &child(from, &it.name),
             &child(to, &dst_name),
             it.is_dir,
@@ -317,7 +329,15 @@ pub fn between_servers(s: &mut State, from: &Location, items: Vec<Entry>, to: &L
                     return Ok(Place::Go { to: child(&dir, &ex.name), merge: true, replace: false });
                 }
                 let renamed = free_name(&e.name, e.is_dir, &taken);
-                match res.resolve(FileInfo::entry(e, src_place.clone()), FileInfo::remote(ex, dst_place.clone()), renamed, || p.cancelled()) {
+                let src_ref = (!e.is_dir).then(|| crate::compare::CompareRef::Server {
+                    server: Box::new(a.clone()),
+                    path: path.clone(),
+                });
+                let dst_ref = (!ex.is_dir).then(|| crate::compare::CompareRef::Server {
+                    server: Box::new(b.clone()),
+                    path: child(&dir, &ex.name),
+                });
+                match res.resolve_with_refs(FileInfo::entry(e, src_place.clone()), FileInfo::remote(ex, dst_place.clone()), src_ref, dst_ref, renamed, || p.cancelled()) {
                     Decision::Cancel => Ok(Place::Cancel),
                     Decision::Skip => Ok(Place::Skip),
                     Decision::Replace if !e.is_dir && !ex.is_dir => Ok(Place::Go { to: child(&dir, &ex.name), merge: false, replace: true }),
@@ -337,7 +357,7 @@ pub fn between_servers(s: &mut State, from: &Location, items: Vec<Entry>, to: &L
                 let mut kept = false;
                 if one {
                     let mut lease = pool.take(&a, secret_a)?;
-                    let done = copy_tree(&mut Ends::One(&mut *lease), at, &to, e.is_dir, size, merge, &child_src, &child_dst, resolver.as_ref(), &mut kept, p, 0);
+                    let done = copy_tree(&mut Ends::One(&mut *lease), &a, &b, at, &to, e.is_dir, size, merge, &child_src, &child_dst, resolver.as_ref(), &mut kept, p, 0);
                     if done.is_err() && !merge && !replace {
                         let _ = lease.remove(&to, e.is_dir);
                     }
@@ -352,10 +372,10 @@ pub fn between_servers(s: &mut State, from: &Location, items: Vec<Entry>, to: &L
                                 p.add_bytes(p.total.load(std::sync::atomic::Ordering::Relaxed));
                                 Ok(())
                             }
-                            Ok(false) => copy_tree(&mut Ends::Two(&mut *la, &mut *lb), at, &to, e.is_dir, size, merge, &child_src, &child_dst, resolver.as_ref(), &mut kept, p, 0),
+                            Ok(false) => copy_tree(&mut Ends::Two(&mut *la, &mut *lb), &a, &b, at, &to, e.is_dir, size, merge, &child_src, &child_dst, resolver.as_ref(), &mut kept, p, 0),
                             Err(e) => Err(e),
                         },
-                        false => copy_tree(&mut Ends::Two(&mut *la, &mut *lb), at, &to, e.is_dir, size, merge, &child_src, &child_dst, resolver.as_ref(), &mut kept, p, 0),
+                        false => copy_tree(&mut Ends::Two(&mut *la, &mut *lb), &a, &b, at, &to, e.is_dir, size, merge, &child_src, &child_dst, resolver.as_ref(), &mut kept, p, 0),
                     };
                     if done.is_err() && !merge && !replace {
                         let _ = lb.remove(&to, e.is_dir);
@@ -476,6 +496,7 @@ pub fn server_to_drive(s: &mut State, from: &Location, items: Vec<Entry>, to: &L
     let src_place = end(from, None).text;
     let dst_place = End::drive(to, None).text;
     let pool = s.servers.pool.clone();
+    let dst_email = email.clone();
     let work = move |d: &Drive| {
         with(&pool, &server, |c| {
             // Down and then up: the bar counts the bytes twice.
@@ -501,7 +522,15 @@ pub fn server_to_drive(s: &mut State, from: &Location, items: Vec<Entry>, to: &L
                     Some(ex) if e.is_dir && ex.is_dir => (ex.name.clone(), Some(ex.id.clone()), None),
                     Some(ex) => {
                         let renamed = free_name(&e.name, e.is_dir, &taken);
-                        match resolver.resolve(FileInfo::entry(e, src_place.clone()), FileInfo::drive(ex, dst_place.clone()), renamed, || p.cancelled()) {
+                        let src_ref = (!e.is_dir).then(|| crate::compare::CompareRef::Server {
+                            server: Box::new(server.clone()),
+                            path: paths[i].clone(),
+                        });
+                        let dst_ref = (!ex.is_dir).then(|| crate::compare::CompareRef::Drive {
+                            email: dst_email.clone(),
+                            file: ex.clone(),
+                        });
+                        match resolver.resolve_with_refs(FileInfo::entry(e, src_place.clone()), FileInfo::drive(ex, dst_place.clone()), src_ref, dst_ref, renamed, || p.cancelled()) {
                             Decision::Cancel => return Err(CANCELLED.into()),
                             Decision::Skip => {
                                 p.skip();
@@ -521,7 +550,7 @@ pub fn server_to_drive(s: &mut State, from: &Location, items: Vec<Entry>, to: &L
                 let mut kept = false;
                 let next_src = if e.is_dir { child_place(&src_place, &e.name) } else { src_place.clone() };
                 let next_dst = if e.is_dir { child_place(&dst_place, &name) } else { dst_place.clone() };
-                up(c, d, &paths[i], e.is_dir, &parent, &name, into.as_deref(), replace.as_deref(), shared.as_deref(), &next_src, &next_dst, &resolver, &mut kept, p, 0)?;
+                up(c, d, &server, &dst_email, &paths[i], e.is_dir, &parent, &name, into.as_deref(), replace.as_deref(), shared.as_deref(), &next_src, &next_dst, &resolver, &mut kept, p, 0)?;
                 if cut && !kept { c.remove(&paths[i], e.is_dir) } else { Ok(()) }
             })
         })
@@ -535,6 +564,8 @@ pub fn server_to_drive(s: &mut State, from: &Location, items: Vec<Entry>, to: &L
 fn up(
     c: &mut dyn Conn,
     d: &Drive,
+    server: &Server,
+    email: &str,
     path: &str,
     is_dir: bool,
     parent: &str,
@@ -583,7 +614,15 @@ fn up(
                     Some(ex) if it.is_dir && ex.is_dir => (ex.name.clone(), Some(ex.id.clone()), None),
                     Some(ex) => {
                         let renamed = free_name(&it.name, it.is_dir, &taken);
-                        match resolver.resolve(FileInfo::remote(it, src_place.to_string()), FileInfo::drive(ex, dst_place.to_string()), renamed, || p.cancelled()) {
+                        let src_ref = (!it.is_dir).then(|| crate::compare::CompareRef::Server {
+                            server: Box::new(server.clone()),
+                            path: at.clone(),
+                        });
+                        let dst_ref = (!ex.is_dir).then(|| crate::compare::CompareRef::Drive {
+                            email: email.to_string(),
+                            file: ex.clone(),
+                        });
+                        match resolver.resolve_with_refs(FileInfo::remote(it, src_place.to_string()), FileInfo::drive(ex, dst_place.to_string()), src_ref, dst_ref, renamed, || p.cancelled()) {
                             Decision::Cancel => return Err(CANCELLED.into()),
                             Decision::Skip => {
                                 *kept = true;
@@ -603,7 +642,7 @@ fn up(
                 };
                 let next_src = if it.is_dir { child_place(src_place, &it.name) } else { src_place.to_string() };
                 let next_dst = if it.is_dir { child_place(dst_place, &child_name) } else { dst_place.to_string() };
-                up(c, d, &at, it.is_dir, &folder_id, &child_name, child_into.as_deref(), child_replace.as_deref(), shared, &next_src, &next_dst, resolver, kept, p, depth + 1)
+                up(c, d, server, email, &at, it.is_dir, &folder_id, &child_name, child_into.as_deref(), child_replace.as_deref(), shared, &next_src, &next_dst, resolver, kept, p, depth + 1)
             })
         });
         // A copy that stopped leaves no half-filled newly created folder in Drive: it goes to the trash.
@@ -661,6 +700,7 @@ fn drive_to_server_account(s: &mut State, email: &str, from: &Location, items: V
     let src_place = End::drive(from, None).text;
     let dst_place = end(to, None).text;
     let pool = s.servers.pool.clone();
+    let src_email = email.clone();
     let work = move |d: &Drive| {
         // Held until the job is over, which lets the next one go.
         let turn = turn;
@@ -690,7 +730,15 @@ fn drive_to_server_account(s: &mut State, email: &str, from: &Location, items: V
                     Some(ex) if is_dir && ex.is_dir => (ex.name.clone(), true, false),
                     Some(ex) => {
                         let renamed = free_name(&local_name, is_dir, &taken);
-                        match resolver.resolve(FileInfo::drive(f, src_place.clone()), FileInfo::remote(ex, dst_place.clone()), renamed, || p.cancelled()) {
+                        let src_ref = (!is_dir).then(|| crate::compare::CompareRef::Drive {
+                            email: src_email.clone(),
+                            file: f.clone(),
+                        });
+                        let dst_ref = (!ex.is_dir).then(|| crate::compare::CompareRef::Server {
+                            server: Box::new(server.clone()),
+                            path: child(&dir, &ex.name),
+                        });
+                        match resolver.resolve_with_refs(FileInfo::drive(f, src_place.clone()), FileInfo::remote(ex, dst_place.clone()), src_ref, dst_ref, renamed, || p.cancelled()) {
                             Decision::Cancel => return Err(CANCELLED.into()),
                             Decision::Skip => {
                                 p.skip();
@@ -710,7 +758,7 @@ fn drive_to_server_account(s: &mut State, email: &str, from: &Location, items: V
                 let next_dst = if is_dir { child_place(&dst_place, &name) } else { dst_place.clone() };
                 // A shortcut's target, or an item found in a search, may sit in another shared drive.
                 let item_shared = f.drive_id.as_deref().or(shared.as_deref());
-                let left_out = match down(c, d, f, &target, merge, item_shared, &next_src, &next_dst, &resolver, p, 0) {
+                let left_out = match down(c, d, &src_email, &server, f, &target, merge, item_shared, &next_src, &next_dst, &resolver, p, 0) {
                     Ok(n) => n,
                     Err(e) => {
                         if !merge && !replace {
@@ -743,6 +791,8 @@ fn fetchable(f: &DriveFile) -> bool {
 fn down(
     c: &mut dyn Conn,
     d: &Drive,
+    email: &str,
+    server: &Server,
     f: &DriveFile,
     target: &str,
     merge: bool,
@@ -784,7 +834,15 @@ fn down(
                 Some(ex) if kid.is_dir && ex.is_dir => (ex.name.clone(), true),
                 Some(ex) => {
                     let renamed = free_name(&local_name, kid.is_dir, &taken);
-                    match resolver.resolve(FileInfo::drive(&kid, src_place.to_string()), FileInfo::remote(ex, dst_place.to_string()), renamed, || p.cancelled()) {
+                    let src_ref = (!kid.is_dir).then(|| crate::compare::CompareRef::Drive {
+                        email: email.to_string(),
+                        file: kid.clone(),
+                    });
+                    let dst_ref = (!ex.is_dir).then(|| crate::compare::CompareRef::Server {
+                        server: Box::new(server.clone()),
+                        path: child(target, &ex.name),
+                    });
+                    match resolver.resolve_with_refs(FileInfo::drive(&kid, src_place.to_string()), FileInfo::remote(ex, dst_place.to_string()), src_ref, dst_ref, renamed, || p.cancelled()) {
                         Decision::Cancel => return Err(CANCELLED.into()),
                         Decision::Skip => {
                             left_out += 1;
@@ -804,7 +862,7 @@ fn down(
             };
             let next_src = if kid.is_dir { child_place(src_place, &kid.name) } else { src_place.to_string() };
             let next_dst = if kid.is_dir { child_place(dst_place, &name) } else { dst_place.to_string() };
-            left_out += down(c, d, &kid, &child(target, &name), child_merge, shared, &next_src, &next_dst, resolver, p, depth + 1)?;
+            left_out += down(c, d, email, server, &kid, &child(target, &name), child_merge, shared, &next_src, &next_dst, resolver, p, depth + 1)?;
         }
         return Ok(left_out);
     }
@@ -846,6 +904,8 @@ pub fn drive_to_drive(s: &mut State, src: &str, from: &Location, items: Vec<Entr
     let resolver = crate::actions::make_resolver(s, op, may_have_more, &batch);
     let src_place = End::drive(from, None).text;
     let dst_place = End::drive(to, None).text;
+    let src_email = src.to_string();
+    let dst_email = dst.clone();
     let work = move |a: &Drive, b: &Drive| {
         // Held until the job is over, which lets the next one go.
         let turn = turn;
@@ -877,7 +937,15 @@ pub fn drive_to_drive(s: &mut State, src: &str, from: &Location, items: Vec<Entr
                 Some(ex) if f.is_dir && ex.is_dir => (ex.name.clone(), Some(ex.id.clone()), None),
                 Some(ex) => {
                     let renamed = free_name(&wanted, f.is_dir, &taken);
-                    match resolver.resolve(FileInfo::drive(f, src_place.clone()), FileInfo::drive(ex, dst_place.clone()), renamed, || p.cancelled()) {
+                    let src_ref = (!f.is_dir).then(|| crate::compare::CompareRef::Drive {
+                        email: src_email.clone(),
+                        file: f.clone(),
+                    });
+                    let dst_ref = (!ex.is_dir).then(|| crate::compare::CompareRef::Drive {
+                        email: dst_email.clone(),
+                        file: ex.clone(),
+                    });
+                    match resolver.resolve_with_refs(FileInfo::drive(f, src_place.clone()), FileInfo::drive(ex, dst_place.clone()), src_ref, dst_ref, renamed, || p.cancelled()) {
                         Decision::Cancel => return Err(CANCELLED.into()),
                         Decision::Skip => {
                             p.skip();
@@ -898,7 +966,14 @@ pub fn drive_to_drive(s: &mut State, src: &str, from: &Location, items: Vec<Entr
             let next_dst = if f.is_dir { child_place(&dst_place, &name) } else { dst_place.clone() };
             // A shortcut's target, or an item found in a search, may sit in another shared drive.
             let item_shared = f.drive_id.as_deref().or(shared_from.as_deref());
-            let ends = Accounts { a, b, shared_a: item_shared, shared_b: shared_to.as_deref() };
+            let ends = Accounts {
+                a,
+                b,
+                email_a: &src_email,
+                email_b: &dst_email,
+                shared_a: item_shared,
+                shared_b: shared_to.as_deref(),
+            };
             let mut left_out = 0;
             across(&ends, f, &parent, &name, into.as_deref(), replace.as_deref(), &next_src, &next_dst, &resolver, &mut left_out, p, false, 0)?;
             if cut && left_out == 0 { a.trash(&f.id).map(|_| ()) } else { Ok(()) }
@@ -913,6 +988,8 @@ pub fn drive_to_drive(s: &mut State, src: &str, from: &Location, items: Vec<Entr
 struct Accounts<'a> {
     a: &'a Drive,
     b: &'a Drive,
+    email_a: &'a str,
+    email_b: &'a str,
     shared_a: Option<&'a str>,
     shared_b: Option<&'a str>,
 }
@@ -978,7 +1055,15 @@ fn across(
                     Some(ex) if kid.is_dir && ex.is_dir => (ex.name.clone(), Some(ex.id.clone()), None),
                     Some(ex) => {
                         let renamed = free_name(&wanted, kid.is_dir, &taken);
-                        match resolver.resolve(FileInfo::drive(kid, src_place.to_string()), FileInfo::drive(ex, dst_place.to_string()), renamed, || p.cancelled()) {
+                        let src_ref = (!kid.is_dir).then(|| crate::compare::CompareRef::Drive {
+                            email: ends.email_a.to_string(),
+                            file: kid.clone(),
+                        });
+                        let dst_ref = (!ex.is_dir).then(|| crate::compare::CompareRef::Drive {
+                            email: ends.email_b.to_string(),
+                            file: ex.clone(),
+                        });
+                        match resolver.resolve_with_refs(FileInfo::drive(kid, src_place.to_string()), FileInfo::drive(ex, dst_place.to_string()), src_ref, dst_ref, renamed, || p.cancelled()) {
                             Decision::Cancel => return Err(CANCELLED.into()),
                             Decision::Skip => {
                                 *left_out += 1;

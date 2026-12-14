@@ -153,8 +153,12 @@ impl PendingLogin {
 
 /// A new access token from a refresh token.
 pub fn refresh(agent: &ureq::Agent, cfg: &ClientConfig, refresh_token: &str) -> Result<Tokens> {
+    refresh_at(agent, TOKEN_URL, cfg, refresh_token)
+}
+
+pub(crate) fn refresh_at(agent: &ureq::Agent, url: &str, cfg: &ClientConfig, refresh_token: &str) -> Result<Tokens> {
     let resp = agent
-        .post(TOKEN_URL)
+        .post(url)
         .send_form([
             ("client_id", cfg.client_id.as_str()),
             ("client_secret", cfg.client_secret.as_str()),

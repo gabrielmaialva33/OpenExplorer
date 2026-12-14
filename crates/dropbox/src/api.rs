@@ -356,6 +356,21 @@ impl Api {
     /// the longpoll goes without.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn exec(&self, agent: Agent, url: &str, arg: Option<&Value>, range: Option<u64>, body: &mut Body, auth: bool, repeat: bool) -> Result<ureq::http::Response<ureq::Body>, Fail> {
+        self.exec_with(agent, url, arg, range.map(|from| (from, None)), body, auth, repeat, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn exec_with(
+        &self,
+        agent: Agent,
+        url: &str,
+        arg: Option<&Value>,
+        range: Option<(u64, Option<u64>)>,
+        body: &mut Body,
+        auth: bool,
+        repeat: bool,
+        keep_going: Option<&dyn Fn() -> bool>,
+    ) -> Result<ureq::http::Response<ureq::Body>, Fail> {
         let (agent, limit) = match agent {
             Agent::Rpc => (&self.rpc, None),
             Agent::Waiting(d) => (&self.rpc, Some(d)),
@@ -367,7 +382,20 @@ impl Api {
         let (mut waits, mut tries) = (0u32, 0u32);
         // Whether a try may have reached Dropbox (its answer lost).
         let mut reached = false;
+        let pause = |d: Duration| -> bool {
+            let until = Instant::now() + d;
+            while Instant::now() < until {
+                if keep_going.is_some_and(|go| !go()) {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(50).min(until.saturating_duration_since(Instant::now())));
+            }
+            keep_going.is_none_or(|go| go())
+        };
         loop {
+            if keep_going.is_some_and(|go| !go()) {
+                return Err(Fail::Other(crate::CANCELLED.into()));
+            }
             let mut req = agent.post(url);
             if let Some(d) = limit {
                 req = req.config().timeout_global(Some(d)).timeout_recv_response(Some(d)).build();
@@ -375,6 +403,9 @@ impl Api {
             let mut token = None;
             if auth {
                 let tk = self.token(refreshed.as_deref())?;
+                if keep_going.is_some_and(|go| !go()) {
+                    return Err(Fail::Other(crate::CANCELLED.into()));
+                }
                 req = req.header("Authorization", &format!("Bearer {tk}"));
                 if let Some(root) = &*self.root.read().unwrap_or_else(|e| e.into_inner()) {
                     req = req.header("Dropbox-API-Path-Root", root);
@@ -384,8 +415,12 @@ impl Api {
             if let Some(a) = &arg {
                 req = req.header("Dropbox-API-Arg", a);
             }
-            if let Some(from) = range {
-                req = req.header("Range", &format!("bytes={from}-"));
+            if let Some((from, to)) = range {
+                let header = match to {
+                    Some(end) if end > from => format!("bytes={from}-{}", end - 1),
+                    _ => format!("bytes={from}-"),
+                };
+                req = req.header("Range", &header).header("Accept-Encoding", "identity");
             }
             self.requests.fetch_add(1, Ordering::Relaxed);
             let mut stopped = false;
@@ -421,7 +456,9 @@ impl Api {
                         return Err(Fail::Lost(net_text(&e)));
                     }
                     log(&format!("Dropbox {url}: {e}, tentando de novo"));
-                    std::thread::sleep(Duration::from_millis(500 << tries));
+                    if !pause(Duration::from_millis(500 << tries)) {
+                        return Err(Fail::Other(crate::CANCELLED.into()));
+                    }
                     continue;
                 }
             };
@@ -449,13 +486,17 @@ impl Api {
                     let asked = header_wait.or_else(|| json.pointer("/error/retry_after").and_then(Value::as_u64)).unwrap_or(1 << waits.min(5));
                     let wait = Duration::from_secs(asked.max(1)).min(self.max_wait);
                     log(&format!("Dropbox {status} ({summary}): esperando {} s", wait.as_secs_f32()));
-                    std::thread::sleep(wait);
+                    if !pause(wait) {
+                        return Err(Fail::Other(crate::CANCELLED.into()));
+                    }
                 }
                 429 => return Err(Fail::Other(t!("dropbox.dropbox_asked_to_wait_too").into())),
                 409 => return Err(Fail::Route { summary, error: json.get("error").cloned().unwrap_or(Value::Null) }),
                 500..=599 if repeat && tries + 1 < TRIES => {
                     tries += 1;
-                    std::thread::sleep(Duration::from_millis(500 << tries));
+                    if !pause(Duration::from_millis(500 << tries)) {
+                        return Err(Fail::Other(crate::CANCELLED.into()));
+                    }
                 }
                 // Dropbox's own failure midway (`internal_error`): whether the work was done is
                 // for the caller to find out.
@@ -507,6 +548,14 @@ impl Api {
     pub fn download(&self, route: &str, arg: &Value, from: u64) -> Result<(Value, ureq::http::Response<ureq::Body>), Fail> {
         let url = format!("{}/2/{route}", self.hosts.content);
         let resp = self.exec(Agent::Transfer, &url, Some(arg), (from > 0).then_some(from), &mut Body::Empty, true, true)?;
+        let result = resp.headers().get("Dropbox-API-Result").and_then(|v| v.to_str().ok()).and_then(|v| serde_json::from_str(v).ok()).unwrap_or(Value::Null);
+        Ok((result, resp))
+    }
+
+    /// A closed byte-range content-download route (`[start, end)`), cancelling when `keep_going` turns false.
+    pub fn download_range(&self, route: &str, arg: &Value, start: u64, end: u64, keep_going: &dyn Fn() -> bool) -> Result<(Value, ureq::http::Response<ureq::Body>), Fail> {
+        let url = format!("{}/2/{route}", self.hosts.content);
+        let resp = self.exec_with(Agent::Transfer, &url, Some(arg), Some((start, Some(end))), &mut Body::Empty, true, true, Some(keep_going))?;
         let result = resp.headers().get("Dropbox-API-Result").and_then(|v| v.to_str().ok()).and_then(|v| serde_json::from_str(v).ok()).unwrap_or(Value::Null);
         Ok((result, resp))
     }

@@ -280,6 +280,15 @@ pub struct Account {
     /// Each bucket's sums of sizes (see [`crate::sizes`]), and one summing at a time.
     pub(crate) sizes: Mutex<HashMap<String, crate::sizes::Kept>>,
     pub(crate) sizing: Mutex<()>,
+    /// Pinned `X-Bz-File-Id` and total size per path for one preview stream session.
+    pub(crate) stream_ids: Mutex<HashMap<String, StreamId>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct StreamId {
+    pub session: u64,
+    pub id: String,
+    pub total: Option<u64>,
 }
 
 /// What B2 has at a name: a file, or a folder (names under it).
@@ -318,7 +327,7 @@ impl Account {
         let secret = cache::Secret::of(api.key_id(), api.key());
         let lists = Listings::open(file.map(|f| (f, secret)));
         let buckets = lists.get("", "").map(|l| l.items.iter().filter_map(Bucket::of_item).collect()).unwrap_or_default();
-        Account { key_id: api.key_id().to_string(), api, lists, buckets: Mutex::new(buckets), parallel: crate::upload::PARTS_AT_ONCE, changes: AtomicU64::new(0), budget: Mutex::default(), sizes: Mutex::default(), sizing: Mutex::new(()) }
+        Account { key_id: api.key_id().to_string(), api, lists, buckets: Mutex::new(buckets), parallel: crate::upload::PARTS_AT_ONCE, changes: AtomicU64::new(0), budget: Mutex::default(), sizes: Mutex::default(), sizing: Mutex::new(()), stream_ids: Mutex::default() }
     }
 
     pub fn api(&self) -> &Api {

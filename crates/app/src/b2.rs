@@ -323,8 +323,9 @@ const RETRY: f64 = 120.0;
 pub struct Watch {
     /// The window lost the focus: nothing is read until it's back.
     away: bool,
-    /// The screen is locked: nothing is read until it's unlocked.
-    locked: bool,
+    /// The screen is locked, or another user's session is in front: nothing is read until
+    /// someone can see the window again.
+    pub(crate) locked: bool,
     panes: [Option<Turn>; crate::layout::MAX_PANES],
 }
 
@@ -354,8 +355,9 @@ pub fn window_focus(s: &mut State, focused: bool, tx: &mut Tx) {
     }
 }
 
-/// The screen was locked or unlocked. Unlocked with the window in front, a folder whose turn
-/// came meanwhile is read at once.
+/// The screen was locked or unlocked, or another user's session came in front or left
+/// (`locked` is either). Once it's over, with the window in front, a folder whose turn came
+/// meanwhile is read at once.
 pub fn screen_lock(s: &mut State, locked: bool, tx: &mut Tx) {
     s.servers.b2_watch.locked = locked;
     if !s.servers.b2_watch.paused() {
@@ -1097,7 +1099,7 @@ pub fn form(k: &Kit, f: &Form, banner: El, eye: El, close: fn(&mut State, &mut T
         .gap(8.0)
         .center_y()
         .child(rune::el().grow(1.0))
-        .child(Button::new(t!("common.cancel")).variant(ButtonVariant::Neutral).on_press_tx(close).build(k).cursor(rune::Cursor::Pointer))
+        .child(Button::new(t!("common.cancel")).variant(ButtonVariant::Neutral).on_press(close).build(k).cursor(rune::Cursor::Pointer))
         .child(connect);
     (inner, actions)
 }

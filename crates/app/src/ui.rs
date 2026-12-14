@@ -2,7 +2,7 @@
 //! navigation bar and over a status bar), and the message line.
 
 use std::borrow::Cow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use rune::{Align, Anim, Color, Cursor, Cx, Drag, DragOutcome, El, GrowthSpec, Icon, KeyEvent, LiveRegion, Phase, ScrollSpec, Span, Tx, col, el, icon, row, text};
@@ -54,6 +54,7 @@ pub(crate) fn window_kit(s: &State, cx: &mut Cx<State>, hover: Anim) -> Kit {
     let zoom = cx.system_text_scale();
     cx.zoom(zoom);
     TEXT_ZOOM.with(|z| z.set(zoom));
+    DISPLAY_SCALE.with(|d| d.set(cx.env().scale));
     let mut k = kit(s.settings.theme.dark(cx.system_dark()));
     k.motion = k.motion.hover_motion(hover, hover);
     k
@@ -63,11 +64,18 @@ thread_local! {
     /// The zoom the last view ran with (`window_kit`), for the parts of it that pick a bitmap
     /// by size. The system has one text size, so every window has the same.
     static TEXT_ZOOM: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+    /// Display scale factor observed in `window_kit` (`cx.env().scale`), for crisp HiDPI thumbnails.
+    static DISPLAY_SCALE: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
 }
 
 /// The zoom the views run with: the system's text size, 1 at 100 %.
 pub(crate) fn text_zoom() -> f32 {
     TEXT_ZOOM.with(std::cell::Cell::get)
+}
+
+/// The display scale factor observed on the active window (`1.0` at 100% DPI).
+pub(crate) fn display_scale() -> f32 {
+    DISPLAY_SCALE.with(std::cell::Cell::get)
 }
 
 /// The hover the main and account windows glide with: the app's 80 ms curve while Opções keeps
@@ -80,6 +88,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.is_placeholder {
         return el();
     }
+    crate::sync_plugin_roots(s);
     let k = window_kit(s, cx, hover_motion(s));
     cx.caption_color(k.c.text_base);
     let title_leading = row()
@@ -97,25 +106,36 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let backdrop = active && s.settings.mica;
     // The acrylic background (Experimental, off Windows) shows through the same parts.
     let see_through = backdrop || s.acrylic;
-    let titlebar = rune_kit::WindowTitlebar::from_insets(cx.chrome_insets())
-        .key("main-titlebar")
-        .leading_padding(12.0)
-        .fill(if see_through { Color::TRANSPARENT } else { k.c.bg_base })
-        .leading(title_leading)
-        .build(&k);
+    let insets = cx.chrome_insets();
     // Menus and dialogs draw in a layer above everything.
     let mut layer = Vec::new();
+    // File explorer mode (Opções, Experimental): the panes' tabs are the title bar, as in
+    // Windows' File Explorer, and the row of Explorar, Contas, Sincronizar and Agendar goes.
+    let explorer = s.settings.explorer_mode;
+    let (titlebar, toolbar_el) = if explorer {
+        (explorer_titlebar(s, &k, insets, &mut layer), el())
+    } else {
+        let titlebar = rune_kit::WindowTitlebar::from_insets(insets)
+            .key("main-titlebar")
+            .leading_padding(12.0)
+            .fill(if see_through { Color::TRANSPARENT } else { k.c.bg_base })
+            .leading(title_leading)
+            .build(&k);
+        (titlebar, toolbar(s, &k, &mut layer))
+    };
     // Those of Procurar pasta's pane, and a dialog opened there, draw in its own window.
     let menu = context(s, &k, false, &mut layer);
     let tree_menu = tree_context(s, &k, false, &mut layer);
     let queue_menu = transfer_context(s, &k, &mut layer);
     let address_menu = address_context(s, &k, false, &mut layer);
+    let tab_menu = tab_context(s, &k, &mut layer);
     let address_field_menu = address_field_context(s, &k, false, &mut layer);
-    // The window's height, so Opções, Registrar conta and the task editor always fit inside
-    // short windows from the very first frame they open.
-    let window_h = (s.dialog.is_some() || s.tasks.editor.is_some()).then(|| cx.layout_with("window", |r| r[3])).flatten();
+    // The window's size, so Opções, Registrar conta and the task editor always fit inside
+    // short windows from the very first frame they open, and Opções grows with a large one.
+    let window = (s.dialog.is_some() || s.tasks.editor.is_some()).then(|| cx.layout_with("window", |r| [r[2], r[3]])).flatten();
+    let window_h = window.map(|w| w[1]);
     if !s.dialog_in_picker {
-        dialog(s, &k, window_h, backdrop, &mut layer);
+        dialog(s, &k, window, backdrop, &mut layer);
     }
     crate::tasks_ui::dialogs(s, &k, window_h, &mut layer);
     quit_question(s, &k, &mut layer);
@@ -127,11 +147,19 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     notice_toast(s, &k, &mut layer);
     let main_content = match s.main_tab {
         MainTab::Explore => panes(s, &k, see_through, &mut layer),
-        MainTab::Accounts => accounts_hub(s, &k),
-        MainTab::Sync => crate::sync_ui::sync_view(s, &k, backdrop, &mut layer),
-        MainTab::Tasks => crate::tasks_ui::tasks_view(s, &k, backdrop, &mut layer),
+        MainTab::Accounts => {
+            s.thumbs.demand.clear_inactive_panes(0);
+            accounts_hub(s, &k)
+        }
+        MainTab::Sync => {
+            s.thumbs.demand.clear_inactive_panes(0);
+            crate::sync_ui::sync_view(s, &k, backdrop, &mut layer)
+        }
+        MainTab::Tasks => {
+            s.thumbs.demand.clear_inactive_panes(0);
+            crate::tasks_ui::tasks_view(s, &k, backdrop, &mut layer)
+        }
     };
-    let toolbar_el = toolbar(s, &k, &mut layer);
     let page = if see_through { Color::TRANSPARENT } else { k.c.page };
     let body = col()
         .key("window")
@@ -147,14 +175,17 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(queue_menu)
         .child(address_menu)
         .child(address_field_menu)
+        .child(tab_menu)
+        .children(tab_ghost(s, &k))
         // The mouse's side buttons anywhere else in Explorar: Voltar and Avançar in the active
         // pane (over a pane, its own handler took them first).
         .on_button(|s: &mut State, button, _: &mut Tx| crate::side_button_in_window(s, button))
         // Fluid 80 ms hover transition when hover animations are on; instant otherwise.
         .hover_motion_within(hover_motion(s), hover_motion(s))
         .on_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
-            if ev.key == rune::Key::Escape && (s.view_menu_open || s.view_mode_menu.is_some() || s.search_scope_menu.is_some()) {
+            if ev.key == rune::Key::Escape && (s.view_menu_open || s.more_menu_open || s.view_mode_menu.is_some() || s.search_scope_menu.is_some()) {
                 s.view_menu_open = false;
+                s.more_menu_open = false;
                 s.view_mode_menu = None;
                 s.search_scope_menu = None;
                 return true;
@@ -184,6 +215,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         let (w, h) = cx.window_size();
         crate::preview::layer(s, &k, [w, h], cx.env().scale, &mut layer);
     }
+    // Compare Files overlay (above dialogs and preview, below Licenças).
+    if s.compare.is_some() {
+        let (w, h) = cx.window_size();
+        crate::compare::layer(s, &k, [w, h], &mut layer);
+    }
     // Opções' Licenças de terceiros, over Opções.
     if s.licenses.is_some() {
         let (w, h) = cx.window_size();
@@ -194,8 +230,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 
 /// A window's root: `base` with `layer` above it (see [`rune_kit::root`]), on the window's own
 /// background `fill`. Rune draws the system's menus (a text field's Recortar, Copiar, Colar on
-/// Windows) and its tooltips as light or dark as that fill. Unfilled, they follow Windows' app
-/// mode instead: dark menus over the light theme.
+/// Windows) and its tooltips as light or dark as that fill; a see-through one (Mica, Acrylic)
+/// leaves them to the app's theme, which `Tx::set_color_scheme` keeps current.
 pub(crate) fn window_root(base: El, layer: Vec<El>, fill: Color) -> El {
     rune_kit::root(base, layer).fill(fill)
 }
@@ -299,6 +335,7 @@ fn reset_settings(s: &mut State, tx: &mut Tx) {
     let (sans, mono) = s.settings.font.families();
     tx.set_font_families(sans, mono);
     tx.set_font_smoothing(s.settings.text_render.smoothing());
+    s.settings.wheel_scroll.apply(tx);
     if was_hidden != s.settings.show_hidden {
         reload_hidden_views(s);
     }
@@ -312,24 +349,39 @@ fn reset_settings(s: &mut State, tx: &mut Tx) {
 }
 
 fn set_options_tab(s: &mut State, tab: crate::settings::OptionsTab) {
+    let mut fetch_catalog = false;
     if let Some(Dialog::Options(opt)) = &mut s.dialog {
         opt.tab = tab;
         opt.menu = None;
+        opt.plugins.confirm_remove = None;
+        opt.plugins.perm_dialog = None;
+        opt.plugins.settings_dialog = None;
         if tab == crate::settings::OptionsTab::Logs {
             opt.refresh_logs();
+        }
+        if tab == crate::settings::OptionsTab::Plugins
+            && opt.plugins.subtab == crate::plugin_catalog::SubTab::Catalog
+        {
+            fetch_catalog = true;
         }
     }
     if tab == crate::settings::OptionsTab::Cache {
         crate::caches::measure(s);
     }
+    if fetch_catalog {
+        crate::plugin_catalog::fetch(s, false);
+    }
 }
 
-/// The Opções dialog's height: 608 points, or less in a window too short for that (the dialog
-/// doesn't scroll as a whole), keeping the footer's Concluído in view. `window_h` is the
-/// window's height once known; the layer around the dialog pads 16 points. It has no header:
-/// its sections' panel runs from top to bottom, as in the reference.
-fn options_height(window_h: Option<f32>) -> f32 {
-    window_h.map_or(608.0, |h| (h - 2.0 * 16.0).clamp(240.0, 608.0))
+/// The Opções dialog's width and height: 62 % and 80 % of the window's (1190 × 864 in a
+/// 1920 × 1080 window), never under 840 × 608 points unless the window is smaller than that.
+/// The dialog doesn't scroll as a whole, so its height never passes the window's, keeping the
+/// footer's Concluído in view; [`bare_modal`] narrows it the same way. `window` is the window's
+/// size once known; the layer around the dialog pads 16 points and the dialog's edge 1. It has
+/// no header: its sections' panel runs from top to bottom, as in the reference.
+fn options_size(window: Option<[f32; 2]>) -> [f32; 2] {
+    let Some([w, h]) = window else { return [840.0, 608.0] };
+    [(w * 0.62).max(840.0), (h * 0.8).max(608.0).min(h - 2.0 * 16.0 - 2.0).max(240.0)]
 }
 
 /// A dialog without the kit's header, its body edge to edge: Opções, whose sections' panel
@@ -363,6 +415,23 @@ pub(crate) fn dialog_title(k: &Kit, title: &str) -> El {
     text(title.to_string()).font(rune::TextStyle { size: 15.0, weight: 600.0, line_height: 21.0, ..k.ty.body_medium }).color(k.c.text_base).wrap().w_full().min_w(0.0)
 }
 
+/// A dialog's close X icon button.
+pub(crate) fn dialog_close_button(k: &Kit, close: impl Fn(&mut State) + 'static) -> El {
+    row()
+        .key("dialog-close")
+        .role("button")
+        .label(t!("common.close"))
+        .focusable(true)
+        .focus_ring(2.0, 1.0, k.c.border_focus)
+        .size(28.0, 28.0)
+        .center()
+        .radius(7.0)
+        .hover(k.alpha(k.c.text_base, 0.06))
+        .cursor(Cursor::Pointer)
+        .on_press(close)
+        .child(icon(k.glyph.close, 13.0).color(k.c.icon_muted))
+}
+
 /// A dialog's head: its title and an X that closes it.
 pub(crate) fn dialog_head(k: &Kit, title: &str, close: impl Fn(&mut State) + 'static) -> El {
     row()
@@ -375,21 +444,7 @@ pub(crate) fn dialog_head(k: &Kit, title: &str, close: impl Fn(&mut State) + 'st
         .gap(8.0)
         .center_y()
         .child(row().grow(1.0).w(0.0).min_w(0.0).child(dialog_title(k, title)))
-        .child(
-            row()
-                .key("dialog-close")
-                .role("button")
-                .label(t!("common.close"))
-                .focusable(true)
-                .focus_ring(2.0, 1.0, k.c.border_focus)
-                .size(28.0, 28.0)
-                .center()
-                .radius(7.0)
-                .hover(k.alpha(k.c.text_base, 0.06))
-                .cursor(Cursor::Pointer)
-                .on_press(close)
-                .child(icon(k.glyph.close, 13.0).color(k.c.icon_muted)),
-        )
+        .child(dialog_close_button(k, close))
 }
 
 /// A dialog's foot: a line over it, `lead` on the left and `buttons` on the right.
@@ -436,11 +491,11 @@ pub(crate) fn danger_button_tx(k: &Kit, key: &'static str, label: &str, on_press
         .hover_fill(k.alpha(fill, 0.88))
         .instant_changes()
         .cursor(Cursor::Pointer)
-        .on_press_tx(on_press)
+        .on_press(on_press)
         .child(text(label.to_string()).font(k.ty.text_small_medium).color(Color::WHITE))
 }
 
-/// A dialog body's height: `most`, or less in a window too short for it, as [`options_height`]
+/// A dialog body's height: `most`, or less in a window too short for it, as [`options_size`]
 /// works it out. Sincronizar › Opções takes it too.
 pub(crate) fn dialog_body_height(window_h: Option<f32>, most: f32) -> f32 {
     window_h.map_or(most, |h| (h - 2.0 * 16.0 - 48.0).clamp(240.0, most))
@@ -611,9 +666,14 @@ pub(crate) fn acct_lock(k: &Kit, words: &str) -> El {
 }
 
 /// The eye at the end of a password field: shows what was typed, or hides it again.
-pub(crate) fn eye_toggle(k: &Kit, key: &'static str, revealed: bool, flip: fn(&mut State)) -> El {
+pub(crate) fn eye_toggle(
+    k: &Kit,
+    key: impl Into<String>,
+    revealed: bool,
+    flip: impl Fn(&mut State) + 'static,
+) -> El {
     row()
-        .key(key)
+        .key(key.into())
         .role("button")
         .label(if revealed { t!("ui.hide_password") } else { t!("ui.show_password") })
         .preserve_focus_on_press(true)
@@ -922,7 +982,7 @@ impl<'a> Dropdown<'a> {
                         .transition_motion(Anim::INSTANT, Anim::INSTANT)
                         .hover_fill(k.alpha(k.c.danger.fg, if k.dark { 0.16 } else { 0.08 }))
                         .cursor(Cursor::Pointer)
-                        .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                        .on_press(move |s: &mut State, tx: &mut Tx| {
                             close(s);
                             choose(s, tx);
                         })
@@ -948,7 +1008,7 @@ impl<'a> Dropdown<'a> {
                     .fill(if choice.chosen { lit } else { Color::TRANSPARENT })
                     .hover_fill(if choice.chosen { lit } else { k.alpha(k.c.text_base, 0.05) })
                     .cursor(Cursor::Pointer)
-                    .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
                         close(s);
                         choose(s, tx);
                     })
@@ -1060,7 +1120,9 @@ fn language_pick(current: crate::settings::Language, open: bool, window_h: Optio
         .build(k, layer)
 }
 
-fn options_dialog(s: &State, k: &Kit, opt: &crate::settings::OptionsView, window_h: Option<f32>, backdrop: bool, layer: &mut Vec<El>) {
+fn options_dialog(s: &State, k: &Kit, opt: &crate::settings::OptionsView, window: Option<[f32; 2]>, backdrop: bool, layer: &mut Vec<El>) {
+    let window_h = window.map(|w| w[1]);
+    let [width, height] = options_size(window);
     use crate::settings::{OptionsTab, Settings, TextFont, TextRender, Theme, at_once};
     let st = s.settings;
 
@@ -1082,7 +1144,7 @@ fn options_dialog(s: &State, k: &Kit, opt: &crate::settings::OptionsView, window
             .focusable(true)
             .focus_ring(2.0, 1.0, k.c.border_focus)
             // The page shows at once, as a rule's settings do in the rule editor.
-            .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+            .on_press(move |s: &mut State, tx: &mut Tx| {
                 tx.instant();
                 set_options_tab(s, tab);
             });
@@ -1177,7 +1239,7 @@ fn options_dialog(s: &State, k: &Kit, opt: &crate::settings::OptionsView, window
         Button::new(t!("ui.restore_defaults"))
             .variant(ButtonVariant::Neutral)
             .disabled(!modified)
-            .on_press_tx(reset_settings)
+            .on_press(reset_settings)
             .build(k).cursor(Cursor::Pointer)
             .key("reset-options"),
     );
@@ -1359,7 +1421,7 @@ fn options_dialog(s: &State, k: &Kit, opt: &crate::settings::OptionsView, window
                 ))
                 .child(divider())
                 .child(control_row("row-update-check", &version_title, &update_desc, update_btn));
-            let licenses_btn = Button::new(t!("ui.view_licenses")).variant(ButtonVariant::Neutral).on_press_tx(crate::licenses::open).build(k).cursor(Cursor::Pointer).key(crate::licenses::BUTTON);
+            let licenses_btn = Button::new(t!("ui.view_licenses")).variant(ButtonVariant::Neutral).on_press(crate::licenses::open).build(k).cursor(Cursor::Pointer).key(crate::licenses::BUTTON);
             let about_card = card_box("card-about").child(control_row("row-licenses", t!("ui.third_party_licenses"), t!("ui.the_open_source_libraries_open"), licenses_btn));
 
             opt_page(k, "page-general", t!("common.general"))
@@ -1383,6 +1445,21 @@ fn options_dialog(s: &State, k: &Kit, opt: &crate::settings::OptionsView, window
                 st.animations,
                 |s| change_settings(s, |c| c.animations = !c.animations),
             ));
+
+            // The wheel isn't one of the animations the master switch turns off: its card never
+            // dims with them.
+            let wheels = crate::settings::WheelScroll::ALL
+                .iter()
+                .map(|&w| {
+                    OptChoice::new(format!("wheel-{w:?}"), w.label(), st.wheel_scroll == w, move |s: &mut State, tx: &mut Tx| {
+                        change_settings(s, |c| c.wheel_scroll = w);
+                        w.apply(tx);
+                    })
+                })
+                .collect();
+            let wheel_title = t!("ui.mouse_wheel_scrolling");
+            let wheel_menu = opt_dropdown(k, "wheel", wheel_title, menu_open("wheel"), wheels, &mut menus);
+            let wheel_card = card_box("card-anim-wheel").child(control_row("row-wheel", wheel_title, t!("ui.how_a_list_glides_with_each"), wheel_menu));
 
             let effects_card = card_box("card-anim-effects")
                 .opacity(if st.animations { 1.0 } else { 0.55 })
@@ -1433,6 +1510,7 @@ fn options_dialog(s: &State, k: &Kit, opt: &crate::settings::OptionsView, window
 
             opt_page(k, "page-animations", t!("common.animations"))
                 .child(opt_group(k, None, master_card, None))
+                .child(opt_group(k, Some(t!("ui.scrolling")), wheel_card, None))
                 .child(opt_group(k, Some(t!("ui.effects")), effects_card, None))
                 .child(opt_group(k, Some(t!("ui.file_list")), visual_card, None))
         }
@@ -1532,6 +1610,15 @@ fn options_dialog(s: &State, k: &Kit, opt: &crate::settings::OptionsView, window
                     None,
                     st.search_marker,
                     |s| change_settings(s, |c| c.search_marker = !c.search_marker),
+                ))
+                .child(divider())
+                .child(switch_row(
+                    "opt-explorer-mode",
+                    t!("ui.file_explorer_mode"),
+                    t!("ui.tabs_sit_in_the_title_bar"),
+                    None,
+                    st.explorer_mode,
+                    |s| change_settings(s, |c| c.explorer_mode = !c.explorer_mode),
                 ));
             // Off Windows, where the translucent background above is Windows 11's: the system's
             // own material behind the window. On Windows that background's Acrylic effect is it.
@@ -1608,14 +1695,25 @@ fn options_dialog(s: &State, k: &Kit, opt: &crate::settings::OptionsView, window
                 toggle_clear_completed,
             ));
 
+            let notify_card = card_box("card-notifications").child(switch_row(
+                "opt-system-notifications",
+                t!("notify.enable_notifications"),
+                t!("notify.enable_notifications_desc"),
+                None,
+                st.system_notifications,
+                |s| change_settings(s, |c| c.system_notifications = !c.system_notifications),
+            ));
+
             let note = t!("ui.changes_to_simultaneous_transfers_and");
 
             opt_page(k, "page-transfers", t!("common.transfers"))
                 .child(opt_group(k, Some(t!("ui.at_the_same_time")), concurrency, Some(note)).key("transfer-note"))
                 .child(opt_group(k, Some(t!("ui.large_downloads")), speed_card, None))
                 .child(opt_group(k, Some(t!("ui.queue")), queue_card, None))
+                .child(opt_group(k, Some(t!("notify.group_label")), notify_card, None))
         }
         OptionsTab::Cache => cache_page(k, &opt.cache),
+        OptionsTab::Plugins => plugins_page(s, k, opt, &mut menus),
         OptionsTab::Logs => {
             let visible = opt.filtered_logs();
             let size_badge = if opt.log_bytes > 0 { format_size(opt.log_bytes) } else { t!("ui.empty").into() };
@@ -1643,7 +1741,7 @@ fn options_dialog(s: &State, k: &Kit, opt: &crate::settings::OptionsView, window
                     Button::new(t!("common.copy"))
                         .variant(ButtonVariant::Neutral)
                         .disabled(visible.is_empty())
-                        .on_press_tx(|s: &mut State, tx: &mut Tx| {
+                        .on_press(|s: &mut State, tx: &mut Tx| {
                             // Joined on the press, not on every frame the tab is drawn.
                             let Some(Dialog::Options(opt)) = &s.dialog else { return };
                             let log = opt.filtered_logs().join("\n");
@@ -1766,7 +1864,7 @@ fn options_dialog(s: &State, k: &Kit, opt: &crate::settings::OptionsView, window
         // Reiniciar, while a setting waits for a new window: Mica turned on in a window made
         // without it.
         .child(if s.settings.mica && cfg!(windows) && !crate::STARTED_WITH_MICA.load(std::sync::atomic::Ordering::Relaxed) {
-            Button::new(t!("ui.restart")).variant(ButtonVariant::Neutral).on_press_tx(actions::restart).build(k).cursor(Cursor::Pointer)
+            Button::new(t!("ui.restart")).variant(ButtonVariant::Neutral).on_press(actions::restart).build(k).cursor(Cursor::Pointer)
         } else {
             el()
         })
@@ -1775,7 +1873,7 @@ fn options_dialog(s: &State, k: &Kit, opt: &crate::settings::OptionsView, window
     let right_col = col().key("opt-right").grow(1.0).w(0.0).h_full().min_w(0.0).child(main_scroll).child(footer);
     let right_col = opt_page_fill(k, right_col);
 
-    let mut body = row().key("opt-split").w_full().h(options_height(window_h)).child(nav).child(right_col);
+    let mut body = row().key("opt-split").w_full().h(height).child(nav).child(right_col);
     // With a menu open, a press anywhere else in the dialog closes it and does nothing more.
     // The scrim lies inside the dialog: put among the menus, after the dialog, a press on it
     // went on to what lay under it (a section down the left).
@@ -1789,15 +1887,464 @@ fn options_dialog(s: &State, k: &Kit, opt: &crate::settings::OptionsView, window
         k,
         "options",
         t!("common.options"),
-        840.0,
+        width,
         body,
         |s: &mut State| match &mut s.dialog {
+            Some(Dialog::Options(opt)) if opt.tab == OptionsTab::Plugins && opt.plugins.settings_dialog.is_some() => {
+                opt.plugins.settings_dialog = None;
+            }
+            Some(Dialog::Options(opt)) if opt.tab == OptionsTab::Plugins && opt.plugins.perm_dialog.is_some() => {
+                opt.plugins.perm_dialog = None;
+            }
             Some(Dialog::Options(opt)) if opt.menu.is_some() => opt.menu = None,
             _ => close(s),
         },
         layer,
     );
     layer.extend(menus);
+    if opt.tab == OptionsTab::Plugins
+        && let Some(pd) = &opt.plugins.perm_dialog
+    {
+        let installing = matches!(
+            &pd.target,
+            crate::plugin_catalog::PermissionsTarget::CatalogInstall { entry }
+                if s.plugin_catalog.installing.contains(&entry.id)
+        );
+        plugin_permissions_dialog(k, pd, installing, window_h, layer);
+    }
+    if opt.tab == OptionsTab::Plugins
+        && let Some(sd) = &opt.plugins.settings_dialog
+    {
+        plugin_settings_dialog(k, sd, window_h, layer);
+    }
+}
+
+fn plugin_permissions_dialog(
+    k: &Kit,
+    pd: &crate::plugin_catalog::PermissionsDialog,
+    installing: bool,
+    window_h: Option<f32>,
+    layer: &mut Vec<El>,
+) {
+    use crate::plugin_catalog::PermissionsTarget;
+    use rune_kit::ScrollBar as _;
+
+    let close_perm = |s: &mut State| {
+        if let Some(Dialog::Options(opt)) = &mut s.dialog {
+            opt.plugins.perm_dialog = None;
+        }
+    };
+    fn perm_row(
+        k: &Kit,
+        key: String,
+        glyph: &'static Icon,
+        title: String,
+        desc: String,
+        (pending, on): (bool, bool),
+        toggle: impl Fn(&mut State) + Clone + 'static,
+    ) -> El {
+        let icon_box = row()
+            .size(30.0, 30.0)
+            .center()
+            .radius(7.0)
+            .fill(if k.dark { k.alpha(k.c.text_base, 0.06) } else { k.c.bg_base })
+            .border(1.0, k.c.border_weak)
+            .child(icon(glyph, 14.0).color(k.c.icon_muted));
+        let mut title_line = row()
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(opt_row_title(k, &title));
+        if pending {
+            let (_, amber_fill, amber_ink) = tone(k, Tone::Orange);
+            title_line = title_line.child(
+                row()
+                    .h(19.0)
+                    .px(7.0)
+                    .center()
+                    .radius(10.0)
+                    .fill(amber_fill)
+                    .child(
+                        text(t!("plugins.perm_pending_badge"))
+                            .font(rune::TextStyle { weight: 500.0, ..k.ty.caption() })
+                            .color(amber_ink),
+                    ),
+            );
+        }
+        let words = col()
+            .grow(1.0)
+            .w(0.0)
+            .min_w(0.0)
+            .gap(2.0)
+            .child(title_line)
+            .child(text(desc).font(k.ty.text_xsmall).color(k.c.text_muted).wrap().w_full().min_w(0.0));
+        row()
+            .key(format!("perm-row-{key}"))
+            .w_full()
+            .px(14.0)
+            .py(11.0)
+            .gap(11.0)
+            .center_y()
+            .hover(k.alpha(k.c.text_base, 0.025))
+            .cursor(Cursor::Pointer)
+            .on_press(toggle.clone())
+            .child(icon_box)
+            .child(words)
+            .child(opt_switch(k, format!("sw-perm-{key}"), &title, on, toggle))
+    }
+
+    let mut rows: Vec<El> = Vec::new();
+    if pd.declared.read_files {
+        rows.push(perm_row(
+            k,
+            "read-files".into(),
+            &icons::OPT_LOGS,
+            t!("plugins.perm_read_title").into(),
+            t!("plugins.perm_read_desc").into(),
+            (pd.initially_pending.read_files, pd.draft.read_files),
+            |s: &mut State| {
+                if let Some(Dialog::Options(opt)) = &mut s.dialog
+                    && let Some(d) = &mut opt.plugins.perm_dialog
+                {
+                    d.draft.read_files = !d.draft.read_files;
+                }
+            },
+        ));
+    }
+    if pd.declared.open_files {
+        rows.push(perm_row(
+            k,
+            "open-files".into(),
+            &icons::EXTERNAL_LINK,
+            t!("plugins.perm_open_title").into(),
+            t!("plugins.perm_open_desc").into(),
+            (pd.initially_pending.open_files, pd.draft.open_files),
+            |s: &mut State| {
+                if let Some(Dialog::Options(opt)) = &mut s.dialog
+                    && let Some(d) = &mut opt.plugins.perm_dialog
+                {
+                    d.draft.open_files = !d.draft.open_files;
+                }
+            },
+        ));
+    }
+    for host in &pd.declared.network {
+        let host_toggle = host.clone();
+        rows.push(perm_row(
+            k,
+            format!("net-{host}"),
+            &icons::GLOBE,
+            tr!("plugins.perm_network_title", host = host.as_str()),
+            t!("plugins.perm_network_desc").into(),
+            (pd.initially_pending.is_network_allowed(host), pd.draft.is_network_allowed(host)),
+            move |s: &mut State| {
+                if let Some(Dialog::Options(opt)) = &mut s.dialog
+                    && let Some(d) = &mut opt.plugins.perm_dialog
+                {
+                    if let Some(pos) = d.draft.network.iter().position(|h| h == &host_toggle) {
+                        d.draft.network.remove(pos);
+                    } else {
+                        d.draft.network.push(host_toggle.clone());
+                    }
+                }
+            },
+        ));
+    }
+
+    let mut list_col = col().w_full();
+    for (i, item) in rows.into_iter().enumerate() {
+        if i > 0 {
+            list_col = list_col.child(opt_divider(k));
+        }
+        list_col = list_col.child(item);
+    }
+    let card = opt_card(k, "plugin-perm-card").child(
+        col()
+            .w_full()
+            .max_h(window_h.map_or(340.0, |h| (h - 240.0).clamp(140.0, 340.0)))
+            .min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(list_col)
+            .scroll_bar_styled(bar_style(k)),
+    );
+
+    let intro = if pd.is_install() {
+        t!("plugins.perm_intro_install")
+    } else {
+        t!("plugins.perm_intro")
+    };
+    let content = col()
+        .w_full()
+        .px(20.0)
+        .pt(8.0)
+        .pb(16.0)
+        .gap(12.0)
+        .child(text(intro).font(k.ty.text_small).color(k.c.text_muted).wrap().w_full().min_w(0.0))
+        .child(card);
+
+    let revoke_btn = Button::new(t!("plugins.perm_revoke_all"))
+        .variant(ButtonVariant::Neutral)
+        .on_press(|s: &mut State| {
+            if let Some(Dialog::Options(opt)) = &mut s.dialog
+                && let Some(d) = &mut opt.plugins.perm_dialog
+            {
+                d.draft = Default::default();
+            }
+        })
+        .build(k)
+        .cursor(Cursor::Pointer)
+        .key("plugin-perm-revoke-all");
+    let cancel_btn = Button::new(t!("common.cancel"))
+        .variant(ButtonVariant::Neutral)
+        .on_press(close_perm)
+        .build(k)
+        .cursor(Cursor::Pointer);
+    let save_label = if pd.is_install() {
+        t!("plugins.perm_install")
+    } else {
+        t!("plugins.perm_save")
+    };
+    let save_btn = Button::new(save_label)
+        .variant(ButtonVariant::Submit)
+        .disabled(installing)
+        .on_press(|s: &mut State| {
+            let busy = match &s.dialog {
+                Some(Dialog::Options(opt)) => opt.plugins.perm_dialog.as_ref().is_some_and(|pd| {
+                    matches!(
+                        &pd.target,
+                        PermissionsTarget::CatalogInstall { entry } if s.plugin_catalog.installing.contains(&entry.id)
+                    )
+                }),
+                _ => true,
+            };
+            if busy {
+                return;
+            }
+            let taken = match &mut s.dialog {
+                Some(Dialog::Options(opt)) => opt.plugins.perm_dialog.take(),
+                _ => None,
+            };
+            let Some(pd) = taken else { return };
+            match pd.target {
+                PermissionsTarget::Installed { id } => {
+                    s.plugins.set_permissions(&id, pd.draft);
+                }
+                PermissionsTarget::CatalogInstall { entry } => {
+                    crate::plugin_catalog::install(s, *entry, Some(pd.draft));
+                }
+            }
+        })
+        .build(k)
+        .cursor(Cursor::Pointer)
+        .default_button()
+        .key("plugin-perm-save");
+
+    let title = tr!("plugins.perm_title", name = pd.name.as_str());
+    let foot = dialog_foot(revoke_btn, vec![cancel_btn, save_btn], k);
+    page_dialog(
+        k,
+        "plugin-permissions",
+        &title,
+        500.0,
+        dialog_head(k, &title, close_perm),
+        content,
+        foot,
+        close_perm,
+        layer,
+    );
+}
+
+fn save_plugin_settings_dialog(s: &mut State) {
+    let payload = match &s.dialog {
+        Some(Dialog::Options(opt)) => opt.plugins.settings_dialog.as_ref().map(|sd| {
+            let mut vals = std::collections::BTreeMap::new();
+            for (def, ed) in sd.defs.iter().zip(sd.edits.iter()) {
+                vals.insert(def.id.clone(), ed.text.trim().to_string());
+            }
+            (sd.plugin_id.clone(), vals)
+        }),
+        _ => None,
+    };
+    let Some((id, vals)) = payload else { return };
+    match s.plugins.set_plugin_settings(&id, vals) {
+        Ok(()) => {
+            if let Some(Dialog::Options(opt)) = &mut s.dialog {
+                opt.plugins.settings_dialog = None;
+            }
+        }
+        Err(err) => {
+            if let Some(Dialog::Options(opt)) = &mut s.dialog
+                && let Some(sd) = &mut opt.plugins.settings_dialog
+            {
+                sd.error = Some(err);
+            }
+        }
+    }
+}
+
+fn plugin_settings_dialog(
+    k: &Kit,
+    sd: &crate::plugin_catalog::SettingsDialog,
+    window_h: Option<f32>,
+    layer: &mut Vec<El>,
+) {
+    use rune_kit::ScrollBar as _;
+
+    let close_cfg = |s: &mut State| {
+        if let Some(Dialog::Options(opt)) = &mut s.dialog {
+            opt.plugins.settings_dialog = None;
+        }
+    };
+    let mut rows_col = col().w_full();
+    for (idx, def) in sd.defs.iter().enumerate() {
+        if idx > 0 {
+            rows_col = rows_col.child(opt_divider(k));
+        }
+        let filled = sd
+            .edits
+            .get(idx)
+            .is_some_and(|e| !e.text.trim().is_empty());
+        let mut head = row()
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(opt_row_title(k, &def.label));
+        if filled {
+            let (_, green_fill, green_ink) = tone(k, Tone::Green);
+            head = head.child(
+                row()
+                    .h(19.0)
+                    .px(7.0)
+                    .center()
+                    .radius(10.0)
+                    .fill(green_fill)
+                    .child(
+                        text(t!("plugins.settings_configured"))
+                            .font(rune::TextStyle { weight: 500.0, ..k.ty.caption() })
+                            .color(green_ink),
+                    ),
+            );
+        }
+        let mut input = rune_kit::TextInput::new(&sd.edits[idx])
+            .width(None)
+            .label(def.label.clone())
+            .placeholder(if def.secret {
+                t!("plugins.settings_secret_placeholder")
+            } else {
+                t!("plugins.settings_placeholder")
+            })
+            .on_edit_opt(move |s: &mut State| match &mut s.dialog {
+                Some(Dialog::Options(opt)) => opt
+                    .plugins
+                    .settings_dialog
+                    .as_mut()
+                    .and_then(|d| d.edits.get_mut(idx)),
+                _ => None,
+            })
+            .on_submit(|s: &mut State, _: &mut Tx| save_plugin_settings_dialog(s));
+        if def.secret {
+            let revealed = sd.revealed.get(idx).copied().unwrap_or(false);
+            let eye = eye_toggle(k, format!("cfg-eye-{}", def.id), revealed, move |s: &mut State| {
+                if let Some(Dialog::Options(opt)) = &mut s.dialog
+                    && let Some(d) = &mut opt.plugins.settings_dialog
+                    && let Some(r) = d.revealed.get_mut(idx)
+                {
+                    *r = !*r;
+                }
+            });
+            input = input.secure().revealed(revealed).trailing(eye);
+        }
+        let mut row_col = col()
+            .key(format!("cfg-row-{}", def.id))
+            .w_full()
+            .px(14.0)
+            .py(12.0)
+            .gap(6.0)
+            .child(head);
+        if !def.description.is_empty() {
+            row_col = row_col.child(
+                text(def.description.clone())
+                    .font(k.ty.text_xsmall)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            );
+        }
+        row_col = row_col.child(input.build(k));
+        rows_col = rows_col.child(row_col);
+    }
+
+    let card = opt_card(k, "plugin-settings-card").child(
+        col()
+            .w_full()
+            .max_h(window_h.map_or(340.0, |h| (h - 240.0).clamp(140.0, 340.0)))
+            .min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(rows_col)
+            .scroll_bar_styled(bar_style(k)),
+    );
+    let mut content = col()
+        .w_full()
+        .px(20.0)
+        .pt(8.0)
+        .pb(16.0)
+        .gap(12.0)
+        .child(text(t!("plugins.settings_intro")).font(k.ty.text_small).color(k.c.text_muted).wrap().w_full().min_w(0.0))
+        .child(card);
+    if let Some(err) = &sd.error {
+        content = content.child(
+            text(err.clone())
+                .font(k.ty.caption())
+                .color(k.c.danger.fg)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    }
+
+    let clear_btn = Button::new(t!("plugins.settings_clear"))
+        .variant(ButtonVariant::Neutral)
+        .on_press(|s: &mut State| {
+            if let Some(Dialog::Options(opt)) = &mut s.dialog
+                && let Some(d) = &mut opt.plugins.settings_dialog
+            {
+                for (def, ed) in d.defs.iter().zip(d.edits.iter_mut()) {
+                    let cleared = rune::TextEdit::new("");
+                    *ed = if def.secret { cleared.secure() } else { cleared };
+                }
+                d.error = None;
+            }
+        })
+        .build(k)
+        .cursor(Cursor::Pointer)
+        .key("plugin-settings-clear");
+    let cancel_btn = Button::new(t!("common.cancel"))
+        .variant(ButtonVariant::Neutral)
+        .on_press(close_cfg)
+        .build(k)
+        .cursor(Cursor::Pointer);
+    let save_btn = Button::new(t!("common.save"))
+        .variant(ButtonVariant::Submit)
+        .on_press(save_plugin_settings_dialog)
+        .build(k)
+        .cursor(Cursor::Pointer)
+        .default_button()
+        .key("plugin-settings-save");
+
+    let title = tr!("plugins.settings_title", name = sd.name.as_str());
+    let foot = dialog_foot(clear_btn, vec![cancel_btn, save_btn], k);
+    page_dialog(
+        k,
+        "plugin-settings",
+        &title,
+        500.0,
+        dialog_head(k, &title, close_cfg),
+        content,
+        foot,
+        close_cfg,
+        layer,
+    );
 }
 
 /// The Opções sections that Pesquisar opções finds for `query`: those whose name, or the name of
@@ -1852,6 +2399,8 @@ fn tab_terms(tab: crate::settings::OptionsTab) -> Vec<&'static str> {
         ],
         OptionsTab::Animations => vec![
             t!("ui.enable_animations"),
+            t!("ui.scrolling"),
+            t!("ui.mouse_wheel_scrolling"),
             t!("ui.effects"),
             t!("ui.fluid_hover_highlight"),
             t!("ui.copy_cut_icon_animation_ctrl"),
@@ -1868,6 +2417,9 @@ fn tab_terms(tab: crate::settings::OptionsTab) -> Vec<&'static str> {
             t!("ui.download_large_files_in_parallel"),
             t!("ui.queue"),
             t!("ui.clear_finished_automatically"),
+            t!("notify.group_label"),
+            t!("notify.enable_notifications"),
+            t!("notify.enable_notifications_desc"),
         ],
         OptionsTab::Cache => vec![
             t!("ui.space_used_by_the_cache"),
@@ -1879,12 +2431,22 @@ fn tab_terms(tab: crate::settings::OptionsTab) -> Vec<&'static str> {
             t!("ui.onedrive_accounts"),
             t!("ui.telegram_accounts"),
         ],
+        OptionsTab::Plugins => vec![
+            t!("plugins.installed_tab"),
+            t!("plugins.catalog_tab"),
+            t!("plugins.perm_btn"),
+            t!("plugins.settings_btn"),
+            t!("plugins.reload"),
+            t!("plugins.refresh_catalog"),
+            t!("ui.open_folder"),
+        ],
         OptionsTab::Logs => vec![t!("ui.filter_log")],
         OptionsTab::Experimental => vec![
             t!("ui.text_sharpness_and_rendering"),
             t!("ui.windows_11_translucent_background"),
             t!("ui.effect"),
             t!("ui.highlighter_on_search_results"),
+            t!("ui.file_explorer_mode"),
             t!("ui.acrylic_background"),
             t!("ui.resize_without_lag"),
         ],
@@ -2009,6 +2571,656 @@ fn cache_page(k: &Kit, page: &crate::caches::Page) -> El {
         );
     }
     out
+}
+
+/// Opções › Plugins (Opção B): local Installed manager (enable/disable, reload, open folder,
+/// inline-confirmed remove) and on-demand community Catalog with search and category filter.
+fn plugins_page(s: &State, k: &Kit, opt: &crate::settings::OptionsView, menus: &mut Vec<El>) -> El {
+    use crate::plugin_catalog::{CatalogFilter, CatalogState, SubTab};
+
+    let page = &opt.plugins;
+    let is_catalog = page.subtab == SubTab::Catalog;
+    let loading_catalog = matches!(s.plugin_catalog.state, CatalogState::Loading);
+    let action_btn = if is_catalog {
+        Button::new(t!("plugins.refresh_catalog"))
+            .icon(&icons::REFRESH)
+            .variant(ButtonVariant::Neutral)
+            .disabled(loading_catalog)
+            .on_press(|s: &mut State| crate::plugin_catalog::fetch(s, true))
+            .build(k)
+            .cursor(if loading_catalog { Cursor::Default } else { Cursor::Pointer })
+            .key("plugins-refresh-catalog")
+    } else {
+        let installing_any = !s.plugin_catalog.installing.is_empty();
+        Button::new(t!("plugins.reload"))
+            .icon(&icons::REFRESH)
+            .variant(ButtonVariant::Neutral)
+            .disabled(installing_any)
+            .on_press(|s: &mut State| {
+                if !s.plugin_catalog.installing.is_empty() {
+                    return;
+                }
+                if let Some(Dialog::Options(opt)) = &mut s.dialog {
+                    opt.plugins.confirm_remove = None;
+                    opt.plugins.perm_dialog = None;
+                    opt.plugins.settings_dialog = None;
+                }
+                let snap = s.plugins.view_snapshot();
+                s.plugins.reload();
+                s.plugins.reconcile_views(Some(&snap), &mut s.panes, &mut s.tabs);
+                crate::sync_plugin_roots(s);
+                s.status = t!("plugins.reloaded_notice").into();
+            })
+            .build(k)
+            .cursor(if installing_any { Cursor::Default } else { Cursor::Pointer })
+            .key("plugins-reload")
+    };
+    let open_folder = Button::new(t!("ui.open_folder"))
+        .variant(ButtonVariant::Neutral)
+        .on_press(|s: &mut State| {
+            let dir = s.plugins.dir();
+            if let Err(e) = std::fs::create_dir_all(&dir).map_err(|err| err.to_string()).and_then(|()| crate::ops::open(&dir)) {
+                crate::fail(s, e);
+            }
+        })
+        .build(k)
+        .cursor(Cursor::Pointer)
+        .key("plugins-open-folder");
+
+    let head = row()
+        .key("plugins-head")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(opt_title(k, t!("plugins.tab_label")))
+        .child(el().grow(1.0))
+        .child(action_btn)
+        .child(open_folder);
+
+    let subtab_btn = |key: &'static str, label: &'static str, count: Option<usize>, active: bool, target: SubTab| {
+        let mut r = row()
+            .key(key)
+            .role("tab")
+            .label(label.to_string())
+            .checked(active)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, k.c.border_focus)
+            .h(26.0)
+            .px(12.0)
+            .gap(6.0)
+            .center_y()
+            .radius(6.0)
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut State| {
+                if let Some(Dialog::Options(opt)) = &mut s.dialog {
+                    opt.plugins.subtab = target;
+                    opt.plugins.confirm_remove = None;
+                    opt.plugins.perm_dialog = None;
+                    opt.plugins.settings_dialog = None;
+                    opt.menu = None;
+                }
+                if target == SubTab::Catalog {
+                    crate::plugin_catalog::fetch(s, false);
+                }
+            })
+            .child(
+                text(label.to_string())
+                    .font(if active { k.ty.text_xsmall_medium } else { k.ty.text_xsmall })
+                    .color(if active { k.c.text_base } else { k.c.text_muted }),
+            );
+        if active {
+            r = r
+                .fill(k.c.layer_01)
+                .box_shadow(rune::Shadow { y: 1.0, blur: 2.0, color: k.dark_a(0.12), ..Default::default() });
+        } else {
+            r = r.hover(k.alpha(k.c.text_base, 0.04));
+        }
+        if let Some(n) = count {
+            r = r.child(
+                row()
+                    .h(16.0)
+                    .px(5.0)
+                    .center()
+                    .radius(8.0)
+                    .fill(k.alpha(k.c.text_base, 0.07))
+                    .child(text(ui_count(n)).font(k.ty.caption()).color(k.c.text_muted)),
+            );
+        }
+        r
+    };
+
+    let catalog_count = match &s.plugin_catalog.state {
+        CatalogState::Ready(cat) => Some(cat.plugins.len()),
+        _ => None,
+    };
+    let subtabs = row()
+        .key("opt-plugins-subtabs")
+        .padding(3.0)
+        .gap(4.0)
+        .radius(8.0)
+        .fill(k.alpha(k.c.text_base, if k.dark { 0.08 } else { 0.05 }))
+        .child(subtab_btn("plugins-subtab-installed", t!("plugins.installed_tab"), Some(s.plugins.len()), !is_catalog, SubTab::Installed))
+        .child(subtab_btn("plugins-subtab-catalog", t!("plugins.catalog_tab"), catalog_count, is_catalog, SubTab::Catalog));
+
+    let mut out = col()
+        .key("page-plugins")
+        .w_full()
+        .gap(16.0)
+        .child(head)
+        .child(row().w_full().child(subtabs));
+
+    if !is_catalog {
+        if s.plugins.is_empty() {
+            let empty = opt_card(k, "card-plugins-empty").child(
+                col()
+                    .w_full()
+                    .px(20.0)
+                    .py(28.0)
+                    .gap(12.0)
+                    .center()
+                    .child(text(t!("plugins.no_plugins_installed")).font(k.ty.text_small).color(k.c.text_muted))
+                    .child(
+                        Button::new(t!("plugins.browse_catalog"))
+                            .variant(ButtonVariant::Neutral)
+                            .on_press(|s: &mut State| {
+                                if let Some(Dialog::Options(opt)) = &mut s.dialog {
+                                    opt.plugins.subtab = SubTab::Catalog;
+                                    opt.plugins.perm_dialog = None;
+                                    opt.plugins.settings_dialog = None;
+                                    opt.menu = None;
+                                }
+                                crate::plugin_catalog::fetch(s, false);
+                            })
+                            .build(k)
+                            .cursor(Cursor::Pointer)
+                            .key("plugins-empty-browse"),
+                    ),
+            );
+            return out.child(empty).child(
+                text(t!("plugins.sandbox_note")).font(k.ty.text_xsmall).color(k.c.text_muted).wrap().w_full().min_w(0.0),
+            );
+        }
+
+        let mut card = opt_card(k, "card-plugins-installed");
+        for (i, plugin) in s.plugins.iter().enumerate() {
+            if i > 0 {
+                card = card.child(opt_divider(k));
+            }
+            let id = plugin.id.clone();
+            let name = plugin.name().to_string();
+            let version = plugin.version();
+            let desc = plugin.description();
+            let err = plugin.error();
+            let enabled = plugin.enabled();
+            let declared = plugin.declared_permissions();
+            let pending = plugin.pending_permissions();
+            let busy = s.plugin_catalog.installing.contains(&id);
+            let confirming = !busy && page.confirm_remove.as_deref() == Some(id.as_str());
+
+            let mut title_line = row()
+                .w_full()
+                .gap(7.0)
+                .center_y()
+                .child(opt_row_title(k, &name));
+            if let Some(v) = version {
+                title_line = title_line.child(text(format!("v{v}")).font(k.ty.text_xsmall).color(k.c.text_muted));
+            }
+            if err.is_some() {
+                let (_, red_fill, red_ink) = tone(k, Tone::Red);
+                title_line = title_line.child(
+                    row()
+                        .h(20.0)
+                        .px(9.0)
+                        .center()
+                        .radius(10.0)
+                        .fill(red_fill)
+                        .child(
+                            text(t!("plugins.error_badge"))
+                                .font(rune::TextStyle { weight: 500.0, ..k.ty.caption() })
+                                .color(red_ink),
+                        ),
+                );
+            } else if pending.count() > 0 {
+                let (_, amber_fill, amber_ink) = tone(k, Tone::Orange);
+                title_line = title_line.child(
+                    row()
+                        .h(19.0)
+                        .px(8.0)
+                        .center()
+                        .radius(10.0)
+                        .fill(amber_fill)
+                        .child(
+                            text(t!("plugins.perm_pending_badge"))
+                                .font(rune::TextStyle { weight: 500.0, ..k.ty.caption() })
+                                .color(amber_ink),
+                        ),
+                );
+            }
+            let mut words = col().grow(1.0).w(0.0).min_w(0.0).gap(2.0).child(title_line);
+            if let Some(msg) = err {
+                words = words.child(text(msg).font(k.ty.text_xsmall).color(k.c.danger.fg).wrap_anywhere().w_full().min_w(0.0));
+            } else if let Some(d) = desc {
+                words = words.child(text(d).font(k.ty.text_xsmall).color(k.c.text_muted).wrap().w_full().min_w(0.0));
+            }
+
+            let right: El = if busy {
+                Button::new(t!("plugins.installing"))
+                    .variant(ButtonVariant::Neutral)
+                    .disabled(true)
+                    .build(k)
+                    .key(format!("installing-plugin-{id}"))
+            } else if confirming {
+                let id_rm = id.clone();
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        Button::new(t!("common.cancel"))
+                            .variant(ButtonVariant::Neutral)
+                            .on_press(|s: &mut State| {
+                                if let Some(Dialog::Options(opt)) = &mut s.dialog {
+                                    opt.plugins.confirm_remove = None;
+                                }
+                            })
+                            .build(k)
+                            .cursor(Cursor::Pointer)
+                            .key(format!("rm-cancel-{id}")),
+                    )
+                    .child(
+                        Button::new(t!("plugins.remove"))
+                            .variant(ButtonVariant::Danger)
+                            .on_press(move |s: &mut State| {
+                                if let Some(Dialog::Options(opt)) = &mut s.dialog {
+                                    opt.plugins.confirm_remove = None;
+                                    opt.plugins.perm_dialog = None;
+                                    opt.plugins.settings_dialog = None;
+                                }
+                                let snap = s.plugins.view_snapshot();
+                                match s.plugins.uninstall(&id_rm) {
+                                    Ok(removed_name) => {
+                                        s.plugins.reconcile_views(Some(&snap), &mut s.panes, &mut s.tabs);
+                                        crate::sync_plugin_roots(s);
+                                        s.status = tr!("plugins.removed_notice", name = removed_name);
+                                    }
+                                    Err(e) => crate::fail(s, e),
+                                }
+                            })
+                            .build(k)
+                            .cursor(Cursor::Pointer)
+                            .key(format!("rm-confirm-{id}")),
+                    )
+            } else {
+                let id_toggle = id.clone();
+                let id_ask = id.clone();
+            let mut ctrls = row().gap(8.0).center_y();
+            let has_settings = !plugin.settings_defs().is_empty();
+            if has_settings {
+                let id_cfg = id.clone();
+                ctrls = ctrls.child(
+                    Button::new(t!("plugins.settings_btn"))
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(move |s: &mut State| {
+                            let Some(p) = s.plugins.iter().find(|p| p.id == id_cfg) else { return };
+                            let sdefs = p.settings_defs();
+                            let svals = p.settings_values();
+                            let name_cfg = p.name().to_string();
+                            if let Some(Dialog::Options(opt)) = &mut s.dialog {
+                                opt.menu = None;
+                                opt.plugins.confirm_remove = None;
+                                opt.plugins.perm_dialog = None;
+                                opt.plugins.settings_dialog = Some(crate::plugin_catalog::SettingsDialog::open(
+                                    id_cfg.clone(),
+                                    name_cfg,
+                                    sdefs,
+                                    &svals,
+                                ));
+                            }
+                        })
+                        .build(k)
+                        .cursor(Cursor::Pointer)
+                        .key(format!("cfg-plugin-{id}")),
+                );
+            }
+            if !declared.is_empty() {
+                let id_perm = id.clone();
+                let label = tr!("plugins.perm_btn_count", count = ui_count(declared.count()));
+                ctrls = ctrls.child(
+                    Button::new(&label)
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(move |s: &mut State| {
+                            let Some(p) = s.plugins.iter().find(|p| p.id == id_perm) else { return };
+                            let dec_perm = p.declared_permissions();
+                            let gr_perm = p.granted_permissions();
+                            let name_perm = p.name().to_string();
+                            if let Some(Dialog::Options(opt)) = &mut s.dialog {
+                                opt.menu = None;
+                                opt.plugins.confirm_remove = None;
+                                opt.plugins.settings_dialog = None;
+                                opt.plugins.perm_dialog = Some(crate::plugin_catalog::PermissionsDialog::for_installed(
+                                    id_perm.clone(),
+                                    name_perm,
+                                    dec_perm,
+                                    gr_perm,
+                                ));
+                            }
+                        })
+                        .build(k)
+                        .cursor(Cursor::Pointer)
+                        .key(format!("perm-plugin-{id}")),
+                );
+            }
+                ctrls
+                    .child(opt_switch(k, format!("sw-plugin-{id}"), &name, enabled, move |s: &mut State| {
+                        let next = !enabled;
+                        if let Err(e) = s.plugins.set_enabled(&id_toggle, next) {
+                            crate::fail(s, e);
+                        } else {
+                            s.plugins.reconcile_views(None, &mut s.panes, &mut s.tabs);
+                            crate::sync_plugin_roots(s);
+                        }
+                    }))
+                    .child(crate::rules_ui::icon_btn(
+                        k,
+                        format!("rm-plugin-{id}"),
+                        &icons::M_DELETE,
+                        t!("plugins.remove"),
+                        true,
+                        false,
+                        move |s: &mut State| {
+                            if let Some(Dialog::Options(opt)) = &mut s.dialog {
+                                opt.plugins.confirm_remove = Some(id_ask.clone());
+                            }
+                        },
+                    ))
+            };
+
+            card = card.child(
+                row()
+                    .key(format!("opt-plugin-{id}"))
+                    .w_full()
+                    .px(16.0)
+                    .py(11.0)
+                    .gap(12.0)
+                    .center_y()
+                    .child(words)
+                    .child(right),
+            );
+        }
+
+        return out.child(card).child(
+            text(t!("plugins.sandbox_note")).font(k.ty.text_xsmall).color(k.c.text_muted).wrap().w_full().min_w(0.0).px(2.0),
+        );
+    }
+
+    // Catalog sub-tab: search input + filter dropdown + downloadable catalog entries.
+    let mut search_input = rune_kit::TextInput::new(&page.search)
+        .width(None)
+        .height(28.0)
+        .label(t!("plugins.search_catalog"))
+        .leading_icon(&icons::SEARCH)
+        .placeholder(t!("plugins.search_catalog"))
+        .on_edit(|s: &mut State| match &mut s.dialog {
+            Some(Dialog::Options(opt)) => &mut opt.plugins.search,
+            _ => &mut s.name_edit,
+        });
+    if !page.search.text.is_empty() {
+        search_input = search_input.clear_button().on_action(|s: &mut State, _: &mut Tx| {
+            if let Some(Dialog::Options(opt)) = &mut s.dialog {
+                opt.plugins.search = rune::TextEdit::new("");
+                opt.plugins.search.focused = true;
+            }
+        });
+    }
+    let filter_choices: Vec<OptChoice> = CatalogFilter::ALL
+        .iter()
+        .map(|&f| {
+            OptChoice::new(format!("pf-{f:?}"), f.label(), page.filter == f, move |s: &mut State, _: &mut Tx| {
+                if let Some(Dialog::Options(opt)) = &mut s.dialog {
+                    opt.plugins.filter = f;
+                }
+            })
+        })
+        .collect();
+    let filter_drop = opt_dropdown(
+        k,
+        "plugins-filter",
+        page.filter.label(),
+        opt.menu == Some("plugins-filter"),
+        filter_choices,
+        menus,
+    );
+    out = out.child(
+        row()
+            .key("plugins-catalog-filters")
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(row().grow(1.0).w(0.0).min_w(0.0).child(search_input.build(k)))
+            .child(filter_drop),
+    );
+
+    let mut site_url: Option<String> = None;
+    match &s.plugin_catalog.state {
+        CatalogState::Idle | CatalogState::Loading => {
+            out = out.child(
+                opt_card(k, "card-plugins-loading").child(
+                    row()
+                        .w_full()
+                        .px(16.0)
+                        .py(28.0)
+                        .center()
+                        .child(text(t!("plugins.loading_catalog")).font(k.ty.text_small).color(k.c.text_muted)),
+                ),
+            );
+        }
+        CatalogState::Failed(err) => {
+            out = out.child(
+                opt_card(k, "card-plugins-error").child(
+                    col()
+                        .w_full()
+                        .px(16.0)
+                        .py(20.0)
+                        .gap(10.0)
+                        .center()
+                        .child(text(err.clone()).font(k.ty.text_xsmall).color(k.c.danger.fg).wrap_anywhere().w_full().min_w(0.0).align(Align::Center))
+                        .child(
+                            Button::new(t!("plugins.try_again"))
+                                .variant(ButtonVariant::Neutral)
+                                .on_press(|s: &mut State| crate::plugin_catalog::fetch(s, true))
+                                .build(k)
+                                .cursor(Cursor::Pointer)
+                                .key("plugins-retry-catalog"),
+                        ),
+                ),
+            );
+        }
+        CatalogState::Ready(cat) => {
+            site_url = cat.site_url.clone();
+            let q = fold(page.search.text.trim());
+            let matched: Vec<&crate::plugin_catalog::CatalogPlugin> = cat
+                .plugins
+                .iter()
+                .filter(|entry| {
+                    if !entry.matches_filter(page.filter) {
+                        return false;
+                    }
+                    if q.is_empty() {
+                        return true;
+                    }
+                    [entry.name.as_str(), entry.localized_description(), entry.author.as_str(), entry.id.as_str()]
+                        .into_iter()
+                        .any(|term| fold(term).contains(&q))
+                })
+                .collect();
+
+            if matched.is_empty() {
+                out = out.child(
+                    opt_card(k, "card-plugins-catalog-empty").child(
+                        row()
+                            .w_full()
+                            .px(16.0)
+                            .py(24.0)
+                            .center()
+                            .child(text(t!("plugins.catalog_empty_match")).font(k.ty.text_small).color(k.c.text_muted)),
+                    ),
+                );
+            } else {
+                let (_, green_fill, green_ink) = tone(k, Tone::Green);
+                let mut card = opt_card(k, "card-plugins-catalog");
+                for (i, entry) in matched.iter().enumerate() {
+                    if i > 0 {
+                        card = card.child(opt_divider(k));
+                    }
+                    let origin = if entry.official { t!("plugins.official") } else { t!("plugins.community") };
+                    let mut meta_parts = vec![format!("v{}", entry.version), origin.to_string()];
+                    if !entry.official && !entry.author.trim().is_empty() {
+                        meta_parts.push(entry.author.clone());
+                    }
+                    if let Some(kind_lbl) = entry.kind.label() {
+                        meta_parts.push(kind_lbl.to_string());
+                    }
+                    if entry.size_bytes > 0 {
+                        meta_parts.push(format_size(entry.size_bytes));
+                    }
+                    let meta_str = meta_parts.join(" · ");
+                    let words = col()
+                        .grow(1.0)
+                        .w(0.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(7.0)
+                                .center_y()
+                                .child(opt_row_title(k, &entry.name))
+                                .child(text(meta_str).font(k.ty.text_xsmall).color(k.c.text_muted).truncate().shrink().min_w(0.0)),
+                        )
+                        .child(
+                            text(entry.localized_description().to_string())
+                                .font(k.ty.text_xsmall)
+                                .color(k.c.text_muted)
+                                .wrap()
+                                .w_full()
+                                .min_w(0.0),
+                        );
+
+                    let installing = s.plugin_catalog.installing.contains(&entry.id);
+                    let installed = s.plugins.is_installed(&entry.id);
+                    let installed_ver = s.plugins.installed_version(&entry.id);
+                    let action: El = if installing {
+                        Button::new(t!("plugins.installing"))
+                            .variant(ButtonVariant::Neutral)
+                            .disabled(true)
+                            .build(k)
+                            .key(format!("cat-install-{}", entry.id))
+                    } else if installed && installed_ver.as_deref() == Some(entry.version.as_str()) {
+                        row()
+                            .key(format!("cat-installed-{}", entry.id))
+                            .h(20.0)
+                            .px(9.0)
+                            .center()
+                            .radius(10.0)
+                            .fill(green_fill)
+                            .child(
+                                text(t!("plugins.installed_badge"))
+                                    .font(rune::TextStyle { weight: 500.0, ..k.ty.caption() })
+                                    .color(green_ink),
+                            )
+                    } else {
+                        let label = if installed { t!("plugins.update") } else { t!("plugins.install") };
+                        let entry_owned = (*entry).clone();
+                        let existing_plugin = s.plugins.iter().find(|p| p.id == entry.id);
+                        let existing_declared = existing_plugin
+                            .map(crate::plugins::Plugin::declared_permissions)
+                            .unwrap_or_default();
+                        let existing_granted = existing_plugin
+                            .map(crate::plugins::Plugin::granted_permissions)
+                            .unwrap_or_default();
+                        let needs_prompt = !entry.permissions.is_empty()
+                            && (!installed || !entry.permissions.pending_against(&existing_declared).is_empty());
+                        Button::new(label)
+                            .variant(ButtonVariant::Neutral)
+                            .on_press(move |s: &mut State| {
+                                if needs_prompt {
+                                    if let Some(Dialog::Options(opt)) = &mut s.dialog {
+                                        opt.menu = None;
+                                        opt.plugins.confirm_remove = None;
+                                        opt.plugins.perm_dialog = Some(crate::plugin_catalog::PermissionsDialog::for_catalog(
+                                            entry_owned.clone(),
+                                            installed,
+                                            existing_declared.clone(),
+                                            existing_granted.clone(),
+                                        ));
+                                    }
+                                } else {
+                                    crate::plugin_catalog::install(s, entry_owned.clone(), None);
+                                }
+                            })
+                            .build(k)
+                            .cursor(Cursor::Pointer)
+                            .key(format!("cat-install-{}", entry.id))
+                    };
+
+                    card = card.child(
+                        row()
+                            .key(format!("cat-plugin-{}", entry.id))
+                            .w_full()
+                            .px(16.0)
+                            .py(11.0)
+                            .gap(12.0)
+                            .center_y()
+                            .child(words)
+                            .child(action),
+                    );
+                }
+                out = out.child(card);
+            }
+        }
+    }
+
+    if let Some((who, err)) = &s.plugin_catalog.last_install_error {
+        out = out.child(
+            row()
+                .key("plugins-install-error")
+                .role("alert")
+                .w_full()
+                .px(14.0)
+                .py(10.0)
+                .radius(10.0)
+                .fill(k.alpha(k.c.danger.fg, if k.dark { 0.10 } else { 0.06 }))
+                .child(text(format!("{who}: {err}")).font(k.ty.caption()).color(k.c.danger.fg).wrap_anywhere().w_full().min_w(0.0)),
+        );
+    }
+
+    let mut foot_note = row()
+        .w_full()
+        .px(2.0)
+        .gap(12.0)
+        .center_y()
+        .child(text(t!("plugins.on_demand_note")).font(k.ty.text_xsmall).color(k.c.text_muted).wrap().grow(1.0).w(0.0).min_w(0.0));
+    if let Some(url) = site_url {
+        foot_note = foot_note.child(
+            row()
+                .key("plugins-community-site")
+                .role("link")
+                .label(t!("plugins.community_site"))
+                .focusable(true)
+                .focus_ring(2.0, 1.0, k.c.border_focus)
+                .gap(5.0)
+                .center_y()
+                .radius(4.0)
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    if let Err(e) = tx.open_url(&url) {
+                        crate::fail(s, tr!("common.couldnt_open_the_browser_error", error = format!("{e:?}")));
+                    }
+                })
+                .child(text(t!("plugins.community_site")).font(k.ty.text_xsmall_medium).color(k.c.text_accent))
+                .child(icon(&icons::EXTERNAL_LINK, 12.0).color(k.c.text_accent)),
+        );
+    }
+    out.child(foot_note)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2206,10 +3418,10 @@ fn transfers(s: &State, k: &Kit) -> El {
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .radius(k.radius.md)
-        .clip_rounded(k.radius.md)
+        .clip_rounded(0.0)
         .fill(k.c.bg_base)
-        .border(1.0, k.c.border_weak)
+        // It runs to the window's left, right and bottom edges, which draw its line there.
+        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_weak)
         .on_secondary_press(|s: &mut State, at: rune::PointerPress, _: &mut Tx| s.transfer_menu = Some((None, at)))
         .child(top)
         // As in the file list: the bar runs below the header, beside the rows.
@@ -2217,7 +3429,7 @@ fn transfers(s: &State, k: &Kit) -> El {
     // The strip above the queue drags up and down to change its height. On a window too
     // short for it, the queue gives way rather than the panes.
     let edge = splitter(k, "queue-edge", 6.0, Split::Up, |s: &mut State| &mut s.layout.queue_h, layout::QUEUE_H, layout::clamp_queue_h);
-    col().key("queue-wrap").w_full().h(s.layout.queue_h + 6.0).shrink().min_h(layout::QUEUE_H_MIN).px(6.0).child(edge).child(queue)
+    col().key("queue-wrap").w_full().h(s.layout.queue_h + 6.0).shrink().min_h(layout::QUEUE_H_MIN).child(edge).child(queue)
 }
 
 /// The queue's top while something is under way: "0,25 / 4,41 GB", a thin bar, and the speed
@@ -2279,7 +3491,7 @@ pub(crate) fn spaced(menu: rune_kit::Menu) -> rune_kit::Menu {
 pub(crate) fn menu_kit(k: &Kit) -> Kit {
     let mut m = k.clone();
     m.radius.md = 12.0;
-    m.metrics.popup_row = Some(rune_kit::PopupRowMetrics { height: 28.0, radius: 7.0 });
+    m.metrics.popup_row = Some(rune_kit::PopupRowMetrics { height: 28.0, radius: 7.0, selected_fill: None });
     m.c.layer_01 = popup_fill(k);
     // The border is this at half strength: as faint as the pop-ups' line.
     m.c.std_border = if k.dark { rune::oklch(0.42, 0.0, 0.0) } else { rune::oklch(0.84, 0.0, 0.0) };
@@ -2341,6 +3553,68 @@ pub(crate) fn address_context(s: &State, k: &Kit, picker: bool, layer: &mut Vec<
         .separator()
         .item(item(t!("ui.edit_address"), &icons::M_RENAME, "Ctrl+L", |s, p, _| actions::edit_address(s, p)))
         .build(&menu_kit(k), layer)
+}
+
+/// A tab's right-click menu, as Explorer's and Files': new, duplicate, rename, move, open in
+/// another window, close and reopen tabs. Each acts on the tab right-clicked, not the one in
+/// view.
+pub(crate) fn tab_context(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+    use crate::tabs::Others;
+    let anchor = el().key("tab-menu-anchor").size(0.0, 0.0);
+    let Some((p, id, at)) = s.tab_menu else { return anchor };
+    let Some(idx) = s.tabs[p].index_of(id) else { return anchor };
+    let n = s.tabs[p].items.len();
+    let item = |label: &str, glyph: &'static Icon, keys: &str, enabled: bool, f: fn(&mut State, usize, usize, &mut Tx)| {
+        MenuItem::new(label).icon(glyph).shortcut(keys).disabled(!enabled).on_select_tx(move |s: &mut State, tx: &mut Tx| {
+            s.tab_menu = None;
+            if let Some(idx) = s.tabs[p].index_of(id) {
+                f(s, p, idx, tx);
+            }
+            if s.tab_rename.is_none() {
+                tx.focus(pane_key(p), false);
+            }
+        })
+    };
+    // The other pane, in two side by side: with four, which is "the other" isn't clear (a drag
+    // takes a tab to any of them).
+    let other = (s.settings.pane_layout == crate::settings::PaneLayout::Two).then_some(1 - p);
+    let local = matches!(s.tabs[p].location_of(&s.panes[p], idx), Location::Local(_));
+    let mut menu = spaced(menu_at("tab-menu", anchor, at, |s, _| s.tab_menu = None))
+        .min_width(250.0)
+        .item(item(t!("ui.new_tab"), &icons::PLUS, "Ctrl+T", true, |s, p, _, _| crate::new_tab(s, p)))
+        .item(item(t!("ui.duplicate_tab"), &icons::M_COPY, "", true, |s, p, i, _| crate::tabs::duplicate_tab(s, p, i)))
+        .item(item(t!("ui.rename_tab"), &icons::M_RENAME, "F2", true, |s, p, i, _| {
+            let id = s.tabs[p].items[i].id;
+            crate::tabs::start_rename(s, p, id);
+        }));
+    if s.tabs[p].items[idx].name.is_some() {
+        menu = menu.item(item(t!("ui.use_the_folder_name"), &icons::M_CLEAR_NAME, "", true, |s, p, i, _| crate::tabs::rename_tab(s, p, i, "")));
+    }
+    menu = menu.separator();
+    if let Some(q) = other {
+        menu = menu.item(
+            MenuItem::new(t!("ui.move_to_the_other_pane")).icon(&icons::SYNC_SWAP).on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                s.tab_menu = None;
+                if let Some(idx) = s.tabs[p].index_of(id) {
+                    let at = s.tabs[q].items.len();
+                    crate::tabs::move_tab_to_pane(s, p, idx, q, at);
+                    tx.focus(pane_key(q), false);
+                }
+            }),
+        );
+    }
+    menu.item(item(t!("ui.open_in_new_window"), &icons::M_NEW_WINDOW, "", local, |s, p, i, _| {
+        let loc = s.tabs[p].location_of(&s.panes[p], i).clone();
+        crate::open_window_on(s, &loc);
+    }))
+    .separator()
+    .item(item(t!("ui.close_tab"), &icons::M_CLOSE, "Ctrl+W", true, |s, p, i, _| crate::tabs::close_tab(s, p, i)))
+    .item(item(t!("ui.close_other_tabs"), &icons::M_CLOSE_OTHERS, "", n > 1, |s, p, i, _| crate::tabs::close_others(s, p, i, Others::All)))
+    .item(item(t!("ui.close_tabs_to_the_left"), &icons::M_CLOSE_LEFT, "", idx > 0, |s, p, i, _| crate::tabs::close_others(s, p, i, Others::Left)))
+    .item(item(t!("ui.close_tabs_to_the_right"), &icons::M_CLOSE_RIGHT, "", idx + 1 < n, |s, p, i, _| crate::tabs::close_others(s, p, i, Others::Right)))
+    .separator()
+    .item(item(t!("ui.reopen_closed_tab"), &icons::M_RESTORE, "Ctrl+Shift+T", !s.closed_tabs.is_empty(), |s, p, _, _| crate::tabs::reopen_closed(s, p)))
+    .build(&menu_kit(k), layer)
 }
 
 /// The address field's right-click menu while it is edited: Recortar, Copiar, Colar, Colar e ir
@@ -2479,6 +3753,14 @@ pub(crate) fn tree_context(s: &State, k: &Kit, picker: bool, layer: &mut Vec<El>
         })
     });
 
+    // A cloud account: whether it shows among Este Computador's Clouds.
+    let drives_item = crate::tree::account_key(s, &node.id).map(|key| {
+        act_item(Act::ShowInDrives).key("tree-menu-show-in-drives").checked(s.drives_shown.shows(&key)).on_select(move |s: &mut State| {
+            s.tree_menu = None;
+            s.drives_shown.flip(&key);
+        })
+    });
+
     let props_pe = parent_entry;
     let props_item = act_item(Act::Properties).key("tree-menu-properties").icon(&icons::M_PROPERTIES).disabled(!can_props).on_select(move |s: &mut State| {
         s.tree_menu = None;
@@ -2501,6 +3783,9 @@ pub(crate) fn tree_context(s: &State, k: &Kit, picker: bool, layer: &mut Vec<El>
         .item(new_folder_item);
     if let Some(crypt_item) = crypt_item {
         menu = menu.item(crypt_item);
+    }
+    if let Some(drives_item) = drives_item {
+        menu = menu.separator().item(drives_item);
     }
     menu.separator()
         .item(props_item)
@@ -2562,7 +3847,10 @@ pub(crate) fn context(s: &State, k: &Kit, picker: bool, layer: &mut Vec<El>) -> 
         menu = menu
             .separator()
             .item(item(Act::Delete, &icons::M_DELETE, "Del", changeable, |s, p, _| actions::ask_delete(s, p)).danger(true))
-            .item(item(rename, &icons::M_RENAME, "F2", changeable, actions::ask_rename));
+            .item(item(rename, &icons::M_RENAME, "F2", changeable, actions::ask_rename))
+            .item(item(Act::Compare, &icons::SYNC_COMPARE, "", crate::compare::resolve_from_panes(s, p).is_ok(), |s, p, _| {
+                actions::compare(s, p);
+            }));
         if changeable && matches!(s.panes[p].loc, Location::Drive { .. } | Location::DriveSearch(_)) {
             let star = if actions::stars_to_add(s, p) { Act::AddStar } else { Act::RemoveStar };
             menu = menu.item(item(star, &icons::M_STAR, "", true, |s, p, _| actions::star(s, p)));
@@ -2607,6 +3895,83 @@ pub(crate) fn context(s: &State, k: &Kit, picker: bool, layer: &mut Vec<El>) -> 
     if n > 0 {
         menu = menu.separator().item(item(Act::Properties, &icons::M_PROPERTIES, "Alt+Enter", true, |s, p, _| actions::properties(s, p)));
     }
+    if !picker
+        && matches!(s.panes[p].loc, Location::Local(_))
+        && !s.plugins.is_empty()
+    {
+        use crate::plugins::CommandScope;
+        let mut added_sep = false;
+        for (pi, plugin) in s.plugins.iter().enumerate() {
+            if !plugin.enabled() {
+                continue;
+            }
+            let plugin_id = plugin.id.clone();
+            let plugin_name = plugin.name().to_string();
+            let cmds = plugin.commands();
+            for (ci, cmd) in cmds.iter().enumerate() {
+                let has_view = cmd.view.is_some();
+                let has_run = cmd.run.is_some();
+                let show_view = has_view && n == 0;
+                let show_run = has_run
+                    && ((n == 0 && matches!(cmd.scope, CommandScope::Folder | CommandScope::Any))
+                        || (n > 0 && matches!(cmd.scope, CommandScope::Selection | CommandScope::Any)));
+                if !show_view && !show_run {
+                    continue;
+                }
+                if !added_sep {
+                    menu = menu.separator();
+                    added_sep = true;
+                }
+                let pid = plugin_id.clone();
+                let cid = cmd.id.clone();
+                let item = MenuItem::new(cmd.label.clone()).icon(&icons::M_PLUGIN).shortcut(plugin_name.clone());
+                let item = if show_view {
+                    let active = s.panes[p].plugin_view == Some((pi, ci, s.panes[p].moves));
+                    item.checked(active).on_select_tx(move |s: &mut State, _tx: &mut Tx| {
+                        s.menu = None;
+                        let Some((cur_pi, cur_ci)) = s.plugins.find_command(&pid, &cid) else {
+                            return;
+                        };
+                        let cur = Some((cur_pi, cur_ci, s.panes[p].moves));
+                        let next_view = if s.panes[p].plugin_view == cur {
+                            None
+                        } else {
+                            Some((pid.as_str(), cid.as_str()))
+                        };
+                        if next_view.is_some() {
+                            s.panes[p].plugin_view = cur;
+                        } else {
+                            s.panes[p].plugin_view = None;
+                        }
+                        if let Location::Local(dir) = s.panes[p].loc.clone() {
+                            s.plugins.remember_folder_view(&dir, next_view);
+                            s.plugins.sync_folder_view(&dir, &mut s.panes, &mut s.tabs);
+                        }
+                        crate::sync_plugin_roots(s);
+                    })
+                } else {
+                    item.on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                        s.menu = None;
+                        let Some((cur_pi, cur_ci)) = s.plugins.find_command(&pid, &cid) else {
+                            return;
+                        };
+                        let selection: Vec<PathBuf> = s.panes[p]
+                            .entries
+                            .iter()
+                            .filter(|e| s.panes[p].selected.contains(&e.id))
+                            .filter_map(|e| s.panes[p].loc.local_path(e))
+                            .collect();
+                        if let Location::Local(dir) = s.panes[p].loc.clone()
+                            && let Err(err) = s.plugins.run_command(cur_pi, cur_ci, &dir, &selection, Some(tx))
+                        {
+                            s.status = err;
+                        }
+                    })
+                };
+                menu = menu.item(item);
+            }
+        }
+    }
     menu.build(&menu_kit(k), layer)
 }
 
@@ -2641,6 +4006,100 @@ fn quit_question(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let keep = Button::new(t!("ui.keep_transferring")).variant(ButtonVariant::Neutral).on_press(actions::keep_running).build(k).default_button().cursor(Cursor::Pointer);
     let go = danger_button_tx(k, "quit-anyway", go, actions::quit_anyway);
     small_dialog(k, "quit", title, &note, &icons::DOWNLOAD, k.c.warning.fg, Vec::new(), el(), vec![keep, go], 420.0, actions::keep_running, layer);
+}
+
+/// Confirmation dialog for `@openexplorer.move(paths, to)`, showing the destination folder,
+/// summary count, and up to four source subfolders with file counts (Option B).
+fn plugin_move_dialog(k: &Kit, prompt: &crate::plugins::MovePrompt, layer: &mut Vec<El>) {
+    let count = prompt.file_count;
+    let folder = prompt
+        .dst
+        .file_name()
+        .map(|n| shown(&n.to_string_lossy()))
+        .unwrap_or_else(|| prompt.dst.display().to_string());
+    let title = tn!("plugins.move_confirm_title", count, number = ui_count(count), folder = folder.clone());
+    let note = tn!(
+        "plugins.move_confirm_note",
+        count,
+        plugin = prompt.plugin_name,
+        number = ui_count(count),
+        folder = folder
+    );
+    let mut extra = Vec::new();
+    if !prompt.folders.is_empty() {
+        let mut card = opt_card(k, "plugin-move-folders");
+        for (i, (name, n)) in prompt.folders.iter().take(4).enumerate() {
+            if i > 0 {
+                card = card.child(opt_divider(k));
+            }
+            card = card.child(
+                row()
+                    .w_full()
+                    .h(30.0)
+                    .px(12.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(icon(&icons::FOLDER, 14.0))
+                    .child(
+                        text(shown(name))
+                            .font(k.ty.text_xsmall)
+                            .color(k.c.text_base)
+                            .truncate()
+                            .grow(1.0)
+                            .w(0.0)
+                            .min_w(0.0),
+                    )
+                    .child(
+                        text(tn!("plugins.folder_file_count", *n, number = ui_count(*n)))
+                            .font(k.ty.text_xsmall)
+                            .color(k.c.text_muted),
+                    ),
+            );
+        }
+        if prompt.folders.len() > 4 {
+            let more = prompt.folders.len() - 4;
+            card = card.child(opt_divider(k)).child(
+                row()
+                    .w_full()
+                    .h(28.0)
+                    .px(12.0)
+                    .center_y()
+                    .child(
+                        text(tn!("plugins.and_more_folders", more, number = ui_count(more)))
+                            .font(k.ty.text_xsmall)
+                            .color(k.c.text_muted),
+                    ),
+            );
+        }
+        extra.push(card);
+    }
+    let cancel = Button::new(t!("common.cancel"))
+        .variant(ButtonVariant::Neutral)
+        .on_press(actions::cancel_plugin_move)
+        .build(k)
+        .cursor(Cursor::Pointer)
+        .key("plugin-move-cancel");
+    let confirm = Button::new(t!("common.move"))
+        .variant(ButtonVariant::Submit)
+        .on_press(actions::confirm_plugin_move)
+        .build(k)
+        .default_button()
+        .cursor(Cursor::Pointer)
+        .key("plugin-move-confirm");
+    small_dialog(
+        k,
+        "plugin-move",
+        &title,
+        &note,
+        &icons::M_PLUGIN,
+        k.c.text_accent,
+        extra,
+        el(),
+        vec![cancel, confirm],
+        420.0,
+        actions::cancel_plugin_move,
+        layer,
+    );
 }
 
 /// A small dialog in the app's look: a round badge (`glyph` on a tint of `ink`) by the title
@@ -2680,8 +4139,10 @@ fn confirm_delete(k: &Kit, key: &str, title: &str, note: &str, items: Option<El>
     small_dialog(k, key, title, note, &icons::M_DELETE, k.c.danger.fg, items.into_iter().collect(), el(), vec![cancel, go], 380.0, close, layer);
 }
 
-/// `backdrop`: Windows shows Mica behind the main window now.
-pub(crate) fn dialog(s: &State, k: &Kit, window_h: Option<f32>, backdrop: bool, layer: &mut Vec<El>) {
+/// `window`: the window's width and height once known. `backdrop`: Windows shows Mica behind
+/// the main window now.
+pub(crate) fn dialog(s: &State, k: &Kit, window: Option<[f32; 2]>, backdrop: bool, layer: &mut Vec<El>) {
+    let window_h = window.map(|w| w[1]);
     let Some(d) = &s.dialog else { return };
     match d {
         Dialog::Delete { loc, items, .. } => {
@@ -2793,8 +4254,9 @@ pub(crate) fn dialog(s: &State, k: &Kit, window_h: Option<f32>, backdrop: bool, 
         Dialog::NewEncrypted(c) => crate::encrypted::create_dialog(k, c, layer),
         Dialog::Unlock(u) => crate::encrypted::unlock_dialog(k, u, layer),
         Dialog::Properties(p) => props_dialog(s, k, p, layer),
-        Dialog::Options(opt) => options_dialog(s, k, opt, window_h, backdrop, layer),
+        Dialog::Options(opt) => options_dialog(s, k, opt, window, backdrop, layer),
         Dialog::Conflict(prompt) => conflict_dialog(k, prompt, layer),
+        Dialog::PluginMove(prompt) => plugin_move_dialog(k, prompt, layer),
         Dialog::Share(sh) => crate::sharing::share_dialog(s, k, sh, layer),
         Dialog::MakePublic(m) => crate::sharing::public_dialog(k, m, layer),
         Dialog::MegaLink(m) => crate::mega::link_dialog(k, m, layer),
@@ -2822,10 +4284,12 @@ fn update_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         let notes = rune_kit::Markdown::new(rel.notes.clone())
             .style(release_notes_style(k))
             .selectable(true)
+            .autolink_code(true)
+            .wrap_anywhere(true)
             // The English notes come from the release's body on GitHub, which the signature
             // doesn't cover: only web links open, never a file or another app's scheme.
             .on_link_tx(|_: &mut State, url: &str, tx: &mut Tx| {
-                if url.starts_with("https://") || url.starts_with("http://") {
+                if crate::preview_text::web_link(url) {
                     let _ = tx.open_url(url);
                 }
             })
@@ -2878,7 +4342,7 @@ fn update_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
                 );
             }
             extra.push(ready);
-            primary = Some(Button::new(t!("ui.restart_to_update")).variant(ButtonVariant::Submit).on_press_tx(actions::install_update).build(k).cursor(Cursor::Pointer).key("update-restart").default_button());
+            primary = Some(Button::new(t!("ui.restart_to_update")).variant(ButtonVariant::Submit).on_press(actions::install_update).build(k).cursor(Cursor::Pointer).key("update-restart").default_button());
         }
         DownloadState::Installing => {
             extra.push(text(t!("ui.preparing_to_restart")).font(k.ty.text_xsmall).color(k.c.text_muted));
@@ -2902,7 +4366,7 @@ fn update_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
                     primary = Some(
                         Button::new(t!("ui.download_from_github"))
                             .variant(ButtonVariant::Submit)
-                            .on_press_tx(move |_: &mut State, tx: &mut Tx| {
+                            .on_press(move |_: &mut State, tx: &mut Tx| {
                                 let _ = tx.open_url(&gh_url);
                             })
                             .build(k)
@@ -2926,7 +4390,7 @@ fn update_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .center_y()
         .radius(4.0)
         .cursor(Cursor::Pointer)
-        .on_press_tx(move |_: &mut State, tx: &mut Tx| {
+        .on_press(move |_: &mut State, tx: &mut Tx| {
             let _ = tx.open_url(&notes_url);
         })
         .child(text(t!("ui.release_notes")).font(k.ty.text_xsmall_medium).color(k.c.text_accent))
@@ -3507,8 +4971,8 @@ fn account_configure_body(
                 .gap(8.0)
                 .center_y()
                 .child(el().grow(1.0))
-                .child(Button::new(t!("common.cancel")).variant(ButtonVariant::Neutral).on_press_tx(close_account_win).build(k).cursor(Cursor::Pointer))
-                .child(Button::new(t!("common.connect_in_browser")).variant(ButtonVariant::Submit).on_press_tx(crate::servers::submit_google).build(k).cursor(Cursor::Pointer).default_button());
+                .child(Button::new(t!("common.cancel")).variant(ButtonVariant::Neutral).on_press(close_account_win).build(k).cursor(Cursor::Pointer))
+                .child(Button::new(t!("common.connect_in_browser")).variant(ButtonVariant::Submit).on_press(crate::servers::submit_google).build(k).cursor(Cursor::Pointer).default_button());
             (inner, actions)
         }
         Provider::Mega => {
@@ -3569,7 +5033,7 @@ fn account_configure_body(
                 .gap(8.0)
                 .center_y()
                 .child(el().grow(1.0))
-                .child(Button::new(t!("common.cancel")).variant(ButtonVariant::Neutral).on_press_tx(close_account_win).build(k).cursor(Cursor::Pointer))
+                .child(Button::new(t!("common.cancel")).variant(ButtonVariant::Neutral).on_press(close_account_win).build(k).cursor(Cursor::Pointer))
                 .child(connect);
             (inner, actions)
         }
@@ -3793,7 +5257,7 @@ fn account_configure_body(
                 .gap(8.0)
                 .center_y()
                 .child(el().grow(1.0))
-                .child(Button::new(t!("common.cancel")).variant(ButtonVariant::Neutral).on_press_tx(close_account_win).build(k).cursor(Cursor::Pointer))
+                .child(Button::new(t!("common.cancel")).variant(ButtonVariant::Neutral).on_press(close_account_win).build(k).cursor(Cursor::Pointer))
                 .child(save_el);
             (inner, actions)
         }
@@ -3980,7 +5444,26 @@ fn conflict_dialog(k: &Kit, prompt: &conflict::Prompt, layer: &mut Vec<El>) {
         .child(file)
         .child(text(lead).font(k.ty.text_small).color(k.c.text_muted).wrap().w_full().min_w(0.0))
         .child(options);
-    let foot = dialog_foot(lead_el, vec![Button::new(t!("common.cancel")).variant(ButtonVariant::Neutral).on_press(cancel).build(k).cursor(Cursor::Pointer).key("conflict-cancel")], k);
+    let mut buttons = Vec::new();
+    if prompt.can_compare() {
+        buttons.push(
+            Button::new(t!("compare.compare"))
+                .variant(ButtonVariant::Neutral)
+                .on_press(|s: &mut State| crate::compare::open_from_conflict(s))
+                .build(k)
+                .cursor(Cursor::Pointer)
+                .key("conflict-compare"),
+        );
+    }
+    buttons.push(
+        Button::new(t!("common.cancel"))
+            .variant(ButtonVariant::Neutral)
+            .on_press(cancel)
+            .build(k)
+            .cursor(Cursor::Pointer)
+            .key("conflict-cancel"),
+    );
+    let foot = dialog_foot(lead_el, buttons, k);
     page_dialog(k, "conflict", modal_title, 540.0, dialog_head(k, modal_title, cancel), content, foot, cancel, layer);
 }
 
@@ -4014,14 +5497,14 @@ fn item_list(s: &State, k: &Kit, loc: &Location, items: &[crate::model::Entry]) 
 }
 
 /// A name field for an item of `loc`, kept to the longest name the place takes: on Windows' own
-/// disks 255 characters, so typing stops there and a paste is cut to fit. Clouds and servers
-/// keep their own limits, which their answers report; Linux and macOS count bytes, not
-/// characters, so they keep the check the system does.
-fn name_limit(field: El, loc: &Location) -> El {
-    if cfg!(windows) && loc.is_local() { field.max_len(WINDOWS_NAME_MAX) } else { field }
+/// disks 255 UTF-16 units, as Windows counts them (an emoji takes two), so typing stops there and
+/// a paste is cut to fit. Clouds and servers keep their own limits, which their answers report;
+/// Linux and macOS count bytes, not characters, so they keep the check the system does.
+pub(crate) fn name_limit(field: El, loc: &Location) -> El {
+    if cfg!(windows) && loc.is_local() { field.input_budget(rune::InputBudget::utf16(WINDOWS_NAME_MAX)) } else { field }
 }
 
-/// The characters a file or folder name holds on Windows' own disks.
+/// The UTF-16 units a file or folder name holds on Windows' own disks.
 const WINDOWS_NAME_MAX: usize = 255;
 
 /// The colours and font of the in-place rename field, copied out of the kit so the row builder
@@ -4360,7 +5843,7 @@ fn props_dialog(s: &State, k: &Kit, p: &actions::Props, layer: &mut Vec<El>) {
                                     row().w_full().justify_end().child(
                                         Button::new(t!("ui.open_in_google_drive"))
                                             .variant(ButtonVariant::Neutral)
-                                            .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                                            .on_press(move |s: &mut State, tx: &mut Tx| {
                                                 if let Err(e) = tx.open_url(&url) {
                                                     crate::fail(s, tr!("common.couldnt_open_the_browser_error", error = format!("{:?}", e)));
                                                 }
@@ -4477,6 +5960,64 @@ pub(crate) fn entry_icon(s: &State, loc: &Location, e: &crate::model::Entry, siz
     shell_icon(s, sysicons::key_for(e, loc).as_ref(), fallback, size)
 }
 
+/// Renders either the decoded local photo/video thumbnail inside a subtle rounded card (Option A)
+/// with a discrete corner badge on videos, or falls back to `entry_icon`.
+fn grid_tile_artwork(
+    s: &State,
+    k: &Kit,
+    loc: &Location,
+    e: &crate::model::Entry,
+    icon_size: f32,
+    thumb_px: u32,
+    shows_thumbs: bool,
+) -> El {
+    if shows_thumbs
+        && let Some((path, _)) = crate::thumbnails::local_thumb_target(loc, e, s.previews.heif_unavailable)
+    {
+        let key = crate::thumbnails::key_for(e, path, thumb_px);
+        if let crate::thumbnails::ThumbLookup::Ready(art) = s.thumbs.lookup(&key) {
+            let pad = if icon_size >= 80.0 { 3.0 } else { 2.0 };
+            let inner_r = if icon_size >= 80.0 { 4.0 } else { 3.0 };
+            let mut slot = row()
+                .size(icon_size, icon_size)
+                .padding(pad)
+                .center()
+                .radius(k.radius.sm)
+                .clip_rounded(k.radius.sm)
+                .fill(k.alpha(k.c.text_base, if k.dark { 0.055 } else { 0.035 }))
+                .border(1.0, k.alpha(k.c.text_base, if k.dark { 0.10 } else { 0.075 }))
+                .child(
+                    el().w_full()
+                        .h_full()
+                        .radius(inner_r)
+                        .clip_rounded(inner_r)
+                        .pixels_fit(&art.pixels, rune::SurfaceFit::Fit),
+                );
+            if art.kind == crate::thumbnails::ThumbKind::Video {
+                let (inset, badge_h, badge_px, glyph_sz) = if icon_size >= 140.0 {
+                    (6.0, 20.0, 6.0, 12.0)
+                } else if icon_size >= 80.0 {
+                    (4.0, 18.0, 5.0, 10.0)
+                } else {
+                    (2.0, 14.0, 4.0, 9.0)
+                };
+                let badge = row()
+                    .pin(None, None, Some(inset), Some(inset))
+                    .h(badge_h)
+                    .px(badge_px)
+                    .center()
+                    .radius(badge_h / 2.0)
+                    .fill(k.dark_a(0.76))
+                    .border(1.0, k.alpha(Color::WHITE, 0.24))
+                    .child(icon(&icons::FILM, glyph_sz).color(Color::WHITE));
+                slot = slot.child(badge);
+            }
+            return slot;
+        }
+    }
+    entry_icon(s, loc, e, icon_size)
+}
+
 fn kind_icon(kind: Kind) -> &'static Icon {
     match kind {
         Kind::Folder => &icons::FOLDER,
@@ -4515,9 +6056,267 @@ fn tool<F: Fn(&mut State, &mut Tx) + 'static>(k: &Kit, key: &str, glyph: &'stati
         .child(icon(glyph, 18.0).color(ink).opacity(if enabled { 1.0 } else { 0.45 }))
         .child(text(label.to_string()).font(k.ty.text_small).color(ink));
     if enabled {
-        b = b.hover(k.c.hover).press(k.c.pressed).cursor(Cursor::Pointer).on_press_tx(f);
+        b = b.hover(k.c.hover).press(k.c.pressed).cursor(Cursor::Pointer).on_press(f);
     }
     b
+}
+
+/// Visualizar: one, two or four panes, from its menu. `compact` draws the icon alone, as in the
+/// title bar of file explorer mode.
+fn view_button(s: &State, k: &Kit, layer: &mut Vec<El>, compact: bool) -> El {
+    let view_label = t!("ui.view");
+    let view_anchor = "toolbar-view";
+    let view_open = s.view_menu_open;
+    let view_btn = row()
+        .key(view_anchor)
+        .role("button")
+        .label(view_label)
+        .help(t!("ui.choose_the_pane_layout"))
+        .h(30.0)
+        .px(if compact { 7.0 } else { 8.0 })
+        .gap(if compact { 4.0 } else { 6.0 })
+        .center_y()
+        .radius(k.radius.sm)
+        .fill(if view_open { k.c.hover } else { Color::TRANSPARENT })
+        .hover(k.c.hover)
+        .press(k.c.pressed)
+        .cursor(Cursor::Pointer)
+        .on_press(|s: &mut State| {
+            let next = !s.view_menu_open;
+            crate::tabs::close_picker_filter(s);
+            s.menu = None;
+            s.tree_menu = None;
+            s.address_menu = None;
+            s.tab_menu = None;
+            s.view_mode_menu = None;
+            s.search_scope_menu = None;
+            s.more_menu_open = false;
+            s.view_menu_open = next;
+        })
+        .child(icon(&icons::VIEW_MONITOR, 16.0).color(k.c.text_base))
+        .children((!compact).then(|| text(view_label).font(k.ty.text_small).color(k.c.text_base)))
+        .child(icon(&icons::CHEVRON_DOWN, 12.0).color(k.c.icon_muted));
+
+    if view_open {
+        layer.push(rune_kit::scrim("view-menu-scrim", |s: &mut State| s.view_menu_open = false));
+        let dropdown_bg = if k.dark { rune::oklch(0.22, 0.008, 255.0) } else { k.c.bg_base };
+        let mut menu = col().key("view-menu").w(196.0).padding(4.0).gap(2.0);
+        for layout in crate::settings::PaneLayout::ALL {
+            let selected = s.settings.pane_layout == layout;
+            let item = row()
+                .key(format!("view-opt-{layout:?}"))
+                .role("menuitem")
+                .label(layout.label())
+                .checked(selected)
+                .w_full()
+                .h(32.0)
+                .px(10.0)
+                .gap(10.0)
+                .center_y()
+                .radius(k.radius.sm)
+                .fill(if selected { k.alpha(k.c.text_accent, if k.dark { 0.20 } else { 0.10 }) } else { Color::TRANSPARENT })
+                .hover(k.c.hover)
+                .cursor(Cursor::Pointer)
+                // The panes take their new places at once, without sliding there.
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    tx.instant();
+                    crate::set_pane_layout(s, layout);
+                })
+                .child(icon(layout.icon(), 16.0).color(if selected { k.c.text_accent } else { k.c.icon_muted }))
+                .child(text(layout.label()).font(if selected { k.ty.text_small_medium } else { k.ty.text_small }).color(k.c.text_base).grow(1.0));
+            menu = menu.child(item);
+        }
+        let surface = menu
+            .radius(k.radius.md)
+            .fill(dropdown_bg)
+            .border(1.0, k.c.border_weak)
+            .box_shadow(rune::Shadow { y: 6.0, blur: 18.0, color: k.dark_a(0.32), ..Default::default() });
+        layer.push(rune_kit::popover::anchored(k, surface, view_anchor, if compact { rune_kit::Placement::BottomEnd } else { rune_kit::Placement::BottomStart }, 4.0));
+    }
+    view_btn
+}
+
+/// Atualizar, for what the window shows: the active pane's folder, the accounts' storage, the
+/// folders to sync, the scheduled tasks.
+fn reload_tool(s: &State, k: &Kit) -> El {
+    let refresh_help = match s.main_tab {
+        MainTab::Explore => t!("ui.reload_the_current_folder"),
+        MainTab::Accounts => t!("ui.refresh_storage_usage_across_accounts"),
+        MainTab::Sync => t!("ui.compare_configured_folders"),
+        MainTab::Tasks => t!("ui.reload_the_scheduled_tasks"),
+    };
+    tool(k, "reload-all", &icons::REFRESH, t!("common.refresh"), true, |s: &mut State, _| match s.main_tab {
+        MainTab::Explore => {
+            if !s.tabs[s.active].is_picker() {
+                refresh(s, s.active);
+            }
+        }
+        MainTab::Accounts => crate::refresh_all_quotas(s),
+        MainTab::Sync => crate::sync::start_compare(s),
+        MainTab::Tasks => crate::tasks_ui::reload(s),
+    })
+    .help(refresh_help)
+    .help_keys(["F5"])
+}
+
+/// The title bar of file explorer mode (Opções, Experimental). In Explorar it is the top panes'
+/// tabs, each strip right over its pane, the last one ending in Visualizar and the ⋯ menu before
+/// the window's own buttons; the empty stretches move the window. In Contas, Sincronizar and
+/// Agendar it leads back to Explorar beside the screen's name.
+fn explorer_titlebar(s: &State, k: &Kit, insets: rune::ChromeInsets, layer: &mut Vec<El>) -> El {
+    if s.main_tab != MainTab::Explore {
+        let (glyph, title): (&'static Icon, &str) = match s.main_tab {
+            MainTab::Accounts => (&icons::TAB_ACCOUNTS, t!("common.accounts")),
+            MainTab::Sync => (&icons::TAB_SYNC, t!("ui.sync")),
+            _ => (&crate::tasks_ui::TAB_ICON, t!("ui.scheduled_tasks")),
+        };
+        let back_label = t!("ui.back_to_explore");
+        let back = k
+            .interactive(
+                row()
+                    .key("title-back")
+                    .role("button")
+                    .label(back_label)
+                    .help(back_label)
+                    .focusable(true)
+                    .focus_ring(2.0, 1.0, k.c.border_focus)
+                    .size(32.0, 30.0)
+                    .center()
+                    .radius(k.radius.sm)
+                    .hover(k.c.hover)
+                    .press(k.c.pressed)
+                    .cursor(Cursor::Pointer),
+            )
+            .on_press(|s: &mut State| crate::set_main_tab(s, MainTab::Explore))
+            .child(icon(&icons::BACK, 16.0).color(k.c.text_base));
+        let lead = row()
+            .gap(8.0)
+            .center_y()
+            .child(back)
+            .child(icon(glyph, 16.0).color(k.c.icon_muted))
+            .child(text(title).font(k.ty.text_small_medium).color(k.c.text_base));
+        return rune_kit::WindowTitlebar::from_insets(insets)
+            .key("main-titlebar")
+            .leading_padding(6.0)
+            .fill(Color::TRANSPARENT)
+            .leading(lead)
+            .trailing(update_toolbar_pill(s, k))
+            .trailing(reload_tool(s, k))
+            .trailing(more_button(s, k, layer))
+            .build(k);
+    }
+    let height = if insets.height > 0.0 { insets.height } else { 40.0 };
+    let panes = title_panes(s);
+    // Laid out as the panes are (`panes`): against the window's sides, with the 40 point gutter
+    // between two, so each strip and what ends it sit right over its pane.
+    let mut band = row().key("main-titlebar").role("toolbar").w_full().h(height).items_end().window_drag();
+    for (i, &p) in panes.iter().enumerate() {
+        if i > 0 {
+            band = band.child(el().w(40.0).h_full());
+        }
+        let border = pane_border(s, k, p);
+        let slot = TitleSlot { height, lead: if i == 0 { insets.leading } else { 0.0 }, first: i == 0 };
+        // Tabs past the strip's width are cut off rather than pushing on what follows them.
+        let strip = row().w(0.0).grow(1.0).min_w(0.0).h_full().clip_rounded(0.0).child(tab_strip(s, k, p, border, Some(slot)));
+        let mut over_pane = row().key(format!("title-pane-{p}")).w(0.0).grow(1.0).min_w(0.0).h_full().child(strip);
+        if i + 1 == panes.len() {
+            // The last strip ends in the window's buttons, which never shrink: Visualizar and ⋯
+            // stay whole however many tabs are open, ⋯ being the only way to Contas and Opções.
+            over_pane = over_pane.child(
+                row()
+                    .key("title-controls")
+                    // Visualizar, ⋯ and the window's buttons, which a dragged tab keeps clear of.
+                    .on_layout_tx(|s: &mut State, r: [f32; 4], tx: &mut Tx| {
+                        s.title_clear[1] = r;
+                        tx.live_only();
+                    })
+                    .h_full()
+                    .gap(2.0)
+                    .center_y()
+                    .border_sides([0.0, 0.0, 1.0, 0.0], border)
+                    .child(update_toolbar_pill(s, k))
+                    .child(view_button(s, k, layer, true))
+                    .child(more_button(s, k, layer))
+                    // Room for the window's own buttons, which Rune draws over this corner.
+                    .child(el().w(insets.trailing + 4.0)),
+            );
+        }
+        band = band.child(over_pane);
+    }
+    band
+}
+
+/// The ⋯ of file explorer mode's title bar: Contas, Sincronizar, Agendar and Opções, which the
+/// row of buttons holds otherwise. A dot on it while one of them is busy, as their buttons show.
+fn more_button(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+    let anchor = "title-more";
+    let open = s.more_menu_open;
+    let waiting_oauth = s.login.is_some() || s.servers.onedrive.login.is_some() || s.servers.dropbox_login.is_some();
+    let tasks_running = s.tasks.sched.running.is_some() || s.tasks.sched.background_task().is_some();
+    let label = t!("ui.more");
+    let mut button = k
+        .interactive(
+            row()
+                .key(anchor)
+                .role("button")
+                .label(label)
+                .help(label)
+                .focusable(true)
+                .focus_ring(2.0, 1.0, k.c.border_focus)
+                .size(32.0, 30.0)
+                .center()
+                .radius(k.radius.sm)
+                .fill(if open { k.c.hover } else { Color::TRANSPARENT })
+                .hover(k.c.hover)
+                .press(k.c.pressed)
+                .cursor(Cursor::Pointer),
+        )
+        .on_press(|s: &mut State| {
+            let next = !s.more_menu_open;
+            crate::tabs::close_picker_filter(s);
+            s.menu = None;
+            s.tree_menu = None;
+            s.address_menu = None;
+            s.tab_menu = None;
+            s.view_mode_menu = None;
+            s.search_scope_menu = None;
+            s.view_menu_open = false;
+            s.more_menu_open = next;
+        })
+        .child(icon(&icons::MORE, 18.0).color(k.c.text_base));
+    if waiting_oauth || s.sync.is_busy() || tasks_running {
+        button = button.child(el().pin(None, Some(5.0), Some(5.0), None).size(6.0, 6.0).radius(3.0).fill(k.c.text_accent));
+    }
+    if open {
+        let total_accounts = s.accounts.len() + s.servers.list.iter().filter(|sv| !is_encrypted(sv)).count();
+        let item = |key: &str, glyph: &'static Icon, name: &str, hint: Option<String>, tab: MainTab| {
+            crate::rules_ui::rename_menu_row(k, key.to_string(), Some(icon(glyph, 15.0).color(k.c.icon_muted)), name.to_string(), hint, false, move |s: &mut State| {
+                crate::set_main_tab(s, tab)
+            })
+        };
+        let rows = col()
+            .w_full()
+            .padding(5.0)
+            .child(item("more-accounts", &icons::TAB_ACCOUNTS, t!("common.accounts"), (total_accounts > 0).then(|| total_accounts.to_string()), MainTab::Accounts))
+            .child(item("more-sync", &icons::TAB_SYNC, t!("ui.sync"), None, MainTab::Sync))
+            .child(item("more-tasks", &crate::tasks_ui::TAB_ICON, t!("ui.scheduled_tasks"), tasks_running.then(|| tn!("ui.n_running", 1)), MainTab::Tasks))
+            .child(crate::rules_ui::rename_menu_line(k))
+            .child(crate::rules_ui::rename_menu_row(
+                k,
+                "more-options".to_string(),
+                Some(icon(&icons::SETTINGS, 15.0).color(k.c.icon_muted)),
+                t!("common.options").to_string(),
+                None,
+                false,
+                |s: &mut State| {
+                    s.more_menu_open = false;
+                    s.dialog = Some(Dialog::Options(Box::new(crate::settings::OptionsView::open(crate::settings::OptionsTab::General, &s.settings))));
+                },
+            ));
+        let surface = popup_surface(k, col().key("more-menu").role("menu").w(220.0)).child(rows).modal(true, |s: &mut State| s.more_menu_open = false);
+        layer.push(rune_kit::popover::anchored(k, surface, anchor, rune_kit::Placement::BottomEnd, 4.0));
+    }
+    button
 }
 
 fn toolbar(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -4599,80 +6398,8 @@ fn toolbar(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
 
     // One task runs at a time across the app.
     let tasks_running = (s.tasks.sched.running.is_some() || s.tasks.sched.background_task().is_some()).then(|| tn!("ui.n_running", 1));
-    let refresh_help = match s.main_tab {
-        MainTab::Explore => t!("ui.reload_the_current_folder"),
-        MainTab::Accounts => t!("ui.refresh_storage_usage_across_accounts"),
-        MainTab::Sync => t!("ui.compare_configured_folders"),
-        MainTab::Tasks => t!("ui.reload_the_scheduled_tasks"),
-    };
 
-    let view_label = t!("ui.view");
-    let view_anchor = "toolbar-view";
-    let view_open = s.view_menu_open;
-    let view_btn = row()
-        .key(view_anchor)
-        .role("button")
-        .label(view_label)
-        .help(t!("ui.choose_the_pane_layout"))
-        .h(30.0)
-        .px(8.0)
-        .gap(6.0)
-        .center_y()
-        .radius(k.radius.sm)
-        .fill(if view_open { k.c.hover } else { Color::TRANSPARENT })
-        .hover(k.c.hover)
-        .press(k.c.pressed)
-        .cursor(Cursor::Pointer)
-        .on_press(|s: &mut State| {
-            let next = !s.view_menu_open;
-            crate::tabs::close_picker_filter(s);
-            s.menu = None;
-            s.tree_menu = None;
-            s.address_menu = None;
-            s.view_mode_menu = None;
-            s.search_scope_menu = None;
-            s.view_menu_open = next;
-        })
-        .child(icon(&icons::VIEW_MONITOR, 16.0).color(k.c.text_base))
-        .child(text(view_label).font(k.ty.text_small).color(k.c.text_base))
-        .child(icon(&icons::CHEVRON_DOWN, 12.0).color(k.c.icon_muted));
-
-    if view_open {
-        layer.push(rune_kit::scrim("view-menu-scrim", |s: &mut State| s.view_menu_open = false));
-        let dropdown_bg = if k.dark { rune::oklch(0.22, 0.008, 255.0) } else { k.c.bg_base };
-        let mut menu = col().key("view-menu").w(196.0).padding(4.0).gap(2.0);
-        for layout in crate::settings::PaneLayout::ALL {
-            let selected = s.settings.pane_layout == layout;
-            let item = row()
-                .key(format!("view-opt-{layout:?}"))
-                .role("menuitem")
-                .label(layout.label())
-                .checked(selected)
-                .w_full()
-                .h(32.0)
-                .px(10.0)
-                .gap(10.0)
-                .center_y()
-                .radius(k.radius.sm)
-                .fill(if selected { k.alpha(k.c.text_accent, if k.dark { 0.20 } else { 0.10 }) } else { Color::TRANSPARENT })
-                .hover(k.c.hover)
-                .cursor(Cursor::Pointer)
-                // The panes take their new places at once, without sliding there.
-                .on_press_tx(move |s: &mut State, tx: &mut Tx| {
-                    tx.instant();
-                    crate::set_pane_layout(s, layout);
-                })
-                .child(icon(layout.icon(), 16.0).color(if selected { k.c.text_accent } else { k.c.icon_muted }))
-                .child(text(layout.label()).font(if selected { k.ty.text_small_medium } else { k.ty.text_small }).color(k.c.text_base).grow(1.0));
-            menu = menu.child(item);
-        }
-        let surface = menu
-            .radius(k.radius.md)
-            .fill(dropdown_bg)
-            .border(1.0, k.c.border_weak)
-            .box_shadow(rune::Shadow { y: 6.0, blur: 18.0, color: k.dark_a(0.32), ..Default::default() });
-        layer.push(rune_kit::popover::anchored(k, surface, view_anchor, rune_kit::Placement::BottomStart, 4.0));
-    }
+    let view_btn = view_button(s, k, layer, false);
 
     row()
         .key("toolbar")
@@ -4688,20 +6415,7 @@ fn toolbar(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(nav_tab("tab-sync", MainTab::Sync, &icons::TAB_SYNC, t!("ui.sync"), None, s.sync.is_busy(), None))
         .child(nav_tab("tab-tasks", MainTab::Tasks, &crate::tasks_ui::TAB_ICON, t!("ui.scheduled_tasks"), None, false, tasks_running))
         .child(sep())
-        .child(
-            tool(k, "reload-all", &icons::REFRESH, t!("common.refresh"), true, |s: &mut State, _| match s.main_tab {
-                MainTab::Explore => {
-                    if !s.tabs[s.active].is_picker() {
-                        refresh(s, s.active);
-                    }
-                }
-                MainTab::Accounts => crate::refresh_all_quotas(s),
-                MainTab::Sync => crate::sync::start_compare(s),
-                MainTab::Tasks => crate::tasks_ui::reload(s),
-            })
-            .help(refresh_help)
-            .help_keys(["F5"]),
-        )
+        .child(reload_tool(s, k))
         .child(view_btn)
         .child(el().grow(1.0))
         .child(update_toolbar_pill(s, k))
@@ -4783,6 +6497,79 @@ impl HubCard {
     }
 }
 
+/// An account's storage as Google reported it, for its card in Contas, its bar in the tree and
+/// its tile in Este Computador.
+pub(crate) fn drive_quota(s: &State, email: &str) -> HubQuota {
+    match s.quotas.get(email) {
+        Some(Some(q)) => match (q.limit.filter(|&l| l > 0), q.free()) {
+            (Some(total), Some(free)) => HubQuota::Known {
+                total,
+                free,
+                used_frac: (q.usage as f64 / total as f64).clamp(0.0, 1.0) as f32,
+                help: quota_help(*q),
+            },
+            _ => HubQuota::UnlimitedUsed { used: q.usage, help: quota_help(*q) },
+        },
+        Some(None) | None => HubQuota::Loading,
+    }
+}
+
+/// A server account's storage as its service reported it, or what stands for it where there is
+/// no quota (B2 pays as it goes, Telegram has no limit, a server shows its address).
+pub(crate) fn server_quota(s: &State, sv: &openexplorer_remote::Server) -> HubQuota {
+    use crate::servers::Provider;
+    match Provider::of_server(sv) {
+        Provider::OneDrive => match s.servers.onedrive.quotas.get(&sv.id) {
+            Some(Some(q)) if q.total > 0 => HubQuota::Known {
+                total: q.total,
+                free: q.remaining,
+                used_frac: (q.used as f64 / q.total as f64).clamp(0.0, 1.0) as f32,
+                help: tr!("common.used_size_of_whole_size", size = format_size(q.used), whole_size = whole_size(q.total)),
+            },
+            Some(Some(q)) => HubQuota::UnlimitedUsed {
+                used: q.used,
+                help: tr!("ui.used_size", size = format_size(q.used)),
+            },
+            Some(None) | None => HubQuota::Loading,
+        },
+        Provider::Dropbox => match s.servers.dropbox_quotas.get(&sv.id) {
+            Some(Some(q)) if q.total > 0 => {
+                let free = q.total.saturating_sub(q.used);
+                HubQuota::Known {
+                    total: q.total,
+                    free,
+                    used_frac: (q.used as f64 / q.total as f64).clamp(0.0, 1.0) as f32,
+                    help: tr!("common.used_size_of_whole_size", size = format_size(q.used), whole_size = whole_size(q.total)),
+                }
+            }
+            Some(Some(q)) => HubQuota::UnlimitedUsed {
+                used: q.used,
+                help: tr!("ui.used_size", size = format_size(q.used)),
+            },
+            Some(None) | None => HubQuota::Loading,
+        },
+        Provider::Mega => match s.servers.mega_quotas.get(&sv.id) {
+            Some(Some(q)) if q.total > 0 => {
+                let free = q.total.saturating_sub(q.used);
+                HubQuota::Known {
+                    total: q.total,
+                    free,
+                    used_frac: (q.used as f64 / q.total as f64).clamp(0.0, 1.0) as f32,
+                    help: crate::mega::quota_help(*q),
+                }
+            }
+            Some(Some(q)) => HubQuota::UnlimitedUsed {
+                used: q.used,
+                help: crate::mega::quota_help(*q),
+            },
+            Some(None) | None => HubQuota::Loading,
+        },
+        Provider::B2 => HubQuota::Info(t!("ui.pay_as_you_go_storage").into()),
+        Provider::Telegram => HubQuota::Info(t!("ui.unlimited_storage_private_channel").into()),
+        Provider::Nextcloud | Provider::OwnCloud | Provider::Sftp | Provider::Ftp | Provider::WebDav | Provider::GoogleDrive | Provider::Service(_) => HubQuota::Info(sv.address()),
+    }
+}
+
 pub(crate) fn hub_cards(s: &State) -> Vec<HubCard> {
     use crate::servers::Provider;
     use openexplorer_remote::Protocol;
@@ -4792,18 +6579,7 @@ pub(crate) fn hub_cards(s: &State) -> Vec<HubCard> {
     // 1. Google Drive accounts
     for a in &s.accounts {
         let user_name = (!a.name.trim().is_empty() && !a.name.eq_ignore_ascii_case(&a.email)).then(|| a.name.clone());
-        let quota = match s.quotas.get(&a.email) {
-            Some(Some(q)) => match (q.limit.filter(|&l| l > 0), q.free()) {
-                (Some(total), Some(free)) => HubQuota::Known {
-                    total,
-                    free,
-                    used_frac: (q.usage as f64 / total as f64).clamp(0.0, 1.0) as f32,
-                    help: quota_help(*q),
-                },
-                _ => HubQuota::UnlimitedUsed { used: q.usage, help: quota_help(*q) },
-            },
-            Some(None) | None => HubQuota::Loading,
-        };
+        let quota = drive_quota(s, &a.email);
         let in_pane = |p: usize| matches!(&s.panes[p].loc, Location::Drive { email, .. } if email == &a.email);
         out.push(HubCard {
             key: format!("gdrive:{}", a.email),
@@ -4835,19 +6611,7 @@ pub(crate) fn hub_cards(s: &State) -> Vec<HubCard> {
                     .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case(&email))
                     .map(str::to_string);
                 let drive_name = if business { "OneDrive For Business" } else { "OneDrive" }.to_string();
-                let quota = match s.servers.onedrive.quotas.get(&sv.id) {
-                    Some(Some(q)) if q.total > 0 => HubQuota::Known {
-                        total: q.total,
-                        free: q.remaining,
-                        used_frac: (q.used as f64 / q.total as f64).clamp(0.0, 1.0) as f32,
-                        help: tr!("common.used_size_of_whole_size", size = format_size(q.used), whole_size = whole_size(q.total)),
-                    },
-                    Some(Some(q)) => HubQuota::UnlimitedUsed {
-                        used: q.used,
-                        help: tr!("ui.used_size", size = format_size(q.used)),
-                    },
-                    Some(None) | None => HubQuota::Loading,
-                };
+                let quota = server_quota(s, sv);
                 out.push(HubCard {
                     key: format!("srv:{}", sv.id),
                     provider,
@@ -4867,22 +6631,7 @@ pub(crate) fn hub_cards(s: &State) -> Vec<HubCard> {
                     .map(|m| m.name.trim())
                     .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case(&sv.user))
                     .map(str::to_string);
-                let quota = match s.servers.dropbox_quotas.get(&sv.id) {
-                    Some(Some(q)) if q.total > 0 => {
-                        let free = q.total.saturating_sub(q.used);
-                        HubQuota::Known {
-                            total: q.total,
-                            free,
-                            used_frac: (q.used as f64 / q.total as f64).clamp(0.0, 1.0) as f32,
-                            help: tr!("common.used_size_of_whole_size", size = format_size(q.used), whole_size = whole_size(q.total)),
-                        }
-                    }
-                    Some(Some(q)) => HubQuota::UnlimitedUsed {
-                        used: q.used,
-                        help: tr!("ui.used_size", size = format_size(q.used)),
-                    },
-                    Some(None) | None => HubQuota::Loading,
-                };
+                let quota = server_quota(s, sv);
                 out.push(HubCard {
                     key: format!("srv:{}", sv.id),
                     provider,
@@ -4897,22 +6646,7 @@ pub(crate) fn hub_cards(s: &State) -> Vec<HubCard> {
                 });
             }
             Provider::Mega => {
-                let quota = match s.servers.mega_quotas.get(&sv.id) {
-                    Some(Some(q)) if q.total > 0 => {
-                        let free = q.total.saturating_sub(q.used);
-                        HubQuota::Known {
-                            total: q.total,
-                            free,
-                            used_frac: (q.used as f64 / q.total as f64).clamp(0.0, 1.0) as f32,
-                            help: crate::mega::quota_help(*q),
-                        }
-                    }
-                    Some(Some(q)) => HubQuota::UnlimitedUsed {
-                        used: q.used,
-                        help: crate::mega::quota_help(*q),
-                    },
-                    Some(None) | None => HubQuota::Loading,
-                };
+                let quota = server_quota(s, sv);
                 out.push(HubCard {
                     key: format!("srv:{}", sv.id),
                     provider,
@@ -4934,7 +6668,7 @@ pub(crate) fn hub_cards(s: &State) -> Vec<HubCard> {
                     drive_name: "Backblaze B2".into(),
                     user_name,
                     email_or_addr: sv.user.clone(),
-                    quota: HubQuota::Info(t!("ui.pay_as_you_go_storage").into()),
+                    quota: server_quota(s, sv),
                     open_loc: crate::b2::top(sv),
                     in_pane: std::array::from_fn(&in_pane),
                     edit_id: None,
@@ -4949,7 +6683,7 @@ pub(crate) fn hub_cards(s: &State) -> Vec<HubCard> {
                     drive_name: "Telegram".into(),
                     user_name,
                     email_or_addr: format!("ID {}", sv.user),
-                    quota: HubQuota::Info(t!("ui.unlimited_storage_private_channel").into()),
+                    quota: server_quota(s, sv),
                     open_loc: crate::servers::folder(sv, Vec::new()),
                     in_pane: std::array::from_fn(&in_pane),
                     edit_id: None,
@@ -4963,7 +6697,6 @@ pub(crate) fn hub_cards(s: &State) -> Vec<HubCard> {
                     _ => provider.label(),
                 }
                 .to_string();
-                let addr = sv.address();
                 let user_or_addr = if !sv.user.is_empty() {
                     format!("{}@{}", sv.user, sv.host)
                 } else {
@@ -4980,7 +6713,7 @@ pub(crate) fn hub_cards(s: &State) -> Vec<HubCard> {
                     drive_name,
                     user_name,
                     email_or_addr: user_or_addr,
-                    quota: HubQuota::Info(addr),
+                    quota: server_quota(s, sv),
                     open_loc: crate::servers::folder(sv, Vec::new()),
                     in_pane: std::array::from_fn(&in_pane),
                     edit_id: Some(sv.id.clone()),
@@ -5485,22 +7218,27 @@ fn splitter(k: &Kit, key: &str, thick: f32, way: Split, size: impl Fn(&mut State
 }
 
 /// The explore panes: one full-width pane, two side by side (default), or four in a 2×2 grid.
-/// `backdrop`: Mica shows behind the window (Opções, Experimental).
+/// `backdrop`: Mica shows behind the window (Opções, Experimental). They run to the window's
+/// left, right and bottom edges, as Contas, Sincronizar and Agendar do; only the top keeps a
+/// strip, under the toolbar (see [`window_edges`]).
 fn panes(s: &State, k: &Kit, backdrop: bool, layer: &mut Vec<El>) -> El {
+    s.thumbs.demand.clear_inactive_panes(s.settings.pane_layout.count());
+    // In file explorer mode the top panes' tabs are in the title bar, right above them.
+    let top = if s.settings.explorer_mode { 0.0 } else { 6.0 };
     match s.settings.pane_layout {
         crate::settings::PaneLayout::One => row()
             .key("panes")
             .w_full()
             .grow(1.0)
             .min_h(160.0)
-            .padding(6.0)
+            .pt(top)
             .child(pane(s, k, 0, backdrop, layer)),
         crate::settings::PaneLayout::Two => row()
             .key("panes")
             .w_full()
             .grow(1.0)
             .min_h(160.0)
-            .padding(6.0)
+            .pt(top)
             .child(pane(s, k, 0, backdrop, layer))
             .child(gutter(s, k, 0, 1, false))
             .child(pane(s, k, 1, backdrop, layer)),
@@ -5521,7 +7259,7 @@ fn panes(s: &State, k: &Kit, backdrop: bool, layer: &mut Vec<El>) -> El {
                 .w_full()
                 .grow(1.0)
                 .min_h(260.0)
-                .padding(6.0)
+                .pt(top)
                 .gap(6.0)
                 .child(pair("panes-top", 0, 1, layer))
                 .child(pair("panes-bottom", 2, 3, layer))
@@ -5588,27 +7326,72 @@ fn gutter(s: &State, k: &Kit, left: usize, right: usize, centered: bool) -> El {
 /// The active tab merges seamlessly into the pane body below (no bottom line); inactive tabs
 /// and the inactive "+" button draw only the continuous top border of the pane and highlight
 /// on hover.
-fn tab_strip(s: &State, k: &Kit, p: usize, pane_border: Color) -> El {
+fn tab_strip(s: &State, k: &Kit, p: usize, pane_border: Color, title: Option<TitleSlot>) -> El {
     let tabs = &s.tabs[p];
     let hover_bg = if k.dark { k.alpha(k.c.white, 0.065) } else { k.alpha(k.c.black, 0.055) };
     let top_corners = [6.0, 6.0, 0.0, 0.0];
+    // An open tab first in a pane against the window's left edge leaves its left line and
+    // corner to that edge, as the card below does.
+    let at_left = window_edges(s, p).2;
+    let open_look = |first: bool| {
+        let edge = first && at_left;
+        ([if edge { 0.0 } else { 6.0 }, 6.0, 0.0, 0.0], [1.0, 1.0, 0.0, if edge { 0.0 } else { 1.0 }])
+    };
+    let height = title.as_ref().map_or(30.0, |t| t.height);
+    // The first strip in the title bar with no room for the window's buttons (macOS full screen,
+    // or another system): nothing on the leading side for a dragged tab to keep clear of.
+    let no_lead = title.as_ref().is_some_and(|t| t.first && t.lead <= 0.0);
 
     let mut strip = row()
         .key(format!("pane-tabs-{p}"))
         .w_full()
-        .h(30.0)
+        .h(height)
         .items_end()
-        .min_w(0.0);
+        .min_w(0.0)
+        // Where this strip is, for a tab dragged over it. Only a drag reads it.
+        .on_layout_tx(move |s: &mut State, r: [f32; 4], tx: &mut Tx| {
+            s.strip_rects[p] = r;
+            if no_lead {
+                s.title_clear[0] = [0.0; 4];
+            }
+            tx.live_only();
+        });
+    // In the title bar, clear of the window's own controls on the leading side (macOS), the
+    // pane's top line running under them.
+    if let Some(t) = title.as_ref().filter(|t| t.lead > 0.0) {
+        strip = strip.child(el().w(t.lead).h(height).border_sides([0.0, 0.0, 1.0, 0.0], pane_border).on_layout_tx(
+            // The window's buttons on this side, which a dragged tab keeps clear of.
+            |s: &mut State, r: [f32; 4], tx: &mut Tx| {
+                s.title_clear[0] = r;
+                tx.live_only();
+            },
+        ));
+    }
+
+    let drag = s.tab_drag.as_ref().filter(|d| d.moved);
+    // Where a tab dragged from another pane would land in this strip: a line where the room
+    // made for it begins. The line rides on the tab that slid aside (or "+"), set back by the
+    // slide, so it stays in view when a narrow strip cuts off what slid past its end.
+    let landing = drag.filter(|d| d.from != p).and_then(|d| d.to).filter(|&(q, _)| q == p).map(|(_, at)| at);
+    let room = drag.map_or(0.0, |d| d.room(p));
+    let mark = || el().key(format!("tab-mark-{p}")).absolute(-1.0 - room, 4.0).size(2.0, 22.0).radius(1.0).fill(k.c.text_accent);
 
     for (idx, slot) in tabs.items.iter().enumerate() {
+        let id = slot.id;
         let is_active = tabs.active == Some(idx);
         let loc = tabs.location_of(&s.panes[p], idx);
-        let (icon_key, glyph, label) = crate::tabs::tab_header(s, loc);
+        let (icon_key, glyph, folder) = crate::tabs::tab_header(s, loc);
+        let label = slot.name.clone().unwrap_or_else(|| folder.clone());
 
         let fg = if is_active { k.c.text_base } else { k.c.text_muted };
+        let renaming = s.tab_rename.as_ref().filter(|(q, i, _)| *q == p && *i == id).map(|(_, _, edit)| edit);
+        let name: El = match renaming {
+            Some(edit) => tab_name_field(k, p, edit),
+            None => text(label.clone()).font(k.ty.text_small).color(fg).truncate().max_w(160.0).min_w(0.0),
+        };
 
-        let select_area = row()
-            .key(format!("tab-sel-{p}-{}", slot.id))
+        let mut select_area = row()
+            .key(format!("tab-sel-{p}-{id}"))
             .role("tab")
             .label(label.clone())
             .checked(is_active)
@@ -5617,13 +7400,30 @@ fn tab_strip(s: &State, k: &Kit, p: usize, pane_border: Color) -> El {
             .pr(4.0)
             .gap(6.0)
             .center_y()
-            .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut State| crate::tabs::select_tab(s, p, idx))
+            .cursor(if drag.is_some_and(|d| d.from == p && d.id == id) { Cursor::Grabbing } else { Cursor::Pointer })
+            // Tabs take no focus: the pane holds the keys (Ctrl+T, Ctrl+W, F5…), so it gets it.
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                crate::tabs::select_tab(s, p, idx);
+                s.tab_armed = Some((p, id));
+                tx.focus(pane_key(p), false);
+            })
+            .on_secondary_press(move |s: &mut State, at: rune::PointerPress, tx: &mut Tx| {
+                close_menus(s);
+                s.tab_armed = Some((p, id));
+                s.tab_menu = Some((p, id, at));
+                tx.focus(pane_key(p), false);
+            })
+            // Dragged along the strip it changes place; over another pane's strip it goes there.
+            .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| tab_drag(s, p, id, d, tx))
             .child(shell_icon(s, icon_key.as_ref(), glyph, 15.0))
-            .child(text(label).font(k.ty.text_small).color(fg).truncate().max_w(160.0).min_w(0.0));
+            .child(name);
+        // A tab with a name of its own tells the folder it shows.
+        if slot.name.is_some() {
+            select_area = select_area.help(folder);
+        }
 
         let close_btn = row()
-            .key(format!("tab-close-{p}-{}", slot.id))
+            .key(format!("tab-close-{p}-{id}"))
             .role("button")
             .label(t!("ui.close_tab"))
             .help(t!("ui.close_tab"))
@@ -5634,22 +7434,26 @@ fn tab_strip(s: &State, k: &Kit, p: usize, pane_border: Color) -> El {
             .radius(k.radius.sm)
             .hover(if k.dark { k.alpha(k.c.white, 0.12) } else { k.alpha(k.c.black, 0.09) })
             .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut State| crate::tabs::close_tab(s, p, idx))
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                crate::tabs::close_tab(s, p, idx);
+                tx.focus(pane_key(p), false);
+            })
             .child(icon(k.glyph.close, 10.0).color(if is_active { k.c.icon_muted } else { k.c.icon_faint }));
 
-        let tab = if is_active {
+        let mut tab = if is_active {
+            let (corners, sides) = open_look(idx == 0);
             row()
-                .key(format!("tab-{p}-{}", slot.id))
+                .key(format!("tab-{p}-{id}"))
                 .h(30.0)
                 .center_y()
-                .corners(top_corners)
+                .corners(corners)
                 .fill(k.c.bg_base)
-                .border_sides([1.0, 1.0, 0.0, 1.0], pane_border)
+                .border_sides(sides, pane_border)
                 .child(select_area)
                 .child(close_btn)
         } else {
             row()
-                .key(format!("tab-{p}-{}", slot.id))
+                .key(format!("tab-{p}-{id}"))
                 .h(30.0)
                 .center_y()
                 .corners(top_corners)
@@ -5659,6 +7463,25 @@ fn tab_strip(s: &State, k: &Kit, p: usize, pane_border: Color) -> El {
                 .child(select_area)
                 .child(close_btn)
         };
+        // A middle click closes the tab, as in Explorer and browsers.
+        tab = tab
+            .on_middle_press(move |s: &mut State, _: &mut Tx| crate::tabs::close_tab(s, p, idx))
+            // Where the tab is, for a tab dragged over this strip. Only a drag reads it.
+            .on_layout_tx(move |s: &mut State, r: [f32; 4], tx: &mut Tx| {
+                s.tab_rects.insert((p, id), r);
+                tx.live_only();
+            });
+        match drag {
+            // The tab dragged leaves its place empty: a copy of it follows the pointer above the
+            // whole window (`tab_ghost`), which no strip cuts off.
+            Some(d) if d.from == p && d.id == id => tab = tab.opacity(0.0),
+            // The others slide aside to make room where it would land.
+            Some(d) => tab = tab.offset(d.slide(tabs, p, id), 0.0).animated_changes().motion(crate::anim::ui_spring()),
+            None => {}
+        }
+        if landing == Some(idx) {
+            tab = tab.child(mark());
+        }
 
         strip = strip.child(tab);
     }
@@ -5677,11 +7500,14 @@ fn tab_strip(s: &State, k: &Kit, p: usize, pane_border: Color) -> El {
             .w(48.0)
             .h(30.0)
             .center()
-            .corners(top_corners)
+            .corners(open_look(tabs.items.is_empty()).0)
             .fill(k.c.bg_base)
-            .border_sides([1.0, 1.0, 0.0, 1.0], pane_border)
+            .border_sides(open_look(tabs.items.is_empty()).1, pane_border)
             .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut State| crate::tabs::open_picker(s, p))
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                crate::tabs::open_picker(s, p);
+                tx.focus(pane_key(p), false);
+            })
             .child(icon(&icons::PLUS, 13.0).color(k.c.text_base))
     } else {
         row()
@@ -5699,18 +7525,197 @@ fn tab_strip(s: &State, k: &Kit, p: usize, pane_border: Color) -> El {
             .hover(hover_bg)
             .border_sides([0.0, 0.0, 1.0, 0.0], pane_border)
             .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut State| crate::tabs::open_picker(s, p))
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                crate::tabs::open_picker(s, p);
+                tx.focus(pane_key(p), false);
+            })
             .child(icon(&icons::PLUS, 13.0).color(k.c.icon_muted))
     };
 
-    // Continues the pane's top border cleanly to the right edge.
+    // Continues the pane's top border cleanly to the right edge. Over the pane, a click there
+    // makes the pane the active one and gives it the keys, so Ctrl+T and Ctrl+W act on its
+    // tabs; in the title bar it moves the window instead, which a press of its own would stop.
     let trailing = el()
         .key(format!("tab-trail-{p}"))
         .grow(1.0)
-        .h(30.0)
+        .h(height)
         .border_sides([0.0, 0.0, 1.0, 0.0], pane_border);
+    let trailing = if title.is_some() {
+        trailing
+    } else {
+        trailing.on_press(move |s: &mut State, tx: &mut Tx| {
+            s.active = p;
+            tx.focus(pane_key(p), false);
+        })
+    };
 
+    // Where "+" is, for a tab dragged from another pane: the strip's free room starts after it.
+    let plus = plus.on_layout_tx(move |s: &mut State, r: [f32; 4], tx: &mut Tx| {
+        s.plus_rects[p] = r;
+        tx.live_only();
+    });
+    let plus = if landing.is_some_and(|at| at >= tabs.items.len()) { plus.child(mark()) } else { plus };
+    // "+" makes room too, a tab dragged from another pane landing anywhere in this strip.
+    // While a tab is dragged it glides as the tabs do, back too when the tab leaves the strip.
+    let plus = match drag {
+        Some(_) => plus.offset(if landing.is_some() { room } else { 0.0 }, 0.0).animated_changes().motion(crate::anim::ui_spring()),
+        None => plus,
+    };
     strip.child(plus).child(trailing)
+}
+
+/// The tab being dragged, drawn above the whole window where `TabDrag::ghost` puts it: a strip
+/// clips its own tabs (in the title bar, at the window's buttons), so the tab itself stays in
+/// its place, unseen, and this copy of it follows the pointer anywhere. It takes no input: the
+/// drag stays with the tab pressed.
+fn tab_ghost(s: &State, k: &Kit) -> Option<El> {
+    let d = s.tab_drag.as_ref().filter(|d| d.moved)?;
+    let [x, y, w, h] = d.ghost()?;
+    let tabs = &s.tabs[d.from];
+    let idx = tabs.index_of(d.id)?;
+    let (icon_key, glyph, folder) = crate::tabs::tab_header(s, tabs.location_of(&s.panes[d.from], idx));
+    let label = tabs.items[idx].name.clone().unwrap_or(folder);
+    Some(
+        row()
+            .key("tab-ghost")
+            .absolute(x, y)
+            .size(w, h)
+            .center_y()
+            .fill(k.c.bg_base)
+            .border(1.0, k.alpha(k.c.text_accent, 0.55))
+            .corners([6.0; 4])
+            .box_shadow(rune::Shadow { y: 2.0, blur: 6.0, color: k.dark_a(0.28), ..Default::default() })
+            .inert()
+            // Laid out as the tab is (`tab_strip`): its name, then its close button.
+            .child(
+                row()
+                    .h_full()
+                    .pl(10.0)
+                    .pr(4.0)
+                    .gap(6.0)
+                    .center_y()
+                    .min_w(0.0)
+                    .child(shell_icon(s, icon_key.as_ref(), glyph, 15.0))
+                    .child(text(label).font(k.ty.text_small).color(k.c.text_base).truncate().max_w(160.0).min_w(0.0)),
+            )
+            .child(row().size(18.0, 18.0).mr(5.0).center().child(icon(k.glyph.close, 10.0).color(k.c.icon_muted))),
+    )
+}
+
+/// Closes every menu, for one about to open.
+fn close_menus(s: &mut State) {
+    crate::tabs::close_picker_filter(s);
+    s.menu = None;
+    s.tree_menu = None;
+    s.address_menu = None;
+    s.tab_menu = None;
+    s.view_mode_menu = None;
+    s.search_scope_menu = None;
+    s.view_menu_open = false;
+    s.more_menu_open = false;
+}
+
+/// A tab dragged by `d`: past the click's slop it comes into view and follows the pointer; let
+/// go over a strip it moves there (a copy with Ctrl held over another pane's); Esc, or a let go
+/// anywhere else, leaves it where it was. Never a drag of files: nothing leaves the window.
+fn tab_drag(s: &mut State, p: usize, id: u64, d: &Drag, tx: &mut Tx) {
+    match d.phase {
+        Phase::Down => {
+            s.tab_drag = Some(crate::tabs::TabDrag {
+                from: p,
+                id,
+                dx: 0.0,
+                dy: 0.0,
+                moved: false,
+                to: None,
+                rects: s.tab_rects.clone(),
+                strips: s.strip_rects,
+                pluses: s.plus_rects,
+                keep_clear: if s.settings.explorer_mode { s.title_clear } else { [[0.0; 4]; 2] },
+            });
+        }
+        Phase::Move => {
+            let shown = s.settings.pane_layout.count();
+            let Some(drag) = s.tab_drag.as_mut().filter(|t| t.from == p && t.id == id) else { return };
+            if !drag.moved && d.dx.abs() < 5.0 && d.dy.abs() < 5.0 {
+                return;
+            }
+            let first = !drag.moved;
+            drag.moved = true;
+            drag.dx = d.dx;
+            drag.dy = d.dy;
+            drag.to = drag.landing(&s.tabs, shown);
+            if first {
+                s.tab_menu = None;
+                s.tab_armed = Some((p, id));
+                if let Some(idx) = s.tabs[p].index_of(id) {
+                    crate::tabs::select_tab(s, p, idx);
+                }
+            }
+        }
+        Phase::Up => {
+            let Some(drag) = s.tab_drag.take() else { return };
+            if d.cancelled() || !drag.moved {
+                return;
+            }
+            let to = drag.to.map_or(p, |(q, _)| q);
+            crate::tabs::drop_tab(s, drag, tx.mods().ctrl);
+            if s.tab_armed.is_some_and(|(q, _)| q == p) && to != p {
+                s.tab_armed = None;
+            }
+            tx.focus(pane_key(to), false);
+        }
+    }
+}
+
+/// The field a tab's name is typed in (Rename tab): Enter or a press outside keeps the name,
+/// Esc leaves the tab as it was. An empty name gives the tab back its folder's.
+fn tab_name_field(k: &Kit, p: usize, edit: &rune::TextEdit) -> El {
+    let field = rune::text_input(edit, k.ty.text_small)
+        .single_line()
+        .key(format!("tab-name-{p}"))
+        .label(t!("ui.tab_name"))
+        .w(140.0)
+        .color(k.c.text_base)
+        .caret(k.c.text_base, k.alpha(k.c.text_accent, 0.3))
+        // Gone (the field shows no more), the edit lands in a field no one shows.
+        .on_edit(|s: &mut State| match &mut s.tab_rename {
+            Some(r) => &mut r.2,
+            None => &mut s.name_edit,
+        })
+        .on_submit(move |s: &mut State, tx: &mut Tx| {
+            crate::tabs::commit_rename(s);
+            tx.focus(pane_key(p), false);
+        })
+        .on_input_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+            if ev.key == rune::Key::Escape {
+                s.tab_rename = None;
+                tx.focus(pane_key(p), false);
+                true
+            } else {
+                false
+            }
+        })
+        .autofocus();
+    row()
+        .key(format!("tab-name-box-{p}"))
+        .h(20.0)
+        .px(4.0)
+        .center_y()
+        .radius(5.0)
+        .fill(k.c.bg_base)
+        .border(1.0, k.c.border_focus)
+        .child(field)
+        .modal(true, crate::tabs::commit_rename)
+}
+
+/// What a tab strip in the title bar needs (file explorer mode): the bar's height and the room
+/// the window's controls take before it.
+struct TitleSlot {
+    height: f32,
+    lead: f32,
+    /// The strip at the window's leading edge, where `lead` is.
+    first: bool,
 }
 
 /// The "+" new-tab view inside pane `p`: provider filter, search box, "Registrar conta",
@@ -6097,18 +8102,37 @@ fn new_tab_picker(s: &State, k: &Kit, p: usize, layer: &mut Vec<El>) -> El {
     content
 }
 
-pub(crate) fn pane(s: &State, k: &Kit, p: usize, backdrop: bool, layer: &mut Vec<El>) -> El {
-    let pane = &s.panes[p];
-    let is_picker = s.tabs[p].is_picker();
-    let drop_over = !is_picker && pane.drop_over;
-    let border = if drop_over {
+/// The line around pane `p` and its tabs: the accent while a drop would land there, a hint of
+/// it on the active pane.
+fn pane_border(s: &State, k: &Kit, p: usize) -> Color {
+    if !s.tabs[p].is_picker() && s.panes[p].drop_over {
         k.c.text_accent
     } else if s.active == p {
         // Just a hint of the accent: the active pane shouldn't shout.
         k.alpha(k.c.border_focus, 0.3)
     } else {
         k.c.border_weak
-    };
+    }
+}
+
+/// The panes whose tabs sit in the title bar in file explorer mode: the top row's.
+fn title_panes(s: &State) -> &'static [usize] {
+    match s.settings.pane_layout {
+        crate::settings::PaneLayout::One => &[0],
+        _ => &[0, 1],
+    }
+}
+
+/// Whether pane `p`'s tabs are drawn in the title bar rather than over the pane.
+fn tabs_in_title(s: &State, p: usize) -> bool {
+    s.settings.explorer_mode && title_panes(s).contains(&p)
+}
+
+pub(crate) fn pane(s: &State, k: &Kit, p: usize, backdrop: bool, layer: &mut Vec<El>) -> El {
+    let pane = &s.panes[p];
+    let is_picker = s.tabs[p].is_picker();
+    let drop_over = !is_picker && pane.drop_over;
+    let border = pane_border(s, k, p);
     // Under Mica the card lets it through, and with it the folder tree and the status bar; the
     // bars on top, the file list and the "+" picker keep the pane's own background.
     let card_fill = if drop_over {
@@ -6121,6 +8145,11 @@ pub(crate) fn pane(s: &State, k: &Kit, p: usize, backdrop: bool, layer: &mut Vec
     // Over a drop, those parts carry the card's highlight, which they cover.
     let solid_fill = if drop_over { k.c.bg_base.mix(k.c.text_accent, 0.06) } else { k.c.bg_base };
     let solid = |e: El| if backdrop { e.fill(solid_fill) } else { e };
+    // On a side where the card meets the window's edge, that edge is its line: the card draws
+    // none there, and its corners on that side are square, as the window rounds its own.
+    let (right, bottom, left) = window_edges(s, p);
+    let line = |at_edge: bool| if at_edge { 0.0 } else { 1.0 };
+    let round = |at_edge: bool| if at_edge { 0.0 } else { k.radius.sm };
 
     let mut card = col()
         .key(pane_key(p))
@@ -6130,12 +8159,19 @@ pub(crate) fn pane(s: &State, k: &Kit, p: usize, backdrop: bool, layer: &mut Vec
         .grow(1.0)
         .min_h(0.0)
         .min_w(0.0)
-        .corners([0.0, 0.0, k.radius.sm, k.radius.sm])
+        .corners([0.0, 0.0, round(right || bottom), round(left || bottom)])
         .fill(card_fill)
-        .border_sides(if drop_over { [2.0, 2.0, 2.0, 2.0] } else { [0.0, 1.0, 1.0, 1.0] }, border)
+        .border_sides(if drop_over { [2.0, 2.0, 2.0, 2.0] } else { [0.0, line(right), line(bottom), line(left)] }, border)
         .clip_rounded(0.0)
         .on_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| key(s, p, ev, tx))
         .on_press(move |s: &mut State| s.active = p)
+        // A press anywhere in the pane under its tabs gives F2 back to its files.
+        .on_any_press(move |s: &mut State, _, at: rune::PointerEvent, _: &mut Tx| {
+            let inside = at.x >= 0.0 && at.y >= 0.0 && at.x <= at.w && at.y <= at.h;
+            if inside && s.tab_armed.is_some_and(|(q, _)| q == p) {
+                s.tab_armed = None;
+            }
+        })
         // The mouse's side buttons go back and forward in the tab's history; over the "+"
         // picker they do nothing, rather than reach the other pane.
         .on_button(move |s: &mut State, button, _: &mut Tx| crate::side_button(s, p, button))
@@ -6185,7 +8221,30 @@ pub(crate) fn pane(s: &State, k: &Kit, p: usize, backdrop: bool, layer: &mut Vec
                                 .child(el().w(1.0).h_full().fill(k.c.border_weak)),
                         );
                 }
-                body.child(solid(list(s, k, p)))
+                let view_el = if p != layout::PICKER_PANE
+                    && s.panes[p].has_active_plugin_view()
+                    && let Some((pi, ci, _)) = s.panes[p].plugin_view
+                    && let Location::Local(ref dir) = s.panes[p].loc
+                {
+                    col()
+                        .key("list")
+                        .w(0.0)
+                        .grow(1.0)
+                        .h_full()
+                        .min_w(0.0)
+                        .min_h(0.0)
+                        .on_press(move |s: &mut State| s.active = p)
+                        .on_secondary_press(move |s: &mut State, at: rune::PointerPress, tx: &mut Tx| {
+                            s.active = p;
+                            s.panes[p].selected.clear();
+                            tx.focus(pane_key(p), false);
+                            s.menu = Some((p, at));
+                        })
+                        .child(s.plugins.render_pane_view(p, pi, ci, dir, s.panes[p].version, k.dark))
+                } else {
+                    list(s, k, p)
+                };
+                body.child(solid(view_el))
             })
             .child(statusbar(s, k, p));
     }
@@ -6196,8 +8255,8 @@ pub(crate) fn pane(s: &State, k: &Kit, p: usize, backdrop: bool, layer: &mut Vec
         .grow(1.0)
         .h_full()
         .min_w(0.0)
-        // Where a drag of Drive or server items is let go, tabs included (see
-        // `drive_drag_ended`). Only that handler reads it, so the view needn't run again.
+        // Where a drag of Drive or server items is let go, tabs included, except those file
+        // explorer mode puts in the title bar (see `drive_drag_ended`). Only that handler reads it, so the view needn't run again.
         .on_layout_tx(move |s: &mut State, r: [f32; 4], tx: &mut Tx| {
             s.pane_rects[p] = r;
             tx.live_only();
@@ -6206,7 +8265,29 @@ pub(crate) fn pane(s: &State, k: &Kit, p: usize, backdrop: bool, layer: &mut Vec
     if p == layout::PICKER_PANE {
         return wrap.child(card.border_sides([1.0, 1.0, 1.0, 1.0], border).corners([k.radius.sm; 4]));
     }
-    wrap.child(tab_strip(s, k, p, border)).child(card)
+    if tabs_in_title(s, p) {
+        return wrap.child(card);
+    }
+    wrap.child(tab_strip(s, k, p, border, None)).child(card)
+}
+
+/// Which of the window's edges pane `p` of Explorar runs to, as (right, bottom, left). The
+/// bottom row reaches the bottom edge unless the transfer queue is open below it. Procurar
+/// pasta's pane meets none.
+pub(crate) fn window_edges(s: &State, p: usize) -> (bool, bool, bool) {
+    use crate::settings::PaneLayout;
+    if p == layout::PICKER_PANE {
+        return (false, false, false);
+    }
+    let bottom_row = match s.settings.pane_layout {
+        PaneLayout::One | PaneLayout::Two => true,
+        PaneLayout::Four => p >= 2,
+    };
+    let (right, left) = match s.settings.pane_layout {
+        PaneLayout::One => (true, true),
+        PaneLayout::Two | PaneLayout::Four => (!p.is_multiple_of(2), p.is_multiple_of(2)),
+    };
+    (right, bottom_row && s.transfers.is_empty(), left)
 }
 
 /// A file drag came over (`over`) or left pane `p`'s folder: lit only where the drop would do
@@ -6230,7 +8311,7 @@ const SLIDER_KNOB: f32 = 18.0;
 /// True when the list has to be laid out again.
 pub(crate) fn fit_view(s: &mut State, p: usize) -> bool {
     let r = s.views[p].rect;
-    let mode = s.panes[p].view_mode;
+    let mode = s.panes[p].shown_mode();
     if mode.is_tiled() {
         let (tile_w, tile_h, _) = mode.tile_metrics();
         let new_cols = grid_columns_for(r[2], tile_w);
@@ -6403,8 +8484,10 @@ pub(crate) fn choice_tile(k: &Kit, key: String, glyph: &'static rune::Icon, word
 /// Action strip directly beneath the navigation bar: the view button (its popover picks the
 /// layout, its size and what shows), toggle folder tree visibility, and create a new folder.
 fn pane_actions(s: &State, k: &Kit, p: usize, layer: &mut Vec<El>) -> El {
-    let cur_mode = s.panes[p].view_mode;
-    let menu_open = s.view_mode_menu == Some(p);
+    let cur_mode = s.panes[p].shown_mode();
+    // Este Computador always shows tiles: the button shows them, dimmed.
+    let fixed = s.panes[p].loc == Location::Computer;
+    let menu_open = s.view_mode_menu == Some(p) && !fixed;
     let anchor = format!("view-mode-{p}");
     let help = t!("ui.view_options");
 
@@ -6431,8 +8514,12 @@ fn pane_actions(s: &State, k: &Kit, p: usize, layer: &mut Vec<El>) -> El {
         .border(1.0, k.c.border_weak)
         .hover(k.c.hover)
         .press(k.c.pressed)
-        .cursor(Cursor::Pointer)
+        .cursor(if fixed { Cursor::Default } else { Cursor::Pointer })
+        .disabled(fixed)
         .on_press(move |s: &mut State| {
+            if s.panes[p].loc == Location::Computer {
+                return;
+            }
             let next = if s.view_mode_menu == Some(p) { None } else { Some(p) };
             s.active = p;
             s.view_menu_open = false;
@@ -6440,11 +8527,12 @@ fn pane_actions(s: &State, k: &Kit, p: usize, layer: &mut Vec<El>) -> El {
             s.menu = None;
             s.tree_menu = None;
             s.address_menu = None;
+            s.tab_menu = None;
             s.search_scope_menu = None;
             s.view_mode_menu = next;
         })
-        .child(icon(cur_mode.icon(), 15.0).color(k.c.text_base))
-        .child(icon(&icons::CHEVRON_DOWN, 10.0).color(k.c.icon_muted));
+        .child(icon(cur_mode.icon(), 15.0).color(if fixed { k.c.text_faint } else { k.c.text_base }))
+        .child(icon(&icons::CHEVRON_DOWN, 10.0).color(if fixed { k.c.text_faint } else { k.c.icon_muted }));
 
     if menu_open {
         layer.push(rune_kit::scrim("view-mode-scrim", |s: &mut State| s.view_mode_menu = None));
@@ -6503,7 +8591,7 @@ fn pane_actions(s: &State, k: &Kit, p: usize, layer: &mut Vec<El>) -> El {
             .hover(k.c.hover)
             .press(k.c.pressed)
             .cursor(Cursor::Pointer)
-            .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+            .on_press(move |s: &mut State, tx: &mut Tx| {
                 s.active = p;
                 actions::ask_new_folder(s, p, tx);
             });
@@ -6680,7 +8768,7 @@ fn scope_menu_item(
         .fill(if selected { k.alpha(k.c.text_accent, if k.dark { 0.20 } else { 0.10 }) } else { Color::TRANSPARENT })
         .hover(k.c.hover)
         .cursor(Cursor::Pointer)
-        .on_press_tx(on_pick)
+        .on_press(on_pick)
         .child(icon(glyph, 15.0).color(if selected { k.c.text_accent } else { k.c.icon_muted }))
         .child(text_col)
 }
@@ -6759,7 +8847,7 @@ fn search_box(s: &State, k: &Kit, p: usize, layer: &mut Vec<El>) -> El {
             .radius(k.radius.sm)
             .hover(k.c.hover)
             .cursor(Cursor::Pointer)
-            .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+            .on_press(move |s: &mut State, tx: &mut Tx| {
                 actions::clear_search(s, p);
                 tx.focus(search_key(p), false);
             })
@@ -6847,6 +8935,7 @@ fn search_box(s: &State, k: &Kit, p: usize, layer: &mut Vec<El>) -> El {
             s.menu = None;
             s.tree_menu = None;
             s.address_menu = None;
+            s.tab_menu = None;
             s.search_scope_menu = next;
         })
         .child(icon(scope_icon, 13.0).color(k.c.text_base))
@@ -7165,10 +9254,12 @@ fn tree_line(s: &State, k: &Kit, p: usize, line: &crate::tree::Line) -> El {
     };
     let (go, flip, here) = (node.clone(), node.clone(), line.key());
     let (ctx_node, ctx_here) = (node.clone(), here.clone());
-    let keyboard = s.tree.focused[p] && crate::tree::cursor(s, p) == Some(here.as_str());
+    // As in the list, the keyboard's row is outlined only when it isn't the folder shown: that
+    // row's fill already says where the keyboard is.
+    let keyboard = s.tree.focused[p] && !on && crate::tree::cursor(s, p) == Some(here.as_str());
     // A file drag over the row lands in its folder, lit as a pane is (see `crate::drop_plan`).
     let drop_on = crate::drop_row_of(s, p, false) == Some(here.as_str());
-    let (drop_to, feedback_to, hover_to, move_to) = (node.to.clone(), node.to.clone(), node.to.clone(), node.to.clone());
+    let (drop_to, feedback_to, hover_to, move_to, middle_to) = (node.to.clone(), node.to.clone(), node.to.clone(), node.to.clone(), node.to.clone());
     let (name, hover_key, move_key) = (node.label.clone(), here.clone(), here.clone());
     let mut item = row()
         .key(format!("t:{}", line.key()))
@@ -7183,27 +9274,31 @@ fn tree_line(s: &State, k: &Kit, p: usize, line: &crate::tree::Line) -> El {
     if node.opens && !empty {
         item = item.expanded(open);
     }
-    if drop_on {
-        item = item.border(1.5, k.c.text_accent).radius(k.radius.sm);
+    // The ring of the keyboard's row, or of the row a drag is over: as wide as the tree shows and
+    // held at its left edge, not the row's width, which a long name anywhere in the tree makes
+    // wider than the tree, its right end out of view.
+    let ring = if drop_on {
+        Some((k.c.text_accent, 1.5))
     } else if keyboard {
-        item = item.border(1.5, k.c.border_focus).radius(k.radius.sm);
+        Some((k.c.border_focus, 1.0))
+    } else {
+        None
+    };
+    if let Some((color, width)) = ring {
+        let shown = tree_shown_w(s, p);
+        item = item.radius(k.radius.sm).child(el().key("ring").absolute(0.0, 0.0).w(shown).h(line.height()).sticky_left(0.0).border(width, color).radius(k.radius.sm));
     }
+    // The folder shown is lit as a selected row of the list is.
     let fill = if drop_on {
         k.alpha(k.c.text_accent, if k.dark { 0.32 } else { 0.22 })
     } else if on {
-        k.alpha(k.c.text_accent, if k.dark { 0.24 } else { 0.16 })
+        selection_fill(k)
     } else {
         Color::TRANSPARENT
     };
-    item
-        .w_full()
-        .h(ROW_H)
-        .pl(indent(depth))
-        .pr(6.0)
-        .gap(4.0)
-        .center_y()
+    let item = item
         .fill(fill)
-        .hover(if on { k.alpha(k.c.text_accent, 0.24) } else { k.alpha(k.c.text_base, 0.05) })
+        .hover(if on { fill } else { k.alpha(k.c.text_base, 0.05) })
         .on_drop_files(move |s: &mut State, files: &[PathBuf], tx: &mut Tx| {
             if let Some(to) = &drop_to {
                 let plan = crate::landing_plan(s, Some(to), files, tx.drag_mods(), tx.drag_operations(), tx.drop_operation());
@@ -7223,19 +9318,117 @@ fn tree_line(s: &State, k: &Kit, p: usize, line: &crate::tree::Line) -> El {
             }
         })
         .on_double_press(move |s: &mut State| crate::tree::toggle(s, p, &flip))
+        // A middle click opens the folder in a new tab behind the one in view, as in Explorer.
+        .on_middle_press(move |s: &mut State, _: &mut Tx| {
+            if let Some(to) = &middle_to
+                && p != crate::layout::PICKER_PANE
+            {
+                let to = crate::encrypted::opened(s, to.clone());
+                crate::tabs::open_tab_behind(s, p, to);
+            }
+        })
         .on_secondary_press(move |s: &mut State, at: rune::PointerPress, _: &mut Tx| {
             s.active = p;
             crate::tree::set_cursor(s, p, ctx_here.clone());
             s.tree_menu = Some((p, (*ctx_node).clone(), open, empty, at));
-        })
-        .child(arrow)
-        .child(row().gap(6.0).center_y().child(shell_icon(s, node.icon.as_ref(), node.fallback, 16.0)).child(
-            text(node.label.clone()).font(k.ty.text_small).color(k.c.text_base),
-        ))
+        });
+    let item = item.w_full().h(line.height()).pl(indent(depth)).pr(6.0).gap(4.0).center_y();
+    let name = text(node.label.clone()).font(k.ty.text_small).color(k.c.text_base);
+    let inner = row().gap(6.0).center_y().child(shell_icon(s, node.icon.as_ref(), node.fallback, 16.0));
+    let inner = match tree_meter(s, &node.id) {
+        // A disk's free space, or a cloud account's quota, in a bar under its name, as
+        // Explorer's Storage rows: the row is taller (`tree::METER_ROW_H`) and the bar one width
+        // whatever the name's. A tree too narrow for it shrinks the bar to what it shows past the
+        // icon, rather than cutting its end off.
+        Some((used, help)) => {
+            let room = tree_shown_w(s, p) - (indent(depth) + 16.0 + 4.0 + 16.0 + 6.0) - 6.0;
+            let bar = capacity_bar(k, used, 5.0).key("meter").w(room.clamp(TREE_BAR_MIN_W, TREE_BAR_W));
+            let label = col().grow(1.0).min_w(0.0).gap(2.0).child(name).child(bar);
+            inner.grow(1.0).min_w(0.0).child(if help.is_empty() { label } else { label.help(help) })
+        }
+        None => inner.child(name),
+    };
+    item.child(arrow).child(inner)
+}
+
+/// A selected row's fill, in the list and the tree alike.
+pub(crate) fn selection_fill(k: &Kit) -> Color {
+    k.alpha(k.c.text_accent, if k.dark { 0.26 } else { 0.18 })
+}
+
+/// How wide the bar under a tree row's name is, in a tree wide enough for it, and at least.
+const TREE_BAR_W: f32 = 124.0;
+const TREE_BAR_MIN_W: f32 = 12.0;
+
+/// How wide pane `p`'s tree shows its rows, short of the scroll bar's gutter.
+fn tree_shown_w(s: &State, p: usize) -> f32 {
+    s.layout.tree[p] - crate::scrollbars::GUTTER - 1.0
+}
+
+/// A capacity bar, as Explorer draws a disk's: the share in use over a track as wide as it's
+/// given, red once nine tenths are used. `None`: nothing known yet, the track alone.
+pub(crate) fn capacity_bar(k: &Kit, used: Option<f32>, height: f32) -> El {
+    let track = k.alpha(k.c.text_base, if k.dark { 0.16 } else { 0.12 });
+    // A tile's thick bar has round ends and Explorer's own strong blue and red, which a wide
+    // bar in the selection's lighter blue looks washed out beside; a tree row's thin one has
+    // nearly square ends and the app's accent.
+    let tile = height > 6.0;
+    let r = if tile { 3.0 } else { 1.0 };
+    let mut bar = row().w_full().h(height).radius(r).fill(track);
+    // A known empty disk keeps a sliver, apart from one whose space isn't known yet.
+    if let Some(used) = used {
+        // The kit's danger red is a text colour, too dark for a bar on a light window.
+        let full = match (tile, k.dark) {
+            (true, true) => rune::oklch(0.70, 0.19, 22.0),
+            (false, true) => k.c.danger.fg,
+            (_, false) => rune::oklch(0.60, 0.21, 27.0),
+        };
+        let fill = if used >= 0.9 {
+            full
+        } else if tile {
+            rune::oklch(0.52, 0.15, 255.0)
+        } else {
+            k.c.text_accent
+        };
+        // A sliver still shows on a nearly empty disk. The fill rounds its own ends rather than
+        // being clipped by the track's: a soft clip blurs the bar's top and bottom edges.
+        let end = if used >= 0.99 { r } else { 0.0 };
+        bar = bar.child(el().w_frac(used.max(0.02)).h_full().corners([r, end, end, r]).fill(fill));
+    }
+    bar
+}
+
+/// The bar under a tree row's name, and its words on hover: a disk under Unidades, or a cloud
+/// account under Contas whose service reports a quota. `None`: no bar. The share used is
+/// `None` until it's read, which shows the track alone.
+pub(crate) fn tree_meter(s: &State, id: &crate::tree::NodeId) -> Option<(Option<f32>, String)> {
+    use crate::tree::NodeId;
+    match id {
+        NodeId::Disk(d) => Some(match s.disk_space.get(d) {
+            Some(sp) => (Some(sp.used()), tr!("common.free_free_of_total", free = format_size(sp.free), total = whole_size(sp.total))),
+            None => (None, String::new()),
+        }),
+        NodeId::Account(email) => quota_meter(drive_quota(s, email)),
+        NodeId::Server(id, path) if path.is_empty() => {
+            let sv = s.servers.list.iter().find(|sv| &sv.id == id && !is_encrypted(sv))?;
+            quota_meter(server_quota(s, sv))
+        }
+        _ => None,
+    }
+}
+
+/// An account's bar: only where its service reports a limit. An account with none (Telegram,
+/// B2, a server, Google without a limit) shows no bar.
+fn quota_meter(q: HubQuota) -> Option<(Option<f32>, String)> {
+    match q {
+        HubQuota::Known { total, free, used_frac, .. } => Some((Some(used_frac), tr!("common.free_free_of_total", free = format_size(free), total = whole_size(total)))),
+        HubQuota::Loading => Some((None, String::new())),
+        HubQuota::UnlimitedUsed { .. } | HubQuota::Info(_) => None,
+    }
 }
 
 fn heading(k: &Kit, label: &str) -> El {
-    row().w_full().h(24.0).px(10.0).pt(6.0).center_y().child(text(label.to_string()).font(k.ty.text_xsmall).color(k.c.text_faint))
+    row().w_full().h(crate::tree::HEADING_H).px(10.0).pt(6.0).center_y().child(text(label.to_string()).font(k.ty.text_xsmall).color(k.c.text_faint))
 }
 
 /// The scroll view of pane `p`'s tree, which `poll` scrolls to the folder shown.
@@ -7290,8 +9483,9 @@ pub(crate) fn tree_view(s: &State, k: &Kit, p: usize, wrap: impl FnOnce(El) -> E
     // highlight reaches across it whatever the rows' names, and grows only with a name that
     // reaches past it.
     // A point short of it, so no rounding at a fractional scale makes a sideways bar.
-    let min_w = tree_content_width(&lines).max(s.layout.tree[p] - crate::scrollbars::GUTTER - 1.0);
+    let min_w = tree_content_width(&lines).max(tree_shown_w(s, p));
     let (keys, kit, n) = (lines.clone(), k.clone(), lines.len());
+    let heights: Vec<f32> = lines.iter().map(crate::tree::Line::height).collect();
     // Screen readers say a folder's place among its siblings ("2 of 3"), not among every row.
     let places = crate::tree::set_positions(&lines);
     let rows = col()
@@ -7301,6 +9495,8 @@ pub(crate) fn tree_view(s: &State, k: &Kit, p: usize, wrap: impl FnOnce(El) -> E
         .pb(6.0)
         .growth(GrowthSpec::default())
         .virtual_rows(n, ROW_H, move |_: &State, i| Cow::Owned(format!("t:{}", keys[i].key())), move |s: &State, i| tree_line(s, &kit, p, &lines[i]))
+        // A row with a bar under its name is taller than the others.
+        .virtual_row_heights(move |_: &State, i| heights.get(i).copied())
         .virtual_row_set_pos(move |i| places.get(i).copied().flatten())
         .virtual_rows_version((s.tree.version, s.panes[p].moves, s.accounts.len(), s.servers.list.len(), crate::drop_row_of(s, p, false).map(str::to_string)));
     let at = crate::tree::cursor(s, p).map(|c| format!("t:{c}")).unwrap_or_default();
@@ -7432,6 +9628,104 @@ fn list_rows_for(viewport_h: f32) -> usize {
 /// opens, as Explorer's folders do; anywhere else on the list the drag lands in the folder the
 /// pane shows. Lit with `lit` (fill, edge) while it's the drop's target. A folder being dragged
 /// passes its own drag on to the pane.
+/// The height of a group's name over Este Computador's tiles.
+const TILES_HEAD_H: f32 = 30.0;
+/// How thick a tile's capacity bar is.
+const TILE_BAR_H: f32 = 9.0;
+
+/// A group's name over Este Computador's tiles: Devices and drives, Clouds.
+fn tiles_head(k: &Kit, key: &str, label: &str) -> El {
+    row().key(key.to_string()).w_full().h(TILES_HEAD_H).px(GRID_PAD + 4.0).center_y().child(text(label.to_string()).font(k.ty.text_small).color(k.c.text_muted))
+}
+
+/// One of Este Computador's disks as Explorer shows it: its icon, its name, a bar of the space
+/// in use and "X free of Y" under it.
+fn disk_tile(s: &State, k: &Kit, p: usize, e: &crate::model::Entry) -> El {
+    let pane = &s.panes[p];
+    let (tile_w, tile_h, icon_size) = ViewMode::Tiles.tile_metrics();
+    let is_sel = pane.selected.contains(&e.id);
+    let space = s.disk_space.get(Path::new(&e.id)).copied();
+    let words = space.map(|sp| tr!("common.free_free_of_total", free = format_size(sp.free), total = whole_size(sp.total)));
+    let mut tile = row()
+        .key(row_key(&e.id))
+        .role("row")
+        .label(shown(&e.name))
+        .focus_selected(is_sel)
+        .w(tile_w)
+        .h(tile_h)
+        .px(8.0)
+        .gap(10.0)
+        .center_y()
+        .radius(k.radius.sm)
+        .clip_soft(k.radius.sm);
+    tile = if is_sel { tile.fill(selection_fill(k)) } else { tile.hover(k.alpha(k.c.text_base, if k.dark { 0.065 } else { 0.05 })) };
+    if s.active == p && !is_sel && pane.cursor.as_deref() == Some(e.id.as_str()) {
+        tile = tile.outline(1.0, -1.0, k.c.border_focus);
+    }
+    let mut about = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(4.0)
+        .child(text(shown(&e.name)).font(k.ty.text_small).color(k.c.text_base).truncate().min_w(0.0))
+        .child(capacity_bar(k, space.map(|sp| sp.used()), TILE_BAR_H));
+    if let Some(words) = words {
+        about = about.child(text(words).font(k.ty.text_xsmall).color(k.c.text_muted).truncate().min_w(0.0));
+    }
+    tile.child(entry_icon(s, &pane.loc, e, icon_size)).child(about)
+}
+
+/// Este Computador's Clouds: each account shown in Drives (see [`crate::tree::DrivesShown`]),
+/// as a disk tile is, its quota in the bar where its service reports one and the hub's words
+/// where it doesn't. A press opens the account. Not items of the pane: nothing selects, copies
+/// or drops on them.
+fn cloud_tiles(s: &State, k: &Kit, p: usize, cols: usize) -> Option<El> {
+    let (tile_w, tile_h, icon_size) = ViewMode::Tiles.tile_metrics();
+    let cards: Vec<HubCard> = hub_cards(s).into_iter().filter(|c| s.drives_shown.shows(&c.key)).collect();
+    if cards.is_empty() {
+        return None;
+    }
+    let mut out = col().key("clouds").w_full().pb(2.0 * GRID_PAD).child(tiles_head(k, "clouds-head", t!("ui.clouds")));
+    for (n, chunk) in cards.chunks(cols.max(1)).enumerate() {
+        let mut line = row().key(format!("cr-{n}")).w_full().h(tile_h + GRID_GAP).px(GRID_PAD).gap(GRID_GAP).items_start();
+        for c in chunk {
+            let title = format!("{} · {}", c.drive_name, c.email_or_addr);
+            let (used, words) = match &c.quota {
+                HubQuota::Known { total, free, used_frac, .. } => (Some(Some(*used_frac)), tr!("common.free_free_of_total", free = format_size(*free), total = whole_size(*total))),
+                HubQuota::UnlimitedUsed { used, .. } => (None, tr!("ui.size_used_unlimited", size = format_size(*used))),
+                HubQuota::Loading => (Some(None), String::new()),
+                HubQuota::Info(info) => (None, info.clone()),
+            };
+            let mut about = col().grow(1.0).min_w(0.0).gap(4.0).child(text(title.clone()).font(k.ty.text_small).color(k.c.text_base).truncate().min_w(0.0).help_when_truncated(title.clone()));
+            if let Some(used) = used {
+                about = about.child(capacity_bar(k, used, TILE_BAR_H));
+            }
+            if !words.is_empty() {
+                about = about.child(text(words).font(k.ty.text_xsmall).color(k.c.text_muted).truncate().min_w(0.0));
+            }
+            let to = c.open_loc.clone();
+            line = line.child(
+                row()
+                    .key(format!("cloud:{}", c.key))
+                    .role("button")
+                    .label(title)
+                    .w(tile_w)
+                    .h(tile_h)
+                    .px(8.0)
+                    .gap(10.0)
+                    .center_y()
+                    .radius(k.radius.sm)
+                    .hover(k.alpha(k.c.text_base, if k.dark { 0.065 } else { 0.05 }))
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut State| navigate(s, p, to.clone()))
+                    .child(row().size(icon_size, icon_size).center().child(icon(c.provider.icon(), icon_size - 10.0)))
+                    .child(about),
+            );
+        }
+        out = out.child(line);
+    }
+    Some(out)
+}
+
 fn folder_drop(el: El, s: &State, p: usize, e: &crate::model::Entry, lit: (Color, Color)) -> El {
     if !e.is_dir {
         return el;
@@ -7459,8 +9753,8 @@ fn folder_drop(el: El, s: &State, p: usize, e: &crate::model::Entry, lit: (Color
 }
 
 fn wire_entry_interactions(el: El, p: usize, id: &str) -> El {
-    let (id_press, id_open, id_drag, id_start, id_menu) = (id.to_string(), id.to_string(), id.to_string(), id.to_string(), id.to_string());
-    el.on_press_tx(move |s: &mut State, tx: &mut Tx| {
+    let (id_press, id_open, id_drag, id_start, id_menu, id_middle) = (id.to_string(), id.to_string(), id.to_string(), id.to_string(), id.to_string(), id.to_string());
+    el.on_press(move |s: &mut State, tx: &mut Tx| {
         click(s, p, &id_press, tx.mods());
         tx.focus(pane_key(p), false);
     })
@@ -7476,6 +9770,7 @@ fn wire_entry_interactions(el: El, p: usize, id: &str) -> El {
         s.menu = Some((p, at));
     })
     .on_double_press(move |s: &mut State| open(s, p, &id_open))
+    .on_middle_press(move |s: &mut State, _: &mut Tx| crate::open_behind(s, p, &id_middle))
     .drag_out(move |s: &State| drag_item(s, p, &id_drag))
     .on_drag_start(move |s: &mut State, _| {
         s.active = p;
@@ -7497,7 +9792,9 @@ fn wire_entry_interactions(el: El, p: usize, id: &str) -> El {
             return;
         }
         s.status = match outcome {
-            DragOutcome::Cancelled => t!("ui.drag_canceled").into(),
+            // Rune tells Escape and a drop nobody took apart where the system does; both read
+            // as before, a canceled drag.
+            DragOutcome::Cancelled | DragOutcome::Escaped | DragOutcome::NotAccepted => t!("ui.drag_canceled").into(),
             DragOutcome::Copied => t!("ui.drag_ended_copied").into(),
             DragOutcome::Moved => t!("common.drag_ended_moved").into(),
             o => tr!("ui.drag_ended_outcome", outcome = format!("{:?}", o)),
@@ -7513,7 +9810,7 @@ fn wire_entry_interactions(el: El, p: usize, id: &str) -> El {
 
 fn list(s: &State, k: &Kit, p: usize) -> El {
     let pane = &s.panes[p];
-    let mode = pane.view_mode;
+    let mode = pane.shown_mode();
     let w = s.layout.columns[p];
     let total: f32 = w.iter().sum();
     let order = s.layout.col_order[p];
@@ -7526,7 +9823,7 @@ fn list(s: &State, k: &Kit, p: usize) -> El {
     let clip_anim = s.settings.clipboard_animated();
     let zebra = s.settings.zebra_stripes;
 
-    let selected = k.alpha(k.c.text_accent, if k.dark { 0.26 } else { 0.18 });
+    let selected = selection_fill(k);
     // A folder a file drag is over, lit as the tree's folders are.
     let drop_lit = (k.alpha(k.c.text_accent, if k.dark { 0.32 } else { 0.22 }), k.c.text_accent);
     let hover = k.alpha(k.c.text_base, if k.dark { 0.065 } else { 0.05 });
@@ -7559,6 +9856,14 @@ fn list(s: &State, k: &Kit, p: usize) -> El {
     let n = pane.entries.len();
     let show_header = mode == ViewMode::Details;
     let header_h = if show_header { HEADER_H } else { 0.0 };
+    let scale = display_scale();
+    let shows_thumbs = mode.shows_thumbnails()
+        && n > 0
+        && pane.error.is_none()
+        && crate::onedrive::bin_notice(s, k, p).is_none();
+    if !shows_thumbs {
+        s.thumbs.demand.clear_pane(p);
+    }
 
     // How the items are laid out, for the keyboard and its menu (`lasso::Flow`).
     let flow = &s.views[p].flow;
@@ -7665,7 +9970,7 @@ fn list(s: &State, k: &Kit, p: usize) -> El {
                 .pb(2.0 * row_h)
                 .growth(GrowthSpec::default())
                 .virtual_rows(n, row_h, move |s: &State, i| Cow::Owned(row_key(&s.panes[p].entries[i].id)), build)
-                .virtual_rows_version((pane.version, mode, w.map(f32::to_bits), order, row_h.to_bits(), s.renaming.as_ref().map(|(rp, e)| (*rp, e.id.clone())), crate::drop_row_of(s, p, true).map(str::to_string)))
+                .virtual_rows_version((pane.version, mode, w.map(f32::to_bits), order, row_h.to_bits(), s.settings.show_extensions, s.renaming.as_ref().map(|(rp, e)| (*rp, e.id.clone())), crate::drop_row_of(s, p, true).map(str::to_string)))
         }
         ViewMode::List => {
             let radius = k.radius.sm;
@@ -7768,24 +10073,30 @@ fn list(s: &State, k: &Kit, p: usize) -> El {
                     .key("rows-list-virt")
                     .w_full()
                     .pt(4.0)
-                        .pb(2.0 * ROW_H)
+                    .pb(2.0 * ROW_H)
                     .growth(GrowthSpec::default())
                     .virtual_rows(vrows, ROW_H, move |_, row_idx| Cow::Owned(format!("lr-{row_idx}")), build)
-                    .virtual_rows_version((pane.version, mode, cols, s.renaming.as_ref().map(|(rp, e)| (*rp, e.id.clone())), crate::drop_row_of(s, p, true).map(str::to_string)))
+                    .virtual_rows_version((pane.version, mode, cols, s.settings.show_extensions, s.renaming.as_ref().map(|(rp, e)| (*rp, e.id.clone())), crate::drop_row_of(s, p, true).map(str::to_string)))
             }
         }
-        // Grid's tiles hold the icon over the name; Cards' the icon left of three lines. Both run
-        // in rows, as many to a row as fit, and behave alike.
-        ViewMode::Grid(_) | ViewMode::Cards(_) => {
+        // Grid's tiles hold the icon over the name; Cards' the icon left of three lines; Tiles
+        // hold Este Computador's drives. All run in rows, as many to a row as fit.
+        ViewMode::Grid(_) | ViewMode::Cards(_) | ViewMode::Tiles => {
             let cards = matches!(mode, ViewMode::Cards(_));
             let (tile_w, tile_h, icon_size) = mode.tile_metrics();
             let vp_w = s.views[p].rect[2];
             let cols = if vp_w > 0.0 { grid_columns_for(vp_w, tile_w) } else { s.grid_cols[p].max(1) };
             let grid_rows = n.div_ceil(cols);
+            let thumb_px = crate::thumbnails::scaled_px(mode.thumbnail_px(), scale);
+            if shows_thumbs {
+                s.thumbs.demand.set_pane_view(p, pane.moves, thumb_px, cols, n);
+            }
+            // Este Computador's tiles sit under their group's name.
+            let head = if mode == ViewMode::Tiles { TILES_HEAD_H } else { 0.0 };
             flow.set(crate::lasso::Flow {
                 per_line: cols,
                 rows: true,
-                origin: [GRID_PAD, GRID_PAD],
+                origin: [GRID_PAD, GRID_PAD + head],
                 step: [tile_w + GRID_GAP, tile_h + GRID_GAP],
                 item: [tile_w, tile_h],
                 header: 0.0,
@@ -7793,6 +10104,7 @@ fn list(s: &State, k: &Kit, p: usize) -> El {
             });
             let row_h = tile_h + GRID_GAP;
             let radius = k.radius.sm;
+            let tile_kit = k.clone();
             let build = move |s: &State, row_idx: usize| -> El {
                 let pane = &s.panes[p];
                 let start = row_idx * cols;
@@ -7800,6 +10112,10 @@ fn list(s: &State, k: &Kit, p: usize) -> El {
                 let mut line = row().key(format!("gr-{row_idx}")).w_full().h(row_h).px(GRID_PAD).gap(GRID_GAP).items_start();
                 for i in start..end {
                     let e = &pane.entries[i];
+                    if mode == ViewMode::Tiles {
+                        line = line.child(wire_entry_interactions(folder_drop(disk_tile(s, &tile_kit, p, e), s, p, e, drop_lit), p, &e.id));
+                        continue;
+                    }
                     let is_sel = pane.selected.contains(&e.id);
                     let tile = if cards { row().px(10.0).py(8.0).gap(10.0).center_y() } else { col().padding(6.0).gap(5.0).items_center() };
                     let mut tile = tile
@@ -7843,20 +10159,43 @@ fn list(s: &State, k: &Kit, p: usize) -> El {
                         }
                         tile.child(entry_icon(s, &pane.loc, e, icon_size)).child(lines)
                     } else {
-                        tile.child(entry_icon(s, &pane.loc, e, icon_size)).child(col().w_full().grow(1.0).min_h(0.0).clip_soft(0.0).child(label_el))
+                        tile.child(grid_tile_artwork(s, &tile_kit, &pane.loc, e, icon_size, thumb_px, shows_thumbs))
+                            .child(col().w_full().grow(1.0).min_h(0.0).clip_soft(0.0).child(label_el))
                     };
                     line = line.child(wire_entry_interactions(folder_drop(tile, s, p, e, drop_lit), p, &e.id));
                 }
                 line
             };
-            col()
+            let mut grid = col()
                 .key("rows-grid")
                 .w_full()
                 .pt(GRID_PAD)
                 .pb(2.0 * GRID_PAD)
                 .growth(GrowthSpec::default())
                 .virtual_rows(grid_rows, row_h, move |_, row_idx| Cow::Owned(format!("gr-{row_idx}")), build)
-                .virtual_rows_version((pane.version, mode, cols, s.renaming.as_ref().map(|(rp, e)| (*rp, e.id.clone())), crate::drop_row_of(s, p, true).map(str::to_string)))
+                .virtual_rows_version((
+                    pane.version,
+                    mode,
+                    cols,
+                    scale.to_bits(),
+                    s.thumbs.version(),
+                    s.settings.show_extensions,
+                    s.renaming.as_ref().map(|(rp, e)| (*rp, e.id.clone())),
+                    crate::drop_row_of(s, p, true).map(str::to_string),
+                ));
+            if shows_thumbs {
+                grid = grid.on_visible_rows(move |s: &mut State, range| {
+                    let count = s.panes[p].entries.len();
+                    s.thumbs.demand.set_visible_rows(p, s.panes[p].moves, thumb_px, cols, count, range);
+                    s.thumbs.sync_panes(&s.panes, s.previews.heif_unavailable);
+                    s.thumbs.tick()
+                });
+            }
+            if mode == ViewMode::Tiles {
+                col().key("drives-view").w_full().child(tiles_head(k, "drives-head", t!("ui.devices_and_drives"))).child(grid).children(cloud_tiles(s, k, p, cols))
+            } else {
+                grid
+            }
         }
     };
 
@@ -7944,7 +10283,7 @@ fn list(s: &State, k: &Kit, p: usize) -> El {
                 .center_y()
                 .hover(k.c.hover)
                 .cursor(if is_dragged { Cursor::Grabbing } else { Cursor::Pointer })
-                .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                .on_press(move |s: &mut State, tx: &mut Tx| {
                     set_sort(s, p, c);
                     if s.row_reorder[p].is_active() {
                         tx.wake_at(s.now + 1.0 / 60.0);
@@ -8133,7 +10472,7 @@ fn list(s: &State, k: &Kit, p: usize) -> El {
         // Track hovered row for the gliding hover highlight; returns live_only when the row
         // doesn't change so pointer motion inside a row triggers zero view rebuilds.
         .on_pointer_move_local(move |s: &mut State, ev: rune::PointerEvent, tx: &mut Tx| {
-            if !s.settings.hover_animated() || s.panes[p].view_mode != ViewMode::Details {
+            if !s.settings.hover_animated() || s.panes[p].shown_mode() != ViewMode::Details {
                 tx.live_only();
                 return;
             }
@@ -8170,11 +10509,11 @@ fn list(s: &State, k: &Kit, p: usize) -> El {
             // scrolls them sideways, as in Windows Explorer. Shift's turn and a sideways swipe
             // stay Rune's; a swipe mostly up or down (a trackpad's carries a little sideways
             // too) is ours.
-            if s.panes[p].view_mode == ViewMode::List && s.panes[p].entries.len() <= LIST_HORIZ_MAX && !(e.mods.ctrl || e.mods.cmd || e.mods.shift) && e.dx.abs() < e.dy.abs() {
+            if s.panes[p].shown_mode() == ViewMode::List && s.panes[p].entries.len() <= LIST_HORIZ_MAX && !(e.mods.ctrl || e.mods.cmd || e.mods.shift) && e.dx.abs() < e.dy.abs() {
                 return wheel_sideways(s, p, e, tx);
             }
             // The zoom is Details': the other views keep their sizes.
-            if !(e.mods.ctrl || e.mods.cmd) || s.panes[p].view_mode != ViewMode::Details {
+            if !(e.mods.ctrl || e.mods.cmd) || s.panes[p].shown_mode() != ViewMode::Details {
                 return false;
             }
             let delta = if e.dy > 0.0 { 1.0 } else if e.dy < 0.0 { -1.0 } else { 0.0 };
@@ -8185,7 +10524,7 @@ fn list(s: &State, k: &Kit, p: usize) -> El {
         })
         // Trackpad pinch-to-zoom.
         .on_magnify(move |s: &mut State, e: rune::MagnifyEvent, tx: &mut Tx| {
-            if s.panes[p].view_mode != ViewMode::Details {
+            if s.panes[p].shown_mode() != ViewMode::Details {
                 return false;
             }
             if s.zoom[p].scale_by(1.0 + e.delta, s.now, s.settings.zoom_animated()) && s.zoom[p].is_animating() {
@@ -8236,6 +10575,7 @@ fn list(s: &State, k: &Kit, p: usize) -> El {
 /// the way there (or haven't moved yet this frame). A wheel at an end it can't go past is left to
 /// Rune.
 fn wheel_sideways(s: &mut State, p: usize, e: rune::WheelEvent, tx: &mut Tx) -> bool {
+    let wheel = s.settings.wheel_scroll;
     let view = &mut s.views[p];
     let at = view.scroll.get();
     let now = std::time::Instant::now();
@@ -8244,14 +10584,20 @@ fn wheel_sideways(s: &mut State, p: usize, e: rune::WheelEvent, tx: &mut Tx) -> 
         Some((set_out, aim, when)) if now.duration_since(when).as_secs_f32() < 0.3 && at.x >= set_out.min(aim) - 0.5 && at.x <= set_out.max(aim) + 0.5 => aim,
         _ => at.x,
     };
+    // Windows set to scroll a screen at a time: a notch moves the columns by their own width, as
+    // a page down the rows would by their height (Rune's 87.5 %), not by the list's height.
+    let dy = if e.page { e.dy.signum() * e.ticks.map_or(1.0, f32::abs) * 0.875 * at.w } else { e.dy };
     // Positive `dy` moves the content down: here it moves it right, back towards the start.
-    let to = (from - e.dy).clamp(0.0, at.max_x);
+    let to = (from - dy).clamp(0.0, at.max_x);
     if to == from {
         return false;
     }
     view.wheel_x = Some((at.x, to, now));
+    // A notch is the hand's, glide or not: the hover leaves a column that moves away and a held
+    // press doesn't click after the scroll. With the glide off it lands in the frame it comes.
     if e.notch {
-        tx.scroll_to_with_hand(list_key(p), to, 0.0, rune::WheelCurve::FAST_START_SPRING);
+        let spring = if wheel.glides() { wheel.spring() } else { rune::Spring::NONE };
+        tx.scroll_to_with_hand(list_key(p), to, 0.0, spring);
     } else {
         tx.scroll_to_instant(list_key(p), to, 0.0);
     }
@@ -8328,7 +10674,7 @@ fn statusbar(s: &State, k: &Kit, p: usize) -> El {
                 .fill(k.alpha(k.c.text_accent, if k.dark { 0.16 } else { 0.10 }))
                 .hover(k.alpha(k.c.text_accent, if k.dark { 0.24 } else { 0.16 }))
                 .cursor(Cursor::Pointer)
-                .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                .on_press(move |s: &mut State, tx: &mut Tx| {
                     if s.zoom[p].reset(s.now, s.settings.zoom_animated()) && s.zoom[p].is_animating() {
                         tx.wake_at(s.now + 1.0 / 60.0);
                     }
@@ -8375,4 +10721,70 @@ pub(crate) fn whole_size(b: u64) -> String {
 /// A count with its thousands grouped: "1.946" in Portuguese, "1,946" in English.
 pub fn thousands(n: usize) -> String {
     openexplorer_i18n::grouped(n as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_dialog_opens_inline_code_web_links_and_wraps_long_tokens() {
+        let mut s = crate::init();
+        s.updater.release = Some(crate::updater::Release {
+            version: "0.9.1".into(),
+            url: "https://github.com/orezraey/OpenExplorer/releases/tag/v0.9.1".into(),
+            notes: "`https://example.com/update`\n\n`file:///C:/Windows/calc.exe`\n\n`https://example.com/very-long-unbroken-release-notes-token-without-spaces-for-wrapping`".into(),
+            asset_name: "OpenExplorer-0.9.1-windows-x64-setup.exe".into(),
+            download_url: "https://example.invalid/setup.exe".into(),
+            size: 18_400_000,
+            sha256: None,
+            signed: None,
+        });
+        s.dialog = Some(Dialog::Update);
+        let mut rt = rune::Runtime::new(s, view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        let notes_box = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("update-notes"))
+            .expect("update-notes box shows")
+            .rect;
+        let find_text = |rt: &rune::Runtime<State>, needle: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.text.as_deref().is_some_and(|t| t.trim_matches(|c| matches!(c, '\u{202f}' | '\u{2066}' | '\u{2069}' | '\u{200b}')) == needle))
+                .unwrap_or_else(|| panic!("{needle} shows in update-notes"))
+                .rect
+        };
+        let web_rect = find_text(&rt, "https://example.com/update");
+        rt.pointer_move(web_rect[0] + 12.0, web_rect[1] + web_rect[3] / 2.0);
+        rt.pointer_down(web_rect[0] + 12.0, web_rect[1] + web_rect[3] / 2.0);
+        rt.pointer_up(web_rect[0] + 12.0, web_rect[1] + web_rect[3] / 2.0);
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.take_url_requests(), ["https://example.com/update"]);
+
+        let file_rect = find_text(&rt, "file:///C:/Windows/calc.exe");
+        rt.pointer_move(file_rect[0] + 12.0, file_rect[1] + file_rect[3] / 2.0);
+        rt.pointer_down(file_rect[0] + 12.0, file_rect[1] + file_rect[3] / 2.0);
+        rt.pointer_up(file_rect[0] + 12.0, file_rect[1] + file_rect[3] / 2.0);
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.take_url_requests().is_empty(), "non-web link must not open");
+
+        let long_rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.text.as_deref().is_some_and(|t| t.contains("very-long-unbroken")))
+            .expect("long token shows")
+            .rect;
+        assert!(
+            long_rect[2] <= notes_box[2] + 0.5 && long_rect[3] > 20.0,
+            "long token wraps inside update-notes ({long_rect:?} in {notes_box:?})"
+        );
+    }
 }
