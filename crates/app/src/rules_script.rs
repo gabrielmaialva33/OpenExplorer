@@ -6,6 +6,7 @@
 //! `WideLength`, `WideTrim`, `IntToStr`, `StrToInt`, `StrToIntDef`, `MetaTag`).
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use openexplorer_i18n::{Key, key, t, tr};
 
@@ -69,10 +70,88 @@ enum Tok {
     Dot,
 }
 
-fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
+#[derive(Clone, Debug)]
+struct SpannedTok {
+    tok: Tok,
+    span: Range<usize>,
+}
+
+#[derive(Clone, Debug)]
+struct DiagErr {
+    message: String,
+    span: Range<usize>,
+}
+
+/// Static syntax diagnostic reported by [`diagnose`].
+#[allow(dead_code)] // Consumed by pascal_editor once UI is wired.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptDiagnostic {
+    pub message: String,
+    pub span: Range<usize>,
+}
+
+/// Returns `(variables, built_in_functions)` recognized by the PascalScript runtime.
+#[allow(dead_code)] // Consumed by pascal_editor / tests.
+pub fn known_identifiers() -> (&'static [&'static str], &'static [&'static str]) {
+    const KNOWN_VARS: &[&str] = &["FileName", "WideFileName", "FilePath", "FileIndex"];
+    const KNOWN_FUNCTIONS: &[&str] = &[
+        "WideExtractBaseName",
+        "ExtractBaseName",
+        "WideExtractFileExt",
+        "ExtractFileExt",
+        "WideExtractFileName",
+        "ExtractFileName",
+        "WideReplaceStr",
+        "ReplaceStr",
+        "WideReplaceText",
+        "ReplaceText",
+        "WideUpperCase",
+        "UpperCase",
+        "WideLowerCase",
+        "LowerCase",
+        "WideCaseCapitalize",
+        "WideTrim",
+        "Trim",
+        "WideLength",
+        "Length",
+        "WidePos",
+        "Pos",
+        "WideCopy",
+        "Copy",
+        "WideDelete",
+        "Delete",
+        "WideInsert",
+        "Insert",
+        "IntToStr",
+        "StrToInt",
+        "StrToIntDef",
+        "MetaTag",
+        "CalculateMetaTagFormat",
+    ];
+    (KNOWN_VARS, KNOWN_FUNCTIONS)
+}
+
+fn clamp_utf8_span(src: &str, span: Range<usize>) -> Range<usize> {
+    let len = src.len();
+    let mut start = span.start.min(len);
+    let mut end = span.end.min(len);
+    while start > 0 && !src.is_char_boundary(start) {
+        start -= 1;
+    }
+    while end < len && !src.is_char_boundary(end) {
+        end += 1;
+    }
+    if end < start {
+        end = start;
+    }
+    start..end
+}
+
+fn tokenize_spanned(src: &str, recover: bool) -> (Vec<SpannedTok>, Vec<ScriptDiagnostic>) {
     let bytes = src.as_bytes();
     let mut i = 0usize;
     let mut out = Vec::new();
+    let mut diags = Vec::new();
     while i < bytes.len() {
         // The character, not its first byte: an accent is two bytes, and the error names it.
         let c = src[i..].chars().next().unwrap();
@@ -92,7 +171,9 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
             while i < bytes.len() && bytes[i] != b'}' {
                 i += 1;
             }
-            i += 1;
+            if i < bytes.len() {
+                i += 1;
+            }
             continue;
         }
         if src[i..].starts_with("(*") {
@@ -101,7 +182,9 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
             continue;
         }
         if c == '\'' {
+            let start = i;
             i += 1;
+            let mut line_end = None;
             let mut s = String::new();
             let mut closed = false;
             while i < bytes.len() {
@@ -115,15 +198,29 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                         break;
                     }
                 } else {
+                    if line_end.is_none() && (bytes[i] == b'\r' || bytes[i] == b'\n') {
+                        line_end = Some(i);
+                    }
                     let ch = src[i..].chars().next().unwrap();
                     s.push(ch);
                     i += ch.len_utf8();
                 }
             }
             if !closed {
-                return Err(t!("rules_script.unterminated_string_literal").into());
+                let err_end = line_end.unwrap_or(bytes.len());
+                let span = clamp_utf8_span(src, start..err_end);
+                diags.push(ScriptDiagnostic {
+                    message: t!("rules_script.unterminated_string_literal").into(),
+                    span: span.clone(),
+                });
+                if !recover {
+                    return (out, diags);
+                }
+                out.push(SpannedTok { tok: Tok::Str(String::new()), span });
+                i = err_end;
+                continue;
             }
-            out.push(Tok::Str(s));
+            out.push(SpannedTok { tok: Tok::Str(s), span: start..i });
             continue;
         }
         if c.is_ascii_digit() {
@@ -131,8 +228,20 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
             while i < bytes.len() && bytes[i].is_ascii_digit() {
                 i += 1;
             }
-            let n: i64 = src[start..i].parse().map_err(|_| t!("rules_script.invalid_integer"))?;
-            out.push(Tok::Int(n));
+            let span = start..i;
+            match src[start..i].parse::<i64>() {
+                Ok(n) => out.push(SpannedTok { tok: Tok::Int(n), span }),
+                Err(_) => {
+                    diags.push(ScriptDiagnostic {
+                        message: t!("rules_script.invalid_integer").into(),
+                        span: clamp_utf8_span(src, span.clone()),
+                    });
+                    if !recover {
+                        return (out, diags);
+                    }
+                    out.push(SpannedTok { tok: Tok::Int(0), span });
+                }
+            }
             continue;
         }
         if c.is_ascii_alphabetic() || c == '_' {
@@ -140,20 +249,20 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
-            out.push(Tok::Ident(src[start..i].to_string()));
+            out.push(SpannedTok { tok: Tok::Ident(src[start..i].to_string()), span: start..i });
             continue;
         }
         if src[i..].starts_with(":=") {
-            out.push(Tok::Assign);
+            out.push(SpannedTok { tok: Tok::Assign, span: i..i + 2 });
             i += 2;
         } else if src[i..].starts_with("<>") {
-            out.push(Tok::Ne);
+            out.push(SpannedTok { tok: Tok::Ne, span: i..i + 2 });
             i += 2;
         } else if src[i..].starts_with("<=") {
-            out.push(Tok::Le);
+            out.push(SpannedTok { tok: Tok::Le, span: i..i + 2 });
             i += 2;
         } else if src[i..].starts_with(">=") {
-            out.push(Tok::Ge);
+            out.push(SpannedTok { tok: Tok::Ge, span: i..i + 2 });
             i += 2;
         } else {
             let t_tok = match c {
@@ -170,13 +279,24 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                 ';' => Tok::Semi,
                 ':' => Tok::Colon,
                 '.' => Tok::Dot,
-                _ => return Err(tr!("rules_script.unexpected_character_character", character = c)),
+                _ => {
+                    let end = i + c.len_utf8();
+                    diags.push(ScriptDiagnostic {
+                        message: tr!("rules_script.unexpected_character_character", character = c),
+                        span: clamp_utf8_span(src, i..end),
+                    });
+                    if !recover {
+                        return (out, diags);
+                    }
+                    i = end;
+                    continue;
+                }
             };
-            out.push(t_tok);
+            out.push(SpannedTok { tok: t_tok, span: i..i + 1 });
             i += 1;
         }
     }
-    Ok(out)
+    (out, diags)
 }
 
 #[derive(Clone, Debug)]
@@ -220,8 +340,11 @@ pub struct CompiledScript {
 }
 
 pub fn compile(src: &str) -> Result<CompiledScript, String> {
-    let toks = tokenize(src)?;
-    let mut p = Parser { toks: &toks, pos: 0 };
+    let (toks, diags) = tokenize_spanned(src, false);
+    if let Some(d) = diags.into_iter().next() {
+        return Err(d.message);
+    }
+    let mut p = Parser { src, toks: &toks, pos: 0, strict: false };
     // Optional `var ...;` header before `begin ... end.`
     if p.eat_kw("var") {
         while !p.is_kw("begin") && !p.eof() {
@@ -229,22 +352,63 @@ pub fn compile(src: &str) -> Result<CompiledScript, String> {
         }
     }
     let body = if p.is_kw("begin") {
-        p.parse_block()?
+        p.parse_block(&mut None).map_err(|e| e.message)?
     } else {
-        let mut stmts = Vec::new();
-        while !p.eof() {
-            stmts.push(p.parse_stmt()?);
-            p.eat_semi();
-        }
-        Stmt::Block(stmts)
+        Stmt::Block(p.parse_stmt_seq(false, &mut None).map_err(|e| e.message)?)
     };
     let _ = p.eat(&Tok::Dot);
     Ok(CompiledScript { body })
 }
 
+/// Runs static syntax diagnostics on `src`, returning byte-span errors clamped within `0..src.len()`.
+#[allow(dead_code)] // Consumed by pascal_editor once UI is wired.
+pub fn diagnose(src: &str) -> Vec<ScriptDiagnostic> {
+    let (toks, mut diags) = tokenize_spanned(src, true);
+    let mut p = Parser { src, toks: &toks, pos: 0, strict: true };
+    if p.eat_kw("var") {
+        let var_span = p.prev_span();
+        while !p.is_kw("begin") && !p.eof() {
+            p.pos += 1;
+        }
+        if !p.is_kw("begin") {
+            diags.push(ScriptDiagnostic {
+                message: t!("rules_script.expected_begin").into(),
+                span: clamp_utf8_span(src, var_span),
+            });
+            return diags;
+        }
+    }
+    if p.is_kw("begin") {
+        let mut out = Some(&mut diags);
+        let _ = p.parse_block(&mut out);
+        let _ = p.eat(&Tok::Dot);
+        if !p.eof() {
+            diags.push(ScriptDiagnostic {
+                message: t!("rules_script.invalid_statement_in_script").into(),
+                span: p.eof_or_peek_span(),
+            });
+        }
+    } else {
+        let mut out = Some(&mut diags);
+        let _ = p.parse_stmt_seq(false, &mut out);
+    }
+    diags
+}
+
+fn is_reserved_non_stmt_kw(ident: &str) -> bool {
+    [
+        "end", "else", "then", "do", "to", "downto", "var", "not", "and", "or", "div", "mod",
+        "true", "false",
+    ]
+    .iter()
+    .any(|kw| ident.eq_ignore_ascii_case(kw))
+}
+
 struct Parser<'a> {
-    toks: &'a [Tok],
+    src: &'a str,
+    toks: &'a [SpannedTok],
     pos: usize,
+    strict: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -252,7 +416,27 @@ impl<'a> Parser<'a> {
         self.pos >= self.toks.len()
     }
     fn peek(&self) -> Option<&Tok> {
-        self.toks.get(self.pos)
+        self.toks.get(self.pos).map(|t| &t.tok)
+    }
+    fn eof_or_peek_span(&self) -> Range<usize> {
+        let raw = self
+            .toks
+            .get(self.pos)
+            .or_else(|| self.toks.last())
+            .map_or(0..0, |t| t.span.clone());
+        clamp_utf8_span(self.src, raw)
+    }
+    fn prev_span(&self) -> Range<usize> {
+        let raw = self
+            .pos
+            .checked_sub(1)
+            .and_then(|i| self.toks.get(i))
+            .or_else(|| self.toks.last())
+            .map_or(0..0, |t| t.span.clone());
+        clamp_utf8_span(self.src, raw)
+    }
+    fn err_here(&self, message: String) -> DiagErr {
+        DiagErr { message, span: self.eof_or_peek_span() }
     }
     fn is_kw(&self, kw: &str) -> bool {
         matches!(self.peek(), Some(Tok::Ident(s)) if s.eq_ignore_ascii_case(kw))
@@ -273,53 +457,119 @@ impl<'a> Parser<'a> {
             false
         }
     }
-    fn eat_semi(&mut self) {
-        while self.eat(&Tok::Semi) {}
+    fn eat_semi(&mut self) -> bool {
+        let mut ate = false;
+        while self.eat(&Tok::Semi) {
+            ate = true;
+        }
+        ate
+    }
+    fn starts_stmt(&self) -> bool {
+        match self.peek() {
+            Some(Tok::Ident(s)) => !is_reserved_non_stmt_kw(s) || s.eq_ignore_ascii_case("begin") || s.eq_ignore_ascii_case("if") || s.eq_ignore_ascii_case("while") || s.eq_ignore_ascii_case("for"),
+            _ => false,
+        }
+    }
+    fn synchronize(&mut self) {
+        if !self.eof() {
+            self.pos += 1;
+        }
+        while !self.eof() {
+            if self.eat(&Tok::Semi) {
+                break;
+            }
+            if self.is_kw("end") || self.is_kw("begin") || self.is_kw("if") || self.is_kw("while") || self.is_kw("for") {
+                break;
+            }
+            self.pos += 1;
+        }
     }
 
-    fn parse_block(&mut self) -> Result<Stmt, String> {
-        if !self.eat_kw("begin") {
-            return Err(t!("rules_script.expected_begin").into());
-        }
+    fn parse_stmt_seq(&mut self, stop_on_end: bool, diags: &mut Option<&mut Vec<ScriptDiagnostic>>) -> Result<Vec<Stmt>, DiagErr> {
         let mut stmts = Vec::new();
-        while !self.eof() && !self.is_kw("end") {
-            stmts.push(self.parse_stmt()?);
-            self.eat_semi();
+        while !self.eof() && !(stop_on_end && self.is_kw("end")) {
+            match self.parse_stmt(diags) {
+                Ok(st) => {
+                    stmts.push(st);
+                    let ate_semi = self.eat_semi();
+                    if self.strict && !ate_semi && !self.eof() && !(stop_on_end && self.is_kw("end")) {
+                        let span = self.eof_or_peek_span();
+                        if let Some(out) = diags.as_deref_mut() {
+                            out.push(ScriptDiagnostic {
+                                message: t!("rules_script.invalid_statement_in_script").into(),
+                                span,
+                            });
+                            if !self.starts_stmt() {
+                                self.synchronize();
+                            }
+                        } else {
+                            return Err(DiagErr {
+                                message: t!("rules_script.invalid_statement_in_script").into(),
+                                span,
+                            });
+                        }
+                    }
+                }
+                Err(e) => {
+                    if let Some(out) = diags.as_deref_mut() {
+                        out.push(ScriptDiagnostic { message: e.message, span: e.span });
+                        self.synchronize();
+                    } else {
+                        return Err(e);
+                    }
+                }
+            }
         }
+        Ok(stmts)
+    }
+
+    fn parse_block(&mut self, diags: &mut Option<&mut Vec<ScriptDiagnostic>>) -> Result<Stmt, DiagErr> {
+        if !self.eat_kw("begin") {
+            return Err(self.err_here(t!("rules_script.expected_begin").into()));
+        }
+        let stmts = self.parse_stmt_seq(true, diags)?;
         if !self.eat_kw("end") {
-            return Err(t!("rules_script.expected_end").into());
+            let err = DiagErr {
+                message: t!("rules_script.expected_end").into(),
+                span: self.prev_span(),
+            };
+            if let Some(out) = diags.as_deref_mut() {
+                out.push(ScriptDiagnostic { message: err.message, span: err.span });
+            } else {
+                return Err(err);
+            }
         }
         Ok(Stmt::Block(stmts))
     }
 
-    fn parse_stmt(&mut self) -> Result<Stmt, String> {
+    fn parse_stmt(&mut self, diags: &mut Option<&mut Vec<ScriptDiagnostic>>) -> Result<Stmt, DiagErr> {
         if self.is_kw("begin") {
-            return self.parse_block();
+            return self.parse_block(diags);
         }
         if self.eat_kw("if") {
             let cond = self.parse_expr()?;
             if !self.eat_kw("then") {
-                return Err(t!("rules_script.expected_then_after_if").into());
+                return Err(self.err_here(t!("rules_script.expected_then_after_if").into()));
             }
-            let then_s = Box::new(self.parse_stmt()?);
-            let else_s = if self.eat_kw("else") { Some(Box::new(self.parse_stmt()?)) } else { None };
+            let then_s = Box::new(self.parse_stmt(diags)?);
+            let else_s = if self.eat_kw("else") { Some(Box::new(self.parse_stmt(diags)?)) } else { None };
             return Ok(Stmt::If(cond, then_s, else_s));
         }
         if self.eat_kw("while") {
             let cond = self.parse_expr()?;
             if !self.eat_kw("do") {
-                return Err(t!("rules_script.expected_do_after_while").into());
+                return Err(self.err_here(t!("rules_script.expected_do_after_while").into()));
             }
-            let body = Box::new(self.parse_stmt()?);
+            let body = Box::new(self.parse_stmt(diags)?);
             return Ok(Stmt::While(cond, body));
         }
         if self.eat_kw("for") {
             let Some(Tok::Ident(var)) = self.peek().cloned() else {
-                return Err(t!("rules_script.expected_variable_after_for").into());
+                return Err(self.err_here(t!("rules_script.expected_variable_after_for").into()));
             };
             self.pos += 1;
             if !self.eat(&Tok::Assign) {
-                return Err(t!("rules_script.expected_in_for_loop").into());
+                return Err(self.err_here(t!("rules_script.expected_in_for_loop").into()));
             }
             let from = self.parse_expr()?;
             let down = if self.eat_kw("downto") {
@@ -327,18 +577,21 @@ impl<'a> Parser<'a> {
             } else if self.eat_kw("to") {
                 false
             } else {
-                return Err(t!("rules_script.expected_to_or_downto").into());
+                return Err(self.err_here(t!("rules_script.expected_to_or_downto").into()));
             };
             let to = self.parse_expr()?;
             if !self.eat_kw("do") {
-                return Err(t!("rules_script.expected_do_in_for_loop").into());
+                return Err(self.err_here(t!("rules_script.expected_do_in_for_loop").into()));
             }
-            let body = Box::new(self.parse_stmt()?);
+            let body = Box::new(self.parse_stmt(diags)?);
             return Ok(Stmt::For { var, from, to, down, body });
         }
         let Some(Tok::Ident(name)) = self.peek().cloned() else {
-            return Err(t!("rules_script.invalid_statement_in_script").into());
+            return Err(self.err_here(t!("rules_script.invalid_statement_in_script").into()));
         };
+        if self.strict && is_reserved_non_stmt_kw(&name) {
+            return Err(self.err_here(t!("rules_script.invalid_statement_in_script").into()));
+        }
         self.pos += 1;
         if self.eat(&Tok::Assign) {
             let val = self.parse_expr()?;
@@ -346,12 +599,20 @@ impl<'a> Parser<'a> {
         } else if self.eat(&Tok::LParen) {
             let args = self.parse_args()?;
             Ok(Stmt::Call(name, args))
+        } else if self.strict
+            && !self.eof()
+            && !matches!(self.peek(), Some(Tok::Semi))
+            && !self.is_kw("end")
+            && !self.is_kw("else")
+            && !self.starts_stmt()
+        {
+            Err(self.err_here(t!("rules_script.invalid_statement_in_script").into()))
         } else {
             Ok(Stmt::Call(name, Vec::new()))
         }
     }
 
-    fn parse_args(&mut self) -> Result<Vec<Expr>, String> {
+    fn parse_args(&mut self) -> Result<Vec<Expr>, DiagErr> {
         let mut args = Vec::new();
         if !self.eat(&Tok::RParen) {
             loop {
@@ -360,17 +621,17 @@ impl<'a> Parser<'a> {
                     break;
                 }
                 if !self.eat(&Tok::Comma) {
-                    return Err(t!("rules_script.expected_or_in_arguments").into());
+                    return Err(self.err_here(t!("rules_script.expected_or_in_arguments").into()));
                 }
             }
         }
         Ok(args)
     }
 
-    fn parse_expr(&mut self) -> Result<Expr, String> {
+    fn parse_expr(&mut self) -> Result<Expr, DiagErr> {
         self.parse_or()
     }
-    fn parse_or(&mut self) -> Result<Expr, String> {
+    fn parse_or(&mut self) -> Result<Expr, DiagErr> {
         let mut lhs = self.parse_and()?;
         while self.eat_kw("or") {
             let rhs = self.parse_and()?;
@@ -378,7 +639,7 @@ impl<'a> Parser<'a> {
         }
         Ok(lhs)
     }
-    fn parse_and(&mut self) -> Result<Expr, String> {
+    fn parse_and(&mut self) -> Result<Expr, DiagErr> {
         let mut lhs = self.parse_cmp()?;
         while self.eat_kw("and") {
             let rhs = self.parse_cmp()?;
@@ -386,7 +647,7 @@ impl<'a> Parser<'a> {
         }
         Ok(lhs)
     }
-    fn parse_cmp(&mut self) -> Result<Expr, String> {
+    fn parse_cmp(&mut self) -> Result<Expr, DiagErr> {
         let mut lhs = self.parse_add()?;
         loop {
             let op = match self.peek() {
@@ -404,7 +665,7 @@ impl<'a> Parser<'a> {
         }
         Ok(lhs)
     }
-    fn parse_add(&mut self) -> Result<Expr, String> {
+    fn parse_add(&mut self) -> Result<Expr, DiagErr> {
         let mut lhs = self.parse_mul()?;
         loop {
             let op = match self.peek() {
@@ -418,7 +679,7 @@ impl<'a> Parser<'a> {
         }
         Ok(lhs)
     }
-    fn parse_mul(&mut self) -> Result<Expr, String> {
+    fn parse_mul(&mut self) -> Result<Expr, DiagErr> {
         let mut lhs = self.parse_unary()?;
         loop {
             let op = if self.eat(&Tok::Mul) {
@@ -435,7 +696,7 @@ impl<'a> Parser<'a> {
         }
         Ok(lhs)
     }
-    fn parse_unary(&mut self) -> Result<Expr, String> {
+    fn parse_unary(&mut self) -> Result<Expr, DiagErr> {
         if self.eat_kw("not") {
             return Ok(Expr::UnOp(true, Box::new(self.parse_unary()?)));
         }
@@ -444,7 +705,7 @@ impl<'a> Parser<'a> {
         }
         self.parse_primary()
     }
-    fn parse_primary(&mut self) -> Result<Expr, String> {
+    fn parse_primary(&mut self) -> Result<Expr, DiagErr> {
         match self.peek().cloned() {
             Some(Tok::Str(s)) => {
                 self.pos += 1;
@@ -473,11 +734,11 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 let e = self.parse_expr()?;
                 if !self.eat(&Tok::RParen) {
-                    return Err(t!("rules_script.expected").into());
+                    return Err(self.err_here(t!("rules_script.expected").into()));
                 }
                 Ok(e)
             }
-            _ => Err(t!("rules_script.invalid_expression_in_script").into()),
+            _ => Err(self.err_here(t!("rules_script.invalid_expression_in_script").into())),
         }
     }
 }
@@ -756,3 +1017,118 @@ pub const SCRIPT_PRESETS: &[(Key, &str)] = &[
         "var\n  a, b: Integer;\nbegin\n  a := WidePos('(', FileName);\n  b := WidePos(')', FileName);\n  if (a > 0) and (b > a) then\n    WideDelete(FileName, a, b - a + 1);\nend.",
     ),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_valid_spans(src: &str, diags: &[ScriptDiagnostic]) {
+        for d in diags {
+            assert!(d.span.start <= d.span.end && d.span.end <= src.len(), "out of bounds span {:?} for len {}", d.span, src.len());
+            assert!(src.is_char_boundary(d.span.start), "start {} not char boundary", d.span.start);
+            assert!(src.is_char_boundary(d.span.end), "end {} not char boundary", d.span.end);
+            let _ = &src[d.span.clone()];
+        }
+    }
+
+    #[test]
+    fn valid_scripts_have_no_diagnostics() {
+        for &(_, preset) in SCRIPT_PRESETS {
+            assert!(diagnose(preset).is_empty(), "preset had diagnostics: {:?}", diagnose(preset));
+        }
+        for src in [
+            "",
+            "// comment only\n",
+            "begin\n  // Adicione seu código aqui\nend.",
+            "(* ação *) begin FileName := 'x' + FileName; end.",
+            "begin\n  if FileIndex > 1 then\n  begin\n    FileName := WideUpperCase(FileName);\n  end\n  else\n    FileName := WideLowerCase(FileName);\nend.",
+            "begin\n  for i := 1 to 3 do\n    FileName := FileName + IntToStr(i);\nend.",
+            "FileName := WideTrim(FileName);",
+        ] {
+            let diags = diagnose(src);
+            assert!(diags.is_empty(), "expected no diagnostics for {src:?}, got {diags:?}");
+        }
+    }
+
+    #[test]
+    fn missing_end_reports_valid_span() {
+        let src = "begin\n  FileName := 'abc';";
+        let diags = diagnose(src);
+        assert!(!diags.is_empty());
+        assert_valid_spans(src, &diags);
+        assert_eq!(&src[diags[0].span.clone()], ";");
+        assert!(compile(src).is_err());
+    }
+
+    #[test]
+    fn unterminated_string_reports_exact_span() {
+        let src = "begin\n  FileName := 'abc\nend.";
+        let diags = diagnose(src);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_valid_spans(src, &diags);
+        assert_eq!(&src[diags[0].span.clone()], "'abc");
+        assert!(compile(src).is_err());
+    }
+
+    #[test]
+    fn unexpected_multibyte_char_reports_exact_utf8_span() {
+        let src = "begin\n  FileName := 'ação';\n  é\nend.";
+        let diags = diagnose(src);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_valid_spans(src, &diags);
+        assert_eq!(&src[diags[0].span.clone()], "é");
+        assert!(compile(src).is_err());
+    }
+
+    #[test]
+    fn missing_semicolon_between_statements_reports_span() {
+        let src = "begin\n  FileName := 'a'\n  FileName := 'b';\nend.";
+        let diags = diagnose(src);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_valid_spans(src, &diags);
+        assert_eq!(&src[diags[0].span.clone()], "FileName");
+
+        let nested = "begin\n  if FileIndex > 0 then\n  begin\n    FileName := 'a'\n    FileName := 'b';\n  end;\nend.";
+        let d_nested = diagnose(nested);
+        assert_eq!(d_nested.len(), 1, "{d_nested:?}");
+        assert_valid_spans(nested, &d_nested);
+        assert_eq!(&nested[d_nested[0].span.clone()], "FileName");
+    }
+
+    #[test]
+    fn missing_paren_and_assign_and_invalid_expr_report_exact_tokens() {
+        let missing_paren = "begin\n  FileName := WideUpperCase(FileName;\nend.";
+        let d1 = diagnose(missing_paren);
+        assert_eq!(d1.len(), 1, "{d1:?}");
+        assert_valid_spans(missing_paren, &d1);
+        assert_eq!(&missing_paren[d1[0].span.clone()], ";");
+
+        let bad_assign = "begin\n  FileName = 'a';\nend.";
+        let d2 = diagnose(bad_assign);
+        assert_eq!(d2.len(), 1, "{d2:?}");
+        assert_valid_spans(bad_assign, &d2);
+        assert_eq!(&bad_assign[d2[0].span.clone()], "=");
+
+        let bad_expr = "begin\n  FileName := ;\nend.";
+        let d3 = diagnose(bad_expr);
+        assert_eq!(d3.len(), 1, "{d3:?}");
+        assert_valid_spans(bad_expr, &d3);
+        assert_eq!(&bad_expr[d3[0].span.clone()], ";");
+
+        let trailing = "begin\n  FileName := 'a';\nend. extra";
+        let d4 = diagnose(trailing);
+        assert_eq!(d4.len(), 1, "{d4:?}");
+        assert_valid_spans(trailing, &d4);
+        assert_eq!(&trailing[d4[0].span.clone()], "extra");
+    }
+
+    #[test]
+    fn known_identifiers_exposes_vars_and_builtins() {
+        let (vars, fns) = known_identifiers();
+        assert!(vars.contains(&"FileName"));
+        assert!(vars.contains(&"FilePath"));
+        assert!(vars.contains(&"FileIndex"));
+        assert!(fns.contains(&"WideUpperCase"));
+        assert!(fns.contains(&"MetaTag"));
+    }
+}

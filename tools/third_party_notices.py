@@ -90,7 +90,7 @@ BUNDLED = [
          what="Colour profiles in hayro-jpeg2000's assets folder (CGATS001Compat-v2-micro.icc, "
               "ProPhoto-v2-micro.icc, LAB.icc)"),
     dict(package="rune", base="package", path="assets/Inter-LICENSE.txt", extract=None,
-         feature=("rune-text", "embedded-fonts"),
+         feature=("rune-text", "embedded-sans"),
          what="Inter font (Regular, Medium, SemiBold), embedded by Rune's text engine"),
     dict(package="rune", base="repo", path="THIRD_PARTY_NOTICES.md", extract="md-chromium",
          feature=None,

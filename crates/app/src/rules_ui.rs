@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use openexplorer_i18n::{t, tn, tr};
 use rune::{Anim, Color, Cursor, El, GrowthSpec, ScrollSpec, Spring, TextEdit, Tx, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, MenuItem, ScrollBar, TextInput};
+use rune_kit::{Button, ButtonVariant, ControlSize, MenuItem, ScrollBar, TextInput};
 
 use crate::batch_rename::{self, BatchRename, Preview, RowPreview};
 use crate::icons;
@@ -585,6 +585,7 @@ pub fn rules_workspace(
     let util_bar = shared_util_bar(
         k,
         br.items.len(),
+        br.read_only,
         "btn-rules-analyze",
         !br.items.is_empty(),
         |s| {
@@ -648,6 +649,7 @@ pub(crate) fn copy_preview_to_clipboard(s: &mut State) {
 pub(crate) fn shared_util_bar(
     k: &rune_kit::Kit,
     item_count: usize,
+    read_only: bool,
     analyze_key: &'static str,
     can_analyze: bool,
     on_analyze: fn(&mut State),
@@ -657,17 +659,54 @@ pub(crate) fn shared_util_bar(
     can_clear: bool,
     on_clear: fn(&mut State),
 ) -> El {
+    let mut left = row()
+        .gap(8.0)
+        .center_y()
+        .child(text(tr!("rules_ui.files_item_count_2", item_count)).font(k.ty.text_xsmall_medium).color(k.c.text_muted));
+
+    if read_only {
+        let (_, amber_fill, amber_ink) = ui::tone(k, ui::Tone::Orange);
+        left = left.child(
+            row()
+                .key("batch-read-only-pill")
+                .h(20.0)
+                .px(8.0)
+                .center()
+                .radius(10.0)
+                .fill(amber_fill)
+                .child(
+                    text(t!("batch_rename.read_only"))
+                        .font(rune::TextStyle { weight: 500.0, ..k.ty.caption() })
+                        .color(amber_ink),
+                ),
+        );
+    }
+
+    let add_folders_btn = Button::new(t!("batch_rename.add_folders"))
+        .icon(&icons::M_NEW_FOLDER)
+        .variant(ButtonVariant::Neutral)
+        .control_size(ControlSize::Regular)
+        .on_press(|_: &mut State, tx: &mut Tx| batch_rename::open_folder_dialog(tx))
+        .build(k)
+        .key("btn-add-folders")
+        .cursor(Cursor::Pointer);
+    left = left.child(add_folders_btn);
+
+    let tools = row()
+        .gap(2.0)
+        .center_y()
+        .child(icon_btn(k, analyze_key.to_string(), &icons::SCAN_SEARCH, t!("rules_ui.analyze"), can_analyze, false, on_analyze))
+        .child(icon_btn(k, export_key.to_string(), &icons::M_COPY, t!("rules_ui.copy_preview"), item_count > 0, false, copy_preview_to_clipboard))
+        .child(icon_btn(k, clear_key.to_string(), &icons::ERASER, clear_label, can_clear, false, on_clear));
+
     row()
         .key("shared-util-bar")
         .w_full()
         .gap(8.0)
         .center_y()
-        .gap(2.0)
-        .child(text(tr!("rules_ui.files_item_count_2", item_count)).font(k.ty.text_xsmall_medium).color(k.c.text_muted))
-        .child(el().grow(1.0))
-        .child(icon_btn(k, analyze_key.to_string(), &icons::SCAN_SEARCH, t!("rules_ui.analyze"), can_analyze, false, on_analyze))
-        .child(icon_btn(k, export_key.to_string(), &icons::M_COPY, t!("rules_ui.copy_preview"), item_count > 0, false, copy_preview_to_clipboard))
-        .child(icon_btn(k, clear_key.to_string(), &icons::ERASER, clear_label, can_clear, false, on_clear))
+        .child(left)
+        .child(el().grow(1.0).min_w(4.0))
+        .child(tools)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -1039,13 +1039,7 @@ fn rule_page(k: &Kit, ed: &RuleEditorState, menus: &mut Vec<El>, layer: &mut Vec
                     .collect();
                 list_menu(k, "ps-scripts-btn", 260.0, items, |s| ed_mut(s).show_scripts_menu = false, rune_kit::Placement::BottomStart, layer);
             }
-            let line_count = ed.edit_a.text.lines().count().max(1);
-            let gutter = (1..=line_count).map(|n| format!("{n:>2}")).collect::<Vec<_>>().join("\n");
-            let code = row()
-                .w_full()
-                .h(240.0)
-                .child(col().w(34.0).h_full().py(8.0).px(4.0).border_sides([0.0, 1.0, 0.0, 0.0], k.alpha(k.c.text_base, 0.08)).child(text(gutter).font(k.ty.mono).color(k.c.text_faint)))
-                .child(TextArea::new(&ed.edit_a).plain().width(None).rows(11).scroll_bar(true).return_inserts_newline(true).label("Script").on_edit(|s: &mut State| &mut ed_mut(s).edit_a).build(k).grow(1.0).w(0.0).h_full());
+            let ps = crate::pascal_editor::editor(k, ed);
             let tools = row()
                 .w_full()
                 .gap(6.0)
@@ -1088,14 +1082,11 @@ fn rule_page(k: &Kit, ed: &RuleEditorState, menus: &mut Vec<El>, layer: &mut Vec
                         .key("ps-help-btn")
                         .cursor(Cursor::Pointer),
                 );
-            let mut script = col().w_full().gap(10.0).child(opt_card(k, "card-ps").child(code)).child(tools);
-            if let Some(st) = &ed.script_status {
-                let (msg, ink) = match st {
-                    Ok(m) => (m.clone(), k.c.success.fg),
-                    Err(e) => (e.clone(), k.c.danger.fg),
-                };
-                script = script.child(text(msg).font(k.ty.text_xsmall).color(ink).wrap().w_full().min_w(0.0));
+            let mut script = col().w_full().gap(10.0).child(ps.editor);
+            if let Some(banner) = ps.banner {
+                script = script.child(banner);
             }
+            script = script.child(tools);
             if ed.show_help {
                 script = script.child(
                     text("Vars: FileName, FilePath, FileIndex · Fns: WideExtractBaseName, WideExtractFileExt, WideReplaceStr, WideUpperCase, WideLowerCase, WideCaseCapitalize, WideCopy, WideDelete, WideInsert, WidePos, WideLength, WideTrim, IntToStr, StrToInt, MetaTag(':Tag:')")

@@ -117,7 +117,7 @@ dependencies = [
  "objc2-foundation",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
  "x11rb",
 ]
 
@@ -1056,6 +1056,7 @@ checksum = "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38"
 dependencies = [
  "bitflags",
  "block2",
+ "libc",
  "objc2",
 ]
 
@@ -1229,7 +1230,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3537,6 +3538,7 @@ dependencies = [
  "rune-kit",
  "rune-notify",
  "rune-psychoscript",
+ "rune-update",
  "semver",
  "serde",
  "serde_json",
@@ -4761,6 +4763,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "rfd"
+version = "0.17.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20dafead71c16a34e1ff357ddefc8afc11e7d51d6d2b9fbd07eaa48e3e540220"
+dependencies = [
+ "block2",
+ "dispatch2",
+ "js-sys",
+ "libc",
+ "log",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-core-foundation",
+ "objc2-foundation",
+ "percent-encoding",
+ "raw-window-handle",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "ring"
 version = "0.17.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4852,6 +4877,7 @@ dependencies = [
  "png",
  "procwatch",
  "raw-window-handle",
+ "rfd",
  "rune-a11y",
  "rune-core",
  "rune-edit",
@@ -4950,7 +4976,6 @@ dependencies = [
  "bytemuck",
  "js-sys",
  "libc",
- "naga",
  "objc2",
  "objc2-core-foundation",
  "objc2-core-graphics",
@@ -4967,7 +4992,6 @@ dependencies = [
  "web-sys",
  "wgpu",
  "wgpu-core",
- "wgpu-naga-bridge",
  "windows",
  "windows-sys 0.61.2",
 ]
@@ -5026,7 +5050,6 @@ dependencies = [
  "gif",
  "image",
  "image-webp",
- "js-sys",
  "jxl-oxide",
  "libc",
  "moxcms",
@@ -5037,8 +5060,6 @@ dependencies = [
  "rav1d",
  "rune-core",
  "rune-svg",
- "wasm-bindgen",
- "wasm-bindgen-futures",
  "windows-sys 0.61.2",
  "yuv",
  "zune-core",
@@ -5082,7 +5103,6 @@ dependencies = [
  "block2",
  "bytemuck",
  "dispatch2",
- "js-sys",
  "libc",
  "objc2",
  "objc2-av-foundation",
@@ -5097,9 +5117,6 @@ dependencies = [
  "rune-gpu",
  "rune-image",
  "rune-staging",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
  "windows",
  "windows-core",
  "windows-sys 0.61.2",
@@ -5219,17 +5236,11 @@ version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?branch=dev#0dedb5283e48ad569c500814c9ad8050afffd8c0"
 dependencies = [
  "block2",
- "js-sys",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
  "procwatch",
  "rune-core",
- "spellbook",
- "unicode-segmentation",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
  "windows",
  "windows-sys 0.61.2",
 ]
@@ -5247,7 +5258,9 @@ name = "rune-svg"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?branch=dev#0dedb5283e48ad569c500814c9ad8050afffd8c0"
 dependencies = [
+ "harfrust",
  "rune-core",
+ "skrifa 0.44.0",
  "zeno",
 ]
 
@@ -5273,7 +5286,6 @@ dependencies = [
  "icu_normalizer",
  "icu_properties",
  "icu_segmenter",
- "js-sys",
  "libc",
  "objc2-core-foundation",
  "objc2-core-graphics",
@@ -5285,8 +5297,6 @@ dependencies = [
  "rune-motion",
  "rune-svg",
  "skrifa 0.44.0",
- "wasm-bindgen",
- "web-sys",
  "windows",
  "windows-core",
  "windows-sys 0.61.2",
@@ -5322,6 +5332,19 @@ dependencies = [
  "windows-sys 0.61.2",
  "x11rb",
  "zeroize",
+]
+
+[[package]]
+name = "rune-update"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?branch=dev#0dedb5283e48ad569c500814c9ad8050afffd8c0"
+dependencies = [
+ "miniz_oxide 0.9.1",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "windows",
+ "windows-registry",
 ]
 
 [[package]]
@@ -5504,7 +5527,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5919,17 +5942,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "spellbook"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d204abcbdf8e88729306a8d0ca01a79d8a49969fe1f84696909d6dbc4321c1a"
-dependencies = [
- "foldhash",
- "hashbrown 0.17.1",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -6126,10 +6139,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6379,7 +6392,7 @@ checksum = "f2f6fb2847f6742cd76af783a2a2c49e9375d0a111c7bef6f71cd9e738c72d6e"
 dependencies = [
  "memoffset",
  "tempfile",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -6797,21 +6810,11 @@ dependencies = [
  "rustc-hash 1.1.0",
  "smallvec",
  "thiserror",
- "wgpu-core-deps-apple",
  "wgpu-core-deps-emscripten",
  "wgpu-core-deps-windows-linux-android",
  "wgpu-hal",
  "wgpu-naga-bridge",
  "wgpu-types",
-]
-
-[[package]]
-name = "wgpu-core-deps-apple"
-version = "30.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "061f3d319a40d39d00b1ecc2c33b89fe21d4e6fe01859df3500a3a8ecccd6b68"
-dependencies = [
- "wgpu-hal",
 ]
 
 [[package]]
@@ -6842,7 +6845,6 @@ dependencies = [
  "ash",
  "bit-set",
  "bitflags",
- "block2",
  "bytemuck",
  "cfg-if",
  "glow",
@@ -6858,11 +6860,6 @@ dependencies = [
  "naga-types",
  "ndk-sys",
  "objc2",
- "objc2-core-foundation",
- "objc2-core-graphics",
- "objc2-foundation",
- "objc2-metal",
- "objc2-quartz-core",
  "once_cell",
  "ordered-float",
  "parking_lot",
@@ -6940,7 +6937,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

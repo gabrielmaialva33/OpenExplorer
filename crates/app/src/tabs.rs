@@ -332,6 +332,57 @@ fn reset_transient(s: &mut State, p: usize) {
     s.live[p].fetch_add(1, Ordering::Relaxed);
 }
 
+/// Returns the `id` of the currently active tab on pane `p` (or `None` on the "+" picker).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn active_tab_id(s: &State, p: usize) -> Option<u64> {
+    let tabs = s.tabs.get(p)?;
+    tabs.active.and_then(|idx| tabs.items.get(idx)).map(|slot| slot.id)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn pane_for_tab_mut(s: &mut State, pane: usize, tab_id: u64) -> Option<&mut Pane> {
+    if pane >= s.tabs.len() || pane >= s.panes.len() {
+        return None;
+    }
+    if active_tab_id(s, pane) == Some(tab_id) {
+        return Some(&mut s.panes[pane]);
+    }
+    s.tabs[pane]
+        .items
+        .iter_mut()
+        .find(|slot| slot.id == tab_id)
+        .and_then(|slot| slot.pane.as_mut())
+}
+
+/// Stores captured scroll anchors for `tab_id` in `pane`, whether that tab is still active in
+/// `s.panes[pane]` or was already stashed into its `TabSlot`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn store_anchors_for_tab(s: &mut State, pane: usize, tab_id: u64, anchors: Vec<rune::ScrollAnchor>) {
+    let Some(target) = pane_for_tab_mut(s, pane, tab_id) else { return };
+    target.scroll_anchors = anchors;
+    if !target.scroll_anchors.is_empty() {
+        target.pending_scroll_restore = true;
+    }
+}
+
+/// Stores the fallback `[x, y]` scroll offset for `tab_id` in `pane`, whether active or stashed.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn store_fallback_xy_for_tab(s: &mut State, pane: usize, tab_id: u64, xy: [f32; 2]) {
+    let Some(target) = pane_for_tab_mut(s, pane, tab_id) else { return };
+    let x = if xy[0].is_finite() { xy[0].max(0.0) } else { 0.0 };
+    let y = if xy[1].is_finite() { xy[1].max(0.0) } else { 0.0 };
+    target.scroll_fallback_xy = [x, y];
+    target.pending_scroll_restore = true;
+}
+
+/// Stashes the currently active `s.panes[p]` back into its `TabSlot`, returning its tab `id`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn stash_active_with_id(s: &mut State, p: usize) -> Option<u64> {
+    let tab_id = active_tab_id(s, p);
+    stash_active(s, p);
+    tab_id
+}
+
 /// Stashes the currently active `s.panes[p]` back into its `TabSlot`.
 fn stash_active(s: &mut State, p: usize) {
     if let Some(cur) = s.tabs[p].active {
@@ -371,6 +422,9 @@ fn bring_in(s: &mut State, p: usize, idx: usize) {
     };
     if let Some(pane) = pane {
         s.panes[p] = pane;
+    }
+    if !s.panes[p].scroll_anchors.is_empty() || s.panes[p].scroll_fallback_xy != [0.0, 0.0] {
+        s.panes[p].pending_scroll_restore = true;
     }
     s.search_scope[p] = search_scope;
     set_search(s, p, search, searched);
@@ -458,6 +512,7 @@ fn open_tab_at(s: &mut State, p: usize, loc: Location, idx: usize) {
     s.tabs[p].picker.filter_open = false;
     s.tabs[p].picker.search = rune::TextEdit::new("");
     s.panes[p] = Pane::new(loc);
+    s.panes[p].pending_scroll_restore = true;
     if p != crate::layout::PICKER_PANE {
         s.plugins.apply_saved_view(&mut s.panes[p]);
     }
@@ -1152,5 +1207,57 @@ mod tests {
         assert!(s.panes[1].forward.is_empty());
         let left = s.tabs[0].items[0].pane.as_ref().unwrap();
         assert_eq!((left.loc.clone(), left.back.clone()), (local(""), vec![local("")]));
+    }
+
+    #[test]
+    fn tab_switch_and_async_callbacks_preserve_scroll_anchors_and_scope() {
+        let mut s = three_tabs();
+        let tab_b = active_tab_id(&s, 0).expect("active tab B");
+        let scope_b = s.panes[0].scroll_scope_id;
+        assert!(scope_b > 0);
+
+        // Stash tab B while an async read_anchors / read_scroll_offset callback is still pending.
+        let stashed_id = stash_active_with_id(&mut s, 0);
+        assert_eq!(stashed_id, Some(tab_b));
+        assert!(s.tabs[0].is_picker());
+
+        // Async callback delivers anchors and fallback offset after tab B was already stashed.
+        store_anchors_for_tab(
+            &mut s,
+            0,
+            tab_b,
+            vec![rune::ScrollAnchor::new("r:photo-2", 14.5)],
+        );
+        store_fallback_xy_for_tab(&mut s, 0, tab_b, [12.0, 240.0]);
+
+        // Switching to tab A and back to tab B restores B's anchors, fallback offset, and scope.
+        select_tab(&mut s, 0, 0);
+        assert_ne!(s.panes[0].scroll_scope_id, scope_b);
+        select_tab(&mut s, 0, 1);
+        assert_eq!(s.panes[0].scroll_scope_id, scope_b);
+        assert!(s.panes[0].pending_scroll_restore);
+        assert_eq!(s.panes[0].scroll_fallback_xy, [12.0, 240.0]);
+        assert_eq!(
+            s.panes[0].scroll_anchors,
+            vec![rune::ScrollAnchor::new("r:photo-2", 14.5)]
+        );
+
+        // cancel_picker, close_tab, and move_tab_to_pane all keep pending_scroll_restore = true.
+        s.panes[0].pending_scroll_restore = false;
+        let id_b = active_tab_id(&s, 0).unwrap();
+        let stashed = stash_active_with_id(&mut s, 0);
+        assert_eq!(stashed, Some(id_b));
+        cancel_picker(&mut s, 0);
+        assert!(s.panes[0].pending_scroll_restore);
+
+        s.panes[0].pending_scroll_restore = false;
+        select_tab(&mut s, 0, 2);
+        close_tab(&mut s, 0, 2);
+        assert!(s.panes[0].pending_scroll_restore);
+
+        s.panes[0].pending_scroll_restore = false;
+        move_tab_to_pane(&mut s, 0, 1, 1, 0);
+        assert!(s.panes[1].pending_scroll_restore);
+        assert_eq!(s.panes[1].scroll_fallback_xy, [12.0, 240.0]);
     }
 }

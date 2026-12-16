@@ -1403,12 +1403,6 @@ pub fn key(s: &mut State, p: usize, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Enter if plain => Move::Go,
         Key::Text(t) if plain && t == " " && !typing(s, p, s.now) => Move::Go,
         Key::Text(t) if plain && !t.chars().any(char::is_control) => Move::Type(t.clone()),
-        // Out of the tree to the files beside it, either way: the tree sits between the path bar
-        // and the list, and Tab in the list goes on to the other pane.
-        Key::Tab => {
-            tx.focus(crate::pane_key(p), true);
-            return true;
-        }
         // Voltar, Avançar and up a folder work from anywhere in the pane.
         Key::Left | Key::Right | Key::Up if mods.alt => return false,
         // With modifiers these would move or open the files beside it.

@@ -10,9 +10,11 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
-use rune::{Image, ImageCache, ImageLimits, Pixels, Thumbnail, ThumbnailPrecision, Thumbnails, Waker};
+use rune::{Image, ImageCache, ImageError, ImageId, ImageLimits, Pixels, Thumbnail, ThumbnailPrecision, Thumbnails, Waker};
+use sha2::{Digest, Sha256};
 
 use crate::layout::MAX_PANES;
 use crate::model::{Entry, Location, Pane};
@@ -28,6 +30,13 @@ pub const MAX_PENDING_IMAGES: usize = 48;
 
 /// Maximum number of in-flight video thumbnail decodes at once.
 pub const MAX_PENDING_VIDEOS: usize = 16;
+
+/// Maximum encoded payload size (`8 MiB`) accepted for remote/cloud thumbnails.
+pub const MAX_REMOTE_THUMB_BYTES: u64 = 8 << 20;
+
+/// Maximum number of in-flight remote/cloud thumbnail fetches at once (uses Rune's separate
+/// `FETCHING` pool so slow remote networks never block local `DECODING`).
+pub const MAX_PENDING_REMOTE: usize = 16;
 
 const LOOKAHEAD_BEFORE_ROWS: usize = 2;
 const LOOKAHEAD_AFTER_ROWS: usize = 4;
@@ -158,6 +167,8 @@ pub struct PaneDemand {
     pub cols: usize,
     pub entry_count: usize,
     pub visible_rows: Option<Range<usize>>,
+    /// When `true`, `visible_rows` holds item indices from `El::virtual_grid`'s `on_visible_rows`.
+    pub visible_is_items: bool,
     /// Entry indices in priority order: visible viewport items first, then lookahead rows.
     pub needed_indices: Vec<usize>,
     /// Number of leading items in `needed_indices` that belong to the visible viewport.
@@ -186,6 +197,36 @@ pub fn expand_visible_indices(
         .end
         .saturating_add(LOOKAHEAD_AFTER_ROWS)
         .saturating_mul(cols)
+        .min(entry_count);
+
+    let mut indices = Vec::with_capacity(exp_end.saturating_sub(exp_start));
+    indices.extend(vis_start..vis_end);
+    let visible_count = indices.len();
+    indices.extend(vis_end..exp_end);
+    indices.extend(exp_start..vis_start);
+    (indices, visible_count)
+}
+
+/// Expands `visible_items` (item indices emitted by `El::virtual_grid`'s `on_visible_rows`) by
+/// lookahead (`LOOKAHEAD_BEFORE_ROWS * cols` before .. `LOOKAHEAD_AFTER_ROWS * cols` after),
+/// without multiplying `visible_items` by `cols` a second time.
+pub fn expand_visible_item_indices(
+    visible_items: Range<usize>,
+    cols: usize,
+    entry_count: usize,
+) -> (Vec<usize>, usize) {
+    if entry_count == 0 || visible_items.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let cols = cols.max(1);
+    let vis_start = visible_items.start.min(entry_count);
+    let vis_end = visible_items.end.min(entry_count);
+    if vis_start >= vis_end {
+        return (Vec::new(), 0);
+    }
+    let exp_start = vis_start.saturating_sub(LOOKAHEAD_BEFORE_ROWS.saturating_mul(cols));
+    let exp_end = vis_end
+        .saturating_add(LOOKAHEAD_AFTER_ROWS.saturating_mul(cols))
         .min(entry_count);
 
     let mut indices = Vec::with_capacity(exp_end.saturating_sub(exp_start));
@@ -248,7 +289,11 @@ impl ThumbDemand {
                     existing.cols = cols;
                     existing.entry_count = entry_count;
                     if let Some(rows) = existing.visible_rows.clone() {
-                        let (indices, vis_count) = expand_visible_indices(rows, cols, entry_count);
+                        let (indices, vis_count) = if existing.visible_is_items {
+                            expand_visible_item_indices(rows, cols, entry_count)
+                        } else {
+                            expand_visible_indices(rows, cols, entry_count)
+                        };
                         existing.needed_indices = indices;
                         existing.visible_count = vis_count;
                     }
@@ -261,6 +306,7 @@ impl ThumbDemand {
                     cols,
                     entry_count,
                     visible_rows: None,
+                    visible_is_items: false,
                     needed_indices: Vec::new(),
                     visible_count: 0,
                 });
@@ -270,6 +316,7 @@ impl ThumbDemand {
     }
 
     /// Updates the visible virtual row range from `on_visible_rows` and expands lookahead indices.
+    #[cfg(test)]
     pub fn set_visible_rows(
         &self,
         pane: usize,
@@ -287,6 +334,7 @@ impl ThumbDemand {
             && existing.generation == generation
             && existing.cols == cols
             && existing.entry_count == entry_count
+            && !existing.visible_is_items
             && existing.visible_rows.as_ref() == Some(&visible_rows)
         {
             return;
@@ -298,6 +346,46 @@ impl ThumbDemand {
             cols,
             entry_count,
             visible_rows: Some(visible_rows),
+            visible_is_items: false,
+            needed_indices,
+            visible_count,
+        });
+        self.bump();
+    }
+
+    /// Updates the visible item range from `El::virtual_grid`'s `on_visible_rows` (which emits
+    /// item indices `0..count`, not row indices) and expands lookahead without multiplying by `cols`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn set_visible_items(
+        &self,
+        pane: usize,
+        moves: u64,
+        scaled_px: u32,
+        cols: usize,
+        entry_count: usize,
+        visible_items: Range<usize>,
+    ) {
+        let Some(slot) = self.slots.get(pane) else { return };
+        let cols = cols.max(1);
+        let generation = ThumbGen { pane, moves, scaled_px: scaled_px.max(1) };
+        let mut guard = slot.borrow_mut();
+        if let Some(existing) = guard.as_ref()
+            && existing.generation == generation
+            && existing.cols == cols
+            && existing.entry_count == entry_count
+            && existing.visible_is_items
+            && existing.visible_rows.as_ref() == Some(&visible_items)
+        {
+            return;
+        }
+        let (needed_indices, visible_count) =
+            expand_visible_item_indices(visible_items.clone(), cols, entry_count);
+        *guard = Some(PaneDemand {
+            generation,
+            cols,
+            entry_count,
+            visible_rows: Some(visible_items),
+            visible_is_items: true,
             needed_indices,
             visible_count,
         });
@@ -448,6 +536,46 @@ struct DemandedTarget {
     kind: ThumbKind,
 }
 
+/// Cache key identifying a remote/cloud thumbnail by account/place scope, item ID, revision,
+/// and physical pixel size.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RemoteThumbKey {
+    pub scope: String,
+    pub item_id: String,
+    pub revision: String,
+    pub scaled_px: u32,
+}
+
+/// Deterministic 32-byte `ImageCache` key for [`RemoteThumbKey`].
+pub fn remote_image_id(key: &RemoteThumbKey) -> ImageId {
+    let mut h = Sha256::new();
+    h.update(b"oe-remote-thumb-v1\0");
+    h.update(key.scope.as_bytes());
+    h.update(b"\0");
+    h.update(key.item_id.as_bytes());
+    h.update(b"\0");
+    h.update(key.revision.as_bytes());
+    h.update(b"\0");
+    h.update(key.scaled_px.max(1).to_le_bytes());
+    h.finalize().into()
+}
+
+type RemoteFetcher = Box<dyn FnOnce(usize) -> Result<Arc<[u8]>, ImageError> + Send + 'static>;
+
+enum RemoteCacheEntry {
+    Ready {
+        #[cfg_attr(not(test), allow(dead_code))]
+        art: ThumbArt,
+        #[allow(dead_code)]
+        image_id: ImageId,
+    },
+    Failed {
+        image_id: ImageId,
+        #[cfg_attr(not(test), allow(dead_code))]
+        error: String,
+    },
+}
+
 /// Thumbnail store managing visible-first demand, bounded async decodes, LRU caching, and cancellation.
 pub struct ThumbStore {
     pub demand: ThumbDemand,
@@ -459,6 +587,11 @@ pub struct ThumbStore {
     awaiting_visible_rows: [bool; MAX_PANES],
     deferred: Vec<DemandedTarget>,
     deferred_set: HashSet<ThumbKey>,
+    remote_cache: HashMap<RemoteThumbKey, RemoteCacheEntry>,
+    remote_order: VecDeque<RemoteThumbKey>,
+    remote_pending: HashMap<RemoteThumbKey, Image>,
+    remote_deferred: VecDeque<(RemoteThumbKey, RemoteFetcher)>,
+    remote_deferred_set: HashSet<RemoteThumbKey>,
     last_sync_seq: Option<u64>,
     last_pane_versions: [u64; MAX_PANES],
     last_heif_unavailable: bool,
@@ -478,6 +611,11 @@ impl Default for ThumbStore {
             awaiting_visible_rows: [false; MAX_PANES],
             deferred: Vec::new(),
             deferred_set: HashSet::new(),
+            remote_cache: HashMap::new(),
+            remote_order: VecDeque::new(),
+            remote_pending: HashMap::new(),
+            remote_deferred: VecDeque::new(),
+            remote_deferred_set: HashSet::new(),
             last_sync_seq: None,
             last_pane_versions: [0; MAX_PANES],
             last_heif_unavailable: false,
@@ -491,6 +629,12 @@ fn image_limits() -> ImageLimits {
     ImageLimits::new()
         .with_max_source_side(16_384)
         .with_max_source_pixels(64 << 20)
+        .with_first_frame_only(true)
+}
+
+/// Decode and encoded-payload limits for remote/cloud thumbnails fetched via Rune's `FETCHING` pool.
+pub fn remote_image_limits() -> ImageLimits {
+    image_limits().with_max_encoded_bytes(MAX_REMOTE_THUMB_BYTES)
 }
 
 fn is_heif_unavailable(err: &str) -> bool {
@@ -523,6 +667,9 @@ impl ThumbStore {
         self.images = Some(images);
         self.waker = Some(waker);
         self.last_sync_seq = None;
+        let imgs = self.images.take();
+        self.dispatch_remote_deferred(imgs.as_ref());
+        self.images = imgs;
     }
 
     /// Monotonic version bumped whenever cached thumbnails finish or fail.
@@ -552,7 +699,175 @@ impl ThumbStore {
 
     /// Drops cached entries not listed in `keep` (for memory warnings and navigation trimming).
     pub fn trim(&mut self, keep: &[ThumbKey]) {
+        let before = self.cache.map.len();
         self.cache.trim(keep);
+        if self.cache.map.len() < before {
+            self.invalidate_sync();
+        }
+    }
+
+    /// Resets cached sync state so visible thumbnails are re-demanded and decoded again after a
+    /// tray/idle cache trim without requiring a pane navigation or demand sequence change.
+    pub fn invalidate_sync(&mut self) {
+        self.last_sync_seq = None;
+        self.deferred.clear();
+        self.deferred_set.clear();
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Drops cached and queued remote/cloud thumbnails (for tray/idle memory release).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn clear_remote(&mut self) {
+        self.remote_cache.clear();
+        self.remote_order.clear();
+        self.remote_pending.clear();
+        self.remote_deferred.clear();
+        self.remote_deferred_set.clear();
+    }
+
+    /// Looks up a remote/cloud thumbnail by [`RemoteThumbKey`] without mutating state.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn lookup_remote(&self, key: &RemoteThumbKey) -> ThumbLookup<'_> {
+        match self.remote_cache.get(key) {
+            Some(RemoteCacheEntry::Ready { art, .. }) => ThumbLookup::Ready(art),
+            Some(RemoteCacheEntry::Failed { .. }) => ThumbLookup::Unavailable,
+            None => {
+                if self.remote_pending.contains_key(key) || self.remote_deferred_set.contains(key) {
+                    ThumbLookup::Pending
+                } else {
+                    ThumbLookup::Unavailable
+                }
+            }
+        }
+    }
+
+    /// Whether a remote/cloud thumbnail previously failed to fetch or decode.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn has_remote_failed(&self, key: &RemoteThumbKey) -> bool {
+        matches!(self.remote_cache.get(key), Some(RemoteCacheEntry::Failed { .. }))
+    }
+
+    /// Failure message for a failed remote/cloud thumbnail, if any.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn remote_error(&self, key: &RemoteThumbKey) -> Option<&str> {
+        match self.remote_cache.get(key) {
+            Some(RemoteCacheEntry::Failed { error, .. }) => Some(error.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Enqueues a remote/cloud thumbnail using Rune's dedicated `FETCHING` pool
+    /// (`ImageCache::fetch_keyed_scaled_with_limits`) with explicit `with_max_encoded_bytes` and
+    /// `first_frame_only(true)`. Never blocks local `DECODING` thumbnail slots.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn start_remote_thumb<F>(&mut self, key: RemoteThumbKey, fetcher: F) -> bool
+    where
+        F: FnOnce(usize) -> Result<Arc<[u8]>, ImageError> + Send + 'static,
+    {
+        if self.remote_cache.contains_key(&key)
+            || self.remote_pending.contains_key(&key)
+            || self.remote_deferred_set.contains(&key)
+        {
+            return false;
+        }
+        if let Some(images) = &self.images
+            && self.remote_pending.len() < MAX_PENDING_REMOTE
+        {
+            let img = images.fetch_keyed_scaled_with_limits(
+                remote_image_id(&key),
+                key.scaled_px.max(1) as f32,
+                1.0,
+                remote_image_limits(),
+                fetcher,
+            );
+            self.remote_pending.insert(key, img);
+        } else {
+            self.remote_deferred_set.insert(key.clone());
+            self.remote_deferred.push_back((key, Box::new(fetcher)));
+        }
+        true
+    }
+
+    /// Evicts a previously failed remote thumbnail from Rune's `ImageCache` and re-queues it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn retry_failed<F>(&mut self, key: &RemoteThumbKey, fetcher: F) -> bool
+    where
+        F: FnOnce(usize) -> Result<Arc<[u8]>, ImageError> + Send + 'static,
+    {
+        let Some(RemoteCacheEntry::Failed { image_id, .. }) = self.remote_cache.get(key) else {
+            return false;
+        };
+        let image_id = *image_id;
+        if let Some(images) = &self.images {
+            images.evict(image_id);
+        }
+        self.remote_cache.remove(key);
+        self.version = self.version.wrapping_add(1);
+        self.start_remote_thumb(key.clone(), fetcher)
+    }
+
+    /// Evicts any cached or in-flight remote thumbnail for `key` from Rune's `ImageCache` and
+    /// re-enqueues `fetcher`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn evict_and_retry<F>(&mut self, key: &RemoteThumbKey, fetcher: F) -> bool
+    where
+        F: FnOnce(usize) -> Result<Arc<[u8]>, ImageError> + Send + 'static,
+    {
+        let old_id = match self.remote_cache.remove(key) {
+            Some(RemoteCacheEntry::Ready { image_id, .. })
+            | Some(RemoteCacheEntry::Failed { image_id, .. }) => Some(image_id),
+            None => self.remote_pending.remove(key).map(|img| img.id()),
+        };
+        if self.remote_deferred_set.remove(key) {
+            self.remote_deferred.retain(|(k, _)| k != key);
+        }
+        if let Some(images) = &self.images
+            && let Some(id) = old_id
+        {
+            images.evict(id);
+        }
+        self.version = self.version.wrapping_add(1);
+        self.start_remote_thumb(key.clone(), fetcher)
+    }
+
+    /// Returns `true` when all queued remote thumbnail fetches have completed or failed.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn remote_settled(&self) -> bool {
+        self.remote_pending.is_empty() && self.remote_deferred.is_empty()
+    }
+
+    fn dispatch_remote_deferred(&mut self, images: Option<&ImageCache>) {
+        let Some(cache) = images else { return };
+        while self.remote_pending.len() < MAX_PENDING_REMOTE {
+            let Some((key, fetcher)) = self.remote_deferred.pop_front() else {
+                break;
+            };
+            self.remote_deferred_set.remove(&key);
+            if self.remote_cache.contains_key(&key) || self.remote_pending.contains_key(&key) {
+                continue;
+            }
+            let img = cache.fetch_keyed_scaled_with_limits(
+                remote_image_id(&key),
+                key.scaled_px.max(1) as f32,
+                1.0,
+                remote_image_limits(),
+                fetcher,
+            );
+            self.remote_pending.insert(key, img);
+        }
+    }
+
+    fn insert_remote_cached(&mut self, key: RemoteThumbKey, entry: RemoteCacheEntry) {
+        if !self.remote_cache.contains_key(&key) {
+            self.remote_order.push_back(key.clone());
+        }
+        self.remote_cache.insert(key, entry);
+        while self.remote_cache.len() > MAX_CACHED {
+            let Some(oldest) = self.remote_order.pop_front() else {
+                break;
+            };
+            self.remote_cache.remove(&oldest);
+        }
     }
 
     /// Returns all currently visible and in-flight [`ThumbKey`]s to retain during memory trimming.
@@ -771,17 +1086,46 @@ impl ThumbStore {
             }
         }
 
-        if finished.is_empty() {
+        let mut remote_finished: Vec<(RemoteThumbKey, RemoteCacheEntry)> = Vec::new();
+        for (key, img) in &self.remote_pending {
+            if img.is_ready() || img.error().is_some() {
+                let entry = match img.error() {
+                    None => RemoteCacheEntry::Ready {
+                        art: ThumbArt {
+                            pixels: img.pixels().clone(),
+                            kind: ThumbKind::Image,
+                        },
+                        image_id: img.id(),
+                    },
+                    Some(err) => RemoteCacheEntry::Failed {
+                        image_id: img.id(),
+                        error: err.0.clone(),
+                    },
+                };
+                remote_finished.push((key.clone(), entry));
+            }
+        }
+
+        if finished.is_empty() && remote_finished.is_empty() {
             return false;
         }
 
-        for (key, entry) in finished {
-            self.pending.remove(&key);
-            self.cache.insert_raw(key, entry);
+        if !finished.is_empty() {
+            for (key, entry) in finished {
+                self.pending.remove(&key);
+                self.cache.insert_raw(key, entry);
+            }
+            self.cache.evict_excess_except(&self.visible_keys);
+            self.dispatch_deferred(images, waker);
         }
-        self.cache.evict_excess_except(&self.visible_keys);
+        if !remote_finished.is_empty() {
+            for (key, entry) in remote_finished {
+                self.remote_pending.remove(&key);
+                self.insert_remote_cached(key, entry);
+            }
+            self.dispatch_remote_deferred(images);
+        }
         self.version = self.version.wrapping_add(1);
-        self.dispatch_deferred(images, waker);
         true
     }
 
@@ -1236,5 +1580,330 @@ mod tests {
                 "visible thumbnail {i} must remain cached without eviction"
             );
         }
+    }
+
+    #[test]
+    fn set_visible_items_matches_item_indices_without_double_multiplying_by_cols() {
+        let demand = ThumbDemand::default();
+        // virtual_grid emits item indices 20..28 for rows 5..7 at 4 cols.
+        demand.set_visible_items(0, 1, 96, 4, 100, 20..28);
+        let snap_items = demand.snapshot(0).unwrap();
+
+        demand.set_visible_rows(1, 1, 96, 4, 100, 5..7);
+        let snap_rows = demand.snapshot(1).unwrap();
+
+        assert_eq!(snap_items.visible_count, 8);
+        assert_eq!(snap_items.visible_count, snap_rows.visible_count);
+        assert_eq!(snap_items.needed_indices, snap_rows.needed_indices);
+
+        // Changing cols via set_pane_view re-expands item lookahead without multiplying visible_items.
+        demand.set_pane_view(0, 1, 96, 2, 100);
+        let snap_2cols = demand.snapshot(0).unwrap();
+        assert_eq!(snap_2cols.visible_count, 8);
+        assert_eq!(&snap_2cols.needed_indices[..8], &[20, 21, 22, 23, 24, 25, 26, 27]);
+        // 2 cols * 4 lookahead rows after = 8 items (28..36), 2 cols * 2 lookahead before = 4 (16..20).
+        assert_eq!(&snap_2cols.needed_indices[8..16], &(28..36).collect::<Vec<_>>());
+        assert_eq!(&snap_2cols.needed_indices[16..], &(16..20).collect::<Vec<_>>());
+    }
+
+    /// Minimal valid 2-frame 2x2 animated GIF89a with distinct colors on frame 0 (red) and frame 1 (blue).
+    fn two_frame_animated_gif() -> Vec<u8> {
+        let mut gif = Vec::new();
+        gif.extend_from_slice(b"GIF89a");
+        // Logical screen descriptor: 2x2, GCT flag=1, color res=1, size=0 (2 entries -> 6 bytes)
+        gif.extend_from_slice(&[2, 0, 2, 0, 0x80, 0, 0]);
+        // Global color table: index 0 = red, index 1 = blue
+        gif.extend_from_slice(&[255, 0, 0, 0, 0, 255]);
+        // Netscape 2.0 loop extension
+        gif.extend_from_slice(&[0x21, 0xFF, 0x0B]);
+        gif.extend_from_slice(b"NETSCAPE2.0");
+        gif.extend_from_slice(&[0x03, 0x01, 0x00, 0x00, 0x00]);
+        // Frame 0 GCE + Image descriptor + LZW data (all index 0 = red)
+        gif.extend_from_slice(&[0x21, 0xF9, 0x04, 0x00, 10, 0, 0, 0]);
+        gif.extend_from_slice(&[0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0x00]);
+        gif.extend_from_slice(&[0x02, 0x02, 0x84, 0x51, 0x00]); // LZW min code size 2, 4 pixels of 0
+        // Frame 1 GCE + Image descriptor + LZW data (all index 1 = blue)
+        gif.extend_from_slice(&[0x21, 0xF9, 0x04, 0x00, 10, 0, 0, 0]);
+        gif.extend_from_slice(&[0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0x00]);
+        gif.extend_from_slice(&[0x02, 0x02, 0x8C, 0x51, 0x00]); // LZW min code size 2, 4 pixels of 1
+        // Trailer
+        gif.push(0x3B);
+        gif
+    }
+
+    #[test]
+    fn first_frame_only_decodes_animated_gif_to_static_frame_zero() {
+        let limits = image_limits();
+        assert!(limits.first_frame_only());
+
+        let dir = TempDir::new("gif-frame0");
+        let gif_path = dir.path().join("anim.gif");
+        let bytes = two_frame_animated_gif();
+        std::fs::write(&gif_path, &bytes).unwrap();
+
+        let images = ImageCache::new(Arc::new(|| {}));
+        let img = images.file_scaled_with_limits(&gif_path, 96.0, 1.0, limits);
+        let size = img.wait().expect("animated GIF frame 0 decodes");
+        assert_ne!(size, [0, 0]);
+        assert!(
+            !img.is_animated(),
+            "with_first_frame_only(true) must produce a static frame-0 image"
+        );
+
+        let mut pane = Pane::new(Location::Local(dir.path().to_path_buf()));
+        pane.entries = vec![file_entry("anim.gif", Some(bytes.len() as u64))];
+        pane.moves = 1;
+        pane.version = 1;
+
+        let mut store = ThumbStore::default();
+        store.start(images, Arc::new(|| {}));
+        store.demand.set_visible_items(0, 1, 96, 4, 1, 0..1);
+        store.sync_panes(std::slice::from_ref(&pane), false);
+        let start = Instant::now();
+        while !store.settled() && start.elapsed() < Duration::from_secs(3) {
+            store.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(store.settled());
+        let key = key_for(&pane.entries[0], gif_path, 96);
+        assert!(matches!(store.lookup(&key), ThumbLookup::Ready(_)));
+    }
+
+    /// Builds a valid 2-frame 4x4 animated WebP (`VP8X` anim + `ANIM` + two `ANMF` `VP8L` frames).
+    fn two_frame_animated_webp() -> Vec<u8> {
+        use image::ImageEncoder;
+        let push_riff = |out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]| {
+            out.extend_from_slice(kind);
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(payload);
+            if !payload.len().is_multiple_of(2) {
+                out.push(0);
+            }
+        };
+        let vp8l_chunk = |rgba: &[u8]| -> Vec<u8> {
+            let mut still = Vec::new();
+            let enc = image::codecs::webp::WebPEncoder::new_lossless(&mut still);
+            enc.write_image(rgba, 4, 4, image::ExtendedColorType::Rgba8).unwrap();
+            still[12..].to_vec()
+        };
+
+        let mut body = b"WEBP".to_vec();
+        let mut vp8x = [0u8; 10];
+        vp8x[0] = (1 << 4) | (1 << 1); // alpha + animation
+        vp8x[4..7].copy_from_slice(&3u32.to_le_bytes()[..3]); // width - 1 = 3 (4 px)
+        vp8x[7..10].copy_from_slice(&3u32.to_le_bytes()[..3]); // height - 1 = 3 (4 px)
+        push_riff(&mut body, b"VP8X", &vp8x);
+        push_riff(&mut body, b"ANIM", &[0, 0, 0, 0, 0, 0]);
+
+        let f0 = [220u8, 40, 40, 255].repeat(4 * 4);
+        let mut anmf0 = Vec::new();
+        anmf0.extend_from_slice(&[0; 6]);
+        anmf0.extend_from_slice(&3u32.to_le_bytes()[..3]);
+        anmf0.extend_from_slice(&3u32.to_le_bytes()[..3]);
+        anmf0.extend_from_slice(&100u32.to_le_bytes()[..3]);
+        anmf0.push(0x02);
+        anmf0.extend_from_slice(&vp8l_chunk(&f0));
+        push_riff(&mut body, b"ANMF", &anmf0);
+
+        let f1 = [40u8, 80, 220, 255].repeat(4 * 4);
+        let mut anmf1 = Vec::new();
+        anmf1.extend_from_slice(&[0; 6]);
+        anmf1.extend_from_slice(&3u32.to_le_bytes()[..3]);
+        anmf1.extend_from_slice(&3u32.to_le_bytes()[..3]);
+        anmf1.extend_from_slice(&100u32.to_le_bytes()[..3]);
+        anmf1.push(0x02);
+        anmf1.extend_from_slice(&vp8l_chunk(&f1));
+        push_riff(&mut body, b"ANMF", &anmf1);
+
+        let mut riff = b"RIFF".to_vec();
+        riff.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        riff.extend_from_slice(&body);
+        riff
+    }
+
+    #[test]
+    fn first_frame_only_decodes_animated_webp_to_static_frame_zero() {
+        let limits = image_limits();
+        assert!(limits.first_frame_only());
+
+        let dir = TempDir::new("webp-frame0");
+        let webp_path = dir.path().join("anim.webp");
+        let bytes = two_frame_animated_webp();
+        std::fs::write(&webp_path, &bytes).unwrap();
+
+        let images = ImageCache::new(Arc::new(|| {}));
+        let img = images.file_scaled_with_limits(&webp_path, 96.0, 1.0, limits);
+        let size = img.wait().expect("animated WebP frame 0 decodes");
+        assert_ne!(size, [0, 0]);
+        assert!(
+            !img.is_animated(),
+            "with_first_frame_only(true) must decode animated WebP to static frame 0"
+        );
+
+        let mut pane = Pane::new(Location::Local(dir.path().to_path_buf()));
+        pane.entries = vec![file_entry("anim.webp", Some(bytes.len() as u64))];
+        pane.moves = 1;
+        pane.version = 1;
+
+        let mut store = ThumbStore::default();
+        store.start(images, Arc::new(|| {}));
+        store.demand.set_visible_items(0, 1, 96, 4, 1, 0..1);
+        store.sync_panes(std::slice::from_ref(&pane), false);
+        let start = Instant::now();
+        while !store.settled() && start.elapsed() < Duration::from_secs(3) {
+            store.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(store.settled());
+        let key = key_for(&pane.entries[0], webp_path, 96);
+        assert!(matches!(store.lookup(&key), ThumbLookup::Ready(_)));
+    }
+
+    #[test]
+    fn virtual_grid_with_lazy_fill_mounts_only_visible_and_guard_items_in_50k_folder() {
+        use std::borrow::Cow;
+        use rune::{Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, VirtualFill, col, el};
+
+        struct Grid50k {
+            count: usize,
+        }
+
+        fn grid_view(st: &Grid50k, _: &mut Cx<Grid50k>) -> El {
+            col()
+                .key("scroll")
+                .size(440.0, 300.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(
+                    col()
+                        .key("rows-grid")
+                        .w_full()
+                        .growth(GrowthSpec::default())
+                        .virtual_grid(
+                            st.count,
+                            (100.0, 100.0),
+                            |_: &Grid50k, i| Cow::Owned(format!("r:{i}")),
+                            |_: &Grid50k, _| el().size(96.0, 96.0),
+                        )
+                        .virtual_grid_cols(4)
+                        .virtual_fill(VirtualFill::Lazy),
+                )
+        }
+
+        let mut rt = Runtime::new(Grid50k { count: 50_000 }, grid_view, (440.0, 300.0), Env::new(true, 1.0));
+        for step in 0..10 {
+            rt.frame(step as f64 * 0.016);
+        }
+
+        let mounted = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("r:")))
+            .count();
+        assert!(mounted > 0 && mounted < 80, "expected only visible + guard items mounted, got {mounted}");
+    }
+
+    #[test]
+    fn remote_thumb_queue_retries_after_evict_and_never_blocks_local_decodes() {
+        let dir = TempDir::new("remote-retry-nonblock");
+        // Use a PNG written via rune::encode_png_rgba8 (works on every platform even without
+        // `image/bmp`) so `start_image` routes through `file_scaled_with_limits` (DECODING pool),
+        // strictly separate from `fetch_keyed_scaled_with_limits` (FETCHING pool).
+        let local_png = dir.path().join("local.png");
+        let rgba = [20u8, 180, 90, 255].repeat(4 * 4);
+        std::fs::write(&local_png, rune::encode_png_rgba8(4, 4, &rgba).unwrap()).unwrap();
+
+        let mut pane = Pane::new(Location::Local(dir.path().to_path_buf()));
+        pane.entries = vec![file_entry(
+            "local.png",
+            Some(std::fs::metadata(&local_png).unwrap().len()),
+        )];
+        pane.moves = 1;
+        pane.version = 1;
+
+        let mut store = ThumbStore::default();
+        store.start(ImageCache::new(Arc::new(|| {})), Arc::new(|| {}));
+
+        // 1. Start a remote thumbnail that fails on first attempt, then succeeds after retry_failed.
+        let rkey = RemoteThumbKey {
+            scope: "gdrive:user@example.com".into(),
+            item_id: "file-123".into(),
+            revision: "rev-1".into(),
+            scaled_px: 96,
+        };
+        assert!(store.start_remote_thumb(rkey.clone(), |_| Err(ImageError("network 503".into()))));
+        assert!(matches!(store.lookup_remote(&rkey), ThumbLookup::Pending));
+
+        let start = Instant::now();
+        while !store.remote_settled() && start.elapsed() < Duration::from_secs(3) {
+            store.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(store.remote_settled());
+        assert!(store.has_remote_failed(&rkey));
+        assert_eq!(store.remote_error(&rkey), Some("network 503"));
+        assert!(matches!(store.lookup_remote(&rkey), ThumbLookup::Unavailable));
+
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96"><rect width="96" height="96" fill="#369"/></svg>"##;
+        assert!(store.retry_failed(&rkey, move |_| Ok(Arc::from(&svg[..]))));
+        let start = Instant::now();
+        while !store.remote_settled() && start.elapsed() < Duration::from_secs(3) {
+            store.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(store.remote_settled());
+        assert!(!store.has_remote_failed(&rkey));
+        assert!(matches!(store.lookup_remote(&rkey), ThumbLookup::Ready(_)));
+
+        // evict_and_retry replaces a ready entry cleanly, and clear_remote drops it.
+        let svg2 = br##"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48"><rect width="48" height="48" fill="#963"/></svg>"##;
+        assert!(store.evict_and_retry(&rkey, move |_| Ok(Arc::from(&svg2[..]))));
+        let start = Instant::now();
+        while !store.remote_settled() && start.elapsed() < Duration::from_secs(3) {
+            store.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(store.lookup_remote(&rkey), ThumbLookup::Ready(_)));
+
+        // 2. Fill remote FETCHING workers with blocked jobs and verify local DECODING settles promptly.
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        let gate_rx = Arc::new(std::sync::Mutex::new(gate_rx));
+        for i in 0..4 {
+            let k = RemoteThumbKey {
+                scope: "gdrive:user@example.com".into(),
+                item_id: format!("slow-{i}"),
+                revision: "1".into(),
+                scaled_px: 96,
+            };
+            let rx = Arc::clone(&gate_rx);
+            store.start_remote_thumb(k, move |_| {
+                let _ = rx.lock().unwrap().recv_timeout(Duration::from_secs(3));
+                Err(ImageError("cancelled".into()))
+            });
+        }
+
+        store.demand.set_visible_items(0, 1, 96, 4, 1, 0..1);
+        store.sync_panes(std::slice::from_ref(&pane), false);
+        let start = Instant::now();
+        while !store.settled() && start.elapsed() < Duration::from_secs(2) {
+            store.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            store.settled(),
+            "local thumbnail decoding must settle while remote FETCHING workers are blocked"
+        );
+        let local_key = key_for(&pane.entries[0], local_png, 96);
+        assert!(matches!(store.lookup(&local_key), ThumbLookup::Ready(_)));
+
+        for _ in 0..4 {
+            let _ = gate_tx.send(());
+        }
+        let start = Instant::now();
+        while !store.remote_settled() && start.elapsed() < Duration::from_secs(3) {
+            store.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        store.clear_remote();
+        assert!(matches!(store.lookup_remote(&rkey), ThumbLookup::Unavailable));
     }
 }

@@ -96,6 +96,87 @@ pub fn list_has_keys(s: &State, p: usize, focused: Option<&str>) -> bool {
         && focused.is_none_or(|f| f == pane_key(p) || f.starts_with("r:"))
 }
 
+/// Whether focus is currently on a control inside pane `p` other than the file list or folder
+/// tree (for example, a toolbar button, breadcrumb/address bar, or search input).
+#[allow(dead_code)]
+pub fn pane_control_focused(s: &State, p: usize, focused: Option<&str>) -> bool {
+    if s.search[p].focused || s.address[p].as_ref().is_some_and(|a| a.focused) {
+        return true;
+    }
+    let Some(key) = focused else { return false };
+    key != pane_key(p) && !key.starts_with("r:") && key != crate::ui::tree_key(p)
+}
+
+/// How `Tab` or `Shift+Tab` inside an Explore pane should move focus.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TabAction {
+    /// Do not intercept `Tab`/`Shift+Tab`; let Rune advance focus across focusable toolbar
+    /// buttons, address bar, search bar, and pane controls in order.
+    Yield,
+    /// Move focus explicitly to the given element key (for example `tree-{p}` or `pane-{next}`).
+    Focus(String),
+}
+
+/// Computes `Tab` (`shift == false`) or `Shift+Tab` (`shift == true`) behavior inside pane `p`:
+///
+/// - When focus is inside pane toolbar buttons, the address bar, search controls, an active
+///   in-place rename, or the single-pane folder picker (`PICKER_PANE`), yields to Rune so focus
+///   traverses controls inside the pane instead of jumping panes.
+/// - From the file list (`pane-{p}` / `r:*`), `Shift+Tab` focuses the folder tree when visible,
+///   otherwise yields to step backward into the address bar and toolbar buttons; `Tab` jumps to
+///   the sibling pane in multi-pane mode, or yields in single-pane mode.
+#[allow(dead_code)]
+pub fn pane_tab_action(s: &State, p: usize, shift: bool, focused: Option<&str>) -> TabAction {
+    if s.renaming.is_some() || p == crate::layout::PICKER_PANE || pane_control_focused(s, p, focused) {
+        return TabAction::Yield;
+    }
+    if focused == Some(crate::ui::tree_key(p).as_str()) {
+        return if shift { TabAction::Yield } else { TabAction::Focus(pane_key(p)) };
+    }
+    if shift {
+        if s.show_tree[p] {
+            TabAction::Focus(crate::ui::tree_key(p))
+        } else {
+            TabAction::Yield
+        }
+    } else {
+        let count = s.settings.pane_layout.count().min(crate::layout::MAX_PANES);
+        if count > 1 {
+            TabAction::Focus(pane_key((p + 1) % count))
+        } else {
+            TabAction::Yield
+        }
+    }
+}
+
+/// Computes `Tab` / `Shift+Tab` behavior when focus is on pane `p`'s folder tree:
+/// `Shift+Tab` yields back to the address bar and toolbar buttons; `Tab` moves to the file list.
+#[allow(dead_code)]
+pub fn tree_tab_action(p: usize, shift: bool) -> TabAction {
+    if shift {
+        TabAction::Yield
+    } else {
+        TabAction::Focus(pane_key(p))
+    }
+}
+
+/// Instant pane-to-pane switch for `F6` / `Shift+F6`. Returns `true` if focus switched panes.
+#[allow(dead_code)]
+pub fn switch_pane_f6(s: &mut State, p: usize, shift: bool, tx: &mut rune::Tx) -> bool {
+    if p == crate::layout::PICKER_PANE {
+        return false;
+    }
+    let count = s.settings.pane_layout.count().min(crate::layout::MAX_PANES);
+    if count <= 1 {
+        return false;
+    }
+    let next = if shift { (p + count - 1) % count } else { (p + 1) % count };
+    s.active = next;
+    tx.focus(pane_key(next), true);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,5 +423,62 @@ mod tests {
         page(&mut s, &["a"], true, true);
         page(&mut s, &["b", "d"], false, false);
         assert_eq!((cursor(&s), selected(&s)), (Some("d"), vec!["d"]));
+    }
+
+    #[test]
+    fn tab_traversal_yields_inside_toolbar_and_address_bar_and_switches_panes_on_f6() {
+        let mut s = state(&["a.txt", "b.txt"]);
+        s.settings.pane_layout = crate::settings::PaneLayout::Two;
+
+        // Toolbar button, breadcrumb, address input, and search input count as pane controls.
+        assert!(pane_control_focused(&s, 0, Some("back")));
+        assert!(pane_control_focused(&s, 0, Some("crumb-0")));
+        assert!(pane_control_focused(&s, 0, Some("reload")));
+        assert!(!pane_control_focused(&s, 0, Some("pane-0")));
+        assert!(!pane_control_focused(&s, 0, Some("r:a.txt")));
+        assert!(!pane_control_focused(&s, 0, Some(&crate::ui::tree_key(0))));
+
+        // Inside toolbar buttons or address bar, Tab and Shift+Tab yield to Rune's focus order
+        // instead of jumping panes.
+        assert_eq!(pane_tab_action(&s, 0, false, Some("back")), TabAction::Yield);
+        assert_eq!(pane_tab_action(&s, 0, true, Some("crumb-0")), TabAction::Yield);
+        s.address[0] = Some(rune::TextEdit::new("C:\\"));
+        s.address[0].as_mut().unwrap().focused = true;
+        assert_eq!(pane_tab_action(&s, 0, false, None), TabAction::Yield);
+        assert_eq!(pane_tab_action(&s, 0, true, None), TabAction::Yield);
+        s.address[0] = None;
+
+        // From the file list, Tab advances to the next pane; Shift+Tab enters the tree only if shown.
+        assert_eq!(pane_tab_action(&s, 0, false, Some("pane-0")), TabAction::Focus("pane-1".into()));
+        s.show_tree[0] = true;
+        assert_eq!(pane_tab_action(&s, 0, true, Some("pane-0")), TabAction::Focus(crate::ui::tree_key(0)));
+        s.show_tree[0] = false;
+        assert_eq!(pane_tab_action(&s, 0, true, Some("pane-0")), TabAction::Yield);
+
+        // Tree Tab advances to file list; Shift+Tab yields back toward address/toolbar without
+        // trapping focus on the tree even if the key bubbles to the pane handler.
+        assert_eq!(tree_tab_action(0, false), TabAction::Focus("pane-0".into()));
+        assert_eq!(tree_tab_action(0, true), TabAction::Yield);
+        assert_eq!(pane_tab_action(&s, 0, true, Some(&crate::ui::tree_key(0))), TabAction::Yield);
+        assert_eq!(pane_tab_action(&s, 0, false, Some(&crate::ui::tree_key(0))), TabAction::Focus("pane-0".into()));
+
+        // Single-pane mode: Tab from file list yields cleanly; Shift+Tab checks show_tree.
+        s.settings.pane_layout = crate::settings::PaneLayout::One;
+        s.show_tree[0] = true;
+        assert_eq!(pane_tab_action(&s, 0, false, Some("pane-0")), TabAction::Yield);
+        assert_eq!(pane_tab_action(&s, 0, true, Some("pane-0")), TabAction::Focus(crate::ui::tree_key(0)));
+        s.show_tree[0] = false;
+        assert_eq!(pane_tab_action(&s, 0, false, Some("pane-0")), TabAction::Yield);
+        assert_eq!(pane_tab_action(&s, 0, true, Some("pane-0")), TabAction::Yield);
+
+        // F6 switches active pane in multi-pane mode and no-ops in single-pane mode.
+        s.settings.pane_layout = crate::settings::PaneLayout::Two;
+        let mut tx = Tx::default();
+        assert!(switch_pane_f6(&mut s, 0, false, &mut tx));
+        assert_eq!(s.active, 1);
+        assert!(switch_pane_f6(&mut s, 1, true, &mut tx));
+        assert_eq!(s.active, 0);
+        s.settings.pane_layout = crate::settings::PaneLayout::One;
+        assert!(!switch_pane_f6(&mut s, 0, false, &mut tx));
     }
 }

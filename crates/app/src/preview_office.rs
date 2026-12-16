@@ -1,16 +1,20 @@
-//! Native macOS Quick Look preview for `.docx`, `.xlsx`, and `.pages` files (`Space` in a pane).
+//! Native macOS Quick Look preview for `.docx`, `.xlsx`, and `.pages` files (`Space` in a pane),
+//! plus cross-platform host adapter hooks for Windows Shell `IPreviewHandler` (`win_preview.rs`).
 //!
 //! On macOS, [`OfficePreview`] hosts a system `QLPreviewView` (loaded at runtime from
 //! `QuickLookUI.framework`) inside a [`rune::NativeView`] container, attaching once per previewed
 //! item and tearing down `QLPreviewView` deterministically before any downloaded temporary file is
-//! deleted. On Windows and Linux, [`is_supported`] is `false` and [`OfficePreview::attach_once`]
-//! returns the localized unavailable error.
+//! deleted. On Windows, [`win_preview::WinPreviewHost`] plugs into [`AttachedHost`] /
+//! [`register_windows_backend`] (wired in M7/M3-UI once `main.rs` declares `mod win_preview;`)
+//! while [`is_supported`] keeps built-in `Image`/`Doc`/`Pdf`/`Media` viewer precedence intact.
+//! On Linux (or unregistered hosts), [`OfficePreview::attach_once`] returns the localized
+//! unavailable error.
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 
 use openexplorer_i18n::{t, tr};
-use rune::NativeView;
+use rune::{NativeView, Waker};
 
 use crate::model::Entry;
 
@@ -92,18 +96,79 @@ impl OfficeSource {
     }
 }
 
-trait AttachedHost {
+/// Platform-hosted native preview attachment (`QLPreviewView` on macOS, `WinPreviewHost` on Windows).
+pub(crate) trait AttachedHost {
     fn detach(&mut self);
+
+    fn set_visible(&self, _visible: bool) {}
+
+    fn sync_rect(&self) {}
+
+    fn status_error(&self) -> Option<String> {
+        None
+    }
+
+    fn is_pending(&self) -> bool {
+        false
+    }
 }
 
-trait HostBackend {
+/// Platform backend creating an [`AttachedHost`] inside `view` for local or temporary `path`.
+pub(crate) trait HostBackend {
     fn attach(&self, view: &NativeView, path: &Path) -> Result<Box<dyn AttachedHost>, String>;
+
+    fn attach_with_waker(
+        &self,
+        view: &NativeView,
+        path: &Path,
+        _waker: Option<Waker>,
+    ) -> Result<Box<dyn AttachedHost>, String> {
+        self.attach(view, path)
+    }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+type WindowsAttachFn = fn(&NativeView, &Path, Option<Waker>) -> Result<Box<dyn AttachedHost>, String>;
+
+#[cfg(windows)]
+static WINDOWS_BACKEND: std::sync::OnceLock<WindowsAttachFn> = std::sync::OnceLock::new();
+
+/// Registers the Windows Shell preview handler adapter (e.g. `win_preview::WinPreviewHost`) so
+/// [`OfficePreview::new`] dispatches to it without coupling `preview_office.rs` before `main.rs`
+/// wires `mod win_preview;`.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn register_windows_backend(attach: WindowsAttachFn) {
+    let _ = WINDOWS_BACKEND.set(attach);
+}
+
+#[cfg(windows)]
+struct WindowsHookBackend;
+
+#[cfg(windows)]
+impl HostBackend for WindowsHookBackend {
+    fn attach(&self, view: &NativeView, path: &Path) -> Result<Box<dyn AttachedHost>, String> {
+        self.attach_with_waker(view, path, None)
+    }
+
+    fn attach_with_waker(
+        &self,
+        view: &NativeView,
+        path: &Path,
+        waker: Option<Waker>,
+    ) -> Result<Box<dyn AttachedHost>, String> {
+        if let Some(attach_fn) = WINDOWS_BACKEND.get() {
+            attach_fn(view, path, waker)
+        } else {
+            Err(t!("preview.office_unavailable").into())
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 struct UnavailableBackend;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 impl HostBackend for UnavailableBackend {
     fn attach(&self, _view: &NativeView, _path: &Path) -> Result<Box<dyn AttachedHost>, String> {
         Err(t!("preview.office_unavailable").into())
@@ -115,7 +180,13 @@ fn default_backend() -> Box<dyn HostBackend> {
     {
         Box::new(mac::MacQuickLook)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        // M7 / M3-UI wires `win_preview::attach_office_host` via `register_windows_backend(...)`
+        // once `main.rs` declares `mod win_preview;`.
+        Box::new(WindowsHookBackend)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         Box::new(UnavailableBackend)
     }
@@ -125,6 +196,7 @@ fn default_backend() -> Box<dyn HostBackend> {
 pub struct OfficePreview {
     view: NativeView,
     source: Option<OfficeSource>,
+    waker: Option<Waker>,
     attached: Cell<bool>,
     attached_host: RefCell<Option<Box<dyn AttachedHost>>>,
     backend: Box<dyn HostBackend>,
@@ -136,10 +208,24 @@ impl OfficePreview {
         Self::with_backend(source, default_backend())
     }
 
+    /// Attaches an optional UI [`Waker`] notified when async host readiness/error status updates.
+    #[allow(dead_code)]
+    pub fn with_waker(mut self, waker: Option<Waker>) -> Self {
+        self.waker = waker;
+        self
+    }
+
+    /// Creates a new unattached [`OfficePreview`] backed by `source` and an explicit backend.
+    #[allow(dead_code)]
+    pub(crate) fn with_host_backend(source: OfficeSource, backend: Box<dyn HostBackend>) -> Self {
+        Self::with_backend(source, backend)
+    }
+
     fn with_backend(source: OfficeSource, backend: Box<dyn HostBackend>) -> Self {
         Self {
             view: NativeView::new(),
             source: Some(source),
+            waker: None,
             attached: Cell::new(false),
             attached_host: RefCell::new(None),
             backend,
@@ -173,10 +259,44 @@ impl OfficePreview {
         let Some(path) = self.path() else {
             return Err(t!("preview.office_unavailable").into());
         };
-        let host = self.backend.attach(&self.view, path)?;
+        let host = self.backend.attach_with_waker(&self.view, path, self.waker.clone())?;
         *self.attached_host.borrow_mut() = Some(host);
         self.attached.set(true);
         Ok(())
+    }
+
+    /// Shows or hides an attached native host without unloading it (used when overlays open).
+    #[allow(dead_code)]
+    pub fn set_visible(&self, visible: bool) {
+        if let Some(host) = self.attached_host.borrow().as_ref() {
+            host.set_visible(visible);
+        }
+    }
+
+    /// Syncs attached host geometry with its [`NativeView`] container bounds.
+    #[allow(dead_code)]
+    pub fn sync_rect(&self) {
+        if let Some(host) = self.attached_host.borrow().as_ref() {
+            host.sync_rect();
+        }
+    }
+
+    /// Returns an asynchronous host failure message if loading failed.
+    #[allow(dead_code)]
+    pub fn status_error(&self) -> Option<String> {
+        self.attached_host
+            .borrow()
+            .as_ref()
+            .and_then(|host| host.status_error())
+    }
+
+    /// Whether an asynchronous native preview handler is still loading.
+    #[allow(dead_code)]
+    pub fn is_pending(&self) -> bool {
+        self.attached_host
+            .borrow()
+            .as_ref()
+            .is_some_and(|host| host.is_pending())
     }
 
     /// Deterministically tears down the hosted Quick Look view before dropping [`TempOfficeFile`].
@@ -486,5 +606,50 @@ mod tests {
             drop(preview);
             assert!(!path.exists());
         }
+    }
+
+    #[test]
+    fn host_backend_forwards_visibility_and_rect_sync() {
+        struct VisMock {
+            log: Rc<LifecycleLog>,
+            visible: Cell<bool>,
+            syncs: Cell<usize>,
+        }
+        struct VisBackend(Rc<VisMock>);
+        struct VisAttached(Rc<VisMock>);
+        impl HostBackend for VisBackend {
+            fn attach(&self, _view: &NativeView, _path: &Path) -> Result<Box<dyn AttachedHost>, String> {
+                self.0.log.events.borrow_mut().push("attach");
+                Ok(Box::new(VisAttached(Rc::clone(&self.0))))
+            }
+        }
+        impl AttachedHost for VisAttached {
+            fn detach(&mut self) {
+                self.0.log.events.borrow_mut().push("detach");
+            }
+            fn set_visible(&self, visible: bool) {
+                self.0.visible.set(visible);
+            }
+            fn sync_rect(&self) {
+                self.0.syncs.set(self.0.syncs.get() + 1);
+            }
+        }
+
+        let mock = Rc::new(VisMock {
+            log: Rc::new(LifecycleLog::default()),
+            visible: Cell::new(true),
+            syncs: Cell::new(0),
+        });
+        let mut preview = OfficePreview::with_host_backend(
+            OfficeSource::Local(PathBuf::from("test.docx")),
+            Box::new(VisBackend(Rc::clone(&mock))),
+        );
+        preview.attach_once().unwrap();
+        preview.set_visible(false);
+        assert!(!mock.visible.get());
+        preview.sync_rect();
+        assert_eq!(mock.syncs.get(), 1);
+        preview.cleanup();
+        assert_eq!(mock.log.events.borrow().as_slice(), ["attach", "detach"]);
     }
 }

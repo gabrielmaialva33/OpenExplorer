@@ -34,6 +34,9 @@ const EXIT_USAGE: i32 = 2;
 
 /// Whether `args` invokes the rclone-style CLI rather than the GUI or another startup mode.
 pub fn handles(args: &[String]) -> bool {
+    if args.first().is_some_and(|a| crate::uri_scheme::is_uri_arg(a)) {
+        return false;
+    }
     matches!(
         args.first().map(String::as_str),
         Some(
@@ -51,6 +54,7 @@ pub fn handles(args: &[String]) -> bool {
                 | "check"
                 | "speedtest"
                 | "mkdir"
+                | "open-with"
                 | "copy"
                 | "copyto"
                 | "move"
@@ -228,6 +232,7 @@ enum HelpTopic {
     Check,
     Speedtest,
     Mkdir,
+    OpenWith,
     Copy,
     CopyTo,
     Move,
@@ -259,6 +264,7 @@ enum Command {
     Check { source: String, dest: String, one_way: bool },
     Speedtest { target: String, size: u64, files: usize, transfers: Option<u8>, json: bool },
     Mkdir { path: String },
+    OpenWith { app: String, paths: Vec<String> },
     Copy { source: String, dest: String, transfers: Option<u8>, verbose: bool, progress: bool, update: bool, json: bool },
     CopyTo { source: String, dest: String, transfers: Option<u8>, verbose: bool, progress: bool, update: bool, json: bool },
     Move { source: String, dest: String, transfers: Option<u8>, verbose: bool, progress: bool, update: bool, dry_run: bool, json: bool },
@@ -335,6 +341,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 Some("check") => HelpTopic::Check,
                 Some("speedtest") => HelpTopic::Speedtest,
                 Some("mkdir") => HelpTopic::Mkdir,
+                Some("open-with") => HelpTopic::OpenWith,
                 Some("copy") => HelpTopic::Copy,
                 Some("copyto") => HelpTopic::CopyTo,
                 Some("move") => HelpTopic::Move,
@@ -432,6 +439,12 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             }
             let path = parse_single_path("mkdir", rest)?;
             Ok(Command::Mkdir { path })
+        }
+        "open-with" => {
+            if rest.iter().any(|a| help_flag(a)) {
+                return Ok(Command::Help(HelpTopic::OpenWith));
+            }
+            parse_open_with_args(rest)
         }
         "copy" => {
             if rest.iter().any(|a| help_flag(a)) {
@@ -807,6 +820,21 @@ fn parse_single_path(command: &str, rest: &[String]) -> Result<String, String> {
     path.ok_or_else(|| err_missing_arg(command))
 }
 
+fn parse_open_with_args(rest: &[String]) -> Result<Command, String> {
+    let mut positional = Vec::new();
+    for arg in rest {
+        if arg.starts_with('-') {
+            return Err(tr!("cli.unknown_flag", flag = arg));
+        }
+        positional.push(arg.clone());
+    }
+    if positional.len() < 2 {
+        return Err(err_missing_arg("open-with"));
+    }
+    let app = positional.remove(0);
+    Ok(Command::OpenWith { app, paths: positional })
+}
+
 fn parse_transfers(raw: &str) -> Result<u8, String> {
     match raw.parse::<u8>() {
         Ok(n) if (1..=MAX_AT_ONCE).contains(&n) => Ok(n),
@@ -846,6 +874,7 @@ fn help_text_with(topic: HelpTopic, name: &str) -> String {
         HelpTopic::Check => tr!("cli.help_check", name),
         HelpTopic::Speedtest => tr!("cli.help_speedtest", name, max = MAX_AT_ONCE),
         HelpTopic::Mkdir => tr!("cli.help_mkdir", name),
+        HelpTopic::OpenWith => tr!("cli.help_open_with", name),
         HelpTopic::Copy => tr!("cli.help_copy", name, max = MAX_AT_ONCE),
         HelpTopic::CopyTo => tr!("cli.help_copyto", name, max = MAX_AT_ONCE),
         HelpTopic::Move => tr!("cli.help_move", name, max = MAX_AT_ONCE),
@@ -1149,6 +1178,13 @@ fn execute(s: &mut State, cmd: Command, out: &mut dyn Write, err: &mut dyn Write
                 EXIT_ERR
             }
         },
+        Command::OpenWith { app, paths } => match cmd_open_with(&app, &paths) {
+            Ok(()) => EXIT_OK,
+            Err(e) => {
+                let _ = writeln!(err, "{e}");
+                EXIT_ERR
+            }
+        },
         Command::Copy { source, dest, transfers, verbose, progress, update, json } => {
             let opts = TransferOpts { mode: ClipMode::Copy, transfers, verbose, progress, update, dry_run: false, json, err_tty };
             match cmd_transfer(s, &source, &dest, opts, out, err) {
@@ -1219,6 +1255,28 @@ fn execute(s: &mut State, cmd: Command, out: &mut dyn Write, err: &mut dyn Write
             }
         },
     }
+}
+
+fn cmd_open_with(app: &str, raw_paths: &[String]) -> Result<(), String> {
+    if !matches!(parse_spec(app), PathSpec::Local(_)) {
+        return Err(t!("open_with.only_local_files").into());
+    }
+    let resolved_app = crate::open_with::resolve_chosen_application(std::path::Path::new(app)).map_err(|e| e.to_string())?;
+    let mut files = Vec::with_capacity(raw_paths.len());
+    for raw in raw_paths {
+        if !matches!(parse_spec(raw), PathSpec::Local(_)) {
+            return Err(t!("open_with.only_local_files").into());
+        }
+        let path = PathBuf::from(raw);
+        if !path.exists() {
+            return Err(tr!("cli.path_not_found", path = path.display()));
+        }
+        if path.is_dir() {
+            return Err(tr!("cli.expected_file_not_folder", path = path.display()));
+        }
+        files.push(path);
+    }
+    crate::open_with::launch_with_app_blocking(&resolved_app, &files)
 }
 
 fn cmd_listremotes(s: &State, long: bool, out: &mut dyn Write) {
@@ -4492,6 +4550,7 @@ mod tests {
         use Parity::{Cli, GuiOnly};
         match a {
             Act::Open => GuiOnly("opens the file in its app, or the folder in the pane"),
+            Act::OpenWith => Cli(&["open-with"]),
             Act::ShowInFolder => GuiOnly("leaves a search's results for the item's folder; the command line doesn't search"),
             Act::Cut => Cli(&["move", "moveto"]),
             Act::Copy => Cli(&["copy", "copyto"]),
@@ -7789,5 +7848,46 @@ mod tests {
         assert_eq!(code, EXIT_OK, "{err}");
         assert!(servers::with(&s.servers.pool, &account, |c| c.list("/Docs/Private")).unwrap().is_empty());
         assert!(fake.has("/Docs/Private"));
+    }
+
+    #[test]
+    fn open_with_handles_uri_args_parsing_and_refusals() {
+        assert!(!handles(&s_vec(&["openexplorer://open?path=C:/tmp"])));
+        assert!(!handles(&s_vec(&["OpenExplorer://search?q=notes"])));
+        assert!(handles(&s_vec(&["open-with", "notepad.exe", "a.txt"])));
+
+        assert_eq!(
+            parse_args(&s_vec(&["open-with", "--help"])),
+            Ok(Command::Help(HelpTopic::OpenWith))
+        );
+        assert_eq!(
+            parse_args(&s_vec(&["open-with", "notepad.exe", "a.txt", "b.txt"])),
+            Ok(Command::OpenWith {
+                app: "notepad.exe".into(),
+                paths: s_vec(&["a.txt", "b.txt"]),
+            })
+        );
+        assert!(parse_args(&s_vec(&["open-with", "notepad.exe"])).is_err());
+        assert!(parse_args(&s_vec(&["open-with", "--unknown", "a.txt"])).is_err());
+
+        let tmp = TempDir::new("cli-open-with");
+        let dir = tmp.path().join("folder");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = tmp.path().join("note.txt");
+        std::fs::write(&file, b"hello").unwrap();
+
+        let mut s = clean_state();
+        let (code, _, err) = run_on(&mut s, &["open-with", "app.exe", &dir.display().to_string()]);
+        assert_eq!(code, EXIT_ERR);
+        assert!(err.contains(&tr!("cli.expected_file_not_folder", path = dir.display())), "{err}");
+
+        let missing = tmp.path().join("missing.txt");
+        let (code, _, err) = run_on(&mut s, &["open-with", "app.exe", &missing.display().to_string()]);
+        assert_eq!(code, EXIT_ERR);
+        assert!(err.contains(&tr!("cli.path_not_found", path = missing.display())), "{err}");
+
+        let (code, _, err) = run_on(&mut s, &["open-with", "app.exe", "gdrive-a@b.com:note.txt"]);
+        assert_eq!(code, EXIT_ERR);
+        assert!(err.contains(&*t!("open_with.only_local_files")), "{err}");
     }
 }

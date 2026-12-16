@@ -11,7 +11,7 @@ use rune_kit::{Button, ButtonVariant, Kit, MenuItem, Toast, ToastRegion, context
 use crate::conflict::{self, Choice};
 use crate::model::{Kind, Location, SortCol, Space, ViewMode, crumbs, format_bytes, format_long, format_size, format_size_exact, format_time, format_time_secs, shown};
 use crate::actions::{self, Act, ClipMode, Dialog};
-use crate::{MainTab, State, click, drag_item, dragged_ids, dropped, go_back, go_forward, go_up, key, load, navigate, open, pane_key, paths_for, refresh, row_key, set_sort};
+use crate::{MainTab, State, click, drag_item, dragged_ids, dropped, go_back, go_forward, go_up, key, load, navigate, open, pane_key, paths_for, row_key, set_sort};
 use crate::icons;
 use crate::ops::Stage;
 use openexplorer_i18n::{Key, key, t, tn, tr};
@@ -194,7 +194,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 match s.main_tab {
                     MainTab::Explore => {
                         if !s.tabs[s.active].is_picker() {
-                            refresh(s, s.active);
+                            crate::refresh_with_scroll(s, s.active, tx);
                         }
                     }
                     MainTab::Accounts => crate::refresh_all_quotas(s),
@@ -3582,7 +3582,7 @@ pub(crate) fn tab_context(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let local = matches!(s.tabs[p].location_of(&s.panes[p], idx), Location::Local(_));
     let mut menu = spaced(menu_at("tab-menu", anchor, at, |s, _| s.tab_menu = None))
         .min_width(250.0)
-        .item(item(t!("ui.new_tab"), &icons::PLUS, "Ctrl+T", true, |s, p, _, _| crate::new_tab(s, p)))
+        .item(item(t!("ui.new_tab"), &icons::PLUS, "Ctrl+T", true, |s, p, _, tx| crate::new_tab_with_scroll(s, p, tx)))
         .item(item(t!("ui.duplicate_tab"), &icons::M_COPY, "", true, |s, p, i, _| crate::tabs::duplicate_tab(s, p, i)))
         .item(item(t!("ui.rename_tab"), &icons::M_RENAME, "F2", true, |s, p, i, _| {
             let id = s.tabs[p].items[i].id;
@@ -3598,7 +3598,7 @@ pub(crate) fn tab_context(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 s.tab_menu = None;
                 if let Some(idx) = s.tabs[p].index_of(id) {
                     let at = s.tabs[q].items.len();
-                    crate::tabs::move_tab_to_pane(s, p, idx, q, at);
+                    crate::move_tab_to_pane_with_scroll(s, p, idx, q, at, tx);
                     tx.focus(pane_key(q), false);
                 }
             }),
@@ -3609,7 +3609,7 @@ pub(crate) fn tab_context(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         crate::open_window_on(s, &loc);
     }))
     .separator()
-    .item(item(t!("ui.close_tab"), &icons::M_CLOSE, "Ctrl+W", true, |s, p, i, _| crate::tabs::close_tab(s, p, i)))
+    .item(item(t!("ui.close_tab"), &icons::M_CLOSE, "Ctrl+W", true, crate::close_tab_with_scroll))
     .item(item(t!("ui.close_other_tabs"), &icons::M_CLOSE_OTHERS, "", n > 1, |s, p, i, _| crate::tabs::close_others(s, p, i, Others::All)))
     .item(item(t!("ui.close_tabs_to_the_left"), &icons::M_CLOSE_LEFT, "", idx > 0, |s, p, i, _| crate::tabs::close_others(s, p, i, Others::Left)))
     .item(item(t!("ui.close_tabs_to_the_right"), &icons::M_CLOSE_RIGHT, "", idx + 1 < n, |s, p, i, _| crate::tabs::close_others(s, p, i, Others::Right)))
@@ -3830,6 +3830,10 @@ pub(crate) fn context(s: &State, k: &Kit, picker: bool, layer: &mut Vec<El>) -> 
     let changeable = actions::items_editable(&s.panes[p].loc);
     if n > 0 {
         menu = menu.item(item(Act::Open, &icons::M_OPEN, "Enter", n == 1, actions::open));
+        if !picker && s.panes[p].loc.is_local() {
+            let can_open_with = crate::open_with::validate_local_files(&s.panes[p].loc, &actions::selected(s, p)).is_ok();
+            menu = menu.item(item(Act::OpenWith, &icons::M_OPEN, "", can_open_with, actions::open_with));
+        }
         if actions::shows_results(&s.panes[p].loc) {
             menu = menu.item(item(Act::ShowInFolder, &icons::M_SHOW_IN_FOLDER, "", n == 1, actions::show_in_folder));
         }
@@ -6156,10 +6160,10 @@ fn reload_tool(s: &State, k: &Kit) -> El {
         MainTab::Sync => t!("ui.compare_configured_folders"),
         MainTab::Tasks => t!("ui.reload_the_scheduled_tasks"),
     };
-    tool(k, "reload-all", &icons::REFRESH, t!("common.refresh"), true, |s: &mut State, _| match s.main_tab {
+    tool(k, "reload-all", &icons::REFRESH, t!("common.refresh"), true, |s: &mut State, tx: &mut Tx| match s.main_tab {
         MainTab::Explore => {
             if !s.tabs[s.active].is_picker() {
-                refresh(s, s.active);
+                crate::refresh_with_scroll(s, s.active, tx);
             }
         }
         MainTab::Accounts => crate::refresh_all_quotas(s),
@@ -7446,7 +7450,7 @@ fn tab_strip(s: &State, k: &Kit, p: usize, pane_border: Color, title: Option<Tit
             .cursor(if drag.is_some_and(|d| d.from == p && d.id == id) { Cursor::Grabbing } else { Cursor::Pointer })
             // Tabs take no focus: the pane holds the keys (Ctrl+T, Ctrl+W, F5…), so it gets it.
             .on_press(move |s: &mut State, tx: &mut Tx| {
-                crate::tabs::select_tab(s, p, idx);
+                crate::select_tab_with_scroll(s, p, idx, tx);
                 s.tab_armed = Some((p, id));
                 tx.focus(pane_key(p), false);
             })
@@ -7478,7 +7482,7 @@ fn tab_strip(s: &State, k: &Kit, p: usize, pane_border: Color, title: Option<Tit
             .hover(if k.dark { k.alpha(k.c.white, 0.12) } else { k.alpha(k.c.black, 0.09) })
             .cursor(Cursor::Pointer)
             .on_press(move |s: &mut State, tx: &mut Tx| {
-                crate::tabs::close_tab(s, p, idx);
+                crate::close_tab_with_scroll(s, p, idx, tx);
                 tx.focus(pane_key(p), false);
             })
             .child(icon(k.glyph.close, 10.0).color(if is_active { k.c.icon_muted } else { k.c.icon_faint }));
@@ -7508,7 +7512,7 @@ fn tab_strip(s: &State, k: &Kit, p: usize, pane_border: Color, title: Option<Tit
         };
         // A middle click closes the tab, as in Explorer and browsers.
         tab = tab
-            .on_middle_press(move |s: &mut State, _: &mut Tx| crate::tabs::close_tab(s, p, idx))
+            .on_middle_press(move |s: &mut State, tx: &mut Tx| crate::close_tab_with_scroll(s, p, idx, tx))
             // Where the tab is, for a tab dragged over this strip. Only a drag reads it.
             .on_layout_tx(move |s: &mut State, r: [f32; 4], tx: &mut Tx| {
                 s.tab_rects.insert((p, id), r);
@@ -7548,7 +7552,7 @@ fn tab_strip(s: &State, k: &Kit, p: usize, pane_border: Color, title: Option<Tit
             .border_sides(open_look(tabs.items.is_empty()).1, pane_border)
             .cursor(Cursor::Pointer)
             .on_press(move |s: &mut State, tx: &mut Tx| {
-                crate::new_tab(s, p);
+                crate::new_tab_with_scroll(s, p, tx);
                 tx.focus(pane_key(p), false);
             })
             .child(icon(&icons::PLUS, 13.0).color(k.c.text_base))
@@ -7569,7 +7573,7 @@ fn tab_strip(s: &State, k: &Kit, p: usize, pane_border: Color, title: Option<Tit
             .border_sides([0.0, 0.0, 1.0, 0.0], pane_border)
             .cursor(Cursor::Pointer)
             .on_press(move |s: &mut State, tx: &mut Tx| {
-                crate::new_tab(s, p);
+                crate::new_tab_with_scroll(s, p, tx);
                 tx.focus(pane_key(p), false);
             })
             .child(icon(&icons::PLUS, 13.0).color(k.c.icon_muted))
@@ -7692,7 +7696,7 @@ fn tab_drag(s: &mut State, p: usize, id: u64, d: &Drag, tx: &mut Tx) {
                 s.tab_menu = None;
                 s.tab_armed = Some((p, id));
                 if let Some(idx) = s.tabs[p].index_of(id) {
-                    crate::tabs::select_tab(s, p, idx);
+                    crate::select_tab_with_scroll(s, p, idx, tx);
                 }
             }
         }
@@ -7702,7 +7706,7 @@ fn tab_drag(s: &mut State, p: usize, id: u64, d: &Drag, tx: &mut Tx) {
                 return;
             }
             let to = drag.to.map_or(p, |(q, _)| q);
-            crate::tabs::drop_tab(s, drag, tx.mods().ctrl);
+            crate::drop_tab_with_scroll(s, drag, tx.mods().ctrl, tx);
             if s.tab_armed.is_some_and(|(q, _)| q == p) && to != p {
                 s.tab_armed = None;
             }
@@ -7759,6 +7763,52 @@ struct TitleSlot {
     lead: f32,
     /// The strip at the window's leading edge, where `lead` is.
     first: bool,
+}
+
+fn open_folders_in_tabs(p: usize, tx: &mut Tx) {
+    let opts = rune::FileDialogOptions {
+        title: t!("tabs.open_folders").into(),
+        ..Default::default()
+    }
+    .checkbox(crate::batch_rename::CB_INCLUDE_SUBFOLDERS, t!("dialog.include_subfolders"), false);
+    tx.show_file_dialog(rune::FileDialogRequest::open_folders(opts), move |s: &mut State, res, _| {
+        let choice = match res {
+            Ok(Some(choice)) => choice,
+            Ok(None) => return,
+            Err(err) => {
+                crate::fail(s, tr!("common.couldnt_open_local_error", local = t!("common.folders"), error = err));
+                return;
+            }
+        };
+        let include_subfolders = choice.is_checked(crate::batch_rename::CB_INCLUDE_SUBFOLDERS);
+        let mut folders: Vec<PathBuf> = Vec::new();
+        for path in choice.paths {
+            if !path.is_dir() {
+                continue;
+            }
+            if !folders.contains(&path) {
+                folders.push(path.clone());
+            }
+            if include_subfolders
+                && let Ok(rd) = std::fs::read_dir(&path)
+            {
+                let mut subs: Vec<PathBuf> = rd
+                    .filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .filter(|sub| sub.is_dir())
+                    .collect();
+                subs.sort();
+                for sub in subs {
+                    if !folders.contains(&sub) {
+                        folders.push(sub);
+                    }
+                }
+            }
+        }
+        for dir in folders {
+            crate::tabs::open_new_tab(s, p, Location::Local(dir));
+        }
+    });
 }
 
 /// The "+" new-tab view inside pane `p`: provider filter, search box, "Registrar conta",
@@ -8009,6 +8059,28 @@ fn new_tab_picker(s: &State, k: &Kit, p: usize, layer: &mut Vec<El>) -> El {
         );
     }
 
+    let open_folders_label = t!("tabs.open_folders");
+    if active_filter.is_none() && matches_local(open_folders_label) {
+        has_quick = true;
+        quick_row = quick_row.child(
+            row()
+                .key(format!("tp-quick-folders-{p}"))
+                .role("button")
+                .label(open_folders_label.to_string())
+                .h(30.0)
+                .px(8.0)
+                .gap(7.0)
+                .center_y()
+                .radius(k.radius.sm)
+                .hover(k.c.hover)
+                .press(k.c.pressed)
+                .cursor(Cursor::Pointer)
+                .on_press(move |_: &mut State, tx: &mut Tx| open_folders_in_tabs(p, tx))
+                .child(icon(&icons::FOLDER, 16.0).color(k.c.icon_base))
+                .child(text(open_folders_label.to_string()).font(k.ty.text_small).color(k.c.text_base)),
+        );
+    }
+
     // 4. Collapsible "Contas" section with count badge & edit/manage icon.
     let visible_cards: Vec<&HubCard> = all_cards
         .iter()
@@ -8195,9 +8267,7 @@ pub(crate) fn pane(s: &State, k: &Kit, p: usize, backdrop: bool, layer: &mut Vec
     let round = |at_edge: bool| if at_edge { 0.0 } else { k.radius.sm };
 
     let mut card = col()
-        .key(pane_key(p))
-        .focusable(true)
-        .label(tr!("ui.pane_number", number = p + 1))
+        .key(format!("pane-card-{p}"))
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -8223,15 +8293,19 @@ pub(crate) fn pane(s: &State, k: &Kit, p: usize, backdrop: bool, layer: &mut Vec
         .cursor(if !is_picker && pane.loading { Cursor::Progress } else { Cursor::Default });
 
     if is_picker {
-        card = card.child(solid(new_tab_picker(s, k, p, layer)));
+        card = card.child(solid(
+            col()
+                .key(pane_key(p))
+                .focusable(true)
+                .tab_always(true)
+                .label(tr!("ui.pane_number", number = p + 1))
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(new_tab_picker(s, k, p, layer)),
+        ));
     } else {
         card = card
-            .on_drop_files(move |s: &mut State, files: &[PathBuf], tx: &mut Tx| dropped(s, p, files, tx.drag_mods(), tx.drag_operations(), tx.drop_operation()))
-            // Copiar, Mover or Enviar para this folder, or why not here, under the drag's picture.
-            .drop_feedback(move |s: &State, info: &rune::DropInfo<'_>| crate::drop_feedback(s, p, info))
-            .on_drop_hover(move |s: &mut State, over, tx: &mut Tx| pane_drop_hover(s, p, over, tx))
-            // Ctrl and Shift change what the drop does, and so whether it's lit.
-            .on_drop_move(move |s: &mut State, _: rune::PointerEvent, tx: &mut Tx| pane_drop_hover(s, p, true, tx))
             // The drag left the pane, its tree's folders included, or dropped.
             .on_drop_hover_within(move |s: &mut State, over, _: &mut Tx| {
                 if !over {
@@ -8270,12 +8344,19 @@ pub(crate) fn pane(s: &State, k: &Kit, p: usize, backdrop: bool, layer: &mut Vec
                     && let Location::Local(ref dir) = s.panes[p].loc
                 {
                     col()
-                        .key("list")
+                        .key(pane_key(p))
+                        .focusable(true)
+                        .tab_always(true)
+                        .label(tr!("ui.pane_number", number = p + 1))
                         .w(0.0)
                         .grow(1.0)
                         .h_full()
                         .min_w(0.0)
                         .min_h(0.0)
+                        .on_drop_files(move |s: &mut State, files: &[PathBuf], tx: &mut Tx| dropped(s, p, files, tx.drag_mods(), tx.drag_operations(), tx.drop_operation()))
+                        .drop_feedback(move |s: &State, info: &rune::DropInfo<'_>| crate::drop_feedback(s, p, info))
+                        .on_drop_hover(move |s: &mut State, over, tx: &mut Tx| pane_drop_hover(s, p, over, tx))
+                        .on_drop_move(move |s: &mut State, _: rune::PointerEvent, tx: &mut Tx| pane_drop_hover(s, p, true, tx))
                         .on_press(move |s: &mut State| s.active = p)
                         .on_secondary_press(move |s: &mut State, at: rune::PointerPress, tx: &mut Tx| {
                             s.active = p;
@@ -8541,7 +8622,7 @@ fn pane_actions(s: &State, k: &Kit, p: usize, layer: &mut Vec<El>) -> El {
     } else {
         k.alpha(k.c.black, 0.03)
     };
-    let view_button = row()
+    let mut view_button = row()
         .key(anchor.clone())
         .role("button")
         .label(help)
@@ -8576,6 +8657,9 @@ fn pane_actions(s: &State, k: &Kit, p: usize, layer: &mut Vec<El>) -> El {
         })
         .child(icon(cur_mode.icon(), 15.0).color(if fixed { k.c.text_faint } else { k.c.text_base }))
         .child(icon(&icons::CHEVRON_DOWN, 10.0).color(if fixed { k.c.text_faint } else { k.c.icon_muted }));
+    if !fixed {
+        view_button = view_button.focusable(true).tab_always(true).press_on_return().focus_ring(2.0, 1.0, k.c.border_focus);
+    }
 
     if menu_open {
         layer.push(rune_kit::scrim("view-mode-scrim", |s: &mut State| s.view_mode_menu = None));
@@ -8604,6 +8688,10 @@ fn pane_actions(s: &State, k: &Kit, p: usize, layer: &mut Vec<El>) -> El {
         .label(tree_help.to_string())
         .help(tree_help.to_string())
         .checked(tree_on)
+        .focusable(true)
+        .tab_always(true)
+        .press_on_return()
+        .focus_ring(2.0, 1.0, k.c.border_focus)
         .size(28.0, 24.0)
         .center()
         .radius(k.radius.sm)
@@ -8631,6 +8719,10 @@ fn pane_actions(s: &State, k: &Kit, p: usize, layer: &mut Vec<El>) -> El {
         .child(icon(&icons::M_NEW_FOLDER, 15.0).color(if can_new { k.c.icon_base } else { k.c.icon_faint }));
     if can_new {
         new_btn = new_btn
+            .focusable(true)
+            .tab_always(true)
+            .press_on_return()
+            .focus_ring(2.0, 1.0, k.c.border_focus)
             .hover(k.c.hover)
             .press(k.c.pressed)
             .cursor(Cursor::Pointer)
@@ -8655,9 +8747,9 @@ fn pane_actions(s: &State, k: &Kit, p: usize, layer: &mut Vec<El>) -> El {
 }
 
 /// A square icon button for the navigation bar.
-fn nav_button<F: Fn(&mut State) + 'static>(k: &Kit, key: &str, glyph: &'static Icon, help: &str, keys: &[&'static str], enabled: bool, f: F) -> El {
+fn nav_button<F: Fn(&mut State, &mut Tx) + 'static>(k: &Kit, key: impl Into<String>, glyph: &'static Icon, help: &str, keys: &[&'static str], enabled: bool, f: F) -> El {
     let mut b = row()
-        .key(key.to_string())
+        .key(key.into())
         .role("button")
         .label(help.to_string())
         .size(26.0, 26.0)
@@ -8667,7 +8759,15 @@ fn nav_button<F: Fn(&mut State) + 'static>(k: &Kit, key: &str, glyph: &'static I
         .help_keys(keys.iter().copied())
         .child(icon(glyph, 16.0).color(if enabled { k.c.icon_base } else { k.c.icon_faint }));
     if enabled {
-        b = b.hover(k.c.hover).press(k.c.pressed).cursor(Cursor::Pointer).on_press(f);
+        b = b
+            .focusable(true)
+            .tab_always(true)
+            .press_on_return()
+            .focus_ring(2.0, 1.0, k.c.border_focus)
+            .hover(k.c.hover)
+            .press(k.c.pressed)
+            .cursor(Cursor::Pointer)
+            .on_press(f);
     }
     b
 }
@@ -8723,17 +8823,21 @@ fn path_bar(s: &State, k: &Kit, p: usize) -> El {
     let mut before = row().key("crumbs-before").min_w(0.0).shrink().justify_end().center_y().clip_soft(8.0);
     for (i, c) in steps.into_iter().enumerate() {
         let to = c.to;
-        let step = row().key(format!("crumb-{i}")).role("link").label(c.label.clone());
+        let step = row().key(format!("crumb-{p}-{i}")).role("link").label(c.label.clone());
         // The last step is the folder shown, which screen readers say is the current one.
         let step = if i == last { step.current(rune::Current::Location).max_w(160.0) } else { step };
         let step = step
-                .h(22.0)
-                .px(5.0)
-                .center_y()
-                .radius(k.radius.sm)
-                .hover(k.c.hover)
-                .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut State| navigate(s, p, to.clone()))
+            .focusable(true)
+            .tab_always(true)
+            .press_on_return()
+            .focus_ring(2.0, 1.0, k.c.border_focus)
+            .h(22.0)
+            .px(5.0)
+            .center_y()
+            .radius(k.radius.sm)
+            .hover(k.c.hover)
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut State| navigate(s, p, to.clone()))
                 // An encrypted folder's step, by a padlock.
                 .children((lock == Some(i)).then(|| row().pr(4.0).child(icon(k.glyph.lock, 12.0).color(k.c.icon_muted))))
                 .child(
@@ -8752,7 +8856,20 @@ fn path_bar(s: &State, k: &Kit, p: usize) -> El {
         }
     }
     // The bar's empty part, after the last step: a click there edits the address.
-    path.child(el().key("address-edit").grow(1.0).h_full().min_w(16.0).cursor(Cursor::Text).on_press(move |s: &mut State| actions::edit_address(s, p)))
+    path.child(
+        el().key(format!("address-edit-{p}"))
+            .role("button")
+            .label(t!("ui.address"))
+            .focusable(true)
+            .tab_always(true)
+            .press_on_return()
+            .focus_ring(2.0, 1.0, k.c.border_focus)
+            .grow(1.0)
+            .h_full()
+            .min_w(16.0)
+            .cursor(Cursor::Text)
+            .on_press(move |s: &mut State| actions::edit_address(s, p)),
+    )
 }
 
 pub(crate) fn address_key(p: usize) -> String {
@@ -8769,12 +8886,12 @@ fn navbar(s: &State, k: &Kit, p: usize, layer: &mut Vec<El>) -> El {
         .gap(2.0)
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
-        .child(nav_button(k, "back", &icons::BACK, t!("common.back"), &["Alt", "←"], !pane.back.is_empty(), move |s: &mut State| go_back(s, p)))
-        .child(nav_button(k, "forward", &icons::FORWARD, t!("common.forward"), &["Alt", "→"], !pane.forward.is_empty(), move |s: &mut State| go_forward(s, p)))
-        .child(nav_button(k, "up", &icons::UP, t!("ui.up"), &["Backspace"], can_go_up(s, &pane.loc), move |s: &mut State| go_up(s, p)))
+        .child(nav_button(k, format!("back-{p}"), &icons::BACK, t!("common.back"), &["Alt", "←"], !pane.back.is_empty(), move |s: &mut State, _| go_back(s, p)))
+        .child(nav_button(k, format!("forward-{p}"), &icons::FORWARD, t!("common.forward"), &["Alt", "→"], !pane.forward.is_empty(), move |s: &mut State, _| go_forward(s, p)))
+        .child(nav_button(k, format!("up-{p}"), &icons::UP, t!("ui.up"), &["Backspace"], can_go_up(s, &pane.loc), move |s: &mut State, _| go_up(s, p)))
         .child(path_bar(s, k, p).mx(4.0))
         .child(search_box(s, k, p, layer))
-        .child(nav_button(k, "reload", &icons::REFRESH, t!("common.refresh"), &["Ctrl", "R"], true, move |s: &mut State| refresh(s, p)))
+        .child(nav_button(k, format!("reload-{p}"), &icons::REFRESH, t!("common.refresh"), &["Ctrl", "R"], true, move |s: &mut State, tx: &mut Tx| crate::refresh_with_scroll(s, p, tx)))
 }
 
 fn scope_menu_item(
@@ -8885,6 +9002,10 @@ fn search_box(s: &State, k: &Kit, p: usize, layer: &mut Vec<El>) -> El {
             .role("button")
             .label(t!("ui.clear_search"))
             .help(t!("ui.clear_search"))
+            .focusable(true)
+            .tab_always(true)
+            .press_on_return()
+            .focus_ring(2.0, 1.0, k.c.border_focus)
             .size(18.0, 18.0)
             .center()
             .radius(k.radius.sm)
@@ -8960,6 +9081,10 @@ fn search_box(s: &State, k: &Kit, p: usize, layer: &mut Vec<El>) -> El {
         .role("button")
         .label(scope_label)
         .help(scope_help)
+        .focusable(true)
+        .tab_always(true)
+        .press_on_return()
+        .focus_ring(2.0, 1.0, k.c.border_focus)
         .h_full()
         .px(7.0)
         .gap(4.0)
@@ -9555,7 +9680,18 @@ pub(crate) fn tree_view(s: &State, k: &Kit, p: usize, wrap: impl FnOnce(El) -> E
         .no_focus_ring()
         .on_focus_change(move |s: &mut State, on, _: &mut Tx| crate::tree::focus(s, p, on))
         .active_descendant(at)
-        .on_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| crate::tree::key(s, p, ev, tx))
+        .on_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+            if ev.key == rune::Key::Tab && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt {
+                match crate::keyboard::tree_tab_action(p, ev.mods.shift) {
+                    crate::keyboard::TabAction::Yield => return false,
+                    crate::keyboard::TabAction::Focus(target) => {
+                        tx.focus(target, true);
+                        return true;
+                    }
+                }
+            }
+            crate::tree::key(s, p, ev, tx)
+        })
         .instant_changes()
         .w_full()
         .h_full()
@@ -10013,6 +10149,7 @@ fn list(s: &State, k: &Kit, p: usize) -> El {
                 .pb(2.0 * row_h)
                 .growth(GrowthSpec::default())
                 .virtual_rows(n, row_h, move |s: &State, i| Cow::Owned(row_key(&s.panes[p].entries[i].id)), build)
+                .virtual_fill(rune::VirtualFill::Lazy)
                 .virtual_rows_version((pane.version, mode, w.map(f32::to_bits), order, row_h.to_bits(), s.settings.show_extensions, s.renaming.as_ref().map(|(rp, e)| (*rp, e.id.clone())), crate::drop_row_of(s, p, true).map(str::to_string)))
         }
         ViewMode::List => {
@@ -10090,35 +10227,32 @@ fn list(s: &State, k: &Kit, p: usize) -> El {
                 }
                 cols_row
             } else {
-                // Very large folders stay virtualized in multi-column rows.
+                // Very large folders stay virtualized in a 2D wrapped virtual grid.
                 let vp_w = s.views[p].rect[2];
                 let cols = if vp_w > 0.0 { grid_columns_for(vp_w, LIST_COL_W) } else { s.grid_cols[p].max(1) };
-                let vrows = n.div_ceil(cols);
-                flow.set(crate::lasso::Flow {
-                    per_line: cols,
-                    rows: true,
-                    origin: [4.0, 4.0],
-                    step: [LIST_COL_W + LIST_COL_GAP, ROW_H],
-                    item: [LIST_COL_W, ROW_H],
-                    header: 0.0,
-                    line_key: Some("lr-"),
-                });
-                let build = move |s: &State, row_idx: usize| -> El {
-                    let start = row_idx * cols;
-                    let end = (start + cols).min(s.panes[p].entries.len());
-                    let mut line = row().key(format!("lr-{row_idx}")).w_full().h(ROW_H).px(4.0).gap(LIST_COL_GAP).center_y();
-                    for i in start..end {
-                        line = line.child(make_item(s, i));
-                    }
-                    line
-                };
+                flow.set(crate::lasso::Flow::for_virtual_grid(
+                    cols,
+                    [4.0, 4.0],
+                    [LIST_COL_W + LIST_COL_GAP, ROW_H],
+                    [LIST_COL_W, ROW_H],
+                    0.0,
+                ));
                 col()
                     .key("rows-list-virt")
                     .w_full()
+                    .px(4.0)
                     .pt(4.0)
                     .pb(2.0 * ROW_H)
+                    .gaps(0.0, LIST_COL_GAP)
                     .growth(GrowthSpec::default())
-                    .virtual_rows(vrows, ROW_H, move |_, row_idx| Cow::Owned(format!("lr-{row_idx}")), build)
+                    .virtual_grid(
+                        n,
+                        (LIST_COL_W, ROW_H),
+                        move |s: &State, i| Cow::Owned(row_key(&s.panes[p].entries[i].id)),
+                        make_item,
+                    )
+                    .virtual_grid_cols(cols)
+                    .virtual_fill(rune::VirtualFill::Lazy)
                     .virtual_rows_version((pane.version, mode, cols, s.settings.show_extensions, s.renaming.as_ref().map(|(rp, e)| (*rp, e.id.clone())), crate::drop_row_of(s, p, true).map(str::to_string)))
             }
         }
@@ -10129,93 +10263,91 @@ fn list(s: &State, k: &Kit, p: usize) -> El {
             let (tile_w, tile_h, icon_size) = mode.tile_metrics();
             let vp_w = s.views[p].rect[2];
             let cols = if vp_w > 0.0 { grid_columns_for(vp_w, tile_w) } else { s.grid_cols[p].max(1) };
-            let grid_rows = n.div_ceil(cols);
             let thumb_px = crate::thumbnails::scaled_px(mode.thumbnail_px(), scale);
             if shows_thumbs {
                 s.thumbs.demand.set_pane_view(p, pane.moves, thumb_px, cols, n);
             }
             // Este Computador's tiles sit under their group's name.
             let head = if mode == ViewMode::Tiles { TILES_HEAD_H } else { 0.0 };
-            flow.set(crate::lasso::Flow {
-                per_line: cols,
-                rows: true,
-                origin: [GRID_PAD, GRID_PAD + head],
-                step: [tile_w + GRID_GAP, tile_h + GRID_GAP],
-                item: [tile_w, tile_h],
-                header: 0.0,
-                line_key: Some("gr-"),
-            });
-            let row_h = tile_h + GRID_GAP;
+            flow.set(crate::lasso::Flow::for_virtual_grid(
+                cols,
+                [GRID_PAD, GRID_PAD + head],
+                [tile_w + GRID_GAP, tile_h + GRID_GAP],
+                [tile_w, tile_h],
+                0.0,
+            ));
             let radius = k.radius.sm;
             let tile_kit = k.clone();
-            let build = move |s: &State, row_idx: usize| -> El {
+            let build = move |s: &State, i: usize| -> El {
                 let pane = &s.panes[p];
-                let start = row_idx * cols;
-                let end = (start + cols).min(pane.entries.len());
-                let mut line = row().key(format!("gr-{row_idx}")).w_full().h(row_h).px(GRID_PAD).gap(GRID_GAP).items_start();
-                for i in start..end {
-                    let e = &pane.entries[i];
-                    if mode == ViewMode::Tiles {
-                        line = line.child(wire_entry_interactions(folder_drop(disk_tile(s, &tile_kit, p, e), s, p, e, drop_lit), p, &e.id));
-                        continue;
-                    }
-                    let is_sel = pane.selected.contains(&e.id);
-                    let tile = if cards { row().px(10.0).py(8.0).gap(10.0).center_y() } else { col().padding(6.0).gap(5.0).items_center() };
-                    let mut tile = tile
-                        .key(row_key(&e.id))
-                        .role("row")
-                        .label(shown(&e.name))
-                        .focus_selected(is_sel)
-                        .w(tile_w)
-                        .h(tile_h)
-                        .radius(radius)
-                        .clip_soft(radius);
-                    tile = if is_sel { tile.fill(selected) } else { tile.hover(hover) };
-                    if s.active == p && !is_sel && pane.cursor.as_deref() == Some(e.id.as_str()) {
-                        tile = tile.outline(1.0, -1.0, ring);
-                    }
-                    let label_el = match &s.renaming {
-                        Some((rp, item)) if *rp == p && item.id == e.id => rename_field(s, rename_look),
-                        _ => {
-                            let name = listed_name(s, e);
-                            let ranges = crate::finder::match_ranges(&words, &name);
-                            // A card's name is on one line in the rows' size; a grid tile's wraps
-                            // under its icon.
-                            let name_font = if cards { font } else { tile_font };
-                            let t_el = if s.settings.search_marker {
-                                let marks = ranges.into_iter().map(|r| rune::TextHighlight::new(r, marker));
-                                text(name).font(name_font).color(text_c).text_highlights(marks)
-                            } else {
-                                let spans: Vec<Span> = ranges.into_iter().map(|r| Span::new(r.start, r.end).color(accent)).collect();
-                                text(name).font(name_font).color(text_c).spans(spans)
-                            };
-                            if cards { t_el.truncate().w_full().min_w(0.0) } else { t_el.wrap().align(Align::Center).w_full().min_w(0.0) }
-                        }
-                    };
-                    let tile = if cards {
-                        // The type, then the size of a file or the date of a folder.
-                        let muted = |t: String| text(t).font(tile_font).color(muted_c).truncate().w_full().min_w(0.0);
-                        let last = if e.is_dir { e.modified.map(format_time) } else { e.size.map(format_size) };
-                        let mut lines = col().w(0.0).grow(1.0).min_w(0.0).gap(1.0).child(label_el).child(muted(e.kind_label()));
-                        if let Some(last) = last {
-                            lines = lines.child(muted(last));
-                        }
-                        tile.child(entry_icon(s, &pane.loc, e, icon_size)).child(lines)
-                    } else {
-                        tile.child(grid_tile_artwork(s, &tile_kit, &pane.loc, e, icon_size, thumb_px, shows_thumbs))
-                            .child(col().w_full().grow(1.0).min_h(0.0).clip_soft(0.0).child(label_el))
-                    };
-                    line = line.child(wire_entry_interactions(folder_drop(tile, s, p, e, drop_lit), p, &e.id));
+                let e = &pane.entries[i];
+                if mode == ViewMode::Tiles {
+                    return wire_entry_interactions(folder_drop(disk_tile(s, &tile_kit, p, e), s, p, e, drop_lit), p, &e.id);
                 }
-                line
+                let is_sel = pane.selected.contains(&e.id);
+                let tile = if cards { row().px(10.0).py(8.0).gap(10.0).center_y() } else { col().padding(6.0).gap(5.0).items_center() };
+                let mut tile = tile
+                    .key(row_key(&e.id))
+                    .role("row")
+                    .label(shown(&e.name))
+                    .focus_selected(is_sel)
+                    .w(tile_w)
+                    .h(tile_h)
+                    .radius(radius)
+                    .clip_soft(radius);
+                tile = if is_sel { tile.fill(selected) } else { tile.hover(hover) };
+                if s.active == p && !is_sel && pane.cursor.as_deref() == Some(e.id.as_str()) {
+                    tile = tile.outline(1.0, -1.0, ring);
+                }
+                let label_el = match &s.renaming {
+                    Some((rp, item)) if *rp == p && item.id == e.id => rename_field(s, rename_look),
+                    _ => {
+                        let name = listed_name(s, e);
+                        let ranges = crate::finder::match_ranges(&words, &name);
+                        // A card's name is on one line in the rows' size; a grid tile's wraps
+                        // under its icon.
+                        let name_font = if cards { font } else { tile_font };
+                        let t_el = if s.settings.search_marker {
+                            let marks = ranges.into_iter().map(|r| rune::TextHighlight::new(r, marker));
+                            text(name).font(name_font).color(text_c).text_highlights(marks)
+                        } else {
+                            let spans: Vec<Span> = ranges.into_iter().map(|r| Span::new(r.start, r.end).color(accent)).collect();
+                            text(name).font(name_font).color(text_c).spans(spans)
+                        };
+                        if cards { t_el.truncate().w_full().min_w(0.0) } else { t_el.wrap().align(Align::Center).w_full().min_w(0.0) }
+                    }
+                };
+                let tile = if cards {
+                    // The type, then the size of a file or the date of a folder.
+                    let muted = |t: String| text(t).font(tile_font).color(muted_c).truncate().w_full().min_w(0.0);
+                    let last = if e.is_dir { e.modified.map(format_time) } else { e.size.map(format_size) };
+                    let mut lines = col().w(0.0).grow(1.0).min_w(0.0).gap(1.0).child(label_el).child(muted(e.kind_label()));
+                    if let Some(last) = last {
+                        lines = lines.child(muted(last));
+                    }
+                    tile.child(entry_icon(s, &pane.loc, e, icon_size)).child(lines)
+                } else {
+                    tile.child(grid_tile_artwork(s, &tile_kit, &pane.loc, e, icon_size, thumb_px, shows_thumbs))
+                        .child(col().w_full().grow(1.0).min_h(0.0).clip_soft(0.0).child(label_el))
+                };
+                wire_entry_interactions(folder_drop(tile, s, p, e, drop_lit), p, &e.id)
             };
             let mut grid = col()
                 .key("rows-grid")
                 .w_full()
+                .px(GRID_PAD)
                 .pt(GRID_PAD)
                 .pb(2.0 * GRID_PAD)
+                .gap(GRID_GAP)
                 .growth(GrowthSpec::default())
-                .virtual_rows(grid_rows, row_h, move |_, row_idx| Cow::Owned(format!("gr-{row_idx}")), build)
+                .virtual_grid(
+                    n,
+                    (tile_w, tile_h),
+                    move |s: &State, i| Cow::Owned(row_key(&s.panes[p].entries[i].id)),
+                    build,
+                )
+                .virtual_grid_cols(cols)
+                .virtual_fill(rune::VirtualFill::Lazy)
                 .virtual_rows_version((
                     pane.version,
                     mode,
@@ -10229,7 +10361,7 @@ fn list(s: &State, k: &Kit, p: usize) -> El {
             if shows_thumbs {
                 grid = grid.on_visible_rows(move |s: &mut State, range| {
                     let count = s.panes[p].entries.len();
-                    s.thumbs.demand.set_visible_rows(p, s.panes[p].moves, thumb_px, cols, count, range);
+                    s.thumbs.demand.set_visible_items(p, s.panes[p].moves, thumb_px, cols, count, range);
                     s.thumbs.sync_panes(&s.panes, s.previews.heif_unavailable);
                     s.thumbs.tick()
                 });
@@ -10604,11 +10736,18 @@ fn list(s: &State, k: &Kit, p: usize) -> El {
     // Behind the list, the header's rule runs on to the right edge: where the columns end short
     // of it, the header doesn't stop at the last one, and the bar's gutter sits under it.
     let header_rest = show_header.then(|| el().key("header-rest").pin(Some(0.0), Some(0.0), Some(0.0), None).h(HEADER_H).border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak));
-    col().key("list")
+    col().key(pane_key(p))
+        .focusable(true)
+        .tab_always(true)
+        .label(tr!("ui.pane_number", number = p + 1))
         .w(0.0)
         .grow(1.0)
         .h_full()
         .min_w(0.0)
+        .on_drop_files(move |s: &mut State, files: &[PathBuf], tx: &mut Tx| dropped(s, p, files, tx.drag_mods(), tx.drag_operations(), tx.drop_operation()))
+        .drop_feedback(move |s: &State, info: &rune::DropInfo<'_>| crate::drop_feedback(s, p, info))
+        .on_drop_hover(move |s: &mut State, over, tx: &mut Tx| pane_drop_hover(s, p, over, tx))
+        .on_drop_move(move |s: &mut State, _: rune::PointerEvent, tx: &mut Tx| pane_drop_hover(s, p, true, tx))
         .children(header_rest)
         .child(crate::scrollbars::xy_bars(k, &key, viewport, header_h, pitch, s.waker.clone()).w_full().h_full())
 }
@@ -10829,5 +10968,80 @@ mod tests {
             long_rect[2] <= notes_box[2] + 0.5 && long_rect[3] > 20.0,
             "long token wraps inside update-notes ({long_rect:?} in {notes_box:?})"
         );
+    }
+
+    #[test]
+    fn open_folders_in_tabs_requests_multi_folder_dialog_and_opens_subfolders_when_checked() {
+        let root = std::env::temp_dir().join(format!("oe-open-folders-tabs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir_a = root.join("alpha");
+        let dir_a_sub1 = dir_a.join("sub_1");
+        let dir_a_sub2 = dir_a.join("sub_2");
+        let dir_b = root.join("beta");
+        std::fs::create_dir_all(&dir_a_sub1).unwrap();
+        std::fs::create_dir_all(&dir_a_sub2).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::write(dir_a.join("file.txt"), "x").unwrap();
+
+        let mut s = crate::init();
+        s.tabs[0].items.clear();
+        s.tabs[0].active = None;
+        let mut rt = rune::Runtime::new(s, view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+        rt.frame(1.0 / 60.0);
+
+        rt.update(|_, tx| open_folders_in_tabs(0, tx));
+        let (kind, opts) = rt.file_dialog().expect("open_folders dialog is open");
+        assert_eq!(kind, rune::FileDialogKind::Folder);
+        assert_eq!(
+            opts.checkboxes,
+            vec![rune::FileDialogCheckbox {
+                id: crate::batch_rename::CB_INCLUDE_SUBFOLDERS.into(),
+                label: t!("dialog.include_subfolders").into(),
+                checked: false,
+            }]
+        );
+
+        rt.resolve_file_dialog_choice(Some(rune::FileDialogChoice::new(
+            vec![dir_a.clone(), dir_b.clone()],
+            None,
+            vec![],
+        )))
+        .unwrap();
+        rt.frame(1.0 / 60.0);
+
+        rt.update(|s, _| {
+            let locs: Vec<Location> = (0..s.tabs[0].items.len())
+                .map(|i| s.tabs[0].location_of(&s.panes[0], i).clone())
+                .collect();
+            assert_eq!(locs, vec![Location::Local(dir_a.clone()), Location::Local(dir_b.clone())]);
+            s.tabs[0].items.clear();
+            s.tabs[0].active = None;
+        });
+
+        rt.update(|_, tx| open_folders_in_tabs(0, tx));
+        rt.resolve_file_dialog_choice(Some(rune::FileDialogChoice::new(
+            vec![dir_a.clone(), dir_b.clone()],
+            None,
+            vec![crate::batch_rename::CB_INCLUDE_SUBFOLDERS.into()],
+        )))
+        .unwrap();
+        rt.frame(1.0 / 60.0);
+
+        rt.update(|s, _| {
+            let locs: Vec<Location> = (0..s.tabs[0].items.len())
+                .map(|i| s.tabs[0].location_of(&s.panes[0], i).clone())
+                .collect();
+            assert_eq!(
+                locs,
+                vec![
+                    Location::Local(dir_a),
+                    Location::Local(dir_a_sub1),
+                    Location::Local(dir_a_sub2),
+                    Location::Local(dir_b),
+                ]
+            );
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
