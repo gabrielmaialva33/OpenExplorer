@@ -70,6 +70,21 @@ impl Default for Flow {
 }
 
 impl Flow {
+    /// Grid/Card/Tile layout backed by `El::virtual_grid`, where each item carries its own `"r:<id>"`
+    /// key directly (`line_key: None`) instead of row-grouped `"gr-<row>"` containers.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn for_virtual_grid(cols: usize, origin: [f32; 2], step: [f32; 2], item: [f32; 2], header: f32) -> Self {
+        Self {
+            per_line: cols.max(1),
+            rows: true,
+            origin,
+            step,
+            item,
+            header,
+            line_key: None,
+        }
+    }
+
     /// Whether Left and Right move between items (not in Details, one item per row).
     pub fn sideways(&self) -> bool {
         !self.rows || self.per_line > 1
@@ -627,5 +642,19 @@ mod tests {
         view.scroll.set(Scroll { x: 0.0, y: 0.0, max_x: 1000.0, max_y: 0.0, h: 300.0, w: 400.0 });
         // Item 25 is in the third column, past the right edge: it scrolls sideways 110.
         assert_eq!(menu_point(&view, Some(25)), (rune::PointerPress { x: 494.0, y: 50.0 + 4.0 + 6.0 * ROW_H }, Some([110.0, 0.0])));
+    }
+
+    #[test]
+    fn virtual_grid_flow_uses_per_item_keys_and_hits_tiles() {
+        let grid = Flow::for_virtual_grid(4, [8.0, 8.0], [136.0, 160.0], [128.0, 152.0], 0.0);
+        assert_eq!(grid.line_key, None);
+        assert!(grid.sideways());
+        assert_eq!(grid.steps(), (1, 4));
+        // With virtual_grid, reveal_key targets the item's own "r:<id>" key directly.
+        assert_eq!(grid.reveal_key(9, "r:photo-9".into()), "r:photo-9");
+        // Hit-testing lands on tile 5 (row 1, col 1), ignores inter-tile gaps, and respects count.
+        assert_eq!(grid.item_at([8.0 + 136.0 + 10.0, 8.0 + 160.0 + 10.0], 12, 0.0), Some(5));
+        assert_eq!(grid.item_at([8.0 + 130.0, 20.0], 12, 0.0), None);
+        assert_eq!(grid.item_at([8.0 + 3.0 * 136.0 + 10.0, 8.0 + 2.0 * 160.0 + 10.0], 10, 0.0), None);
     }
 }

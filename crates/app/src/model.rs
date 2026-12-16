@@ -443,6 +443,15 @@ pub struct Pane {
     pub folder_time: Option<(PathBuf, Option<SystemTime>)>,
     /// Active plugin view on this pane: `(plugin_index, command_index, pane_moves)`.
     pub plugin_view: Option<(usize, usize, u64)>,
+    /// Captured scroll anchors (most recent visible rows in priority order) for tab switch / refresh restoration.
+    pub scroll_anchors: Vec<rune::ScrollAnchor>,
+    /// Fallback `[x, y]` scroll offset (used when the active view has no virtual list, e.g. horizontal List).
+    pub scroll_fallback_xy: [f32; 2],
+    /// Whether a captured scroll position is waiting to be restored once the pane's listing settles.
+    pub pending_scroll_restore: bool,
+    /// Stable unique identifier for this pane/tab instance's scroll scope.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub scroll_scope_id: u64,
 }
 
 /// How a pane orders entries: folders first, as in Explorer, then by the column (`by`), ties
@@ -490,6 +499,7 @@ impl Pane {
     }
 
     pub fn new(loc: Location) -> Pane {
+        static NEXT_SCROLL_SCOPE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Pane {
             loc,
             entries: Vec::new(),
@@ -511,6 +521,10 @@ impl Pane {
             adapted: None,
             folder_time: None,
             plugin_view: None,
+            scroll_anchors: Vec::new(),
+            scroll_fallback_xy: [0.0, 0.0],
+            pending_scroll_restore: false,
+            scroll_scope_id: NEXT_SCROLL_SCOPE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }
 
@@ -535,6 +549,9 @@ impl Pane {
         self.entries.clear();
         self.version += 1;
         self.folder_time = None;
+        self.scroll_anchors.clear();
+        self.scroll_fallback_xy = [0.0, 0.0];
+        self.pending_scroll_restore = false;
     }
 
     /// Lists a local or simulated folder in place. Drive folders, and the network's, load in the

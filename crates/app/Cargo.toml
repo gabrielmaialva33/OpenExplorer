@@ -3,13 +3,21 @@ name = "openexplorer"
 version.workspace = true
 edition.workspace = true
 
+[features]
+# Enables Rune's `--snap` / `--scene` / `--settle` headless tooling in debug builds (`tools/snap.ps1`).
+# Kept off by default so release builds omit `rune-preview` and `devtools`.
+snap-tooling = ["rune/devtools"]
+
 [dependencies]
 # `avif`, `jxl`, `exr` and `heif`: the image preview opens AVIF, JPEG XL, OpenEXR (pure Rust)
-# and HEIF/HEIC (system libheif loaded at runtime) photos.
-rune = { workspace = true, features = ["avif", "jxl", "exr", "heif"] }
-# `syntax`, `markdown` and `mermaid` without unused `studio` widgets: the release notes in the
-# update window, syntax highlighting, and Markdown files (with Mermaid diagrams) in the preview.
-rune-kit = { workspace = true, default-features = false, features = ["syntax", "markdown", "mermaid"] }
+# and HEIF/HEIC (system libheif loaded at runtime) photos. Explicit slim feature set drops
+# `devtools`, `hunspell`, `jspi`, `web-browser`, `web-video`, `wgpu-metal-fallback`,
+# `metal-wgsl-compiler`, and `embedded-mono`, while enabling `svg-text` and `native-file-dialog`.
+rune = { workspace = true, default-features = false, features = ["accessibility", "avif", "bmp", "cpu-boot", "dbus", "embedded-sans", "exr", "gif", "gles", "heif", "icc", "ico", "jpeg", "json", "jxl", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-ray-query", "native-file-dialog", "pdf-preview", "png", "svg", "svg-raster", "svg-text", "wayland-csd-frame", "wayland-csd-title", "webp", "windows-media", "x11"] }
+# `syntax`, `markdown`, `mermaid` and `code-editor` without unused `studio` widgets: the release
+# notes in the update window, syntax highlighting, Markdown files (with Mermaid diagrams) in the
+# preview, and the Batch Rename PascalScript editor.
+rune-kit = { workspace = true, default-features = false, features = ["syntax", "markdown", "mermaid", "code-editor"] }
 # Plugins: sandboxed JavaScript/TypeScript scripts (`plugins.rs`).
 rune-psychoscript = { workspace = true }
 # Desktop notifications (`notify_badge.rs`).
@@ -82,6 +90,19 @@ objc2-uniform-type-identifiers = { version = "0.3", default-features = false, fe
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_UI_Controls", "Win32_System_Registry", "Win32_NetworkManagement_WNet", "Win32_NetworkManagement_NetManagement", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_System_IO", "Win32_System_Ioctl"] }
-# COM objects for dragging Drive files out as virtual files (`dragout.rs`); the version Rune uses.
+# COM objects for dragging Drive files out as virtual files (`dragout.rs`), plus Windows native
+# preview handlers (`win_preview.rs`); the version Rune uses.
 windows-core = "0.62"
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_DirectComposition", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
+# Native per-user Windows installer (`win-install`).
+rune-update = { workspace = true, default-features = false, features = ["win-install"] }
+
+[package.metadata.rune.bundle]
+name = "Open Explorer"
+id = "io.github.openexplorer.desktop"
+bin = "openexplorer"
+no_default_features = true
+icon = "assets/icon.png"
+schemes = ["openexplorer"]
+category = "System;FileManager;"
+copyright = "Open Explorer"

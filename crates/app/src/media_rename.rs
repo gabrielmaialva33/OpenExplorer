@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 
 use openexplorer_i18n::{Key, key, t, tr};
 use regex::Regex;
-use rune::{Image, ImageCache, TextEdit};
+use rune::{Image, ImageCache, ImageError, ImageLimits, TextEdit};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::model::{Entry, Location, shown};
 use crate::{Msg, State, background, catch_panic, ops};
@@ -556,7 +557,7 @@ pub struct EpisodeInfo {
     pub title: String,
 }
 
-/// Messages returned from background TMDB/TVDB/poster threads into `State`.
+/// Messages returned from background TMDB/TVDB threads into `State`.
 pub enum Answer {
     Search {
         seq: u64,
@@ -567,10 +568,6 @@ pub enum Answer {
         candidate_id: String,
         result: Result<Vec<EpisodeInfo>, String>,
     },
-    Poster {
-        url: String,
-        bytes: Option<Vec<u8>>,
-    },
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -579,9 +576,33 @@ pub enum Answer {
 /// The tallest poster drawn, in points: the match picker's 116 x 172.
 pub const POSTER_PT: f32 = 172.0;
 
-/// A downloaded poster. Its file stays, to decode it again when the window's scale changes.
+/// Maximum encoded poster payload size (`8 MiB`) accepted from remote providers.
+pub const MAX_POSTER_BYTES: u64 = 8 << 20;
+
+/// Decode and payload limits applied to remote poster fetches.
+pub fn poster_limits() -> ImageLimits {
+    ImageLimits::new().with_max_encoded_bytes(MAX_POSTER_BYTES)
+}
+
+fn poster_scaled_px(scale: f32) -> u32 {
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 2.0 };
+    (POSTER_PT * scale).ceil().clamp(1.0, 8192.0) as u32
+}
+
+/// Deterministic 32-byte SHA-256 key for `(b"oe-poster-v1", url, scaled_px)`.
+pub fn poster_cache_key(url: &str, scale: f32) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"oe-poster-v1\0");
+    h.update(url.as_bytes());
+    h.update(b"\0");
+    h.update(poster_scaled_px(scale).to_le_bytes());
+    h.finalize().into()
+}
+
+/// A downloaded poster. Retained encoded `bytes` (when supplied directly) or the `url` allows
+/// re-decoding when the window's scale changes.
 struct Poster {
-    bytes: Arc<[u8]>,
+    bytes: Option<Arc<[u8]>>,
     image: Image,
     /// The image for the scale before, drawn until `image` is ready.
     previous: Option<Image>,
@@ -608,9 +629,17 @@ impl PosterStore {
         self.cache = Some(cache);
     }
 
-    /// Drops downloaded poster images and raw bytes when the batch rename window is closed and
-    /// the system asks for memory; keeps the small language flag icons and cache handle.
+    /// Drops downloaded poster images and evicts them from `ImageCache` while keeping the small
+    /// language flag icons and cache handle intact.
     pub fn clear(&mut self) {
+        if let Some(cache) = &self.cache {
+            for poster in self.images.values().flatten() {
+                cache.evict(poster.image.id());
+                if let Some(prev) = &poster.previous {
+                    cache.evict(prev.id());
+                }
+            }
+        }
         self.images.clear();
         self.redecoding = false;
     }
@@ -624,6 +653,20 @@ impl PosterStore {
         std::iter::once(&poster.image).chain(&poster.previous).find(|img| img.is_ready() && img.error().is_none())
     }
 
+    /// Returns `true` when `url` failed to fetch or decode and has no ready fallback image.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn has_failed(&self, url: &str) -> bool {
+        let Some(Some(poster)) = self.images.get(url) else {
+            return false;
+        };
+        poster.image.error().is_some()
+            && !poster
+                .previous
+                .as_ref()
+                .is_some_and(|img| img.is_ready() && img.error().is_none())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn want(&mut self, url: &str) -> bool {
         if self.images.contains_key(url) {
             return false;
@@ -632,14 +675,72 @@ impl PosterStore {
         true
     }
 
+    /// Fetches and decodes `url` on Rune's dedicated `FETCHING` pool via
+    /// [`ImageCache::fetch_keyed_scaled_with_limits`]. Returns `false` if already tracked.
+    pub fn fetch(&mut self, url: &str) -> bool {
+        let owned = url.to_string();
+        self.fetch_with(url, move |max_bytes| fetch_poster_arc(&owned, max_bytes))
+    }
+
+    /// Fetches and decodes `url` with a custom `fetcher` closure via
+    /// [`ImageCache::fetch_keyed_scaled_with_limits`].
+    pub fn fetch_with<F>(&mut self, url: &str, fetcher: F) -> bool
+    where
+        F: FnOnce(usize) -> Result<Arc<[u8]>, ImageError> + Send + 'static,
+    {
+        if self.images.contains_key(url) {
+            return false;
+        }
+        let scale = self.decode_scale();
+        if let Some(cache) = &self.cache {
+            let key = poster_cache_key(url, scale);
+            let image = cache.fetch_keyed_scaled_with_limits(
+                key,
+                POSTER_PT,
+                scale,
+                poster_limits(),
+                fetcher,
+            );
+            self.images.insert(url.to_string(), Some(Poster { bytes: None, image, previous: None }));
+        } else {
+            self.images.insert(url.to_string(), None);
+        }
+        true
+    }
+
+    /// Evicts any failed or cached `Image` for `url` from `ImageCache` and re-enqueues it on
+    /// Rune's `FETCHING` pool.
+    #[allow(dead_code)]
+    pub fn retry(&mut self, url: &str) -> bool {
+        let owned = url.to_string();
+        self.retry_with(url, move |max_bytes| fetch_poster_arc(&owned, max_bytes))
+    }
+
+    /// Evicts any existing `Image` for `url` from `ImageCache` and re-enqueues `fetcher`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn retry_with<F>(&mut self, url: &str, fetcher: F) -> bool
+    where
+        F: FnOnce(usize) -> Result<Arc<[u8]>, ImageError> + Send + 'static,
+    {
+        if let Some(Some(poster)) = self.images.remove(url)
+            && let Some(cache) = &self.cache
+        {
+            cache.evict(poster.image.id());
+            if let Some(prev) = poster.previous {
+                cache.evict(prev.id());
+            }
+        }
+        self.fetch_with(url, fetcher)
+    }
+
     /// 2x until the window first polls.
     fn decode_scale(&self) -> f32 {
         if self.scale > 0.0 { self.scale } else { 2.0 }
     }
 
     /// The batch rename window's scale, from its poll. Posters decoded for another scale decode
-    /// again from their files, so one shown on a 1x screen is sharp after the window moves to a
-    /// 2x screen; each keeps drawing its old image until the new one is ready.
+    /// again so one shown on a 1x screen is sharp after the window moves to a 2x screen; each
+    /// keeps drawing its old image until the new one is ready.
     pub fn set_scale(&mut self, scale: f32) {
         if self.redecoding {
             let mut left = false;
@@ -663,8 +764,22 @@ impl PosterStore {
         if scale == before {
             return;
         }
-        for poster in self.images.values_mut().flatten() {
-            let image = cache.load_scaled(poster.bytes.clone(), POSTER_PT, scale);
+        for (url, slot) in self.images.iter_mut() {
+            let Some(poster) = slot.as_mut() else { continue };
+            let image = match &poster.bytes {
+                Some(bytes) => cache.load_scaled_with_limits(bytes.clone(), POSTER_PT, scale, poster_limits()),
+                None => {
+                    let owned = url.clone();
+                    let key = poster_cache_key(&owned, scale);
+                    cache.fetch_keyed_scaled_with_limits(
+                        key,
+                        POSTER_PT,
+                        scale,
+                        poster_limits(),
+                        move |max_bytes| fetch_poster_arc(&owned, max_bytes),
+                    )
+                }
+            };
             // A previous image not yet replaced is the one drawn; keep it.
             let old = std::mem::replace(&mut poster.image, image);
             if poster.previous.is_none() || old.is_ready() {
@@ -674,6 +789,7 @@ impl PosterStore {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn arrived(&mut self, url: String, bytes: Option<Vec<u8>>) {
         let scale = self.decode_scale();
         let Some(cache) = &self.cache else { return };
@@ -681,8 +797,8 @@ impl PosterStore {
             // Decoded at the size it draws, not the file's: a 680 x 1000 poster takes 2.6 MB,
             // one fit to 172 pt at 2x 0.3 MB. Smaller draws use its mipmaps.
             let bytes: Arc<[u8]> = data.into();
-            let image = cache.load_scaled(bytes.clone(), POSTER_PT, scale);
-            self.images.insert(url, Some(Poster { bytes, image, previous: None }));
+            let image = cache.load_scaled_with_limits(bytes.clone(), POSTER_PT, scale, poster_limits());
+            self.images.insert(url, Some(Poster { bytes: Some(bytes), image, previous: None }));
         }
     }
 }
@@ -1442,10 +1558,6 @@ pub fn fetch_selected_episodes(s: &mut State) {
 /// Handles a background [`Answer`] delivered in `poll`.
 pub fn arrived(s: &mut State, ans: Answer) {
     match ans {
-        Answer::Poster { url, bytes } => {
-            s.posters.arrived(url, bytes);
-            s.notify_batch_rename();
-        }
         Answer::Search { seq, result } => {
             let mut urls_to_fetch: Vec<String> = Vec::new();
             let mut should_fetch_eps = false;
@@ -1489,12 +1601,7 @@ pub fn arrived(s: &mut State, ans: Answer) {
                 }
             }
             for url in urls_to_fetch {
-                if s.posters.want(&url) {
-                    background(s, move |emit| {
-                        let bytes = fetch_poster_bytes(&url).ok();
-                        emit(Msg::Media(Answer::Poster { url, bytes }));
-                    });
-                }
+                s.posters.fetch(&url);
             }
             if should_fetch_eps {
                 fetch_selected_episodes(s);
@@ -1533,10 +1640,16 @@ fn http_agent() -> ureq::Agent {
     AGENT.clone()
 }
 
-fn fetch_poster_bytes(url: &str) -> Result<Vec<u8>, String> {
+fn fetch_poster_arc(url: &str, max_bytes: usize) -> Result<Arc<[u8]>, ImageError> {
     let agent = http_agent();
-    let mut resp = agent.get(url).call().map_err(|e| e.to_string())?;
-    resp.body_mut().read_to_vec().map_err(|e| e.to_string())
+    let mut resp = agent.get(url).call().map_err(|e| ImageError(e.to_string()))?;
+    let bytes = resp
+        .body_mut()
+        .with_config()
+        .limit(max_bytes as u64)
+        .read_to_vec()
+        .map_err(|e| ImageError(e.to_string()))?;
+    Ok(bytes.into())
 }
 
 fn tmdb_get(api_key: &str, path: &str, params: &[(&str, &str)]) -> Result<serde_json::Value, String> {
@@ -2053,5 +2166,49 @@ mod tests {
         assert!(!store.redecoding);
         assert_eq!(store.flags.len(), MediaLang::ALL.len());
         assert!(store.cache.is_some());
+    }
+
+    #[test]
+    fn poster_cache_key_is_deterministic_and_scale_separated() {
+        let k1 = poster_cache_key("https://image.tmdb.org/t/p/w342/abc.jpg", 1.0);
+        let k2 = poster_cache_key("https://image.tmdb.org/t/p/w342/abc.jpg", 1.0);
+        let k_hi = poster_cache_key("https://image.tmdb.org/t/p/w342/abc.jpg", 2.0);
+        let k_other = poster_cache_key("https://image.tmdb.org/t/p/w342/def.jpg", 1.0);
+        assert_eq!(k1, k2);
+        assert_ne!(k1, k_hi);
+        assert_ne!(k1, k_other);
+        assert_eq!(poster_limits().max_encoded_bytes(), MAX_POSTER_BYTES);
+    }
+
+    #[test]
+    fn poster_store_fetch_failure_and_retry_evicts_and_recovers() {
+        let mut store = PosterStore::default();
+        store.start(ImageCache::new(Arc::new(|| {})));
+
+        let url = "https://example.invalid/poster.jpg";
+        assert!(store.fetch_with(url, |_| Err(ImageError("timeout".into()))));
+        assert!(!store.fetch_with(url, |_| Err(ImageError("duplicate".into()))));
+
+        let err = store.images[url]
+            .as_ref()
+            .unwrap()
+            .image
+            .wait()
+            .unwrap_err();
+        assert!(err.0.contains("timeout"));
+        assert!(store.has_failed(url));
+        assert!(store.get(url).is_none());
+
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="340" height="500"><rect width="340" height="500" fill="#246"/></svg>"##;
+        assert!(store.retry_with(url, move |_| Ok(Arc::from(&svg[..]))));
+        let size = store.images[url]
+            .as_ref()
+            .unwrap()
+            .image
+            .wait()
+            .expect("retry after evict should decode cleanly");
+        assert_eq!(size[1], 344);
+        assert!(!store.has_failed(url));
+        assert!(store.get(url).is_some());
     }
 }

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use openexplorer_i18n::{t, tn, tr};
-use rune::{Align, Color, Cursor, Drag, El, Image, ImageCache, ImageLimits, Phase, SurfaceFit, col, el, icon, row, text};
+use rune::{Align, Color, Cursor, Drag, El, Image, ImageCache, ImageLimits, Key, KeyEvent, Phase, Tx, col, el, icon, row, text};
 use rune_kit::diff::{DiffLabel, DiffMode, DiffOptions, DiffState, DiffView, FileDiff, FileStatus};
 use rune_kit::{Button, ButtonVariant, Kit, SegmentedControl, Spinner};
 
@@ -165,6 +165,7 @@ pub struct CompareModal {
     pub removed: usize,
     pub loading: bool,
     pub error: Option<String>,
+    pub image_zoom: crate::compare_zoom::CompareImageViewState,
 }
 
 impl CompareModal {
@@ -183,6 +184,7 @@ impl CompareModal {
             removed: 0,
             loading: true,
             error: None,
+            image_zoom: crate::compare_zoom::CompareImageViewState::new(),
         }
     }
 
@@ -215,6 +217,7 @@ impl CompareModal {
     pub fn set_image_mode(&mut self, mode: ImageCompareMode) {
         self.image_mode = mode;
         self.dragging_swipe = false;
+        self.image_zoom.reset();
     }
 
     pub fn set_text_mode(&mut self, mode: TextDiffMode) {
@@ -249,6 +252,7 @@ impl CompareModal {
         self.error = Some(err);
         self.loading = false;
         self.dragging_swipe = false;
+        self.image_zoom.reset();
     }
 
     /// Submits both image payloads to Rune's off-thread [`ImageCache`] decoder.
@@ -865,6 +869,50 @@ pub fn close(s: &mut State) {
     }
 }
 
+/// Polls image decodes and active zoom/pan springs for the Compare modal.
+pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let Some(cmp) = &mut s.compare else { return false };
+    let mut changed = cmp.tick();
+    if cmp.kind == CompareKind::Image && cmp.image_zoom.zoom.gliding() {
+        changed |= cmp.image_zoom.poll(now, tx);
+    }
+    changed
+}
+
+/// Handles keyboard shortcuts while the Compare modal is open (`Escape` fits zoom first, then
+/// closes; `0`/`Cmd+0`/`+`/`-` control image zoom; `Left`/`Right` step swipe split).
+pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let Some(cmp) = &mut s.compare else { return false };
+    if ev.key == Key::Escape {
+        if cmp.kind == CompareKind::Image && cmp.image_zoom.is_zoomed() {
+            cmp.image_zoom.fit(tx);
+        } else {
+            close(s);
+        }
+        return true;
+    }
+    if cmp.kind == CompareKind::Image {
+        if cmp.image_zoom.zoom.pane_key(ev, tx) {
+            return true;
+        }
+        if cmp.image_mode == ImageCompareMode::Swipe && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
+            let step = if ev.mods.shift { SWIPE_FINE_STEP } else { SWIPE_STEP };
+            match ev.key {
+                Key::Left => {
+                    cmp.step_swipe(-step);
+                    return true;
+                }
+                Key::Right => {
+                    cmp.step_swipe(step);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 /// Whether headless `--settle` can capture without pending compare fetches or image decodes.
 pub fn settled(s: &State) -> bool {
     s.compare.as_ref().is_none_or(CompareModal::settled)
@@ -925,8 +973,32 @@ fn diff_label(label: DiffLabel<'_>) -> Option<String> {
     }
 }
 
-fn image_compare_head(k: &Kit, mode: ImageCompareMode) -> El {
-    let selected = match mode {
+fn side_natural(side: &CompareSide, fallback: [f32; 2]) -> [f32; 2] {
+    side.dimensions
+        .map(|[w, h]| [w.max(1) as f32, h.max(1) as f32])
+        .or_else(|| side.image.as_ref().and_then(Image::intrinsic_size))
+        .unwrap_or(fallback)
+}
+
+fn compare_natural(cmp: &CompareModal, stage_size: [f32; 2]) -> [f32; 2] {
+    let left = side_natural(&cmp.left, stage_size);
+    if cmp.left.dimensions.is_some() || cmp.left.image.as_ref().and_then(Image::intrinsic_size).is_some() {
+        left
+    } else {
+        side_natural(&cmp.right, stage_size)
+    }
+}
+
+fn side_image_rect(side: &CompareSide, stage_w: f32, stage_h: f32, scale: f32) -> [f32; 4] {
+    let [nw, nh] = side_natural(side, [stage_w, stage_h]);
+    let k = (stage_w / nw.max(1.0)).min(stage_h / nh.max(1.0)).min(1.0);
+    let w = nw * k * scale;
+    let h = nh * k * scale;
+    [(stage_w - w) / 2.0, (stage_h - h) / 2.0, w, h]
+}
+
+fn image_compare_head(k: &Kit, cmp: &CompareModal) -> El {
+    let selected = match cmp.image_mode {
         ImageCompareMode::SideBySide => 0,
         ImageCompareMode::Swipe => 1,
     };
@@ -949,7 +1021,7 @@ fn image_compare_head(k: &Kit, mode: ImageCompareMode) -> El {
     .build(k)
     .key("compare-image-mode");
 
-    row()
+    let mut head = row()
         .key("dialog-head")
         .w_full()
         .pl(20.0)
@@ -958,12 +1030,39 @@ fn image_compare_head(k: &Kit, mode: ImageCompareMode) -> El {
         .pb(4.0)
         .gap(10.0)
         .center_y()
-        .child(row().grow(1.0).w(0.0).min_w(0.0).child(crate::ui::dialog_title(k, t!("compare.title"))))
-        .child(toggle)
+        .child(row().grow(1.0).w(0.0).min_w(0.0).child(crate::ui::dialog_title(k, t!("compare.title"))));
+
+    if cmp.image_zoom.is_zoomed() {
+        let pct = cmp.image_zoom.zoom_percent();
+        let zoom_pill = Button::new(format!("{pct}% · {}", t!("compare.fit")))
+            .variant(ButtonVariant::Neutral)
+            .control_size(rune_kit::ControlSize::Regular)
+            .help(t!("compare.reset_zoom"))
+            .on_press(|s: &mut State, tx: &mut Tx| {
+                if let Some(cmp) = &mut s.compare {
+                    cmp.image_zoom.fit(tx);
+                }
+            })
+            .build(k)
+            .cursor(Cursor::Pointer)
+            .key("compare-zoom-reset");
+        head = head.child(zoom_pill);
+    }
+
+    head.child(toggle)
         .child(crate::ui::dialog_close_button(k, close))
 }
 
-fn image_side_card(k: &Kit, key: &'static str, pill_key: &'static str, pill_tone: crate::ui::Tone, pill_text: &str, side: &CompareSide) -> El {
+fn image_side_card(
+    k: &Kit,
+    key: &'static str,
+    pill: (&'static str, crate::ui::Tone, &str),
+    side: &CompareSide,
+    cmp: &CompareModal,
+    stage_size: [f32; 2],
+) -> El {
+    let (pill_key, pill_tone, pill_text) = pill;
+    let [stage_w, stage_h] = stage_size;
     let label = side.display_label();
     let facts = side.dimensions_summary().unwrap_or_default();
     let head = row()
@@ -983,19 +1082,43 @@ fn image_side_card(k: &Kit, key: &'static str, pill_key: &'static str, pill_tone
         )
         .child(text(facts).font(k.ty.text_xsmall).color(k.c.text_muted));
 
-    let img_box = col()
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
+    let stage_cursor = if cmp.image_zoom.dragging() {
+        Cursor::Grabbing
+    } else if cmp.image_zoom.is_zoomed() {
+        Cursor::Grab
+    } else {
+        Cursor::Default
+    };
+
+    let mut img_box = col()
+        .key(format!("{key}-stage"))
+        .w(stage_w)
+        .h(stage_h)
         .radius(7.0)
         .clip_rounded(7.0)
         .fill(crate::ui::opt_page_color(k))
-        .center();
-    let img_box = if let Some(img) = &side.image {
-        img_box.child(el().w_full().h_full().pixels_fit(img.pixels(), SurfaceFit::Fit))
-    } else {
-        img_box
-    };
+        .cursor(stage_cursor)
+        .on_wheel(|s: &mut State, ev, tx| {
+            s.compare.as_mut().is_some_and(|c| c.image_zoom.on_wheel(ev, tx))
+        })
+        .on_magnify(|s: &mut State, ev, tx| {
+            s.compare.as_mut().is_some_and(|c| c.image_zoom.on_magnify(ev, tx))
+        })
+        .on_drag(|s: &mut State, d, tx| {
+            if let Some(c) = &mut s.compare {
+                let _ = c.image_zoom.on_drag(d, tx);
+            }
+        });
+    if let Some(img) = &side.image {
+        let [ix, iy, iw, ih] = side_image_rect(side, stage_w, stage_h, cmp.image_zoom.zoom.scale());
+        img_box = img_box.child(
+            el().absolute(ix, iy)
+                .size(iw, ih)
+                .live_offset(cmp.image_zoom.zoom.pan_live())
+                .instant_changes()
+                .pixels(img.pixels()),
+        );
+    }
 
     crate::ui::opt_card(k, key)
         .grow(1.0)
@@ -1014,6 +1137,14 @@ fn image_swipe_body(k: &Kit, cmp: &CompareModal, stage_w: f32, stage_h: f32) -> 
     let handle_x = (split_w - 14.0).clamp(0.0, (stage_w - 28.0).max(0.0));
     let handle_y = ((stage_h - 28.0) / 2.0).max(0.0);
 
+    let stage_cursor = if cmp.dragging_swipe || cmp.image_zoom.dragging() {
+        Cursor::Grabbing
+    } else if cmp.image_zoom.is_zoomed() {
+        Cursor::Grab
+    } else {
+        Cursor::ResizeColumn
+    };
+
     let mut stage = col()
         .key("compare-swipe-stage")
         .w(stage_w)
@@ -1021,35 +1152,64 @@ fn image_swipe_body(k: &Kit, cmp: &CompareModal, stage_w: f32, stage_h: f32) -> 
         .radius(7.0)
         .clip_rounded(7.0)
         .fill(crate::ui::opt_page_color(k))
-        .cursor(if cmp.dragging_swipe { Cursor::Grabbing } else { Cursor::ResizeColumn })
-        .on_drag(move |s: &mut State, d: &mut Drag, _| {
+        .cursor(stage_cursor)
+        .on_wheel(|s: &mut State, ev, tx| {
+            s.compare.as_mut().is_some_and(|c| c.image_zoom.on_wheel(ev, tx))
+        })
+        .on_magnify(|s: &mut State, ev, tx| {
+            s.compare.as_mut().is_some_and(|c| c.image_zoom.on_magnify(ev, tx))
+        })
+        .on_drag(move |s: &mut State, d: &mut Drag, tx| {
             let Some(cmp) = &mut s.compare else { return };
             match d.phase {
-                Phase::Down | Phase::Move => {
-                    cmp.dragging_swipe = true;
-                    if d.w > 0.0 {
-                        cmp.set_split(d.x / d.w);
+                Phase::Down => {
+                    let near_divider = !cmp.image_zoom.is_zoomed() || (d.x - split_w).abs() <= 20.0;
+                    if near_divider {
+                        cmp.dragging_swipe = true;
+                        if d.w > 0.0 {
+                            cmp.set_split(d.x / d.w);
+                        }
+                    } else {
+                        cmp.dragging_swipe = false;
+                        let _ = cmp.image_zoom.on_drag(d, tx);
+                    }
+                }
+                Phase::Move => {
+                    if cmp.dragging_swipe {
+                        if d.w > 0.0 {
+                            cmp.set_split(d.x / d.w);
+                        }
+                    } else {
+                        let _ = cmp.image_zoom.on_drag(d, tx);
                     }
                 }
                 Phase::Up => {
-                    cmp.dragging_swipe = false;
-                    if d.w > 0.0 {
-                        cmp.set_split(d.x / d.w);
+                    if cmp.dragging_swipe {
+                        cmp.dragging_swipe = false;
+                        if d.w > 0.0 {
+                            cmp.set_split(d.x / d.w);
+                        }
+                    } else {
+                        let _ = cmp.image_zoom.on_drag(d, tx);
                     }
                 }
             }
         });
 
+    let scale = cmp.image_zoom.zoom.scale();
     if let Some(right_img) = &cmp.right.image {
+        let [rx, ry, rw, rh] = side_image_rect(&cmp.right, stage_w, stage_h, scale);
         stage = stage.child(
             el().key("compare-swipe-after")
-                .absolute(0.0, 0.0)
-                .w(stage_w)
-                .h(stage_h)
-                .pixels_fit(right_img.pixels(), SurfaceFit::Fit),
+                .absolute(rx, ry)
+                .size(rw, rh)
+                .live_offset(cmp.image_zoom.zoom.pan_live())
+                .instant_changes()
+                .pixels(right_img.pixels()),
         );
     }
     if let Some(left_img) = &cmp.left.image {
+        let [lx, ly, lw, lh] = side_image_rect(&cmp.left, stage_w, stage_h, scale);
         stage = stage.child(
             row()
                 .key("compare-swipe-before-clip")
@@ -1060,9 +1220,11 @@ fn image_swipe_body(k: &Kit, cmp: &CompareModal, stage_w: f32, stage_h: f32) -> 
                 .instant_changes()
                 .child(
                     el().key("compare-swipe-before")
-                        .w(stage_w)
-                        .h(stage_h)
-                        .pixels_fit(left_img.pixels(), SurfaceFit::Fit),
+                        .absolute(lx, ly)
+                        .size(lw, lh)
+                        .live_offset(cmp.image_zoom.zoom.pan_live())
+                        .instant_changes()
+                        .pixels(left_img.pixels()),
                 ),
         );
     }
@@ -1217,8 +1379,23 @@ pub fn layer(s: &State, k: &Kit, window: [f32; 2], layer: &mut Vec<El>) {
     let dialog_w = (window[0] - 34.0).clamp(320.0, modal_max_w);
     let content_h = (window[1] - 134.0).clamp(220.0, 560.0);
 
+    let sbs_stage_w = (((dialog_w - 40.0) - 12.0) / 2.0 - 20.0).max(120.0);
+    let sbs_stage_h = ((content_h - 20.0) - 20.0 - 28.0).max(120.0);
+    let swipe_stage_w = (dialog_w - 40.0 - 20.0).max(200.0);
+    let swipe_stage_h = (content_h - 20.0 - 46.0).max(150.0);
+
+    if cmp.kind == CompareKind::Image && cmp.error.is_none() && !cmp.loading {
+        cmp.image_zoom.zoom.set_reduced_motion(!s.settings.zoom_animated());
+        let stage_size = match cmp.image_mode {
+            ImageCompareMode::SideBySide => [sbs_stage_w, sbs_stage_h],
+            ImageCompareMode::Swipe => [swipe_stage_w, swipe_stage_h],
+        };
+        let natural = compare_natural(cmp, stage_size);
+        let _ = cmp.image_zoom.measure(stage_size, [0.0; 4], natural);
+    }
+
     let head = if cmp.kind == CompareKind::Image && cmp.error.is_none() && !cmp.loading {
-        image_compare_head(k, cmp.image_mode)
+        image_compare_head(k, cmp)
     } else {
         crate::ui::dialog_head(k, t!("compare.title"), close)
     };
@@ -1253,14 +1430,9 @@ pub fn layer(s: &State, k: &Kit, window: [f32; 2], layer: &mut Vec<El>) {
                     .grow(1.0)
                     .min_h(0.0)
                     .gap(12.0)
-                    .child(image_side_card(k, "compare-side-before", "compare-before-pill", crate::ui::Tone::Grey, t!("compare.before"), &cmp.left))
-                    .child(image_side_card(k, "compare-side-after", "compare-after-pill", crate::ui::Tone::Blue, t!("compare.after"), &cmp.right)),
-                ImageCompareMode::Swipe => {
-                    // Content padding: px(20)*2 + pt(6)+pb(14)=20; swipe card padding(10)*2 + facts(18) + gap(8) = 46.
-                    let stage_w = (dialog_w - 40.0 - 20.0).max(200.0);
-                    let stage_h = (content_h - 20.0 - 46.0).max(150.0);
-                    image_swipe_body(k, cmp, stage_w, stage_h)
-                }
+                    .child(image_side_card(k, "compare-side-before", ("compare-before-pill", crate::ui::Tone::Grey, t!("compare.before")), &cmp.left, cmp, [sbs_stage_w, sbs_stage_h]))
+                    .child(image_side_card(k, "compare-side-after", ("compare-after-pill", crate::ui::Tone::Blue, t!("compare.after")), &cmp.right, cmp, [sbs_stage_w, sbs_stage_h])),
+                ImageCompareMode::Swipe => image_swipe_body(k, cmp, swipe_stage_w, swipe_stage_h),
             },
             CompareKind::Text => text_compare_body(s, k, cmp),
         }
@@ -1640,5 +1812,90 @@ mod tests {
             },
         };
         assert_eq!(can_compare_conflict(&src, &dst, Some(&gdoc_ref), Some(&r_r)), None);
+    }
+
+    #[test]
+    fn image_compare_zoom_wheel_magnify_drag_and_escape_fit() {
+        let mut png_bytes = Vec::new();
+        image::RgbaImage::from_pixel(1200, 800, image::Rgba([40, 120, 220, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+        let bytes: Arc<[u8]> = Arc::from(png_bytes);
+        let cache = ImageCache::new(Arc::new(|| {}));
+
+        let left = CompareSide::new("l.png".into(), String::new(), Some(bytes.len() as u64), CompareRef::Mock { bytes: Arc::clone(&bytes) });
+        let right = CompareSide::new("r.png".into(), String::new(), Some(bytes.len() as u64), CompareRef::Mock { bytes: Arc::clone(&bytes) });
+        let mut modal = CompareModal::new(7, ComparePair { kind: CompareKind::Image, left, right });
+        modal.apply_images(&cache, Arc::clone(&bytes), bytes);
+        let _ = modal.left.image.as_ref().unwrap().wait();
+        let _ = modal.right.image.as_ref().unwrap().wait();
+        modal.tick();
+
+        let mut st = crate::init();
+        st.settings.animations = false;
+        st.compare = Some(modal);
+
+        let mut rt = rune::Runtime::new(st, crate::ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+        rt.frame(0.0);
+        assert!(rt.presented("compare-zoom-reset").is_none(), "zoom reset pill hidden at fit");
+
+        let stage = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("compare-side-before-stage"))
+            .expect("left compare stage present")
+            .target;
+        let cx = stage[0] + stage[2] / 2.0;
+        let cy = stage[1] + stage[3] / 2.0;
+
+        // 1. Notched mouse wheel zooms in and surfaces the zoom reset pill.
+        rt.wheel_event(
+            rune::WheelEvent::new(0.0, 120.0)
+                .at(cx, cy)
+                .notch(true)
+                .precise(false)
+                .ticks(Some(2.0)),
+        );
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, _| {
+            let cmp = s.compare.as_ref().unwrap();
+            assert!(cmp.image_zoom.is_zoomed());
+            assert_eq!(cmp.image_zoom.last_wheel_kind, crate::compare_zoom::WheelInputKind::MouseWheel);
+        });
+        assert!(rt.presented("compare-zoom-reset").is_some(), "zoom reset pill appears when zoomed");
+
+        // 2. Precise trackpad scroll pans without resetting zoom.
+        let before_pan = rt.state.compare.as_ref().unwrap().image_zoom.zoom.offset();
+        let before_scale = rt.state.compare.as_ref().unwrap().image_zoom.zoom.scale();
+        rt.wheel_event(
+            rune::WheelEvent::new(24.0, -16.0)
+                .at(cx, cy)
+                .precise(true)
+                .notch(false),
+        );
+        rt.frame(2.0 / 60.0);
+        rt.update(|s, _| {
+            let cmp = s.compare.as_ref().unwrap();
+            assert_eq!(cmp.image_zoom.last_wheel_kind, crate::compare_zoom::WheelInputKind::Trackpad);
+            assert!((cmp.image_zoom.zoom.scale() - before_scale).abs() < 1e-5);
+            assert_ne!(cmp.image_zoom.zoom.offset(), before_pan);
+        });
+
+        // 3. Drag on left stage pans both sides synchronously via shared pan_live.
+        let pan_before_drag = rt.state.compare.as_ref().unwrap().image_zoom.zoom.offset();
+        rt.pointer_down(cx, cy);
+        rt.pointer_move(cx - 30.0, cy + 20.0);
+        rt.pointer_up(cx - 30.0, cy + 20.0);
+        rt.frame(3.0 / 60.0);
+        assert_ne!(rt.state.compare.as_ref().unwrap().image_zoom.zoom.offset(), pan_before_drag);
+
+        // 4. First Escape fits zoom; second Escape closes the Compare modal.
+        rt.update(|s, tx| {
+            assert!(key(s, &KeyEvent { key: Key::Escape, mods: rune::Mods::default() }, tx));
+            assert!(s.compare.is_some());
+            assert!(!s.compare.as_ref().unwrap().image_zoom.is_zoomed());
+            assert!(key(s, &KeyEvent { key: Key::Escape, mods: rune::Mods::default() }, tx));
+            assert!(s.compare.is_none());
+        });
     }
 }

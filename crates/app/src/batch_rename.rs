@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use openexplorer_i18n::{t, tn, tr};
 use regex::{NoExpand, Regex, RegexBuilder};
-use rune::{Anim, Color, Cursor, Cx, El, ScrollSpec, Spring, TextEdit, Tx, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ScrollBar};
+use rune::{Align, Anim, Color, Cursor, Cx, El, ScrollSpec, Spring, TextEdit, Tx, col, el, icon, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar};
 
 use crate::actions;
 use crate::icons;
@@ -19,6 +19,11 @@ use crate::media_rename::{self, ANIME_PRESETS, DataSource, EpisodeOrder, MOVIE_P
 use crate::model::{Entry, Location, shown, typed};
 use crate::undo::{self, Step};
 use crate::{State, ops, servers, ui};
+
+/// Checkbox ID in the "Add folders..." OS dialog: walk chosen folders recursively when checked.
+pub const CB_INCLUDE_SUBFOLDERS: &str = "include_subfolders";
+/// Checkbox ID in the "Add folders..." OS dialog: lock Batch Rename to preview/dry-run only.
+pub const CB_READ_ONLY: &str = "read_only";
 
 /// Active tab inside the "Renomear em massa" window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -49,6 +54,8 @@ pub struct BatchRename {
     pub use_regex: bool,
     pub simple_analyze_open: bool,
     pub simple_analyze_input: TextEdit,
+    /// When true, Batch Rename is locked to read-only preview mode (`can_submit` and `submit` refuse).
+    pub read_only: bool,
     /// State for the advanced "Mídia · TMDB / TVDB" tab.
     pub media: MediaState,
     /// State for the composable ReNamer-style "Regras (Avançado)" tab.
@@ -76,11 +83,12 @@ pub struct Preview {
     pub error_count: usize,
     /// Meta tags (hashes) still being computed in the background: the names aren't final yet.
     pub waiting: bool,
+    pub read_only: bool,
 }
 
 impl Preview {
     pub fn can_submit(&self) -> bool {
-        self.regex_error.is_none() && self.changed_count > 0 && self.error_count == 0 && !self.waiting
+        !self.read_only && self.regex_error.is_none() && self.changed_count > 0 && self.error_count == 0 && !self.waiting
     }
 }
 
@@ -122,6 +130,7 @@ impl BatchRename {
             use_regex: false,
             simple_analyze_open: false,
             simple_analyze_input: TextEdit::new(""),
+            read_only: false,
             media,
             rules,
         }
@@ -207,7 +216,7 @@ impl BatchRename {
                                     RowPreview { next: current.clone(), current, changed: false, error: None, note: None }
                                 })
                                 .collect();
-                            return Preview { regex_error: Some(format_regex_error(&e)), rows: Rc::new(rows), changed_count: 0, error_count: 0, waiting: false };
+                            return Preview { regex_error: Some(format_regex_error(&e)), rows: Rc::new(rows), changed_count: 0, error_count: 0, waiting: false, read_only: self.read_only };
                         }
                     }
                 } else if self.case_insensitive {
@@ -277,7 +286,7 @@ impl BatchRename {
         // Hashes still on their way: the names will change, so no conflict is judged yet.
         if crate::rules_meta::waited() {
             let changed_count = rows.iter().enumerate().filter(|(i, r)| self.checked.get(*i).copied().unwrap_or(false) && r.changed).count();
-            return Preview { regex_error: None, rows: Rc::new(rows), changed_count, error_count: 0, waiting: true };
+            return Preview { regex_error: None, rows: Rc::new(rows), changed_count, error_count: 0, waiting: true, read_only: self.read_only };
         }
 
         // Collision & validity checks.
@@ -390,7 +399,7 @@ impl BatchRename {
             }
         }
 
-        Preview { regex_error: None, rows: Rc::new(rows), changed_count, error_count, waiting: false }
+        Preview { regex_error: None, rows: Rc::new(rows), changed_count, error_count, waiting: false, read_only: self.read_only }
     }
 }
 
@@ -404,6 +413,195 @@ impl BatchRename {
             _ => None,
         }
     }
+
+    /// Appends local file entries returned by [`collect_folder_entries`], deduplicating by path
+    /// and migrating single-folder `Location::Local` batches to `Location::Found` when files span
+    /// multiple folders or subfolders.
+    pub fn append_folder_items(&mut self, entries: Vec<(PathBuf, Entry)>) {
+        if entries.is_empty() {
+            return;
+        }
+        let target_found = match &self.loc {
+            Location::Local(dir) if !dir.as_os_str().is_empty() => {
+                entries.iter().any(|(path, _)| path.parent() != Some(dir.as_path()))
+            }
+            Location::Local(_) => true,
+            Location::Found(_) => true,
+            _ if self.items.is_empty() => true,
+            _ => return,
+        };
+
+        if target_found {
+            if let Location::Local(dir) = &self.loc {
+                for item in &mut self.items {
+                    item.id = dir.join(&item.name).to_string_lossy().into_owned();
+                }
+                self.other_names.clear();
+            }
+            if !matches!(self.loc, Location::Found(_)) {
+                self.loc = Location::Found(Box::new(crate::model::Found {
+                    text: String::new(),
+                    within: None,
+                    place: String::new(),
+                }));
+            }
+        }
+
+        let mut seen: HashSet<String> = self
+            .items
+            .iter()
+            .filter_map(|e| self.loc.local_path(e))
+            .map(|p| ops::path_key(&p))
+            .collect();
+
+        let mut added_names: HashSet<String> = HashSet::new();
+        for (path, mut entry) in entries {
+            let key = ops::path_key(&path);
+            if !seen.insert(key) {
+                continue;
+            }
+            if matches!(self.loc, Location::Local(_)) {
+                entry.id = entry.name.clone();
+                added_names.insert(if ops::IGNORES_CASE {
+                    entry.name.to_lowercase()
+                } else {
+                    entry.name.clone()
+                });
+            } else {
+                entry.id = path.to_string_lossy().into_owned();
+            }
+            self.media.parsed.push(media_rename::parse_filename(&shown(&entry.name), entry.is_dir));
+            self.items.push(entry);
+            self.checked.push(true);
+        }
+
+        if !added_names.is_empty() {
+            self.other_names.retain(|n| {
+                let norm = if ops::IGNORES_CASE { n.to_lowercase() } else { n.clone() };
+                !added_names.contains(&norm)
+            });
+        }
+    }
+}
+
+/// Collects non-directory files from `folders` (deduplicated by path, skipping symlinks,
+/// junctions, hidden entries, and directory loops). Walks subdirectories only when
+/// `include_subfolders` is `true`.
+pub fn collect_folder_entries(folders: &[PathBuf], include_subfolders: bool) -> Vec<(PathBuf, Entry)> {
+    const MAX_DEPTH: usize = 64;
+    let mut visited_dirs: HashSet<String> = HashSet::new();
+    let mut visited_canon: HashSet<PathBuf> = HashSet::new();
+    let mut seen_files: HashSet<String> = HashSet::new();
+    let mut out: Vec<(PathBuf, Entry)> = Vec::new();
+    let mut stack: Vec<(PathBuf, usize)> = folders.iter().rev().map(|p| (p.clone(), 0)).collect();
+
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(dir_meta) = std::fs::symlink_metadata(&dir) else { continue };
+        if !dir_meta.is_dir() || is_link_or_reparse(&dir_meta) {
+            continue;
+        }
+        if !visited_dirs.insert(ops::path_key(&dir)) {
+            continue;
+        }
+        if let Ok(canon) = std::fs::canonicalize(&dir)
+            && !visited_canon.insert(canon)
+        {
+            continue;
+        }
+        let Ok(read) = std::fs::read_dir(&dir) else { continue };
+        let mut subdirs: Vec<PathBuf> = Vec::new();
+        for item in read.flatten() {
+            let path = item.path();
+            let name = item.file_name().to_string_lossy().into_owned();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+            if is_link_or_reparse(&meta) || crate::model::is_hidden(&name, Some(&meta)) {
+                continue;
+            }
+            if meta.is_dir() {
+                if include_subfolders && depth < MAX_DEPTH {
+                    subdirs.push(path);
+                }
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            let key = ops::path_key(&path);
+            if !seen_files.insert(key) {
+                continue;
+            }
+            let entry = Entry {
+                id: path.to_string_lossy().into_owned(),
+                name,
+                is_dir: false,
+                size: Some(meta.len()),
+                modified: meta.modified().ok(),
+                target: None,
+                mime: None,
+                md5: None,
+                starred: false,
+                drive_origin: None,
+            };
+            out.push((path, entry));
+        }
+        if include_subfolders {
+            subdirs.sort_by_key(|p| ops::path_key(p));
+            for sub in subdirs.into_iter().rev() {
+                stack.push((sub, depth + 1));
+            }
+        }
+    }
+
+    out.sort_by_key(|(p, _)| ops::path_key(p));
+    out
+}
+
+fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Opens the native multi-folder picker dialog with `include_subfolders` and `read_only`
+/// checkboxes (both defaulting to `false`) and appends the selected folders' files to the
+/// active [`BatchRename`] session.
+pub fn open_folder_dialog(tx: &mut Tx) {
+    let options = rune::FileDialogOptions {
+        title: t!("batch_rename.add_folders").into(),
+        ..Default::default()
+    }
+    .checkbox(CB_INCLUDE_SUBFOLDERS, t!("dialog.include_subfolders"), false)
+    .checkbox(CB_READ_ONLY, t!("dialog.read_only"), false);
+
+    tx.show_file_dialog(rune::FileDialogRequest::open_folders(options), |s: &mut State, res, _| {
+        let choice = match res {
+            Ok(Some(choice)) => choice,
+            Ok(None) => return,
+            Err(err) => {
+                crate::fail(s, tr!("common.couldnt_open_local_error", local = t!("common.folders"), error = err));
+                return;
+            }
+        };
+        if choice.paths.is_empty() {
+            return;
+        }
+        let include_subfolders = choice.is_checked(CB_INCLUDE_SUBFOLDERS);
+        let read_only = choice.is_checked(CB_READ_ONLY);
+        let entries = collect_folder_entries(&choice.paths, include_subfolders);
+        if let Some(br) = &mut s.batch_rename {
+            br.append_folder_items(entries);
+            br.read_only |= read_only;
+        }
+    });
 }
 
 fn apply_replace(input: &str, search: &str, replace: &str, replace_all: bool, matcher: &Matcher) -> String {
@@ -453,6 +651,9 @@ pub fn open(s: &mut State, p: usize, items: Vec<Entry>) {
 /// Applies all checked, changed renames in a single background job with undo support.
 pub fn submit(s: &mut State) {
     let Some(br) = &s.batch_rename else { return };
+    if br.read_only {
+        return;
+    }
     let preview = br.preview();
     if !preview.can_submit() {
         return;
@@ -936,6 +1137,7 @@ pub fn batch_rename_window_view(s: &State, cx: &mut Cx<State>) -> El {
             let util_bar = crate::rules_ui::shared_util_bar(
                 &k,
                 total,
+                br.read_only,
                 "btn-simple-analyze",
                 total > 0,
                 |s| {
@@ -1242,6 +1444,7 @@ fn media_workspace(
     let util_bar = crate::rules_ui::shared_util_bar(
         k,
         total,
+        br.read_only,
         "btn-media-analyze",
         total > 0,
         |s| {
@@ -1641,15 +1844,25 @@ fn render_media_popup(s: &State, k: &rune_kit::Kit, br: &BatchRename, popup: Med
                 let mut list = col().key("select-match-list").w_full();
                 for (i, cand) in m.candidates.iter().enumerate() {
                     let active = m.selected == Some(i);
-                    let thumb: El = match cand.poster_url.as_deref().and_then(|u| s.posters.get(u)) {
-                        Some(img) => el().size(34.0, 50.0).radius(3.0).pixels(img.pixels()),
-                        None => row()
+                    let poster_url = cand.poster_url.as_deref();
+                    let thumb: El = if let Some(img) = poster_url.and_then(|u| s.posters.get(u)) {
+                        el().size(34.0, 50.0).radius(3.0).pixels(img.pixels())
+                    } else if poster_url.is_some_and(|u| s.posters.has_failed(u)) {
+                        row()
+                            .size(34.0, 50.0)
+                            .radius(3.0)
+                            .center()
+                            .fill(k.alpha(k.c.danger.fg, if k.dark { 0.12 } else { 0.08 }))
+                            .border(1.0, k.alpha(k.c.danger.fg, 0.35))
+                            .child(icon(&icons::TRIANGLE_ALERT, 15.0).color(k.c.danger.fg))
+                    } else {
+                        row()
                             .size(34.0, 50.0)
                             .radius(3.0)
                             .center()
                             .fill(k.c.surface_raised)
                             .border(1.0, k.c.border_weak)
-                            .child(icon(&icons::VIDEO, 15.0).color(k.c.text_faint)),
+                            .child(icon(&icons::VIDEO, 15.0).color(k.c.text_faint))
                     };
                     let meta = match cand.year {
                         Some(y) => format!("{y} · {}", cand.kind.label()),
@@ -1707,15 +1920,38 @@ fn render_media_popup(s: &State, k: &rune_kit::Kit, br: &BatchRename, popup: Med
 
                 // Right: large poster artwork & full scrollable synopsis preview.
                 let detail_pane: El = if let Some(cand) = m.active_candidate() {
-                    let big_poster: El = match cand.poster_url.as_deref().and_then(|u| s.posters.get(u)) {
-                        Some(img) => el().size(116.0, media_rename::POSTER_PT).radius(6.0).pixels(img.pixels()),
-                        None => row()
+                    let poster_url = cand.poster_url.as_deref();
+                    let failed_url = poster_url.filter(|u| s.posters.has_failed(u)).map(str::to_string);
+                    let big_poster: El = if let Some(img) = poster_url.and_then(|u| s.posters.get(u)) {
+                        el().size(116.0, media_rename::POSTER_PT).radius(6.0).pixels(img.pixels())
+                    } else if failed_url.is_some() {
+                        col()
+                            .key("poster-failed")
+                            .size(116.0, media_rename::POSTER_PT)
+                            .px(8.0)
+                            .gap(6.0)
+                            .radius(6.0)
+                            .center()
+                            .fill(k.alpha(k.c.danger.fg, if k.dark { 0.10 } else { 0.06 }))
+                            .border(1.0, k.alpha(k.c.danger.fg, 0.35))
+                            .child(icon(&icons::TRIANGLE_ALERT, 24.0).color(k.c.danger.fg))
+                            .child(
+                                text(t!("batch_rename.poster_failed"))
+                                    .font(k.ty.caption())
+                                    .color(k.c.danger.fg)
+                                    .align(Align::Center)
+                                    .wrap()
+                                    .w_full()
+                                    .min_w(0.0),
+                            )
+                    } else {
+                        row()
                             .size(116.0, media_rename::POSTER_PT)
                             .radius(6.0)
                             .center()
                             .fill(k.c.surface_raised)
                             .border(1.0, k.c.border_weak)
-                            .child(icon(&icons::VIDEO, 28.0).color(k.c.text_faint)),
+                            .child(icon(&icons::VIDEO, 28.0).color(k.c.text_faint))
                     };
                     let meta = match cand.year {
                         Some(y) => format!("{y} · {} · {}", cand.kind.label(), cand.source.label()),
@@ -1725,7 +1961,24 @@ fn render_media_popup(s: &State, k: &rune_kit::Kit, br: &BatchRename, popup: Med
                         .w_full()
                         .padding(12.0)
                         .gap(8.0)
-                        .child(row().w_full().center().child(big_poster))
+                        .child(row().w_full().center().child(big_poster));
+                    if let Some(retry_url) = failed_url {
+                        inner = inner.child(
+                            row().w_full().center().child(
+                                Button::new(t!("common.retry"))
+                                    .icon(&icons::REFRESH)
+                                    .variant(ButtonVariant::Neutral)
+                                    .control_size(ControlSize::Regular)
+                                    .on_press(move |s: &mut State| {
+                                        s.posters.retry(&retry_url);
+                                    })
+                                    .build(k)
+                                    .key("poster-retry")
+                                    .cursor(Cursor::Pointer),
+                            ),
+                        );
+                    }
+                    inner = inner
                         .child(text(cand.title.clone()).font(k.ty.text_small_medium).color(k.c.text_base).wrap().w_full().min_w(0.0))
                         .child(text(meta).font(k.ty.caption()).color(k.c.text_muted));
                     if !cand.overview.is_empty() {
@@ -2681,5 +2934,280 @@ mod tests {
         let (left, arrived) = (placed.left.expect("left").1, placed.arrived.expect("arrived").1);
         assert_eq!((left.as_str(), arrived.id.as_str(), arrived.name.as_str()), ("Fotos/n.txt", "Fotos/m.txt", "m.txt"));
         assert!(servers::rename_settled(&found).is_none());
+    }
+
+    #[test]
+    fn read_only_blocks_can_submit_and_submit() {
+        let dir = std::env::temp_dir().join(format!("oe-batch-rename-ro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "hello").unwrap();
+
+        let mut br = BatchRename::new(Location::Local(dir.clone()), vec![file("a.txt")], vec![]);
+        br.search = TextEdit::new("a.txt");
+        br.replace = TextEdit::new("b.txt");
+        assert!(br.preview().can_submit());
+
+        br.read_only = true;
+        let preview = br.preview();
+        assert_eq!(preview.changed_count, 1);
+        assert!(!preview.can_submit());
+
+        let mut s = crate::init();
+        s.batch_rename = Some(Box::new(br));
+        submit(&mut s);
+        assert!(s.batch_rename.is_some(), "submit must refuse and keep state when read_only is true");
+        assert!(dir.join("a.txt").exists() && !dir.join("b.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_folder_entries_respects_include_subfolders_and_deduplicates() {
+        let root = std::env::temp_dir().join(format!("oe-batch-rename-folders-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir_a = root.join("a");
+        let dir_a_sub = dir_a.join("sub");
+        let dir_b = root.join("b");
+        std::fs::create_dir_all(&dir_a_sub).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::write(dir_a.join("one.txt"), "1").unwrap();
+        std::fs::write(dir_a_sub.join("nested.txt"), "2").unwrap();
+        std::fs::write(dir_b.join("two.txt"), "3").unwrap();
+        std::fs::write(dir_a.join(".hidden.txt"), "4").unwrap();
+
+        let shallow = collect_folder_entries(&[dir_a.clone(), dir_a.clone(), dir_b.clone()], false);
+        let shallow_names: Vec<&str> = shallow.iter().map(|(_, e)| e.name.as_str()).collect();
+        assert_eq!(shallow_names, vec!["one.txt", "two.txt"]);
+
+        let deep = collect_folder_entries(&[dir_a.clone(), dir_b.clone()], true);
+        let deep_names: Vec<&str> = deep.iter().map(|(_, e)| e.name.as_str()).collect();
+        assert_eq!(deep_names, vec!["one.txt", "nested.txt", "two.txt"]);
+
+        let mut br = BatchRename::new(Location::Local(dir_a.clone()), vec![file("one.txt")], vec![]);
+        br.append_folder_items(deep);
+        assert!(matches!(br.loc, Location::Found(_)));
+        let item_names: Vec<&str> = br.items.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(item_names, vec!["one.txt", "nested.txt", "two.txt"]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn open_folder_dialog_exposes_checkboxes_and_applies_read_only_and_subfolders() {
+        let root = std::env::temp_dir().join(format!("oe-batch-rename-dialog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir_a = root.join("a");
+        let dir_sub = dir_a.join("sub");
+        std::fs::create_dir_all(&dir_sub).unwrap();
+        std::fs::write(dir_a.join("top.txt"), "1").unwrap();
+        std::fs::write(dir_sub.join("deep.txt"), "2").unwrap();
+
+        let mut s = crate::init();
+        s.batch_rename = Some(Box::new(BatchRename::new(Location::Local(dir_a.clone()), vec![], vec![])));
+        let mut rt = rune::Runtime::new(s, batch_rename_window_view, (860.0, 620.0), rune::Env::new(false, 1.0));
+        rt.frame(1.0 / 60.0);
+
+        rt.update(|_, tx| open_folder_dialog(tx));
+        let (kind, opts) = rt.file_dialog().expect("open_folders dialog is open");
+        assert_eq!(kind, rune::FileDialogKind::Folder);
+        assert_eq!(
+            opts.checkboxes,
+            vec![
+                rune::FileDialogCheckbox {
+                    id: CB_INCLUDE_SUBFOLDERS.into(),
+                    label: t!("dialog.include_subfolders").into(),
+                    checked: false,
+                },
+                rune::FileDialogCheckbox {
+                    id: CB_READ_ONLY.into(),
+                    label: t!("dialog.read_only").into(),
+                    checked: false,
+                },
+            ]
+        );
+
+        rt.resolve_file_dialog_choice(Some(rune::FileDialogChoice::new(
+            vec![dir_a.clone()],
+            None,
+            vec![CB_INCLUDE_SUBFOLDERS.into(), CB_READ_ONLY.into()],
+        )))
+        .unwrap();
+        rt.frame(1.0 / 60.0);
+
+        rt.update(|s, _| {
+            let br = s.batch_rename.as_mut().unwrap();
+            assert!(br.read_only);
+            let names: Vec<&str> = br.items.iter().map(|e| e.name.as_str()).collect();
+            assert_eq!(names, vec!["deep.txt", "top.txt"]);
+            br.search = TextEdit::new("txt");
+            br.replace = TextEdit::new("md");
+            assert!(!br.preview().can_submit());
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_only_pill_and_add_folders_button_render_across_modes() {
+        for mode in [Mode::Simple, Mode::Media, Mode::Rules] {
+            let mut rt = rune::Runtime::new(crate::init(), batch_rename_window_view, (860.0, 620.0), rune::Env::new(false, 1.0));
+            rt.update(move |s, _| {
+                let mut b = local_br(&["a.txt"], &[]);
+                b.search = TextEdit::new("a");
+                b.replace = TextEdit::new("b");
+                b.read_only = true;
+                b.mode = mode;
+                s.batch_rename = Some(Box::new(b));
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(rt.find("batch-read-only-pill").is_some(), "{mode:?}: read-only pill visible");
+            assert!(rt.find("btn-add-folders").is_some(), "{mode:?}: add-folders button visible");
+        }
+    }
+
+    #[test]
+    fn select_match_failed_poster_shows_retry_button() {
+        let mut br = local_br(&["Show S01E01.mkv"], &[]);
+        br.mode = Mode::Media;
+        br.media.popup = Some(MediaPopup::SelectMatch);
+        let url = "https://example.invalid/poster.jpg".to_string();
+        br.media.candidates = vec![media_rename::Candidate {
+            source: DataSource::Tmdb,
+            kind: MediaKind::Series,
+            id: "1".into(),
+            title: "Show".into(),
+            original_title: None,
+            year: Some(2024),
+            overview: "Desc".into(),
+            poster_url: Some(url.clone()),
+        }];
+        br.media.selected = Some(0);
+
+        let mut s = crate::init();
+        s.posters.start(rune::ImageCache::new(std::sync::Arc::new(|| {})));
+        assert!(s.posters.fetch_with(&url, |_| Err(rune::ImageError("bad".into()))));
+        s.batch_rename = Some(Box::new(br));
+
+        let mut rt = rune::Runtime::new(s, batch_rename_window_view, (900.0, 700.0), rune::Env::new(false, 1.0));
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+            let mut failed = false;
+            rt.update(|s, _| failed = s.posters.has_failed(&url));
+            if failed {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("poster-failed").is_some(), "failed poster placeholder shown");
+        assert!(rt.find("poster-retry").is_some(), "retry button shown");
+    }
+
+    #[test]
+    fn read_only_refuses_enter_in_simple_and_submit_in_media_and_rules() {
+        let dir = std::env::temp_dir().join(format!("oe-batch-rename-ro-modes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("alpha.txt"), "1").unwrap();
+
+        // 1. Simple mode: Enter inside focused search field refuses when read_only == true.
+        let mut br = BatchRename::new(Location::Local(dir.clone()), vec![file("alpha.txt")], vec![]);
+        br.search = TextEdit::new("alpha");
+        br.search.focused = true;
+        br.replace = TextEdit::new("beta");
+        br.read_only = true;
+        let mut s = crate::init();
+        s.batch_rename = Some(Box::new(br));
+        let mut rt = rune::Runtime::new(s, batch_rename_window_view, (860.0, 620.0), rune::Env::new(false, 1.0));
+        rt.frame(1.0 / 60.0);
+        rt.key(rune::KeyEvent { key: rune::Key::Enter, mods: rune::Mods::default() });
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, _| assert!(s.batch_rename.is_some(), "Enter in Simple must not submit while read_only"));
+        assert!(dir.join("alpha.txt").exists() && !dir.join("beta.txt").exists());
+
+        // 2. Rules mode: submit() refuses even with a valid renaming rule when read_only == true.
+        let mut br_rules = BatchRename::new(Location::Local(dir.clone()), vec![file("alpha.txt")], vec![]);
+        br_rules.mode = Mode::Rules;
+        br_rules.rules.rules = vec![crate::rules_rename::Rule::new(crate::rules_rename::RuleConfig::Replace {
+            find: "alpha".into(),
+            replace: "beta".into(),
+            occurrences: crate::rules_rename::Occurrences::All,
+            case_sensitive: false,
+            whole_words: false,
+            skip_ext: true,
+            wildcards: false,
+        })];
+        assert!(br_rules.preview().can_submit());
+        br_rules.read_only = true;
+        assert!(!br_rules.preview().can_submit());
+        let mut s = crate::init();
+        s.batch_rename = Some(Box::new(br_rules));
+        submit(&mut s);
+        assert!(s.batch_rename.is_some(), "Rules submit must refuse while read_only");
+        assert!(dir.join("alpha.txt").exists() && !dir.join("beta.txt").exists());
+
+        // 3. Media mode: submit() refuses even with a valid match when read_only == true.
+        let mut br_media = BatchRename::new(Location::Local(dir.clone()), vec![file("Show S01E01.txt")], vec![]);
+        br_media.mode = Mode::Media;
+        br_media.media.candidates = vec![media_rename::Candidate {
+            source: DataSource::Tmdb,
+            kind: MediaKind::Series,
+            id: "1".into(),
+            title: "Show".into(),
+            original_title: None,
+            year: Some(2024),
+            overview: String::new(),
+            poster_url: None,
+        }];
+        br_media.media.selected = Some(0);
+        br_media.media.episodes_for = Some("1".into());
+        br_media.media.episodes = vec![media_rename::EpisodeInfo {
+            season: 1,
+            episode: 1,
+            absolute: Some(1),
+            title: "Pilot".into(),
+        }];
+        assert!(br_media.preview().can_submit());
+        br_media.read_only = true;
+        assert!(!br_media.preview().can_submit());
+        let mut s = crate::init();
+        s.batch_rename = Some(Box::new(br_media));
+        submit(&mut s);
+        assert!(s.batch_rename.is_some(), "Media submit must refuse while read_only");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_folder_dialog_preserves_existing_read_only_lock() {
+        let root = std::env::temp_dir().join(format!("oe-batch-rename-keep-ro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("one.txt"), "1").unwrap();
+
+        let mut br = BatchRename::new(Location::Local(root.clone()), vec![], vec![]);
+        br.read_only = true;
+        let mut s = crate::init();
+        s.batch_rename = Some(Box::new(br));
+        let mut rt = rune::Runtime::new(s, batch_rename_window_view, (860.0, 620.0), rune::Env::new(false, 1.0));
+        rt.frame(1.0 / 60.0);
+
+        rt.update(|_, tx| open_folder_dialog(tx));
+        rt.resolve_file_dialog_choice(Some(rune::FileDialogChoice::new(
+            vec![root.clone()],
+            None,
+            vec![],
+        )))
+        .unwrap();
+        rt.frame(1.0 / 60.0);
+
+        rt.update(|s, _| {
+            let br = s.batch_rename.as_ref().unwrap();
+            assert!(br.read_only, "second open_folder_dialog with read_only unchecked must preserve read_only lock");
+            assert_eq!(br.items.len(), 1);
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -62,6 +62,7 @@ jobs:
           fi
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then label="$version"; else label="$version-dev.${GITHUB_SHA::7}"; fi
           echo "PKG=OpenExplorer-$label-${{ matrix.name }}" >> "$GITHUB_ENV"
+          echo "LABEL=$label" >> "$GITHUB_ENV"
           echo "VERSION=$version" >> "$GITHUB_ENV"
 
       # The Rust that rust-toolchain.toml pins (the one Rune builds with).
@@ -82,7 +83,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libfontconfig1-dev libfreetype-dev libxkbcommon-dev libwayland-dev libx11-dev libdbus-1-dev
+          sudo apt-get install -y pkg-config libfontconfig1-dev libfreetype-dev libxkbcommon-dev libwayland-dev libx11-dev libdbus-1-dev desktop-file-utils file
 
       - name: Build (Windows)
         if: runner.os == 'Windows'
@@ -117,9 +118,9 @@ jobs:
           cargo build --release --locked -p openexplorer --target aarch64-apple-darwin
           cargo build --release --locked -p openexplorer --target x86_64-apple-darwin
 
-      # Two downloads: an installer (Inno Setup: Program Files, Start menu, Add or remove
-      # programs) and the same .exe to run without installing. One .exe is the app and also the
-      # search service (`openexplorer index`).
+      # Three downloads: Inno Setup (per-machine Program Files, Start menu, PATH, search service),
+      # Rune native per-user setup (`win-setup`), and the standalone portable .exe. One .exe is
+      # the app and also the search service (`openexplorer index`).
       - name: Package (Windows)
         if: runner.os == 'Windows' && env.CACHE_ONLY != 'true'
         shell: pwsh
@@ -130,6 +131,20 @@ jobs:
           if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y | Out-Null }
           & $iscc /Q "/DAppVersion=$env:VERSION" "/DSourceExe=$PWD\target\release\openexplorer.exe" "/DLauncherExe=$PWD\target\release\openexplorer-cli.exe" "/DOutputName=$env:PKG-setup" installer/openexplorer.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $runeRoot = Join-Path $env:RUNNER_TEMP "rune-cli"
+          cargo install --git https://github.com/anomalyco/rune --rev 0dedb5283e48ad569c500814c9ad8050afffd8c0 rune-cli --locked --root $runeRoot
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stage = Join-Path $env:RUNNER_TEMP "rune-bundle"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          & "$runeRoot\bin\rune.exe" bundle --manifest-path crates/app/Cargo.toml --format win-setup --bin-path target/release/openexplorer.exe --resource "$PWD\target\release\openexplorer-cli.exe:openexplorer-cli.exe" --out-dir $stage --version $env:VERSION
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $winSetup = Get-ChildItem -Path $stage -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $winSetup) { throw "rune bundle did not produce a win-setup executable in $stage" }
+          Move-Item -Force $winSetup.FullName "dist/$env:PKG-win-setup.exe"
+          Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
+          foreach ($f in @("dist/$env:PKG-portable.exe", "dist/$env:PKG-setup.exe", "dist/$env:PKG-win-setup.exe")) {
+            if (-not (Test-Path $f) -or (Get-Item $f).Length -eq 0) { throw "missing Windows package $f" }
+          }
 
       # The installer installs, the search service joins it, and uninstalling takes both away.
       - name: Try the installer (Windows)
@@ -158,14 +173,29 @@ jobs:
           if ($pathGone -contains $app) { throw "machine PATH still contains $app after uninstall" }
           "installed, CLI and PATH verified, search service added, all removed"
 
-      # The executable (also the search service) in a .tar.gz, which keeps its permission to run:
-      # a bare file downloaded by a browser loses it.
+      # Three downloads: a .tar.gz keeping executable permissions, a .deb package, and an .AppImage.
       - name: Package (Linux)
         if: runner.os == 'Linux' && env.CACHE_ONLY != 'true'
         run: |
-          mkdir -p dist
-          chmod +x target/release/openexplorer
-          tar czf "dist/$PKG.tar.gz" -C target/release openexplorer
+          rune_root="$RUNNER_TEMP/rune-cli"
+          cargo install --git https://github.com/anomalyco/rune --rev 0dedb5283e48ad569c500814c9ad8050afffd8c0 rune-cli --locked --root "$rune_root"
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL -o "$RUNNER_TEMP/bin/appimagetool" \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod +x "$RUNNER_TEMP/bin/appimagetool"
+          export PATH="$RUNNER_TEMP/bin:$PATH"
+          export APPIMAGE_EXTRACT_AND_RUN=1
+          RUNE_BIN="$rune_root/bin/rune" bash tools/bundle-linux.sh \
+            --version "$VERSION" \
+            --label "$LABEL" \
+            --bin-path target/release/openexplorer \
+            --out-dir dist
+          for ext in tar.gz deb AppImage; do
+            if [[ ! -s "dist/$PKG.$ext" ]]; then
+              echo "::error::Missing expected Linux package dist/$PKG.$ext"
+              exit 1
+            fi
+          done
 
       # An .app bundle, signed ad hoc (no Apple Developer account): macOS asks once before opening it.
       # A bundle is a folder, so it goes in a .zip (ditto keeps its signature).
@@ -203,6 +233,16 @@ jobs:
             <key>CFBundleVersion</key><string>$VERSION</string>
             <key>LSMinimumSystemVersion</key><string>11.0</string>
             <key>NSHighResolutionCapable</key><true/>
+            <key>CFBundleURLTypes</key>
+            <array>
+              <dict>
+                <key>CFBundleURLName</key><string>io.github.openexplorer.desktop</string>
+                <key>CFBundleURLSchemes</key>
+                <array>
+                  <string>openexplorer</string>
+                </array>
+              </dict>
+            </array>
           </dict>
           </plist>
           EOF

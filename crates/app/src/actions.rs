@@ -54,6 +54,8 @@ acts! {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Act {
         Open,
+        /// Abrir com…: local files only.
+        OpenWith,
         /// Mostrar na pasta, from a search's results.
         ShowInFolder,
         Cut,
@@ -104,6 +106,7 @@ impl Act {
     pub fn label(self) -> &'static str {
         match self {
             Act::Open => t!("common.open"),
+            Act::OpenWith => t!("ui.open_with"),
             Act::ShowInFolder => t!("ui.show_in_folder"),
             Act::Cut => t!("ui.cut"),
             Act::Copy => t!("common.copy"),
@@ -569,6 +572,34 @@ pub fn open(s: &mut State, p: usize, _: &mut Tx) {
         return open_entry(s, p, &item.id);
     }
     open_file(s, p, item);
+}
+
+/// "Open with…" (`Act::OpenWith`): validates selected local files and opens the OS application
+/// picker, then launches the chosen application via [`crate::open_with::launch_with_app`].
+pub fn open_with(s: &mut State, p: usize, tx: &mut Tx) {
+    remember_search(s, p);
+    let items = selected(s, p);
+    let loc = &s.panes[p].loc;
+    let files = match crate::open_with::validate_local_files(loc, &items) {
+        Ok(paths) => paths,
+        Err(crate::open_with::OpenWithError::EmptySelection) => return,
+        Err(_) => {
+            s.status = t!("open_with.only_local_files").into();
+            return;
+        }
+    };
+    let opts = crate::open_with::app_picker_options_with(t!("open_with.choose_application"));
+    tx.open_file(opts, move |s: &mut State, result: rune::FileDialogResult, tx: &mut Tx| {
+        match result {
+            Ok(Some(app)) => {
+                if let Err(err) = crate::open_with::launch_with_app(tx, app, files) {
+                    crate::fail(s, err.to_string());
+                }
+            }
+            Ok(None) => {}
+            Err(err) => crate::fail(s, err.to_string()),
+        }
+    });
 }
 
 /// Opens a file with the program Windows associates with it. A Drive file is downloaded to a

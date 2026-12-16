@@ -19,6 +19,7 @@ mod cache;
 mod caches;
 mod cli;
 mod compare;
+mod compare_zoom;
 mod conflict;
 mod downloads;
 mod dropbox;
@@ -43,7 +44,9 @@ mod mounts;
 mod network;
 mod notify_badge;
 mod onedrive;
+mod open_with;
 mod ops;
+mod pascal_editor;
 mod settings;
 mod showcase;
 mod sharing;
@@ -54,6 +57,7 @@ mod power;
 mod preview;
 mod preview_office;
 mod preview_pdf;
+mod preview_svg;
 mod preview_text;
 mod preview_webp;
 mod relay;
@@ -62,6 +66,7 @@ mod rules_meta;
 mod rules_rename;
 mod rules_script;
 mod rules_ui;
+mod scroll_anchor;
 mod scrollbars;
 mod servers;
 mod services;
@@ -77,12 +82,16 @@ mod telegram;
 mod thumbnails;
 mod transfers;
 mod tray;
+mod tray_memory;
 mod tree;
 mod undo;
 mod updater;
 mod uploads;
+mod uri_scheme;
 mod ui;
 mod watch;
+#[cfg(windows)]
+mod win_preview;
 mod window_place;
 mod work;
 
@@ -590,6 +599,8 @@ struct State {
     /// Loaded community JS plugins (`plugins/<id>/init.js`).
     plugins: plugins::Plugins,
     plugin_catalog: plugin_catalog::CatalogStore,
+    /// Tray / minimized GPU & cache trim idle timer (`R1.1`).
+    tray_memory: tray_memory::TrayMemoryState,
 }
 
 /// Receipt or error passed via `--update-receipt` / `--update-error` on relaunch after an update.
@@ -997,6 +1008,7 @@ impl State {
             licenses: None,
             plugins: Default::default(),
             plugin_catalog: Default::default(),
+            tray_memory: tray_memory::TrayMemoryState::new(),
         }
     }
 
@@ -1579,6 +1591,7 @@ fn init() -> State {
         licenses: None,
         plugins: Default::default(),
         plugin_catalog: Default::default(),
+        tray_memory: tray_memory::TrayMemoryState::new(),
     };
     if let Some(notice) = STARTUP_UPDATE_NOTICE.lock().unwrap_or_else(|e| e.into_inner()).take() {
         match notice {
@@ -1600,6 +1613,8 @@ fn init() -> State {
 }
 
 fn setup(s: &mut State, waker: Waker) {
+    #[cfg(windows)]
+    preview_office::register_windows_backend(win_preview::attach_office_host);
     let fixed = tree::fixed_icons(&s.places, &s.local_drives).into_iter().chain(sysicons::home_key());
     s.icons.start(rune::ImageCache::new(waker.clone()), s.outbox.clone(), waker.clone(), fixed);
     s.previews.start(rune::ImageCache::new(waker.clone()));
@@ -2177,6 +2192,7 @@ fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed: &mut bool
             if s.live[pane].load(Ordering::Relaxed) != request {
                 return;
             }
+            let is_cached = part == Part::Cached;
             let (first, more) = match part {
                 Part::Cached => (true, true),
                 Part::Page { first, more } => (first, more),
@@ -2215,11 +2231,14 @@ fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed: &mut bool
             // A complete fresh listing replaces the cached one.
             if ok
                 && !more
-                && part != Part::Cached
+                && !is_cached
                 && let Some(k) = cache::key(&s.panes[pane].loc)
             {
                 let entries = Arc::new(s.panes[pane].entries.clone());
                 s.cache.put(k, entries, at);
+            }
+            if ok {
+                scroll_anchor::restore_on_listing(s, pane, is_cached, more, tx);
             }
         }
         Msg::Unchanged { pane, request, listing } => {
@@ -2235,6 +2254,7 @@ fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed: &mut bool
             if let Some(k) = cache::key(&s.panes[pane].loc) {
                 s.cache.keep(k, listing);
             }
+            scroll_anchor::restore_on_listing(s, pane, false, false, tx);
         }
         Msg::Placed(what) => placed(s, *what),
         Msg::Settled(folders) => s.settled.extend(folders),
@@ -2268,8 +2288,10 @@ fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed: &mut bool
             for p in 0..MAX_PANES {
                 // A folder whose panes took every change as Google answered it isn't read
                 // again, unless a listing of it was still coming in (it may predate them).
-                let loc = &s.panes[p].loc;
-                if reload.contains(loc) && (s.panes[p].loading || !s.settled.contains(loc)) || s.relist.contains(loc) {
+                let loc = s.panes[p].loc.clone();
+                if reload.contains(&loc) && (s.panes[p].loading || !s.settled.contains(&loc)) || s.relist.contains(&loc) {
+                    let sync_listing = is_sync_listing(s, &loc);
+                    scroll_anchor::capture_for_refresh_with_sync(s, p, sync_listing, tx);
                     load(s, p);
                 }
             }
@@ -2725,8 +2747,19 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.thumbs.heif_unavailable() {
         s.previews.heif_unavailable = true;
     }
-    if let Some(cmp) = &mut s.compare {
-        changed |= cmp.tick();
+    changed |= compare::tick(s, now, tx);
+    if !s.is_placeholder && !in_scene() {
+        if s.tray_memory.take_icon_resync() {
+            s.icons_for = [u64::MAX; MAX_PANES];
+            changed = true;
+        }
+        let now_inst = std::time::Instant::now();
+        if s.tray_memory.should_trim(now_inst) {
+            tray_memory::trim_caches(s);
+            s.tray_memory.mark_trimmed();
+        } else if let Some(delay) = s.tray_memory.next_poll_delay(now_inst) {
+            tx.wake_after(delay);
+        }
     }
     refresh_drive_map(s);
     // A drag of files held near the edge of a list or tree scrolls it.
@@ -2823,13 +2856,13 @@ fn poll_picker_window(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 }
 
 /// Procurar pasta's keys the pane leaves: F5 lists its folder again, Esc closes the window.
-fn picker_window_key(s: &mut State, ev: &KeyEvent, _: &mut Tx) -> bool {
+fn picker_window_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.is_placeholder || ev.mods != Mods::default() {
         return false;
     }
     match ev.key {
         Key::Function(5) => {
-            refresh(s, PICKER_PANE);
+            refresh_with_scroll(s, PICKER_PANE, tx);
             true
         }
         // A menu of the view mode or of the search's scope closes first.
@@ -3346,6 +3379,7 @@ fn local_changed(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if model::folder_time(dir) == *time {
             continue;
         }
+        scroll_anchor::capture_for_refresh(s, p, tx);
         load(s, p);
         changed = true;
     }
@@ -3384,6 +3418,115 @@ fn refresh(s: &mut State, p: usize) {
     dropbox::forget_shown(s, p);
     onedrive::forget_shown(s, p);
     load(s, p);
+}
+
+fn handle_pane_tab(s: &mut State, p: usize, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if !matches!(ev.key, Key::Tab) || ev.mods.ctrl || ev.mods.cmd || ev.mods.alt {
+        return false;
+    }
+    match keyboard::pane_tab_action(s, p, ev.mods.shift, tx.focused()) {
+        keyboard::TabAction::Yield => false,
+        keyboard::TabAction::Focus(target) => {
+            if let Some(next_p) = target.strip_prefix("pane-").and_then(|n| n.parse::<usize>().ok()) {
+                s.active = next_p;
+            }
+            tx.focus(target, true);
+            true
+        }
+    }
+}
+
+fn is_sync_listing(s: &State, loc: &Location) -> bool {
+    match loc {
+        Location::Computer | Location::Mock(_) => true,
+        Location::Local(dir) => !network::is_remote(dir),
+        Location::DriveSearch(_) => s.accounts.is_empty(),
+        _ => false,
+    }
+}
+
+/// Captures multi-anchor scroll position before refreshing pane `p`.
+pub(crate) fn refresh_with_scroll(s: &mut State, p: usize, tx: &mut Tx) {
+    let sync_listing = is_sync_listing(s, &s.panes[p].loc);
+    scroll_anchor::capture_for_refresh_with_sync(s, p, sync_listing, tx);
+    refresh(s, p);
+}
+
+/// Closes tab `idx` on pane `p` and restores any saved scroll anchors for the incoming tab.
+pub(crate) fn close_tab_with_scroll(s: &mut State, p: usize, idx: usize, tx: &mut Tx) {
+    tabs::close_tab(s, p, idx);
+    scroll_anchor::restore_if_pending(s, p, tx);
+}
+
+/// Closes the active tab on pane `p` and restores any saved scroll anchors for the incoming tab.
+pub(crate) fn close_active_tab_with_scroll(s: &mut State, p: usize, tx: &mut Tx) {
+    tabs::close_active_tab(s, p);
+    scroll_anchor::restore_if_pending(s, p, tx);
+}
+
+/// Cancels the `"+"` new-tab picker and restores any saved scroll anchors for the returning tab.
+pub(crate) fn cancel_picker_with_scroll(s: &mut State, p: usize, tx: &mut Tx) {
+    tabs::cancel_picker(s, p);
+    scroll_anchor::restore_if_pending(s, p, tx);
+}
+
+/// Captures the destination pane's outgoing scroll anchor, moves tab `idx` from `from` to `to`
+/// at `at`, and restores any pending scroll anchors.
+pub(crate) fn move_tab_to_pane_with_scroll(s: &mut State, from: usize, idx: usize, to: usize, at: usize, tx: &mut Tx) {
+    if from != to
+        && let Some(out_id) = tabs::active_tab_id(s, to)
+    {
+        scroll_anchor::capture_for_tab_switch(s, to, out_id, tx);
+    }
+    tabs::move_tab_to_pane(s, from, idx, to, at);
+    scroll_anchor::restore_if_pending(s, from, tx);
+    if to != from {
+        scroll_anchor::restore_if_pending(s, to, tx);
+    }
+}
+
+/// Drops a dragged tab and restores any pending scroll anchors on affected panes.
+pub(crate) fn drop_tab_with_scroll(s: &mut State, drag: tabs::TabDrag, copy: bool, tx: &mut Tx) {
+    let from = drag.from;
+    let to = drag.to.map_or(from, |(q, _)| q);
+    if to != from
+        && let Some(out_id) = tabs::active_tab_id(s, to)
+    {
+        scroll_anchor::capture_for_tab_switch(s, to, out_id, tx);
+    }
+    tabs::drop_tab(s, drag, copy);
+    scroll_anchor::restore_if_pending(s, from, tx);
+    if to != from {
+        scroll_anchor::restore_if_pending(s, to, tx);
+    }
+}
+
+/// Captures outgoing tab scroll anchors before switching to `index` and restores any saved
+/// anchors for the incoming tab.
+pub(crate) fn select_tab_with_scroll(s: &mut State, p: usize, index: usize, tx: &mut Tx) {
+    if let Some(id) = tabs::active_tab_id(s, p) {
+        scroll_anchor::capture_for_tab_switch(s, p, id, tx);
+    }
+    tabs::select_tab(s, p, index);
+    scroll_anchor::restore_if_pending(s, p, tx);
+}
+
+/// Captures outgoing tab scroll anchors before stepping tabs by `by` and restores any saved
+/// anchors for the incoming tab.
+pub(crate) fn step_tab_with_scroll(s: &mut State, p: usize, by: isize, tx: &mut Tx) {
+    if let Some(id) = tabs::active_tab_id(s, p) {
+        scroll_anchor::capture_for_tab_switch(s, p, id, tx);
+    }
+    tabs::step_tab(s, p, by);
+    scroll_anchor::restore_if_pending(s, p, tx);
+}
+
+/// Captures outgoing tab scroll anchors before opening the `"+"` new-tab picker.
+pub(crate) fn open_picker_with_scroll(s: &mut State, p: usize, tx: &mut Tx) {
+    if let Some(id) = tabs::active_tab_id(s, p) {
+        scroll_anchor::capture_for_tab_switch(s, p, id, tx);
+    }
+    tabs::open_picker(s, p);
 }
 
 /// The app changed the folders at `reload` itself, and Drive's change log may not show it yet:
@@ -4188,31 +4331,7 @@ fn digit_key(ev: &KeyEvent, tx: &Tx) -> Option<usize> {
 /// focus is in (its tree, its tabs, its bars), else the active one (a toolbar button, nothing).
 fn main_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !s.is_placeholder && s.licenses.is_none() && !s.quit_asked && s.compare.is_some() {
-        if ev.key == Key::Escape {
-            compare::close(s);
-            return true;
-        }
-        if !ev.mods.cmd
-            && !ev.mods.ctrl
-            && !ev.mods.alt
-            && let Some(cmp) = &mut s.compare
-            && cmp.kind == compare::CompareKind::Image
-            && cmp.image_mode == compare::ImageCompareMode::Swipe
-        {
-            let step = if ev.mods.shift { compare::SWIPE_FINE_STEP } else { compare::SWIPE_STEP };
-            match ev.key {
-                Key::Left => {
-                    cmp.step_swipe(-step);
-                    return true;
-                }
-                Key::Right => {
-                    cmp.step_swipe(step);
-                    return true;
-                }
-                _ => {}
-            }
-        }
-        return false;
+        return compare::key(s, ev, tx);
     }
     // A menu or a question showing acts on the pane under it: its keys come first.
     let covered = s.dialog.is_some() || s.compare.is_some() || s.preview.is_some() || s.licenses.is_some() || s.quit_asked
@@ -4236,6 +4355,9 @@ fn main_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 /// is typed in place.
 fn pane_keys_anywhere(s: &mut State, p: usize, ev: &KeyEvent, tx: &mut Tx, text: bool) -> bool {
     let m = ev.mods;
+    if ev.key == Key::Function(6) && !m.ctrl && !m.cmd && !m.alt {
+        return keyboard::switch_pane_f6(s, p, m.shift, tx);
+    }
     let chord = |c: char| ev.is_command(c) && !m.alt;
     // F3, F4 and F5 alone: Alt+F4 closes the window.
     let plain = !(m.alt || m.cmd || m.ctrl || m.shift);
@@ -4266,7 +4388,7 @@ fn pane_keys_anywhere(s: &mut State, p: usize, ev: &KeyEvent, tx: &mut Tx, text:
 /// The tabs' and windows' keys, as in Explorer and browsers: Ctrl+Tab and Ctrl+Shift+Tab step
 /// through pane `p`'s tabs, Ctrl+1 to Ctrl+9 go to that tab, Ctrl+N opens another window on its
 /// folder. Ctrl+Tab is the Control key on macOS too (Cmd+Tab is the system's).
-fn tab_keys(s: &mut State, p: usize, ev: &KeyEvent, tx: &Tx) -> bool {
+fn tab_keys(s: &mut State, p: usize, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // Ctrl+Shift+N is New folder. One window for a key held down, not one per repeat.
     if ev.is_command('n') && !ev.mods.shift && !ev.mods.alt {
         if !tx.key_repeat() {
@@ -4288,8 +4410,8 @@ fn tab_keys(s: &mut State, p: usize, ev: &KeyEvent, tx: &Tx) -> bool {
         }
     }
     match (step, pick) {
-        (Some(by), _) => tabs::step_tab(s, p, by),
-        (_, Some(n)) => tabs::select_tab(s, p, n - 1),
+        (Some(by), _) => step_tab_with_scroll(s, p, by, tx),
+        (_, Some(n)) => select_tab_with_scroll(s, p, n - 1, tx),
         _ => {}
     }
     true
@@ -4298,18 +4420,21 @@ fn tab_keys(s: &mut State, p: usize, ev: &KeyEvent, tx: &Tx) -> bool {
 /// Ctrl+T, the "+" button, and a tab's New tab open a new tab on the folder in view, as the
 /// system's file manager does; a search, or the "+" picker, still asks where to go. A folder
 /// opened from a Drive search's results is a folder like any other.
-pub(crate) fn new_tab(s: &mut State, p: usize) {
-    let here = &s.panes[p].loc;
-    let search = match here {
+pub(crate) fn new_tab_with_scroll(s: &mut State, p: usize, tx: &mut Tx) {
+    let here = s.panes[p].loc.clone();
+    let search = match &here {
         Location::Found(_) | Location::DriveSearch(_) | Location::Server { find: Some(_), .. } => true,
         Location::Drive { space: Space::Search(_), path, .. } => path.is_empty(),
         _ => false,
     };
     let folder = !s.tabs[p].is_picker() && !search;
     if folder {
-        tabs::open_new_tab(s, p, here.clone());
+        if let Some(id) = tabs::active_tab_id(s, p) {
+            scroll_anchor::capture_for_tab_switch(s, p, id, tx);
+        }
+        tabs::open_new_tab(s, p, here);
     } else {
-        tabs::open_picker(s, p);
+        open_picker_with_scroll(s, p, tx);
     }
 }
 
@@ -4345,11 +4470,11 @@ fn key(s: &mut State, p: usize, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.is_command('t') {
-        new_tab(s, p);
+        new_tab_with_scroll(s, p, tx);
         return true;
     }
     if ev.is_command('w') && !s.tabs[p].is_picker() {
-        tabs::close_active_tab(s, p);
+        close_active_tab_with_scroll(s, p, tx);
         return true;
     }
     if s.tabs[p].is_picker() {
@@ -4357,7 +4482,7 @@ fn key(s: &mut State, p: usize, ev: &KeyEvent, tx: &mut Tx) -> bool {
             if s.tabs[p].picker.filter_open {
                 s.tabs[p].picker.filter_open = false;
             } else {
-                tabs::cancel_picker(s, p);
+                cancel_picker_with_scroll(s, p, tx);
             }
             return true;
         }
@@ -4439,7 +4564,7 @@ fn key(s: &mut State, p: usize, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 true
             }
             Key::Function(5) => {
-                refresh(s, p);
+                refresh_with_scroll(s, p, tx);
                 true
             }
             _ if ev.is_command('l') => {
@@ -4474,26 +4599,13 @@ fn key(s: &mut State, p: usize, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 go_back(s, p);
                 true
             }
-            Key::Tab if ev.mods.shift => {
-                tx.focus(ui::tree_key(p), true);
-                true
-            }
-            Key::Tab if p == PICKER_PANE => false,
-            Key::Tab => {
-                let count = s.settings.pane_layout.count();
-                if count > 1 {
-                    let next = (p + 1) % count;
-                    s.active = next;
-                    tx.focus(pane_key(next), true);
-                }
-                true
-            }
+            _ if handle_pane_tab(s, p, ev, tx) => true,
             _ if (ev.is_command('f') || ev.is_command('e') || ev.key == Key::Function(3)) && !matches!(s.panes[p].loc, Location::Mock(_)) => {
                 tx.focus(ui::search_key(p), true);
                 true
             }
             _ if ev.is_command('r') => {
-                refresh(s, p);
+                refresh_with_scroll(s, p, tx);
                 true
             }
             _ => false,
@@ -4568,7 +4680,7 @@ fn key(s: &mut State, p: usize, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         // F5 reloads the focused pane's current folder, as in Explorer.
         Key::Function(5) => {
-            refresh(s, p);
+            refresh_with_scroll(s, p, tx);
             return true;
         }
         _ if ev.is_command('l') => {
@@ -4679,23 +4791,7 @@ fn key(s: &mut State, p: usize, ev: &KeyEvent, tx: &mut Tx) -> bool {
             go_back(s, p);
             return true;
         }
-        // Back to the tree beside the files, as in Explorer. Its ring comes on once focus lands
-        // there (`on_focus_change`), so a hidden tree shows none.
-        Key::Tab if ev.mods.shift => {
-            tx.focus(ui::tree_key(p), true);
-            return true;
-        }
-        // Procurar pasta has no other pane: Tab goes on to its buttons.
-        Key::Tab if p == PICKER_PANE => return false,
-        Key::Tab => {
-            let count = s.settings.pane_layout.count();
-            if count > 1 {
-                let next = (p + 1) % count;
-                s.active = next;
-                tx.focus(pane_key(next), true);
-            }
-            return true;
-        }
+        _ if handle_pane_tab(s, p, ev, tx) => return true,
         _ if ev.is_command('a') => {
             let pane = &mut s.panes[p];
             pane.selected = pane.entries.iter().map(|e| e.id.clone()).collect();
@@ -4707,7 +4803,7 @@ fn key(s: &mut State, p: usize, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         _ if ev.is_command('r') => {
-            refresh(s, p);
+            refresh_with_scroll(s, p, tx);
             return true;
         }
         _ => return false,
@@ -5876,6 +5972,25 @@ fn preview_scene(s: &mut State) {
     preview::open(s, 0);
 }
 
+/// An SVG document containing `<text>` elements opened in the Space preview (`R2.6a`).
+fn preview_svg_text_scene(s: &mut State) {
+    let dir = std::env::temp_dir().join("openexplorer-preview-svg-text-scene");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let svg = concat!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="800" height="400" viewBox="0 0 800 400">"##,
+        r##"<rect width="800" height="400" rx="16" fill="#f8fafc"/>"##,
+        r##"<rect x="40" y="40" width="720" height="320" rx="12" fill="#e2e8f0" stroke="#94a3b8" stroke-width="2"/>"##,
+        r##"<text x="80" y="160" font-size="44" font-weight="700" fill="#0f172a">Open Explorer SVG</text>"##,
+        r##"<text x="80" y="230" font-size="24" fill="#334155">Vector text &amp; typography preview</text>"##,
+        "</svg>"
+    );
+    let _ = std::fs::write(dir.join("typography.svg"), svg);
+    switch(s, 0, Location::Local(dir));
+    click(s, 0, "typography.svg", Mods::default());
+    preview::open(s, 0);
+}
+
 /// Opções › Geral: at its end, where Sobre is, or at its top with Licenças de terceiros open
 /// over it (`licenses`); in the dark theme when `dark`.
 fn about_scene(s: &mut State, licenses: bool, dark: bool) {
@@ -6368,6 +6483,16 @@ fn compare_images_scene(s: &mut State, swipe: bool) {
     s.compare = Some(modal);
 }
 
+fn compare_images_zoomed_scene(s: &mut State) {
+    compare_images_scene(s, false);
+    if let Some(cmp) = &mut s.compare {
+        cmp.image_zoom.measure([440.0, 440.0], [0.0; 4], [480.0, 320.0]);
+        let mut tx = Tx::default();
+        cmp.image_zoom.zoom.set_reduced_motion(true);
+        cmp.image_zoom.zoom_in(&mut tx);
+    }
+}
+
 fn compare_text_scene(s: &mut State) {
     showcase::main_scene(s);
     s.transfers.clear();
@@ -6698,6 +6823,21 @@ fn main() {
     // Where the sign-in secrets live (on Linux), before anything reads one: the command line
     // below does too.
     keystore::install();
+    #[cfg(windows)]
+    rune_update::win_install::cli::run_if_asked_with_product(
+        || {
+            Some(
+                rune_update::win_install::ProductSpec::new(
+                    "Open Explorer",
+                    "io.github.openexplorer.desktop",
+                    "openexplorer.exe",
+                    env!("CARGO_PKG_VERSION"),
+                )
+                .with_scheme(uri_scheme::SCHEME),
+            )
+        },
+        || Some(openexplorer_gdrive::config_dir()),
+    );
     // `openexplorer index …`: this executable as the search service (Windows starts it so), no
     // window at all.
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -6769,6 +6909,12 @@ fn main() {
         updater::clear_staged();
     } else if !rune::is_headless() && !new_window() && updater::install_kept(initial.auto_update) {
         std::process::exit(0);
+    }
+    if !rune::is_headless() && !new_window() {
+        rune::url_schemes([uri_scheme::SCHEME]);
+        if !rune::single_instance(uri_scheme::INSTANCE_ID) {
+            return;
+        }
     }
     accounts::start();
     let main_spec = AppSpec::<State> {
@@ -7566,8 +7712,10 @@ fn main() {
             ("plugins-flatten-confirm", plugins_flatten_confirm_scene),
             ("grid-medium", |s| grid_scene(s, model::ViewMode::Grid(0))),
             ("grid-large", |s| grid_scene(s, model::ViewMode::Grid(2))),
+            ("preview-svg-text", preview_svg_text_scene),
             ("compare-images", |s| compare_images_scene(s, false)),
             ("compare-images-swipe", |s| compare_images_scene(s, true)),
+            ("compare-images-zoomed", compare_images_zoomed_scene),
             ("compare-text", compare_text_scene),
             ("clash-compare", clash_compare_scene),
         ],
@@ -7738,6 +7886,8 @@ fn main() {
     })
     .windowless()
     .release_gpu_when_closed()
+    .release_gpu_when_minimized(tray_memory::TRAY_GPU_RELEASE_TIMEOUT)
+    .window_options(account_window_options())
     .titlebar(rune::Titlebar::new(36.0))
     .wheel_glide(initial.wheel_scroll.glides())
     .wheel_curve(initial.wheel_scroll.curve())
@@ -7777,6 +7927,24 @@ fn main() {
                 preview::settled(s) && s.plugins.settled() && s.thumbs.settled() && compare::settled(s)
             }
         })
+        .release_gpu_when_minimized(tray_memory::TRAY_GPU_RELEASE_TIMEOUT)
+        .tab_visits_controls(true)
+        .on_open_url(uri_scheme::handle_open_url)
+        .on_visibility(|s, visible, tx| {
+            if s.is_placeholder {
+                return;
+            }
+            let actually_hidden = s.main_win.as_ref().is_some_and(|w| !w.is_visible() || w.is_minimized() == Some(true));
+            if visible && !actually_hidden {
+                s.tray_memory.on_restored();
+            } else if !visible && actually_hidden {
+                let now_inst = std::time::Instant::now();
+                s.tray_memory.on_hidden_or_minimized(now_inst);
+                if let Some(delay) = s.tray_memory.next_poll_delay(now_inst) {
+                    tx.wake_after(delay);
+                }
+            }
+        })
         .titlebar(rune::Titlebar::new(34.0))
         .wheel_glide(initial.wheel_scroll.glides())
         .wheel_curve(initial.wheel_scroll.curve())
@@ -7793,6 +7961,15 @@ fn main() {
                 // Rune dismisses a Linux in-window menu when the window loses focus: it goes.
                 if !focused {
                     s.popup = None;
+                    if s.main_win.as_ref().is_some_and(|w| !w.is_visible() || w.is_minimized() == Some(true)) {
+                        let now_inst = std::time::Instant::now();
+                        s.tray_memory.on_hidden_or_minimized(now_inst);
+                        if let Some(delay) = s.tray_memory.next_poll_delay(now_inst) {
+                            tx.wake_after(delay);
+                        }
+                    }
+                } else {
+                    s.tray_memory.on_restored();
                 }
                 main_focus(s, focused, tx);
             }
@@ -7818,10 +7995,11 @@ fn main() {
                 return;
             }
             if !updater::run_pending_handoff() && RESTART.load(Ordering::Relaxed) {
+                rune::release_instance();
                 relaunch();
             }
         })
-        .on_close_request(|s, _| {
+        .on_close_request(|s, tx| {
             // Closing leaves the app in the tray, its window hidden, when Opções asks for it.
             // Before the question about transfers: they go on too. A scene closes.
             let ending = actions::restarting() || s.quit_asked || s.quit_app || matches!(s.updater.download, updater::DownloadState::Installing);
@@ -7832,6 +8010,8 @@ fn main() {
             {
                 // A video or audio file in the preview doesn't go on playing behind the tray.
                 preview::end(s);
+                s.tray_memory.on_hidden_or_minimized(std::time::Instant::now());
+                tx.wake_after(tray_memory::TRAY_GPU_RELEASE_TIMEOUT);
                 if let Some(win) = &s.main_win {
                     win.hide();
                 }
@@ -7889,6 +8069,12 @@ fn main() {
         on_key: Some(batch_rename_window_key),
         scenes: &[
             ("rename-simple", |s| batch_rename_scene(s, batch_rename::Mode::Simple)),
+            ("batch-rename-readonly", |s| {
+                batch_rename_scene(s, batch_rename::Mode::Simple);
+                if let Some(b) = &mut s.batch_rename {
+                    b.read_only = true;
+                }
+            }),
             ("rename-media", |s| batch_rename_scene(s, batch_rename::Mode::Media)),
             ("rename-rules", |s| batch_rename_scene(s, batch_rename::Mode::Rules)),
             ("rename-media-match", |s| {
@@ -7950,6 +8136,7 @@ fn main() {
     })
     .windowless()
     .release_gpu_when_closed()
+    .release_gpu_when_minimized(tray_memory::TRAY_GPU_RELEASE_TIMEOUT)
     .titlebar(rune::Titlebar::new(36.0))
     .wheel_glide(initial.wheel_scroll.glides())
     .wheel_curve(initial.wheel_scroll.curve())
@@ -8016,6 +8203,7 @@ fn main() {
     })
     .windowless()
     .release_gpu_when_closed()
+    .release_gpu_when_minimized(tray_memory::TRAY_GPU_RELEASE_TIMEOUT)
     .titlebar(rune::Titlebar::new(36.0))
     .wheel_glide(initial.wheel_scroll.glides())
     .wheel_curve(initial.wheel_scroll.curve())
@@ -8042,6 +8230,7 @@ fn main() {
     })
     .windowless()
     .release_gpu_when_closed()
+    .release_gpu_when_minimized(tray_memory::TRAY_GPU_RELEASE_TIMEOUT)
     .titlebar(rune::Titlebar::new(36.0))
     .wheel_glide(initial.wheel_scroll.glides())
     .wheel_curve(initial.wheel_scroll.curve())
@@ -8080,6 +8269,9 @@ fn main() {
             // No tray came: nothing could bring a hidden window back.
             if hidden && s.tray.is_none() {
                 main_handle.open();
+            } else if hidden {
+                s.tray_memory.on_hidden_or_minimized(std::time::Instant::now());
+                main_handle.wake();
             }
             s
         })
@@ -8093,6 +8285,10 @@ fn main() {
             preview::end(s);
         }
     });
+}
+
+fn account_window_options() -> rune::WindowOptions {
+    rune::WindowOptions::default().resizable(false)
 }
 
 /// Central de Contas with connected cloud accounts and servers, without a network.
@@ -10300,7 +10496,7 @@ mod tests {
                 rt.frame(1.0 / 60.0);
             }
             let els = rt.elements();
-            let h = els.iter().find(|e| e.key.as_deref() == Some("crumb-0")).expect("the path's first step").target[3];
+            let h = els.iter().find(|e| e.key.as_deref() == Some("crumb-0-0")).expect("the path's first step").target[3];
             let w = els.iter().map(|e| e.target[2]).fold(0.0, f32::max);
             h / w
         };
@@ -11620,7 +11816,7 @@ mod tests {
             rt.frame(1.0 / 60.0);
         }
         let all = rt.elements();
-        let in_list = |key: &str| all.iter().find(|e| !e.exiting && e.path.contains("/list/") && e.key.as_deref() == Some(key)).map(|e| e.rect);
+        let in_list = |key: &str| all.iter().find(|e| !e.exiting && e.path.contains("/pane-0/") && e.key.as_deref() == Some(key)).map(|e| e.rect);
         let viewport = in_list("viewport-0").expect("the viewport");
         let head = in_list("v-head").expect("the header's gutter");
         let rest = in_list("header-rest").expect("the header's rule past the columns");
@@ -12757,9 +12953,9 @@ mod tests {
         assert!(rt.find("picker-select").is_some() && rt.find("pane-tabs-4").is_none());
         // The pane fills the window across, between the title and the buttons.
         let rect = |rt: &rune::Runtime<State>, key: &str| rt.presented(key).unwrap_or_else(|| panic!("{key} not drawn")).0;
-        let (pane, footer) = (rect(&rt, "pane-4"), rect(&rt, "picker-footer"));
-        assert!(pane[2] > 850.0 && pane[1] + pane[3] <= footer[1] + 0.5 && footer[1] + footer[3] <= 640.5, "{pane:?} {footer:?}");
-        assert!(rt.elements_at(pane[0] + pane[2] / 2.0, pane[1] + pane[3] / 2.0).iter().any(|e| e.key() == Some("pane-4")), "the pane takes clicks");
+        let (card, list, footer) = (rect(&rt, "pane-card-4"), rect(&rt, "pane-4"), rect(&rt, "picker-footer"));
+        assert!(card[2] > 850.0 && card[1] + card[3] <= footer[1] + 0.5 && footer[1] + footer[3] <= 640.5, "{card:?} {footer:?}");
+        assert!(rt.elements_at(list[0] + list[2] / 2.0, list[1] + list[3] / 2.0).iter().any(|e| e.key() == Some("pane-4")), "the pane takes clicks");
         // A tree row's highlight reaches across the tree.
         let (tree, computer) = (rect(&rt, "tree-scroll-4"), rect(&rt, "t:computer"));
         assert!(computer[2] >= tree[2] - crate::scrollbars::GUTTER - 0.5, "{computer:?} in {tree:?}");
@@ -12835,13 +13031,13 @@ mod tests {
         frames(&mut rt);
         click(&mut rt, "toggle-tree-4");
         frames(&mut rt);
-        click(&mut rt, "up");
+        click(&mut rt, "up-4");
         frames(&mut rt);
         read(&mut rt, &mut |s| assert_eq!(s.panes[PICKER_PANE].loc, Location::Local(dados.clone())));
-        click(&mut rt, "back");
+        click(&mut rt, "back-4");
         frames(&mut rt);
         read(&mut rt, &mut |s| assert_eq!(s.panes[PICKER_PANE].loc, Location::Local(dados.join("2024"))));
-        click(&mut rt, "reload");
+        click(&mut rt, "reload-4");
         frames(&mut rt);
         // Nova pasta opens its dialog for the pane's folder, drawn in this window.
         click(&mut rt, "pane-new-folder-4");
@@ -13303,7 +13499,7 @@ mod tests {
     fn the_pane_keys_go_to_the_pane_the_focus_is_in() {
         let cmd = Mods { cmd: true, ctrl: !cfg!(target_os = "macos"), ..Mods::default() };
         let ctrl_t = KeyEvent { key: Key::Command('t'), mods: cmd };
-        for target in ["pane-1/nav/reload", "tab-trail-1"] {
+        for target in ["reload-1", "tab-trail-1"] {
             let mut s = init();
             for p in 0..2 {
                 navigate(&mut s, p, Location::Mock(vec!["A".into()]));
@@ -13914,5 +14110,154 @@ mod tests {
     #[test]
     fn main_image_gpu_budget_avoids_eviction_loop_on_large_photos() {
         assert_eq!(main_image_gpu_budget(), None);
+    }
+
+    #[test]
+    fn account_window_is_non_resizable_and_titlebar_double_click_does_not_maximize() {
+        let opts = account_window_options();
+        assert!(!opts.resizable);
+        let mut s = init();
+        servers::ask_add(&mut s);
+        let mut rt = rune::Runtime::new(s, ui::account_window_view, (980.0, 640.0), rune::Env::new(false, 1.0));
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (win_before, _) = rt.presented("account-window").expect("account-window");
+        assert!(
+            (win_before[2] - 980.0).abs() < 0.5 && (win_before[3] - 640.0).abs() < 0.5,
+            "initial window bounds are (980, 640): {win_before:?}"
+        );
+        let (bar, _) = rt.presented("account-titlebar").expect("account-titlebar");
+        let cx = bar[0] + bar[2] * 0.5;
+        let cy = bar[1] + bar[3] * 0.5;
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.take_titlebar_action(), Some(rune::TitlebarAction::DoubleClick));
+        let (win_after, _) = rt.presented("account-window").expect("account-window after double-click");
+        assert_eq!(win_after, win_before, "window bounds stayed (980, 640) after titlebar double-click");
+    }
+
+    #[test]
+    fn handle_open_url_validates_and_navigates_or_reports_localized_errors() {
+        let dir = std::env::temp_dir().join(format!("oe-main-uri-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut s = init();
+        s.main_tab = MainTab::Accounts;
+        let mut tx = Tx::default();
+
+        uri_scheme::handle_open_url(&mut s, "openexplorer://delete?path=C:/tmp", &mut tx);
+        assert_eq!(s.status, t!("uri.invalid_link"));
+
+        let missing = dir.join("missing-folder");
+        uri_scheme::handle_open_url(&mut s, &format!("openexplorer://open?path={}", missing.display()), &mut tx);
+        assert_eq!(s.main_tab, MainTab::Explore);
+        assert_eq!(s.status, t!("uri.folder_not_found"));
+
+        uri_scheme::handle_open_url(&mut s, &format!("openexplorer://open?path={}", dir.display()), &mut tx);
+        assert_eq!(s.main_tab, MainTab::Explore);
+        assert_eq!(s.panes[0].loc, Location::Local(dir.clone()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pane_tab_and_f6_traversal_visits_toolbar_and_address_bar() {
+        let step_tab = |rt: &mut rune::Runtime<State>, shift: bool| -> String {
+            rt.key(KeyEvent {
+                key: Key::Tab,
+                mods: Mods { shift, ..Mods::default() },
+            });
+            rt.frame(1.0 / 60.0);
+            let mut focused = None;
+            rt.update(|_, tx| focused = tx.focused().map(str::to_string));
+            focused.expect("Tab/Shift+Tab must keep focus on a valid control (never None)")
+        };
+
+        // 1. Two-pane mode with tree hidden: Shift+Tab from pane-0 steps backward through
+        // pane toolbar & address bar controls, and Tab steps forward back into pane-0, then pane-1.
+        let mut s = init();
+        s.settings.pane_layout = settings::PaneLayout::Two;
+        s.show_tree = [false; layout::MAX_PANES];
+        let mut rt = rune::Runtime::new(s, ui::view, (1400.0, 900.0), rune::Env::new(false, 1.0));
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt.update(|_, tx| tx.focus("pane-0", true));
+        rt.frame(1.0 / 60.0);
+
+        let mut visited_back = Vec::new();
+        for _ in 0..16 {
+            let f = step_tab(&mut rt, true);
+            visited_back.push(f.clone());
+            if f == "crumb-0-0" {
+                break;
+            }
+        }
+        assert!(visited_back.iter().any(|k| k == "view-mode-0"), "backward missed view-mode-0: {visited_back:?}");
+        assert!(visited_back.iter().any(|k| k == "reload-0"), "backward missed reload-0: {visited_back:?}");
+        assert!(visited_back.iter().any(|k| k == "address-edit-0"), "backward missed address-edit-0: {visited_back:?}");
+        assert!(visited_back.iter().any(|k| k == "crumb-0-0"), "backward missed crumb-0-0: {visited_back:?}");
+
+        let mut visited_fwd = Vec::new();
+        for _ in 0..16 {
+            let f = step_tab(&mut rt, false);
+            visited_fwd.push(f.clone());
+            if f == "pane-0" {
+                break;
+            }
+        }
+        assert!(visited_fwd.iter().any(|k| k == "address-edit-0"), "forward missed address-edit-0: {visited_fwd:?}");
+        assert!(visited_fwd.iter().any(|k| k == "reload-0"), "forward missed reload-0: {visited_fwd:?}");
+        assert_eq!(visited_fwd.last().map(String::as_str), Some("pane-0"), "forward did not return to pane-0: {visited_fwd:?}");
+
+        let next_pane = step_tab(&mut rt, false);
+        assert_eq!(next_pane, "pane-1", "Tab from pane-0 in 2-pane mode focuses pane-1");
+
+        // F6 switches active pane between pane 1 and pane 0.
+        rt.update(|s, tx| {
+            assert!(main_key_capture(s, &KeyEvent::from(Key::Function(6)), tx));
+            assert_eq!(s.active, 0);
+        });
+        rt.frame(1.0 / 60.0);
+        let mut focused = None;
+        rt.update(|_, tx| focused = tx.focused().map(str::to_string));
+        assert_eq!(focused.as_deref(), Some("pane-0"));
+
+        // 2. Tree visible (`show_tree = true`): Shift+Tab from pane-0 -> tree-scroll-0 -> toolbar/address,
+        // and Tab from address bar reaches tree-scroll-0 then pane-0.
+        rt.update(|s, tx| {
+            s.show_tree[0] = true;
+            tx.focus("pane-0", true);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(step_tab(&mut rt, true), ui::tree_key(0));
+        assert_eq!(step_tab(&mut rt, false), "pane-0");
+
+        let mut tree_visited_back = Vec::new();
+        for _ in 0..16 {
+            let f = step_tab(&mut rt, true);
+            tree_visited_back.push(f.clone());
+            if f == "address-edit-0" {
+                break;
+            }
+        }
+        assert!(tree_visited_back.contains(&ui::tree_key(0)), "tree key missing on Shift+Tab: {tree_visited_back:?}");
+        assert!(tree_visited_back.contains(&"address-edit-0".to_string()), "address-edit-0 missing on Shift+Tab: {tree_visited_back:?}");
+
+        let mut tree_visited_fwd = Vec::new();
+        for _ in 0..16 {
+            let f = step_tab(&mut rt, false);
+            tree_visited_fwd.push(f.clone());
+            if f == "pane-0" {
+                break;
+            }
+        }
+        assert!(tree_visited_fwd.contains(&ui::tree_key(0)), "tree key missing on Tab: {tree_visited_fwd:?}");
+        assert_eq!(tree_visited_fwd.last().map(String::as_str), Some("pane-0"));
     }
 }

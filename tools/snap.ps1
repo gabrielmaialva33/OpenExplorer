@@ -12,8 +12,9 @@ mock content, before a picture goes into a pull request.
     pwsh tools/snap.ps1 -Theme Dark --scene accounts --snap out.png --size 1280x800 --scale 1 --settle
     pwsh tools/snap.ps1 -Theme Light -Exe target\debug\openexplorer.exe --window batch-rename --scene ... --snap b.png
 
-Every argument after the named ones goes to the exe unchanged. Debug builds only: release builds
-lack Rune's tooling (--scene, --snap, --script).
+Every argument after the named ones goes to the exe unchanged. Debug builds with `snap-tooling`
+only (`mbx build -p openexplorer --features snap-tooling`): default/release builds omit Rune's
+tooling (--scene, --snap, --script).
 #>
 param(
     [ValidateSet('Light', 'Dark')] [string] $Theme = 'Light',
@@ -21,17 +22,27 @@ param(
     [Parameter(ValueFromRemainingArguments)] [string[]] $Rest
 )
 $ErrorActionPreference = 'Stop'
-if (-not (Test-Path $Exe)) { throw "No $Exe here: build first (mbx build -p openexplorer)." }
+if (-not (Test-Path $Exe)) { throw "No $Exe here: build first (mbx build -p openexplorer --features snap-tooling)." }
 $home_ = Join-Path ([IO.Path]::GetTempPath()) ("oe-snap-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
 $config = Join-Path $home_ 'OpenExplorer'
 New-Item -ItemType Directory -Force $config | Out-Null
 Set-Content -LiteralPath (Join-Path $config 'settings.json') -Value "{`"theme`": `"$Theme`"}" -Encoding utf8NoBOM
+$errFile = Join-Path $home_ 'snap-stderr.log'
 $saved = @{ APPDATA = $env:APPDATA; LOCALAPPDATA = $env:LOCALAPPDATA }
 try {
     $env:APPDATA = $home_
     $env:LOCALAPPDATA = $home_
-    & $Exe @Rest --theme $Theme.ToLower()
+    & $Exe @Rest --theme $Theme.ToLower() 2> $errFile
     $code = $LASTEXITCODE
+    if (Test-Path $errFile) {
+        $errText = Get-Content -LiteralPath $errFile -Raw -ErrorAction SilentlyContinue
+        if ($errText) {
+            [Console]::Error.Write($errText)
+            if ($code -ne 0 -and $errText -match 'has no agent tooling') {
+                throw "This $Exe lacks headless snap tooling. Rebuild with: mbx build -p openexplorer --features snap-tooling"
+            }
+        }
+    }
 } finally {
     $env:APPDATA = $saved.APPDATA
     $env:LOCALAPPDATA = $saved.LOCALAPPDATA

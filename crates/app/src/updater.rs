@@ -60,8 +60,13 @@ pub enum Offer {
 pub enum InstallKind {
     /// Installed via Inno Setup (has `unins000.exe` beside `openexplorer.exe`).
     WindowsInstalled { install_dir: PathBuf },
+    /// Installed via Rune's native per-user Windows setup (`win-setup` / `install.json` beside
+    /// `openexplorer.exe`).
+    WindowsNativeSetup { install_dir: PathBuf },
     /// Standalone portable `.exe` on Windows.
     WindowsPortable { exe_path: PathBuf },
+    /// Linux AppImage launched with `APPIMAGE` pointing to a writable `.AppImage` file.
+    LinuxAppImage { appimage_path: PathBuf },
     /// Standalone Linux binary in a writable directory.
     LinuxBinary { exe_path: PathBuf },
     /// macOS `.app` bundle in a writable directory.
@@ -377,7 +382,9 @@ pub fn asset_name_for(version: &str, kind: &InstallKind) -> String {
     let v = version.trim_start_matches('v');
     match kind {
         InstallKind::WindowsInstalled { .. } => format!("OpenExplorer-{v}-windows-x64-setup.exe"),
+        InstallKind::WindowsNativeSetup { .. } => format!("OpenExplorer-{v}-windows-x64-win-setup.exe"),
         InstallKind::WindowsPortable { .. } => format!("OpenExplorer-{v}-windows-x64-portable.exe"),
+        InstallKind::LinuxAppImage { .. } => format!("OpenExplorer-{v}-linux-x64.AppImage"),
         InstallKind::LinuxBinary { .. } => format!("OpenExplorer-{v}-linux-x64.tar.gz"),
         InstallKind::MacAppBundle { .. } => format!("OpenExplorer-{v}-macos-universal.zip"),
     }
@@ -398,15 +405,7 @@ pub fn detect_install() -> Result<InstallKind, String> {
 
     #[cfg(windows)]
     {
-        let dir = exe.parent().ok_or_else(|| t!("updater.executable_folder_unavailable").to_string())?;
-        if dir.join("unins000.exe").is_file() {
-            return Ok(InstallKind::WindowsInstalled { install_dir: dir.to_path_buf() });
-        }
-        if is_dir_writable(dir) {
-            return Ok(InstallKind::WindowsPortable { exe_path: exe });
-        }
-        return Err(t!("updater.this_copy_is_in_a")
-        .into());
+        return detect_windows_install(&exe);
     }
 
     #[cfg(target_os = "macos")]
@@ -433,13 +432,55 @@ pub fn detect_install() -> Result<InstallKind, String> {
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let dir = exe.parent().ok_or_else(|| t!("updater.executable_folder_unavailable").to_string())?;
-        if is_dir_writable(dir) {
-            return Ok(InstallKind::LinuxBinary { exe_path: exe });
-        }
-        return Err(t!("updater.the_executable_is_in_a")
-        .into());
+        let appimage_env = std::env::var_os("APPIMAGE");
+        return detect_linux_install(&exe, appimage_env.as_deref());
     }
+}
+
+#[cfg(any(windows, test))]
+fn detect_windows_install(exe: &Path) -> Result<InstallKind, String> {
+    let dir = exe.parent().ok_or_else(|| t!("updater.executable_folder_unavailable").to_string())?;
+    if dir.join("unins000.exe").is_file() {
+        return Ok(InstallKind::WindowsInstalled { install_dir: dir.to_path_buf() });
+    }
+    if dir.join("install.json").is_file() {
+        return Ok(InstallKind::WindowsNativeSetup { install_dir: dir.to_path_buf() });
+    }
+    if is_dir_writable(dir) {
+        return Ok(InstallKind::WindowsPortable { exe_path: exe.to_path_buf() });
+    }
+    Err(t!("updater.this_copy_is_in_a").into())
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn detect_linux_install(exe: &Path, appimage_env: Option<&std::ffi::OsStr>) -> Result<InstallKind, String> {
+    if let Some(raw) = appimage_env
+        && !raw.is_empty()
+    {
+        let appimage_path = PathBuf::from(raw);
+        if let Some(parent) = appimage_path.parent()
+            && is_dir_writable(parent)
+        {
+            return Ok(InstallKind::LinuxAppImage { appimage_path });
+        }
+        return Err(t!("updater.the_executable_is_in_a").into());
+    }
+    let dir = exe.parent().ok_or_else(|| t!("updater.executable_folder_unavailable").to_string())?;
+    if is_system_deb_dir(dir) {
+        return Err(t!("updater.the_executable_is_in_a").into());
+    }
+    if is_dir_writable(dir) {
+        return Ok(InstallKind::LinuxBinary { exe_path: exe.to_path_buf() });
+    }
+    Err(t!("updater.the_executable_is_in_a").into())
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn is_system_deb_dir(dir: &Path) -> bool {
+    dir == Path::new("/usr/bin")
+        || dir == Path::new("/usr/local/bin")
+        || dir.starts_with("/usr/lib")
+        || dir.starts_with("/usr/libexec")
 }
 
 fn is_dev_build(exe: &Path) -> bool {
@@ -862,7 +903,9 @@ pub fn handoff(staged: &Staged) -> Result<(), String> {
 
     match &staged.install_kind {
         InstallKind::WindowsInstalled { install_dir } => handoff_windows_installed(staged, install_dir),
+        InstallKind::WindowsNativeSetup { install_dir } => handoff_windows_native_setup(staged, install_dir),
         InstallKind::WindowsPortable { exe_path } => handoff_windows_portable(staged, exe_path),
+        InstallKind::LinuxAppImage { appimage_path } => handoff_linux_appimage(staged, appimage_path),
         InstallKind::LinuxBinary { exe_path } => handoff_linux(staged, exe_path),
         InstallKind::MacAppBundle { app_dir } => handoff_macos(staged, app_dir),
     }
@@ -891,6 +934,26 @@ fn handoff_windows_installed(staged: &Staged, install_dir: &Path) -> Result<(), 
     Ok(())
 }
 
+#[cfg(windows)]
+fn handoff_windows_native_setup(staged: &Staged, install_dir: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let pid = std::process::id();
+    let script_path = std::env::temp_dir().join(format!("openexplorer-update-{pid}.cmd"));
+    fs::write(&script_path, native_setup_script(pid)).map_err(|e| e.to_string())?;
+    std::process::Command::new("cmd.exe")
+        .args(["/C", &script_path.to_string_lossy()])
+        .env("OE_SETUP", &staged.file_path)
+        .env("OE_ROOT", install_dir)
+        .env("OE_EXE", install_dir.join("openexplorer.exe"))
+        .env("OE_VER", &staged.version)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 // The Windows update scripts are pure ASCII and take every path from the environment: cmd.exe
 // decodes a batch file in the console's OEM code page (850 on a Portuguese Windows), so a path
 // written into the file, such as C:\Users\Cauã\AppData\Roaming\OpenExplorer\updates\setup.exe,
@@ -910,6 +973,29 @@ fn installed_script(pid: u32) -> String {
            goto wait\r\n\
          )\r\n\
          \"%OE_SETUP%\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS\r\n\
+         if errorlevel 1 (\r\n\
+           start \"\" \"%OE_EXE%\" --update-error install-failed\r\n\
+         ) else (\r\n\
+           start \"\" \"%OE_EXE%\" --update-receipt \"%OE_VER%\"\r\n\
+         )\r\n\
+         del \"%~f0\" >NUL 2>&1\r\n"
+    )
+}
+
+/// The script that runs the downloaded Rune `win-setup` installer once process `pid` has exited.
+/// It reads OE_SETUP (the setup overlay), OE_ROOT (install dir), OE_EXE (program to relaunch) and OE_VER.
+#[cfg(any(windows, test))]
+fn native_setup_script(pid: u32) -> String {
+    format!(
+        "@echo off\r\n\
+         setlocal\r\n\
+         :wait\r\n\
+         tasklist /FI \"PID eq {pid}\" 2>NUL | find /I \"{pid}\" >NUL\r\n\
+         if not errorlevel 1 (\r\n\
+           timeout /t 1 /nobreak >NUL\r\n\
+           goto wait\r\n\
+         )\r\n\
+         \"%OE_SETUP%\" --quiet --no-launch --root \"%OE_ROOT%\"\r\n\
          if errorlevel 1 (\r\n\
            start \"\" \"%OE_EXE%\" --update-error install-failed\r\n\
          ) else (\r\n\
@@ -955,6 +1041,11 @@ fn portable_script(pid: u32) -> String {
 #[cfg(not(windows))]
 fn handoff_windows_installed(_staged: &Staged, _install_dir: &Path) -> Result<(), String> {
     Err("Windows installer handoff is only supported on Windows.".into())
+}
+
+#[cfg(not(windows))]
+fn handoff_windows_native_setup(_staged: &Staged, _install_dir: &Path) -> Result<(), String> {
+    Err("Windows native setup handoff is only supported on Windows.".into())
 }
 
 #[cfg(windows)]
@@ -1027,6 +1118,32 @@ fn handoff_linux(staged: &Staged, exe_path: &Path) -> Result<(), String> {
         .spawn()
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn handoff_linux_appimage(staged: &Staged, appimage_path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut sibling_os = appimage_path.as_os_str().to_os_string();
+    sibling_os.push(".new");
+    let sibling = PathBuf::from(sibling_os);
+    fs::copy(&staged.file_path, &sibling).map_err(|e| e.to_string())?;
+    fs::set_permissions(&sibling, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    fs::rename(&sibling, appimage_path).map_err(|e| {
+        let _ = fs::remove_file(&sibling);
+        e.to_string()
+    })?;
+
+    std::process::Command::new(appimage_path)
+        .args(["--update-receipt", &staged.version])
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[cfg(not(all(unix, not(target_os = "macos"))))]
+fn handoff_linux_appimage(_staged: &Staged, _appimage_path: &Path) -> Result<(), String> {
+    Err("Linux AppImage handoff is only supported on Linux.".into())
 }
 
 #[cfg(not(all(unix, not(target_os = "macos"))))]
@@ -1249,12 +1366,16 @@ mod tests {
 
     #[test]
     fn windows_update_scripts_are_ascii_and_take_paths_from_the_environment() {
-        for script in [installed_script(1234), portable_script(1234)] {
+        for script in [installed_script(1234), native_setup_script(1234), portable_script(1234)] {
             assert!(script.is_ascii(), "{script}");
             assert!(!script.contains(":\\"), "no path may be written into the script: {script}");
         }
         // No installer window at all: /SILENT would still show its progress bar.
         assert!(installed_script(1234).contains("\"%OE_SETUP%\" /VERYSILENT "));
+        // Rune win-setup rejects Inno flags like /VERYSILENT and uses --quiet --no-launch --root.
+        let native = native_setup_script(1234);
+        assert!(native.contains("\"%OE_SETUP%\" --quiet --no-launch --root \"%OE_ROOT%\""), "{native}");
+        assert!(!native.contains("/VERYSILENT"), "{native}");
         assert!(portable_script(1234).contains("copy /Y \"%OE_SRC%\" \"%OE_DST%\""));
     }
 
@@ -1403,14 +1524,41 @@ mod tests {
         assert!(verify_staged(&Staged { signed: Signed::default(), ..staged }).is_err());
     }
 
-    /// The fallback asset is of the same kind: never the installer for a portable copy.
+    /// The fallback asset is of the same kind: never the installer for a portable copy, and never
+    /// mixing Inno Setup (`-setup.exe`) with Rune native setup (`-win-setup.exe`) or Linux `.AppImage`
+    /// with `.tar.gz`/`.deb`.
     #[test]
     fn the_fallback_asset_keeps_the_install_kind() {
         let asset = |name: &str| GhAsset { name: name.into(), browser_download_url: String::new(), size: 0 };
-        let assets = [asset("OpenExplorer-0.5.0-windows-x64-setup.exe"), asset("OpenExplorer-0.5.0-build1-windows-x64-portable.exe")];
+        let assets = [
+            asset("OpenExplorer-0.5.0-windows-x64-setup.exe"),
+            asset("OpenExplorer-0.5.0-build1-windows-x64-win-setup.exe"),
+            asset("OpenExplorer-0.5.0-build1-windows-x64-portable.exe"),
+            asset("OpenExplorer-0.5.0-linux-x64.tar.gz"),
+            asset("OpenExplorer-0.5.0-linux-x64.deb"),
+            asset("OpenExplorer-0.5.0-build1-linux-x64.AppImage"),
+        ];
         let portable = asset_name_for("0.5.0", &InstallKind::WindowsPortable { exe_path: PathBuf::new() });
         assert_eq!(fallback_platform_asset(&assets, "0.5.0", &portable).map(|a| a.name.as_str()), Some("OpenExplorer-0.5.0-build1-windows-x64-portable.exe"));
         assert!(fallback_platform_asset(&assets[..1], "0.5.0", &portable).is_none());
+
+        let native = asset_name_for("0.5.0", &InstallKind::WindowsNativeSetup { install_dir: PathBuf::new() });
+        assert_eq!(
+            fallback_platform_asset(&assets, "0.5.0", &native).map(|a| a.name.as_str()),
+            Some("OpenExplorer-0.5.0-build1-windows-x64-win-setup.exe")
+        );
+        let inno = asset_name_for("0.5.0", &InstallKind::WindowsInstalled { install_dir: PathBuf::new() });
+        assert_eq!(
+            fallback_platform_asset(&assets[1..], "0.5.0", &inno).map(|a| a.name.as_str()),
+            None,
+            "Inno Setup must never fall back to win-setup.exe"
+        );
+
+        let appimage = asset_name_for("0.5.0", &InstallKind::LinuxAppImage { appimage_path: PathBuf::new() });
+        assert_eq!(
+            fallback_platform_asset(&assets, "0.5.0", &appimage).map(|a| a.name.as_str()),
+            Some("OpenExplorer-0.5.0-build1-linux-x64.AppImage")
+        );
     }
 
     #[test]
@@ -1426,8 +1574,16 @@ mod tests {
             "OpenExplorer-0.5.0-windows-x64-setup.exe"
         );
         assert_eq!(
+            asset_name_for("0.5.0", &InstallKind::WindowsNativeSetup { install_dir: PathBuf::new() }),
+            "OpenExplorer-0.5.0-windows-x64-win-setup.exe"
+        );
+        assert_eq!(
             asset_name_for("v0.5.0", &InstallKind::WindowsPortable { exe_path: PathBuf::new() }),
             "OpenExplorer-0.5.0-windows-x64-portable.exe"
+        );
+        assert_eq!(
+            asset_name_for("0.5.0", &InstallKind::LinuxAppImage { appimage_path: PathBuf::new() }),
+            "OpenExplorer-0.5.0-linux-x64.AppImage"
         );
         assert_eq!(
             asset_name_for("0.5.0", &InstallKind::LinuxBinary { exe_path: PathBuf::new() }),
@@ -1437,5 +1593,67 @@ mod tests {
             asset_name_for("0.5.0", &InstallKind::MacAppBundle { app_dir: PathBuf::new() }),
             "OpenExplorer-0.5.0-macos-universal.zip"
         );
+    }
+
+    #[test]
+    fn detect_install_distinguishes_inno_native_setup_portable_deb_and_appimage() {
+        let base = std::env::temp_dir().join(format!("oe-detect-install-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        let inno_dir = base.join("inno");
+        fs::create_dir_all(&inno_dir).unwrap();
+        let inno_exe = inno_dir.join("openexplorer.exe");
+        fs::write(&inno_exe, b"").unwrap();
+        fs::write(inno_dir.join("unins000.exe"), b"").unwrap();
+        assert_eq!(
+            detect_windows_install(&inno_exe),
+            Ok(InstallKind::WindowsInstalled { install_dir: inno_dir.clone() })
+        );
+
+        let native_dir = base.join("native");
+        fs::create_dir_all(&native_dir).unwrap();
+        let native_exe = native_dir.join("openexplorer.exe");
+        fs::write(&native_exe, b"").unwrap();
+        fs::write(native_dir.join("install.json"), b"{}").unwrap();
+        assert_eq!(
+            detect_windows_install(&native_exe),
+            Ok(InstallKind::WindowsNativeSetup { install_dir: native_dir.clone() })
+        );
+
+        let portable_dir = base.join("portable");
+        fs::create_dir_all(&portable_dir).unwrap();
+        let portable_exe = portable_dir.join("openexplorer.exe");
+        fs::write(&portable_exe, b"").unwrap();
+        assert_eq!(
+            detect_windows_install(&portable_exe),
+            Ok(InstallKind::WindowsPortable { exe_path: portable_exe.clone() })
+        );
+
+        let appimage_dir = base.join("appimage");
+        fs::create_dir_all(&appimage_dir).unwrap();
+        let appimage_file = appimage_dir.join("OpenExplorer-0.7.3-linux-x64.AppImage");
+        fs::write(&appimage_file, b"").unwrap();
+        let mounted_bin = base.join("mount").join("usr").join("bin").join("openexplorer");
+        assert_eq!(
+            detect_linux_install(&mounted_bin, Some(appimage_file.as_os_str())),
+            Ok(InstallKind::LinuxAppImage { appimage_path: appimage_file })
+        );
+
+        let linux_bin_dir = base.join("linux-bin");
+        fs::create_dir_all(&linux_bin_dir).unwrap();
+        let linux_exe = linux_bin_dir.join("openexplorer");
+        fs::write(&linux_exe, b"").unwrap();
+        assert_eq!(
+            detect_linux_install(&linux_exe, None),
+            Ok(InstallKind::LinuxBinary { exe_path: linux_exe })
+        );
+
+        let deb_err = detect_linux_install(Path::new("/usr/bin/openexplorer"), None).unwrap_err();
+        assert!(!deb_err.is_empty());
+        assert!(is_system_deb_dir(Path::new("/usr/bin")));
+        assert!(is_system_deb_dir(Path::new("/usr/lib/openexplorer")));
+        assert!(!is_system_deb_dir(&linux_bin_dir));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

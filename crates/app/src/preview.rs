@@ -47,6 +47,8 @@ pub const CAP: u64 = 64 << 20;
 const STREAM_BLOCK: u64 = 512 << 10;
 /// Maximum cached blocks per open remote media stream (`24 × 512 KiB = 12 MiB`).
 const STREAM_CACHE_BLOCKS: usize = 24;
+/// Save-dialog checkbox identifier for opening the saved WebP file afterward.
+pub const CB_OPEN_AFTER_SAVE: &str = "open_after_save";
 
 /// Width of Rune's zoom bar under the image (`image_zoom::Preview`), which it centres on its own:
 /// 2 pt of padding each side, three 24 pt icon buttons (−, +, close), the level's 68 pt, a 1 pt
@@ -136,6 +138,12 @@ pub struct Lightbox {
     muted: bool,
     /// Last playing state, quantized position (1/30 s), duration (1/10 s) and sound presence drawn.
     media_stamp: (bool, i64, Option<i64>, Option<bool>),
+    /// 90-degree orientation and Fill/Fit toggle state (`R2.6b`).
+    pub transform: crate::preview_svg::PreviewTransform,
+    /// Cached rotated RGBA images for `(seq, 1..=3)` quarter turns so frames never re-rotate.
+    rotated_cache: (u64, [Option<Image>; 3]),
+    /// Whether the Save WebP dialog checked "Open after saving".
+    open_after_save: bool,
 }
 
 enum Shown {
@@ -157,14 +165,42 @@ enum Shown {
     Failed(String),
 }
 
-/// Whether Space previews `e`: an image, a text file, a PDF, a video or audio file, or (on macOS)
-/// an Office document (`.docx`, `.xlsx`, `.pages`).
+/// Whether Space previews `e`: an image, a text file, a PDF, a video or audio file, or (on macOS
+/// / Windows Shell preview handlers) an Office/supported document.
 fn previewable(e: &Entry) -> bool {
     e.kind() == Kind::Image
         || preview_text::form(e).is_some()
         || preview_pdf::is_pdf(e)
         || is_media(e)
-        || (crate::preview_office::is_supported() && crate::preview_office::is_office_entry(e))
+        || ((crate::preview_office::is_supported() || win_supports_entry(e)) && crate::preview_office::is_office_entry(e))
+}
+
+fn win_supports_entry(e: &Entry) -> bool {
+    #[cfg(windows)]
+    {
+        e.ext().as_deref().is_some_and(crate::win_preview::WinPreviewHost::supports_extension)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = e;
+        false
+    }
+}
+
+#[cfg(windows)]
+fn win_supports_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|x| x.to_str())
+        .is_some_and(crate::win_preview::WinPreviewHost::supports_extension)
+}
+
+#[cfg(windows)]
+fn win_office_preview(
+    source: crate::preview_office::OfficeSource,
+    waker: Option<Waker>,
+) -> crate::preview_office::OfficePreview {
+    crate::preview_office::register_windows_backend(crate::win_preview::attach_office_host);
+    crate::preview_office::OfficePreview::new(source).with_waker(waker)
 }
 
 /// Whether `e` is a video or an audio file.
@@ -225,7 +261,7 @@ fn media_mime(ext: &str) -> &'static str {
 /// Windows' thumbnail. RAW files stay away from the decoder even when shaped like a TIFF (NEF, ARW,
 /// DNG): it would show the small picture inside, or the sensor's data, as if it were the photo.
 fn decodes(e: &Entry) -> bool {
-    matches!(e.ext().as_deref(), Some("jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "heic" | "heif" | "ico" | "svg" | "tif" | "tiff" | "avif" | "jxl" | "exr"))
+    matches!(e.ext().as_deref(), Some("jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "heic" | "heif" | "ico" | "svg" | "svgz" | "tif" | "tiff" | "avif" | "jxl" | "exr"))
 }
 
 const TIFF_MAX_ALLOC: u64 = 256 << 20;
@@ -578,6 +614,9 @@ pub fn open(s: &mut State, p: usize) -> bool {
         volume: 1.0,
         muted: false,
         media_stamp: (false, 0, None, None),
+        transform: crate::preview_svg::PreviewTransform::new(),
+        rotated_cache: (0, [None, None, None]),
+        open_after_save: false,
     };
     s.preview = Some(lightbox);
     s.preview_zoom.reset();
@@ -585,10 +624,114 @@ pub fn open(s: &mut State, p: usize) -> bool {
     true
 }
 
+fn cloud_emit(s: &State) -> impl Fn(Msg) + Send + Sync + 'static {
+    let outbox = s.outbox.clone();
+    let waker = s.waker.clone();
+    move |msg: Msg| {
+        let _ = outbox.send(msg);
+        if let Some(w) = &waker {
+            w();
+        }
+    }
+}
+
+fn cloud_image_key(
+    domain: &[u8],
+    scope: &str,
+    item_key: &str,
+    e: &Entry,
+    is_svg: bool,
+    max_side: u32,
+    text_font: crate::settings::TextFont,
+) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(domain);
+    hasher.update(scope.as_bytes());
+    hasher.update([0]);
+    hasher.update(item_key.as_bytes());
+    hasher.update([0]);
+    hasher.update(e.size.unwrap_or(0).to_le_bytes());
+    hasher.update(entry_modified_secs(e).unwrap_or(0).to_le_bytes());
+    if let Some(md5) = &e.md5 {
+        hasher.update(md5.as_bytes());
+    }
+    hasher.update([u8::from(is_svg)]);
+    if is_svg {
+        hasher.update(max_side.to_le_bytes());
+        hasher.update([match text_font {
+            crate::settings::TextFont::System => 0u8,
+            crate::settings::TextFont::Inter => 1u8,
+        }]);
+    }
+    hasher.finalize().into()
+}
+
+fn prepare_remote_image_bytes(
+    bytes: Vec<u8>,
+    max_side: u32,
+    text_font: crate::settings::TextFont,
+    is_svg_item: bool,
+    limits: ImageLimits,
+) -> Result<Arc<[u8]>, rune::ImageError> {
+    if is_tiff_bytes(&bytes) {
+        let wide = too_wide(&imagesize::blob_size(&bytes));
+        return if wide {
+            decode_tiff_to_png(&bytes, 1 << 20, 1 << 30, Some(MAX_SIDE as u32))
+        } else {
+            decode_tiff_to_png(&bytes, MAX_SIDE as u32, (MAX_SIDE * MAX_SIDE) as u64, None)
+        };
+    }
+    if (is_svg_item && crate::preview_svg::is_svg_bytes(&bytes)) || crate::preview_svg::is_svg_xml_bytes(&bytes) {
+        return crate::preview_svg::rasterize_svg_png(&bytes, max_side, text_font, limits);
+    }
+    Ok(Arc::from(bytes))
+}
+
+fn start_cloud_image(s: &mut State, e: Entry, loc: Location, seq: u64) {
+    let Some(images) = &s.previews.images else { return };
+    let text_font = s.settings.font;
+    let is_svg_item = crate::preview_svg::is_svg_entry(&e);
+    let (side, scale) = VIEWPORT.with(Cell::get);
+    let max_side = (side * scale).round().clamp(1.0, 4096.0) as u32;
+    let limits = ImageLimits::new().with_max_encoded_bytes(CAP);
+    let latest = s.previews.latest.clone();
+    match &loc {
+        Location::Drive { .. } | Location::DriveSearch(_) => {
+            let Some(email) = crate::actions::item_account(&loc, &e).map(str::to_string) else { return };
+            let file = crate::actions::drive_file(&e);
+            let key = cloud_image_key(b"oe-cloud-drive-v1\0", &email, &file.id, &e, is_svg_item, max_side, text_font);
+            let account = crate::AccountRef::of(s, &email);
+            let emit = cloud_emit(s);
+            let img = images.fetch_keyed_with_limits(key, limits, move |_| {
+                let drive = account.open(&emit).map_err(rune::ImageError)?;
+                let bytes = read_drive(&drive, &file, &latest, seq, CAP).map_err(rune::ImageError)?;
+                prepare_remote_image_bytes(bytes, max_side, text_font, is_svg_item, limits)
+            });
+            if let Some(lb) = &mut s.preview {
+                lb.shown = Shown::Image(img);
+            }
+        }
+        Location::Server { server, .. } => {
+            let Some(path) = crate::servers::path_of(&loc, &e) else { return };
+            let key = cloud_image_key(b"oe-cloud-server-v1\0", &server.id, &path, &e, is_svg_item, max_side, text_font);
+            let (pool, server) = (s.servers.pool.clone(), (**server).clone());
+            let img = images.fetch_keyed_with_limits(key, limits, move |_| {
+                let bytes = read_server(&pool, &server, &path, &latest, seq, CAP).map_err(rune::ImageError)?;
+                prepare_remote_image_bytes(bytes, max_side, text_font, is_svg_item, limits)
+            });
+            if let Some(lb) = &mut s.preview {
+                lb.shown = Shown::Image(img);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Asks for the file the preview is on: an image from its path on this computer, read from its
-/// cloud or server elsewhere; a text file or a PDF read wherever it is; a video or an audio file
-/// played. Before `setup` there's no decoder yet, nor a waker for a read's answer (a scene): it
-/// waits, and `setup` asks again.
+/// cloud or server via `ImageCache::fetch_keyed_with_limits`; a text file or a PDF read wherever
+/// it is; a video or an audio file played. Before `setup` there's no decoder yet, nor a waker for
+/// a read's answer (a scene): it waits, and `setup` asks again.
 pub fn start(s: &mut State) {
     let seq = s.previews.latest.fetch_add(1, Ordering::Relaxed) + 1;
     let Some(lb) = &mut s.preview else { return };
@@ -604,6 +747,9 @@ pub fn start(s: &mut State) {
     lb.reading = false;
     lb.scaled = false;
     lb.media_stamp = (false, 0, None, None);
+    lb.transform.reset();
+    lb.rotated_cache = (seq, [None, None, None]);
+    lb.open_after_save = false;
     let e = lb.items[lb.at].clone();
     let loc = lb.loc.clone();
     if let Some(form) = preview_text::form(&e) {
@@ -615,7 +761,7 @@ pub fn start(s: &mut State) {
     if is_media(&e) {
         return start_media(s, e, loc, seq);
     }
-    if crate::preview_office::is_supported() && crate::preview_office::is_office_entry(&e) {
+    if (crate::preview_office::is_supported() || win_supports_entry(&e)) && crate::preview_office::is_office_entry(&e) {
         return start_office(s, e, loc, seq);
     }
     let can_decode = decodes(&e) && !(s.previews.heif_unavailable && is_heif(&e));
@@ -638,6 +784,14 @@ pub fn start(s: &mut State) {
         Location::Local(_) | Location::Found(_) => {
             if let Some(path) = loc.local_path(&e) {
                 if lb.asked_shell {
+                    #[cfg(windows)]
+                    if e.kind() != Kind::Image && win_supports_path(&path) {
+                        lb.shown = Shown::Office(Box::new(win_office_preview(
+                            crate::preview_office::OfficeSource::Local(path),
+                            s.waker.clone(),
+                        )));
+                        return;
+                    }
                     from_shell(s, path, seq);
                 } else if is_tiff_path(&path) {
                     lb.shown = Shown::Image(load_tiff_file(
@@ -650,25 +804,26 @@ pub fn start(s: &mut State) {
                         None,
                         ImageLimits::new(),
                     ));
+                } else if crate::preview_svg::is_svg_path(&path) || crate::preview_svg::is_svg_entry(&e) {
+                    let (side, scale) = VIEWPORT.with(Cell::get);
+                    let max_side = (side * scale).round().clamp(1.0, 4096.0) as u32;
+                    lb.shown = Shown::Image(crate::preview_svg::load_svg_file(
+                        images,
+                        path,
+                        e.size.unwrap_or(0),
+                        entry_modified_secs(&e),
+                        max_side,
+                        s.settings.font,
+                        ImageLimits::new(),
+                    ));
                 } else {
                     let (side, scale) = VIEWPORT.with(Cell::get);
                     lb.shown = Shown::Image(images.file(path, side, scale));
                 }
             }
         }
-        Location::Drive { .. } | Location::DriveSearch(_) => {
-            let Some(email) = crate::actions::item_account(&loc, &e).map(str::to_string) else { return };
-            let (file, latest) = (crate::actions::drive_file(&e), s.previews.latest.clone());
-            let work = move |d: &openexplorer_gdrive::Drive| read_drive(d, &file, &latest, seq, CAP);
-            crate::drive_task(s, &email, t!("preview.read_the_image"), work, move |result| Msg::Preview { seq, result });
-        }
-        Location::Server { server, .. } => {
-            let Some(path) = crate::servers::path_of(&loc, &e) else { return };
-            let (pool, server, latest) = (s.servers.pool.clone(), (**server).clone(), s.previews.latest.clone());
-            crate::background(s, move |emit| {
-                let result = crate::catch_panic(t!("preview.read_the_image"), || read_server(&pool, &server, &path, &latest, seq, CAP));
-                emit(Msg::Preview { seq, result });
-            });
+        Location::Drive { .. } | Location::DriveSearch(_) | Location::Server { .. } => {
+            start_cloud_image(s, e, loc, seq);
         }
         Location::Mock(_) | Location::Computer => {}
     }
@@ -725,16 +880,19 @@ fn start_office(s: &mut State, e: Entry, loc: Location, seq: u64) {
         lb.shown = Shown::Failed(too_large(crate::preview_office::CAP));
         return;
     }
-    if !crate::preview_office::is_supported() {
+    if !crate::preview_office::is_supported() && !win_supports_entry(&e) {
         lb.shown = Shown::Failed(t!("preview.office_unavailable").into());
         return;
     }
     match &loc {
         Location::Local(_) | Location::Found(_) => {
             let Some(path) = loc.local_path(&e) else { return };
-            lb.shown = Shown::Office(Box::new(crate::preview_office::OfficePreview::new(
-                crate::preview_office::OfficeSource::Local(path),
-            )));
+            #[cfg(windows)]
+            let office = win_office_preview(crate::preview_office::OfficeSource::Local(path), s.waker.clone());
+            #[cfg(not(windows))]
+            let office = crate::preview_office::OfficePreview::new(crate::preview_office::OfficeSource::Local(path))
+                .with_waker(s.waker.clone());
+            lb.shown = Shown::Office(Box::new(office));
             return;
         }
         Location::Mock(_) | Location::Computer => {
@@ -791,9 +949,14 @@ pub fn arrived_office(s: &mut State, seq: u64, result: Result<crate::preview_off
     }
     lb.reading = false;
     lb.shown = match result {
-        Ok(temp) => Shown::Office(Box::new(crate::preview_office::OfficePreview::new(
-            crate::preview_office::OfficeSource::Temp(temp),
-        ))),
+        Ok(temp) => {
+            #[cfg(windows)]
+            let office = win_office_preview(crate::preview_office::OfficeSource::Temp(temp), s.waker.clone());
+            #[cfg(not(windows))]
+            let office = crate::preview_office::OfficePreview::new(crate::preview_office::OfficeSource::Temp(temp))
+                .with_waker(s.waker.clone());
+            Shown::Office(Box::new(office))
+        }
         Err(why) if why.is_empty() => Shown::Loading,
         Err(why) => Shown::Failed(why),
     };
@@ -1400,14 +1563,27 @@ pub fn arrived(s: &mut State, seq: u64, result: Result<Vec<u8>, String>) {
     }
     if let Shown::Shell(why) = &lb.shown {
         let Some(images) = &s.previews.images else { return };
-        lb.shown = match result.ok().and_then(unpack) {
-            Some((w, h, px)) => Shown::Image(images.rgba(w, h, px)),
-            None => Shown::Failed(why.clone()),
-        };
+        if let Some((w, h, px)) = result.ok().and_then(unpack) {
+            lb.shown = Shown::Image(images.rgba(w, h, px));
+        } else {
+            #[cfg(windows)]
+            if let Some(path) = lb.loc.local_path(&lb.items[lb.at])
+                && win_supports_path(&path)
+            {
+                lb.shown = Shown::Office(Box::new(win_office_preview(
+                    crate::preview_office::OfficeSource::Local(path),
+                    s.waker.clone(),
+                )));
+                return;
+            }
+            lb.shown = Shown::Failed(why.clone());
+        }
         // `tick` sees it decoded, as it saw the image Rune refused.
         lb.landed = false;
         return;
     }
+    let text_font = s.settings.font;
+    let is_svg_item = crate::preview_svg::is_svg_entry(&lb.items[lb.at]);
     lb.shown = match result {
         Ok(bytes) => match (&s.previews.images, imagesize::blob_size(&bytes)) {
             // Too many pixels to decode whole, from the header: scaled down instead.
@@ -1419,6 +1595,17 @@ pub fn arrived(s: &mut State, seq: u64, result: Result<Vec<u8>, String>) {
                 } else {
                     Shown::Image(load_tiff_bytes(images, bytes, MAX_SIDE as u32, (MAX_SIDE * MAX_SIDE) as u64, None, ImageLimits::new()))
                 }
+            }
+            (Some(images), _) if (is_svg_item && crate::preview_svg::is_svg_bytes(&bytes)) || crate::preview_svg::is_svg_xml_bytes(&bytes) => {
+                let (side, scale) = VIEWPORT.with(Cell::get);
+                let max_side = (side * scale).round().clamp(1.0, 4096.0) as u32;
+                Shown::Image(crate::preview_svg::load_svg_bytes(
+                    images,
+                    Arc::from(bytes),
+                    max_side,
+                    text_font,
+                    ImageLimits::new(),
+                ))
             }
             (Some(images), size) if too_wide(&size) => {
                 lb.scaled = true;
@@ -1579,7 +1766,8 @@ pub(crate) fn copy_as_webp(s: &mut State) {
     let seq = lb.seq;
     match &lb.shown {
         Shown::Image(image) if image.is_ready() && image.error().is_none() => {
-            let Some((w, h, rgba)) = image.pixels().to_rgba() else {
+            let active = active_image(lb, image);
+            let Some((w, h, rgba)) = active.pixels().to_rgba() else {
                 crate::fail(s, tr!("preview.webp_error", error = t!("preview.couldnt_read_this_image")));
                 return;
             };
@@ -1605,16 +1793,12 @@ pub(crate) fn copy_as_webp(s: &mut State) {
     }
 }
 
-/// Prompts for a `.webp` destination path and saves the currently previewed image or PDF page off
-/// the UI thread, emitting [`Msg::WebpSaved`].
-pub(crate) fn save_as_webp(s: &mut State, tx: &mut Tx) {
-    let Some(lb) = &s.preview else { return };
-    let seq = lb.seq;
-    let entry = &lb.items[lb.at];
+fn save_webp_dialog_options(lb: &Lightbox) -> Option<rune::FileDialogOptions> {
+    let entry = lb.items.get(lb.at)?;
     let pdf_page = match &lb.shown {
         Shown::Image(image) if image.is_ready() && image.error().is_none() => None,
         Shown::Pdf(doc) if doc.opened() => Some(doc.current_page() + 1),
-        _ => return,
+        _ => return None,
     };
     let suggested = crate::preview_webp::suggested_webp_name(&entry.name, pdf_page);
     let dir = match &lb.loc {
@@ -1622,29 +1806,44 @@ pub(crate) fn save_as_webp(s: &mut State, tx: &mut Tx) {
         Location::Found(_) => lb.loc.local_path(entry).and_then(|p| p.parent().map(Path::to_path_buf)),
         _ => None,
     };
-    let options = rune::FileDialogOptions {
-        title: t!("preview.save_as_webp_title").into(),
-        directory: dir,
-        file_name: Some(suggested),
-        ..Default::default()
-    }
-    .filter(t!("preview.webp_filter"), &["webp"]);
-    tx.save_file(options, move |s: &mut State, res, _| {
-        let path = match res {
-            Ok(Some(path)) => path,
+    Some(
+        rune::FileDialogOptions {
+            title: t!("preview.save_as_webp_title").into(),
+            directory: dir,
+            file_name: Some(suggested),
+            ..Default::default()
+        }
+        .filter(t!("preview.webp_filter"), &["webp"])
+        .checkbox(CB_OPEN_AFTER_SAVE, t!("dialog.open_after_save"), false),
+    )
+}
+
+/// Prompts for a `.webp` destination path and saves the currently previewed image or PDF page off
+/// the UI thread, emitting [`Msg::WebpSaved`].
+pub(crate) fn save_as_webp(s: &mut State, tx: &mut Tx) {
+    let Some(lb) = &s.preview else { return };
+    let seq = lb.seq;
+    let Some(options) = save_webp_dialog_options(lb) else { return };
+    tx.show_file_dialog(rune::FileDialogRequest::save(options), move |s: &mut State, res, _| {
+        let choice = match res {
+            Ok(Some(choice)) => choice,
             Ok(None) => return,
             Err(err) => {
                 crate::fail(s, tr!("preview.webp_error", error = err));
                 return;
             }
         };
-        let Some(lb) = &s.preview else { return };
+        let open_after = choice.is_checked(CB_OPEN_AFTER_SAVE);
+        let Some(path) = choice.paths.into_iter().next() else { return };
+        let Some(lb) = &mut s.preview else { return };
         if lb.seq != seq {
             return;
         }
+        lb.open_after_save = open_after;
         match &lb.shown {
             Shown::Image(image) if image.is_ready() && image.error().is_none() => {
-                let Some((w, h, rgba)) = image.pixels().to_rgba() else {
+                let active = active_image(lb, image);
+                let Some((w, h, rgba)) = active.pixels().to_rgba() else {
                     crate::fail(s, tr!("preview.webp_error", error = t!("preview.couldnt_read_this_image")));
                     return;
                 };
@@ -1675,9 +1874,11 @@ pub(crate) fn save_as_webp(s: &mut State, tx: &mut Tx) {
 
 /// Applies the background WebP file save outcome ([`Msg::WebpSaved`]).
 pub fn webp_saved(s: &mut State, seq: u64, path: PathBuf, result: Result<(), String>) {
-    if s.preview.as_ref().is_none_or(|lb| lb.seq != seq) {
+    let Some(lb) = &mut s.preview else { return };
+    if lb.seq != seq {
         return;
     }
+    let open_after = std::mem::take(&mut lb.open_after_save);
     match result {
         Ok(()) => {
             let name = path
@@ -1685,6 +1886,9 @@ pub fn webp_saved(s: &mut State, seq: u64, path: PathBuf, result: Result<(), Str
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.display().to_string());
             s.status = tr!("preview.saved_webp", name);
+            if open_after {
+                let _ = rune::open_path(&path);
+            }
         }
         Err(err) => crate::fail(s, err),
     }
@@ -1738,10 +1942,18 @@ fn key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     match &ev.key {
-        Key::Text(t) if t == " " => close(s, tx),
-        Key::Enter => open_in_app(s, tx),
-        Key::Left => step(s, -1),
-        Key::Right => step(s, 1),
+        Key::Text(t) if !m.shift && t == " " => close(s, tx),
+        Key::Enter if !m.shift => open_in_app(s, tx),
+        Key::Left if !m.shift => step(s, -1),
+        Key::Right if !m.shift => step(s, 1),
+        Key::Text(t)
+            if !tx.text_focused()
+                && t.eq_ignore_ascii_case("r")
+                && matches!(s.preview.as_ref().map(|lb| &lb.shown), Some(Shown::Image(_))) =>
+        {
+            let delta = if m.shift || t == "R" { -1 } else { 1 };
+            rotate(s, delta);
+        }
         _ => return false,
     }
     true
@@ -1829,8 +2041,27 @@ pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             lb.media_stamp = stamp;
         }
     }
+    if let Some(lb) = &mut s.preview
+        && let Shown::Office(office) = &lb.shown
+    {
+        office.sync_rect();
+        if let Some(err) = office.status_error() {
+            lb.shown = Shown::Failed(err);
+            changed = true;
+        } else if office.is_pending() {
+            tx.wake_after(Duration::from_millis(33));
+        }
+    }
     if s.preview_zoom.gliding() {
         changed |= s.preview_zoom.poll(now, tx);
+    }
+    if !s.preview_zoom.zoomed()
+        && !s.preview_zoom.gliding()
+        && let Some(lb) = &mut s.preview
+        && lb.transform.fill_mode
+    {
+        lb.transform.fill_mode = false;
+        changed = true;
     }
     changed
 }
@@ -1892,6 +2123,14 @@ fn handle_image_error(s: &mut State, no_heif: bool, over_budget: bool) {
             let seq = lb.seq;
             from_shell(s, path, seq);
         } else {
+            #[cfg(windows)]
+            if win_supports_path(&path) {
+                lb.shown = Shown::Office(Box::new(win_office_preview(
+                    crate::preview_office::OfficeSource::Local(path),
+                    s.waker.clone(),
+                )));
+                return;
+            }
             let why = if over_budget { t!("preview.too_many_pixels").into() } else { undecoded(size) };
             lb.shown = Shown::Failed(why);
         }
@@ -1926,6 +2165,144 @@ fn facts(e: &Entry, kind: bool) -> String {
     kind.into_iter().chain(e.size.map(format_size)).chain(e.modified.map(format_date)).collect::<Vec<_>>().join(" · ")
 }
 
+fn active_image<'a>(lb: &'a Lightbox, base: &'a Image) -> &'a Image {
+    if !lb.transform.is_rotated() || lb.rotated_cache.0 != lb.seq {
+        return base;
+    }
+    let turns = lb.transform.quarter_turns % 4;
+    lb.rotated_cache.1[(turns - 1) as usize]
+        .as_ref()
+        .filter(|img| img.is_ready() && img.error().is_none())
+        .unwrap_or(base)
+}
+
+/// Rotates the current ready preview image by 90 degrees CW (`delta > 0`) or CCW (`delta < 0`),
+/// caching the rotated RGBA image keyed by `(seq, quarter_turns)`.
+pub(crate) fn rotate(s: &mut State, delta: i8) {
+    let Some(images) = s.previews.images.as_ref() else { return };
+    let Some(lb) = &mut s.preview else { return };
+    let Shown::Image(base) = &lb.shown else { return };
+    if !base.is_ready() || base.error().is_some() {
+        return;
+    }
+    if delta >= 0 {
+        lb.transform.rotate_cw();
+    } else {
+        lb.transform.rotate_ccw();
+    }
+    lb.transform.fill_mode = false;
+    s.preview_zoom.reset();
+
+    let turns = lb.transform.quarter_turns % 4;
+    if turns == 0 {
+        return;
+    }
+    if lb.rotated_cache.0 != lb.seq {
+        lb.rotated_cache = (lb.seq, [None, None, None]);
+    }
+    let slot = (turns - 1) as usize;
+    if lb.rotated_cache.1[slot].is_none()
+        && let Some((w, h, rgba)) = base.pixels().to_rgba()
+    {
+        let (rot_rgba, rw, rh) = crate::preview_svg::rotate_rgba90(&rgba, w, h, turns);
+        if rw > 0 && rh > 0 && !rot_rgba.is_empty() {
+            lb.rotated_cache.1[slot] = Some(images.rgba(rw, rh, rot_rgba));
+        }
+    }
+}
+
+/// Evicts any failed cached image handle and re-fetches the current preview item.
+pub(crate) fn retry_image(s: &mut State) {
+    let Some(images) = s.previews.images.as_ref() else { return };
+    let Some(lb) = &mut s.preview else { return };
+    if let Shown::Image(image) = &lb.shown {
+        images.evict(image.id());
+    }
+    s.preview_zoom.reset();
+    start(s);
+}
+
+/// Toggles between Fit and Fill zoom modes for the currently previewed image.
+pub(crate) fn toggle_fill(s: &mut State, body: [f32; 4], fitted: [f32; 2], tx: &mut Tx) {
+    let Some(lb) = &mut s.preview else { return };
+    let next_fill = !(lb.transform.fill_mode && s.preview_zoom.zoomed());
+    lb.transform.fill_mode = next_fill;
+    if next_fill {
+        let scale = lb.transform.cover_scale(body, fitted);
+        s.preview_zoom.zoom_at(scale, [body[2] / 2.0, body[3] / 2.0], tx);
+    } else {
+        s.preview_zoom.fit(tx);
+    }
+}
+
+#[allow(deprecated)]
+fn transform_controls(k: &Kit, lb: &Lightbox, zoom: &ImageZoom, window: [f32; 2], natural: [f32; 2]) -> El {
+    let is_fill = lb.transform.fill_mode && zoom.zoomed();
+    let band_approx = 44.0 + (k.text_size(24.0) - 24.0).max(k.text_size(16.0) - 16.0);
+    let (body, fitted) = zoom.measure(window, natural, band_approx);
+
+    let ccw = crate::rules_ui::icon_btn(
+        k,
+        "image-preview-rotate-ccw".into(),
+        &icons::ROTATE_CCW,
+        t!("preview.rotate_left"),
+        true,
+        false,
+        |s| rotate(s, -1),
+    )
+    .size(24.0, 24.0);
+    let cw = crate::rules_ui::icon_btn(
+        k,
+        "image-preview-rotate-cw".into(),
+        &icons::ROTATE_CW,
+        t!("preview.rotate_right"),
+        true,
+        false,
+        |s| rotate(s, 1),
+    )
+    .size(24.0, 24.0);
+    let div = el().key("image-preview-transform-divider").size(1.0, 16.0).mx(2.0).fill(k.c.border_base);
+
+    let (fill_glyph, fill_label) = if is_fill {
+        (&icons::MINIMIZE_2, t!("preview.fit_to_window"))
+    } else {
+        (&icons::MAXIMIZE_2, t!("preview.fill_window"))
+    };
+    let fill_ink = if is_fill { k.c.text_accent } else { k.c.icon_muted };
+    let mut fill_btn = row()
+        .key("image-preview-fill-fit")
+        .role("button")
+        .label(fill_label.to_string())
+        .help(fill_label.to_string())
+        .size(24.0, 24.0)
+        .center()
+        .radius(7.0)
+        .instant_changes()
+        .transition_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, k.c.border_focus)
+        .cursor(Cursor::Pointer)
+        .hover_fill(k.alpha(k.c.text_base, 0.08))
+        .on_press(move |s: &mut State, tx: &mut Tx| toggle_fill(s, body, fitted, tx))
+        .child(icon(fill_glyph, 15.0).color(fill_ink));
+    if is_fill {
+        fill_btn = fill_btn.fill(k.alpha(k.c.text_accent, if k.dark { 0.24 } else { 0.14 }));
+    }
+
+    let pill = row()
+        .key("image-preview-transform-bar")
+        .h(28.0)
+        .padding(2.0)
+        .gap(2.0)
+        .center_y()
+        .on_background_press(|_: &mut State| {})
+        .child(ccw)
+        .child(cw)
+        .child(div)
+        .child(fill_btn);
+    ui::popup_surface(k, pill)
+}
+
 /// The preview over everything else in the main window, on the dialogs' scrim, in a window of
 /// `window` points drawn at `scale` pixels a point.
 pub fn layer(s: &State, k: &Kit, window: [f32; 2], scale: f32, layer: &mut Vec<El>) {
@@ -1934,7 +2311,10 @@ pub fn layer(s: &State, k: &Kit, window: [f32; 2], scale: f32, layer: &mut Vec<E
     let e = &lb.items[lb.at];
     layer.push(el().key("image-preview-scrim").absolute(0.0, 0.0).w_full().h_full().fill(k.c.scrim).token_motion(k.motion.overlay).a11y_hidden());
     let ready = match &lb.shown {
-        Shown::Image(image) if image.is_ready() && image.error().is_none() => image.intrinsic_size().map(|natural| (image, natural)),
+        Shown::Image(image) if image.is_ready() && image.error().is_none() => {
+            let active = active_image(lb, image);
+            active.intrinsic_size().map(|natural| (active, natural))
+        }
         _ => None,
     };
     let many = lb.items.len() >= 2;
@@ -1944,7 +2324,9 @@ pub fn layer(s: &State, k: &Kit, window: [f32; 2], scale: f32, layer: &mut Vec<E
         let mut bar = k.clone();
         bar.c.layer_01 = ui::popup_fill(k);
         let picture = el().key("image-preview-picture").pixels(image.pixels());
+        let flank = transform_controls(k, lb, &s.preview_zoom, window, natural);
         let mut preview = Preview::new(zoom_of, natural, picture)
+            .trailing(flank)
             .on_close(close)
             .on_key(key)
             .build(&s.preview_zoom, &bar, window, !s.settings.zoom_animated())
@@ -1987,29 +2369,73 @@ pub fn layer(s: &State, k: &Kit, window: [f32; 2], scale: f32, layer: &mut Vec<E
         }
         root
     } else if let Shown::Office(office) = &lb.shown {
+        let overlay_open = s.dialog.is_some()
+            || s.compare.is_some()
+            || s.licenses.is_some()
+            || s.quit_asked
+            || s.menu.is_some()
+            || s.tree_menu.is_some()
+            || s.popup.is_some()
+            || s.view_menu_open
+            || s.more_menu_open
+            || s.view_mode_menu.is_some()
+            || s.search_scope_menu.is_some()
+            || s.tab_menu.is_some()
+            || s.address_menu.is_some()
+            || s.address_field_menu.is_some()
+            || s.transfer_menu.is_some();
         match office.attach_once() {
             Ok(()) => {
+                office.set_visible(!overlay_open);
+                if !overlay_open {
+                    office.sync_rect();
+                }
+                let host = if overlay_open {
+                    el().key(format!("preview-office-{}", lb.seq)).w_full().h_full()
+                } else {
+                    el().key(format!("preview-office-{}", lb.seq)).w_full().h_full().native_view_under(office.view())
+                };
                 let sheet = col()
                     .key(format!("preview-office-card-{}", lb.seq))
                     .w_full()
                     .h_full()
                     .padding(8.0)
                     .on_background_press(|_: &mut State| {})
-                    .child(el().key(format!("preview-office-{}", lb.seq)).w_full().h_full().native_view(office.view()));
-                let card = ui::popup_surface(k, sheet).pin(Some(44.0), Some(56.0), Some(44.0), Some(56.0));
+                    .child(host);
+                #[cfg(windows)]
+                let pins = (
+                    Some(crate::win_preview::PREVIEW_PIN_LEFT),
+                    Some(crate::win_preview::PREVIEW_PIN_TOP),
+                    Some(crate::win_preview::PREVIEW_PIN_RIGHT),
+                    Some(crate::win_preview::PREVIEW_PIN_BOTTOM),
+                );
+                #[cfg(not(windows))]
+                let pins = (Some(44.0), Some(56.0), Some(44.0), Some(56.0));
+                let card = ui::popup_surface(k, sheet).pin(pins.0, pins.1, pins.2, pins.3);
                 let mut root = waiting_root(None).child(card).child(header(s, k, lb, e));
                 if many {
                     root = root.child(counter(k, lb, window, None, 0.0));
                 }
                 root
             }
-            Err(why) => waiting_root(None).child(fallback(k, e, &why)),
+            Err(why) => waiting_root(None).child(fallback(k, e, &why, false)),
         }
     } else {
         let card = match &lb.shown {
-            Shown::Image(image) if image.is_ready() => fallback(k, e, t!("preview.couldnt_read_this_image")),
+            Shown::Image(image) if image.is_ready() => {
+                let retry = matches!(lb.loc, Location::Drive { .. } | Location::DriveSearch(_) | Location::Server { .. });
+                let msg = if retry {
+                    image.error().map(|err| err.0.as_str()).filter(|m| !m.is_empty()).unwrap_or(t!("preview.couldnt_read_this_image"))
+                } else {
+                    t!("preview.couldnt_read_this_image")
+                };
+                fallback(k, e, msg, retry)
+            }
             Shown::Loading | Shown::Shell(_) | Shown::Image(_) | Shown::Doc(_) | Shown::Pdf(_) | Shown::Media(_) | Shown::Office(_) => loading(k, e),
-            Shown::Failed(why) => fallback(k, e, why),
+            Shown::Failed(why) => {
+                let retry = matches!(lb.loc, Location::Drive { .. } | Location::DriveSearch(_) | Location::Server { .. });
+                fallback(k, e, why, retry)
+            }
         };
         waiting_root(None).child(card)
     };
@@ -2310,10 +2736,22 @@ fn audio_card(k: &Kit, e: &Entry, player: &Player) -> El {
     col().key("preview-media-audio-area").pin(Some(EDGE), Some(56.0), Some(EDGE), Some(56.0)).center().child(ui::popup_surface(k, card))
 }
 
-/// No picture: the file, `why`, and a way to open it in its program.
-fn fallback(k: &Kit, e: &Entry, why: &str) -> El {
+/// No picture: the file, `why`, and a way to open it in its program (or retry a failed cloud fetch).
+fn fallback(k: &Kit, e: &Entry, why: &str, retry: bool) -> El {
     let small = |words: String| text(words).font(k.ty.text_xsmall).color(k.c.text_muted).align(Align::Center).wrap().w_full().min_w(0.0);
     let open = Button::new(t!("preview.open_in_default_app")).variant(ButtonVariant::Neutral).control_size(ControlSize::Regular).on_press(open_in_app).build(k).key("image-preview-open");
+    let mut actions = row().mt(16.0).gap(8.0);
+    if retry {
+        let retry_btn = Button::new(t!("common.retry"))
+            .icon(&icons::REFRESH)
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Regular)
+            .on_press(|s: &mut State| retry_image(s))
+            .build(k)
+            .key("image-preview-retry");
+        actions = actions.child(retry_btn);
+    }
+    actions = actions.child(open);
     let glyph = if e.kind() == Kind::Audio {
         &icons::MUSIC
     } else if e.kind() == Kind::Video {
@@ -2335,7 +2773,7 @@ fn fallback(k: &Kit, e: &Entry, why: &str) -> El {
         .child(text(shown(&e.name)).font(k.ty.text_small_medium).color(k.c.text_base).align(Align::Center).truncate().w_full().min_w(0.0).mt(12.0))
         .child(small(facts(e, true)))
         .child(small(why.to_string()).mt(2.0))
-        .child(row().mt(16.0).child(open));
+        .child(actions);
     col().key("image-preview-fallback-area").pin(Some(EDGE), Some(44.0), Some(EDGE), Some(44.0)).center().child(ui::popup_surface(k, card))
 }
 
@@ -5123,6 +5561,202 @@ mod tests {
                 "stale copy payload must not emit clipboard copy after step: {}",
                 s.status
             );
+        });
+    }
+
+    #[test]
+    fn preview_transform_rotation_fill_fit_and_zoom_bar_width() {
+        assert_eq!(ZOOM_BAR_W, 157.0);
+
+        let dir = std::env::temp_dir().join(format!("openexplorer-preview-rot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 8x4 non-square PNG so rotation swaps intrinsic dimensions [8, 4] <-> [4, 8].
+        let mut img_bytes = Vec::new();
+        image::RgbaImage::from_fn(8, 4, |x, y| {
+            if x < 4 && y < 2 {
+                image::Rgba([255, 0, 0, 255])
+            } else {
+                image::Rgba([0, 128, 255, 255])
+            }
+        })
+        .write_to(&mut std::io::Cursor::new(&mut img_bytes), image::ImageFormat::Png)
+        .unwrap();
+        std::fs::write(dir.join("rect.png"), &img_bytes).unwrap();
+        std::fs::write(dir.join("other.png"), &img_bytes).unwrap();
+
+        let mut rt = windowed(dir.clone(), "rect.png");
+        hit(&mut rt, space());
+        for _ in 0..200 {
+            let mut ready = false;
+            rt.update(|s, tx| {
+                crate::poll(s, 0.0, tx);
+                ready = settled(s)
+                    && matches!(
+                        s.preview.as_ref().map(|lb| &lb.shown),
+                        Some(Shown::Image(img)) if img.is_ready() && img.error().is_none()
+                    );
+            });
+            frames(&mut rt);
+            if ready {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // Verify zoom bar stays 157pt and transform pill sits 8pt to its right.
+        let bar = rect(&rt, "image-preview-controls");
+        assert_eq!(bar[2], ZOOM_BAR_W);
+        let tf_bar = rect(&rt, "image-preview-transform-bar");
+        assert!((tf_bar[0] - (bar[0] + bar[2] + 8.0)).abs() < 1.0, "transform bar {tf_bar:?} beside {bar:?}");
+
+        // Rotate CW (0 -> 1) via UI button click swaps intrinsic size [8, 4] -> [4, 8].
+        let _cw = rect(&rt, "image-preview-rotate-cw");
+        rt.click("image-preview-rotate-cw");
+        frames(&mut rt);
+        rt.update(|s, _| {
+            let lb = s.preview.as_ref().unwrap();
+            assert_eq!(lb.transform.quarter_turns, 1);
+            let Shown::Image(base) = &lb.shown else { panic!("expected image") };
+            assert_eq!(active_image(lb, base).intrinsic_size(), Some([4.0, 8.0]));
+        });
+
+        // Rotate CCW (1 -> 0) via UI button click restores [8, 4].
+        let _ccw = rect(&rt, "image-preview-rotate-ccw");
+        rt.click("image-preview-rotate-ccw");
+        frames(&mut rt);
+        rt.update(|s, _| {
+            let lb = s.preview.as_ref().unwrap();
+            assert_eq!(lb.transform.quarter_turns, 0);
+            let Shown::Image(base) = &lb.shown else { panic!("expected image") };
+            assert_eq!(active_image(lb, base).intrinsic_size(), Some([8.0, 4.0]));
+        });
+
+        // Keyboard `r` / `Shift+R` rotate CW and CCW cleanly.
+        rt.key(KeyEvent { key: Key::Text("r".into()), mods: Mods::default() });
+        frames(&mut rt);
+        assert_eq!(rt.state.preview.as_ref().unwrap().transform.quarter_turns, 1);
+        rt.key(KeyEvent {
+            key: Key::Text("R".into()),
+            mods: Mods { shift: true, ..Mods::default() },
+        });
+        frames(&mut rt);
+        assert_eq!(rt.state.preview.as_ref().unwrap().transform.quarter_turns, 0);
+
+        // Fill -> manual zoom-out (`0` / fit) clears fill_mode in tick -> single Fill click re-fills!
+        rt.update(|s, _| {
+            s.settings.animations = false;
+            s.preview_zoom.set_reduced_motion(true);
+        });
+        let _fill_btn = rect(&rt, "image-preview-fill-fit");
+        rt.click("image-preview-fill-fit");
+        frames(&mut rt);
+        rt.update(|s, tx| {
+            let lb = s.preview.as_ref().unwrap();
+            assert!(lb.transform.fill_mode);
+            assert!(s.preview_zoom.zoomed());
+            // Manual zoom reset (e.g., `0` / `-` / `Escape` / double-click / Ctrl+Wheel).
+            s.preview_zoom.fit(tx);
+            let _ = tick(s, 0.2, tx);
+            assert!(!s.preview_zoom.zoomed());
+            assert!(!s.preview.as_ref().unwrap().transform.fill_mode, "tick must clear stale fill_mode when unzoomed");
+        });
+        frames(&mut rt);
+        let _fill_btn2 = rect(&rt, "image-preview-fill-fit");
+        rt.click("image-preview-fill-fit");
+        frames(&mut rt);
+        assert!(rt.state.preview.as_ref().unwrap().transform.fill_mode, "single Fill click must re-fill after manual zoom out");
+        assert!(rt.state.preview_zoom.zoomed());
+
+        // Save dialog options include CB_OPEN_AFTER_SAVE defaulting to `false`, and `webp_saved` clears `open_after_save`.
+        rt.update(|s, _| {
+            let lb = s.preview.as_ref().unwrap();
+            let opts = save_webp_dialog_options(lb).expect("save options available for ready image");
+            assert_eq!(opts.checkboxes.len(), 1);
+            assert_eq!(opts.checkboxes[0].id, CB_OPEN_AFTER_SAVE);
+            assert!(!opts.checkboxes[0].checked, "Open after saving must default to false");
+            let seq = lb.seq;
+            let lb_mut = s.preview.as_mut().unwrap();
+            lb_mut.open_after_save = true;
+            webp_saved(s, seq, dir.join("out.webp"), Err("disk full".into()));
+            assert!(!s.preview.as_ref().unwrap().open_after_save);
+        });
+
+        // Stepping resets PreviewTransform back to (0, false).
+        rt.update(|s, _| rotate(s, 1));
+        rt.update(|s, _| step(s, 1));
+        rt.update(|s, _| {
+            let lb = s.preview.as_ref().unwrap();
+            assert_eq!(lb.transform, crate::preview_svg::PreviewTransform::new());
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cloud_image_failure_uses_fetch_keyed_and_retry_evicts_failed_handle() {
+        let srv = openexplorer_remote::Server {
+            id: "oe-test-retry-nonexistent-id".into(),
+            name: "WebDAV".into(),
+            protocol: openexplorer_remote::Protocol::Dav,
+            brand: None,
+            host: "127.0.0.1".into(),
+            port: 1,
+            user: String::new(),
+            root: "/".into(),
+            key: None,
+            host_key: None,
+            cert: None,
+            connections: 1,
+            implicit: false,
+            base_id: String::new(),
+            base_path: Vec::new(),
+            base: None,
+        };
+        let mut s = init();
+        s.previews.start(ImageCache::new(Arc::new(|| {})));
+        s.waker = Some(Arc::new(|| {}));
+        s.panes[0] = Pane::new(Location::Server {
+            server: Box::new(srv),
+            path: vec!["photos".into()],
+            find: None,
+        });
+        s.panes[0].set_entries(Ok(vec![entry("cloud.png")]));
+        s.panes[0].cursor = Some("cloud.png".into());
+        s.panes[0].selected = ["cloud.png".to_string()].into();
+
+        assert!(open(&mut s, 0));
+        let first_id = match &s.preview.as_ref().unwrap().shown {
+            Shown::Image(img) => img.id(),
+            other => panic!("expected Shown::Image via fetch_keyed_with_limits, got failed={}", matches!(other, Shown::Failed(_))),
+        };
+        // Wait for the background fetch against invalid port 1 to fail.
+        for _ in 0..200 {
+            crate::poll(&mut s, 0.0, &mut Tx::default());
+            if matches!(&s.preview.as_ref().unwrap().shown, Shown::Image(img) if img.is_ready()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let mut rt = rune::Runtime::new(s, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+        rt.frame(0.0);
+        let retry_btn = rect(&rt, "image-preview-retry");
+        assert!(retry_btn[2] > 0.0 && retry_btn[3] > 0.0, "Retry button must render on failed cloud image");
+
+        // Clicking Retry evicts the failed entry and starts a fresh fetch (same key, new State handle).
+        rt.update(|s, _| {
+            let Shown::Image(failed_img) = &s.preview.as_ref().unwrap().shown else { panic!("expected image") };
+            assert!(failed_img.error().is_some());
+            assert_eq!(failed_img.id(), first_id);
+        });
+        rt.click("image-preview-retry");
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, _| {
+            let lb = s.preview.as_ref().unwrap();
+            assert_eq!(lb.seq, 2);
+            let Shown::Image(new_img) = &lb.shown else { panic!("expected re-fetched Shown::Image") };
+            assert_eq!(new_img.id(), first_id);
         });
     }
 }
