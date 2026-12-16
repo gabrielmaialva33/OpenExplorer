@@ -524,6 +524,316 @@ pub(crate) fn trash_context() -> trash::TrashContext {
     }
 }
 
+/// Whether `name` is a Windows reserved DOS device name (such as `CON`, `PRN`, `AUX`, `NUL`,
+/// `COM1`..`COM9`, `LPT1`..`LPT9`, with or without an extension).
+#[allow(dead_code)]
+pub fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+}
+
+/// Why `name` cannot be used for a new file (or extracted archive entry): applies
+/// [`invalid_name`] plus rejects trailing dots/spaces and Windows reserved device names.
+#[allow(dead_code)]
+pub fn invalid_file_name(name: &str) -> Option<String> {
+    if let Some(why) = invalid_name(name) {
+        return Some(why);
+    }
+    if name.ends_with(['.', ' ']) || name.trim().ends_with('.') || is_windows_reserved_name(name.trim()) {
+        return Some(t!("ops.that_name_isnt_allowed").into());
+    }
+    None
+}
+
+/// Creates an empty 0-byte file inside `dir` atomically (`create_new(true)`), refusing invalid
+/// or reserved names and existing files without overwriting.
+#[allow(dead_code)]
+pub fn new_file(dir: &Path, name: &str) -> Result<PathBuf, String> {
+    if let Some(why) = invalid_file_name(name) {
+        return Err(why);
+    }
+    let clean = name.trim();
+    let path = dir.join(clean);
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        Ok(_) => Ok(path),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(tr!("ops.theres_already_an_item_named_trim_here", trim = clean)),
+        Err(e) => Err(tr!("common.couldnt_write_the_file_error", error = e)),
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CommandSpec {
+    pub program: String,
+    pub args: Vec<std::ffi::OsString>,
+    pub current_dir: Option<PathBuf>,
+    pub new_console: bool,
+}
+
+impl CommandSpec {
+    fn spawn(&self) -> std::io::Result<std::process::Child> {
+        let mut cmd = std::process::Command::new(&self.program);
+        cmd.args(&self.args);
+        if let Some(dir) = &self.current_dir {
+            cmd.current_dir(dir);
+        }
+        #[cfg(windows)]
+        if self.new_console {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+            cmd.creation_flags(CREATE_NEW_CONSOLE);
+        }
+        cmd.spawn()
+    }
+}
+
+#[cfg(any(windows, test))]
+#[allow(dead_code)]
+pub(crate) fn windows_terminal_commands(dir: &Path) -> Vec<CommandSpec> {
+    let mut cmds = vec![
+        CommandSpec {
+            program: "wt.exe".into(),
+            args: vec!["-d".into(), dir.as_os_str().to_os_string()],
+            current_dir: None,
+            new_console: false,
+        },
+        CommandSpec {
+            program: "pwsh.exe".into(),
+            args: Vec::new(),
+            current_dir: Some(dir.to_path_buf()),
+            new_console: true,
+        },
+        CommandSpec {
+            program: "powershell.exe".into(),
+            args: Vec::new(),
+            current_dir: Some(dir.to_path_buf()),
+            new_console: true,
+        },
+    ];
+    // `cmd.exe` rejects UNC working directories (`\\server\share`, `\\wsl.localhost\...`).
+    if crate::network::unc(dir).is_none() {
+        cmds.push(CommandSpec {
+            program: "cmd.exe".into(),
+            args: Vec::new(),
+            current_dir: Some(dir.to_path_buf()),
+            new_console: true,
+        });
+    }
+    cmds
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[allow(dead_code)]
+pub(crate) fn macos_terminal_commands(dir: &Path) -> Vec<CommandSpec> {
+    vec![CommandSpec {
+        program: "open".into(),
+        args: vec!["-a".into(), "Terminal".into(), dir.as_os_str().to_os_string()],
+        current_dir: None,
+        new_console: false,
+    }]
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+#[allow(dead_code)]
+pub(crate) fn linux_terminal_commands(dir: &Path, env_terminal: Option<&str>) -> Vec<CommandSpec> {
+    let mut programs: Vec<String> = Vec::new();
+    if let Some(term) = env_terminal.map(str::trim).filter(|s| !s.is_empty()) {
+        programs.push(term.to_string());
+    }
+    for fallback in ["x-terminal-emulator", "gnome-terminal", "konsole", "alacritty", "kitty", "xterm"] {
+        if !programs.iter().any(|p| p == fallback) {
+            programs.push(fallback.to_string());
+        }
+    }
+    programs
+        .into_iter()
+        .map(|program| CommandSpec {
+            program,
+            args: Vec::new(),
+            current_dir: Some(dir.to_path_buf()),
+            new_console: false,
+        })
+        .collect()
+}
+
+/// Opens an interactive OS terminal whose working directory is `dir` (non-blocking).
+#[allow(dead_code)]
+pub fn open_in_terminal(dir: &Path) -> Result<(), String> {
+    if crate::network::is_server(dir) {
+        return Err(t!("actions.these_are_the_computers_shared").into());
+    }
+    if !dir.is_dir() {
+        return Err(tr!("address.couldnt_find_path", path = dir.display()));
+    }
+    let specs = {
+        #[cfg(windows)]
+        {
+            windows_terminal_commands(dir)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            macos_terminal_commands(dir)
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let env_term = std::env::var("TERMINAL").ok();
+            linux_terminal_commands(dir, env_term.as_deref())
+        }
+    };
+    let mut last_err = None;
+    for spec in specs {
+        match spec.spawn() {
+            Ok(_) => return Ok(()),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(tr!(
+        "common.couldnt_open_local_error",
+        local = dir.display(),
+        error = last_err.map_or_else(|| "no terminal found".to_string(), |e| e.to_string())
+    ))
+}
+
+#[cfg(any(windows, test))]
+#[allow(dead_code)]
+pub(crate) fn windows_reveal_command(path: &Path) -> CommandSpec {
+    // Pass `/select,<path>` without literal quotes so CreateProcess handles spaces cleanly;
+    // drive/share roots with no parent open directly.
+    let arg = if path.parent().is_none() {
+        path.as_os_str().to_os_string()
+    } else {
+        let mut s = std::ffi::OsString::from("/select,");
+        s.push(path.as_os_str());
+        s
+    };
+    CommandSpec {
+        program: "explorer.exe".into(),
+        args: vec![arg],
+        current_dir: None,
+        new_console: false,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[allow(dead_code)]
+pub(crate) fn macos_reveal_command(path: &Path) -> CommandSpec {
+    CommandSpec {
+        program: "open".into(),
+        args: vec!["-R".into(), path.as_os_str().to_os_string()],
+        current_dir: None,
+        new_console: false,
+    }
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn file_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::from("file://");
+    for b in raw.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => out.push(*b as char),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+#[allow(dead_code)]
+pub(crate) fn linux_reveal_commands(path: &Path) -> (CommandSpec, CommandSpec) {
+    let dbus = CommandSpec {
+        program: "dbus-send".into(),
+        args: vec![
+            "--session".into(),
+            "--print-reply".into(),
+            "--dest=org.freedesktop.FileManager1".into(),
+            "/org/freedesktop/FileManager1".into(),
+            "org.freedesktop.FileManager1.ShowItems".into(),
+            format!("array:string:{}", file_uri(path)).into(),
+            "string:".into(),
+        ],
+        current_dir: None,
+        new_console: false,
+    };
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(path);
+    let xdg = CommandSpec {
+        program: "xdg-open".into(),
+        args: vec![parent.as_os_str().to_os_string()],
+        current_dir: None,
+        new_console: false,
+    };
+    (dbus, xdg)
+}
+
+/// Reveals `path` inside the system's native file manager (Explorer, Finder, or Linux FileManager1 / xdg-open).
+#[allow(dead_code)]
+pub fn reveal_in_os(path: &Path) -> Result<(), String> {
+    if crate::network::is_server(path) {
+        return Err(t!("actions.these_are_the_computers_shared").into());
+    }
+    #[cfg(windows)]
+    {
+        windows_reveal_command(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| tr!("common.couldnt_open_local_error", local = path.display(), error = e))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_reveal_command(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| tr!("common.couldnt_open_local_error", local = path.display(), error = e))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let (dbus, xdg) = linux_reveal_commands(path);
+        let mut cmd = std::process::Command::new(&dbus.program);
+        cmd.args(&dbus.args);
+        if cmd.output().is_ok_and(|out| out.status.success()) {
+            return Ok(());
+        }
+        xdg.spawn()
+            .map(|_| ())
+            .map_err(|e| tr!("common.couldnt_open_local_error", local = path.display(), error = e))
+    }
+}
+
+/// Opens `dir` itself in the system's native file manager (used for empty-space context menu).
+#[allow(dead_code)]
+pub fn open_folder_in_os(dir: &Path) -> Result<(), String> {
+    if crate::network::is_server(dir) {
+        return Err(t!("actions.these_are_the_computers_shared").into());
+    }
+    #[cfg(windows)]
+    let spec = CommandSpec {
+        program: "explorer.exe".into(),
+        args: vec![dir.as_os_str().to_os_string()],
+        current_dir: None,
+        new_console: false,
+    };
+    #[cfg(target_os = "macos")]
+    let spec = CommandSpec {
+        program: "open".into(),
+        args: vec![dir.as_os_str().to_os_string()],
+        current_dir: None,
+        new_console: false,
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let spec = CommandSpec {
+        program: "xdg-open".into(),
+        args: vec![dir.as_os_str().to_os_string()],
+        current_dir: None,
+        new_console: false,
+    };
+    spec.spawn()
+        .map(|_| ())
+        .map_err(|e| tr!("common.couldnt_open_local_error", local = dir.display(), error = e))
+}
+
 /// Sends files and folders to the Recycle Bin, where they can be restored.
 pub fn to_recycle_bin(paths: &[PathBuf]) -> Result<(), String> {
     trash_context().delete_all(paths).map_err(|e| tr!("ops.couldnt_move_to_the_recycle", error = e))
@@ -4159,5 +4469,82 @@ mod tests {
     fn trash_context_uses_ns_file_manager_on_macos() {
         use trash::macos::{DeleteMethod, TrashContextExtMacos};
         assert!(matches!(trash_context().delete_method(), DeleteMethod::NsFileManager));
+    }
+
+    #[test]
+    fn new_file_creates_atomically_and_rejects_reserved_or_existing() {
+        let d = scratch("new-file");
+        let created = new_file(&d, "notas.txt").unwrap();
+        assert_eq!(created, d.join("notas.txt"));
+        assert_eq!(std::fs::metadata(&created).unwrap().len(), 0);
+        // Dotfiles like `.gitignore` are valid file names.
+        assert!(new_file(&d, ".gitignore").unwrap().is_file());
+        // Existing file is never overwritten or truncated.
+        std::fs::write(&created, "keep-me").unwrap();
+        assert!(new_file(&d, "notas.txt").is_err());
+        assert_eq!(std::fs::read_to_string(&created).unwrap(), "keep-me");
+        // Invalid characters, trailing dots/spaces, and Windows reserved device names are refused.
+        for bad in ["", "   ", ".", "..", "a/b", r"a\b", "a:b", "foo.", "foo ", "CON", "con.txt", "LPT1", "com9.log", "NUL"] {
+            assert!(new_file(&d, bad).is_err(), "expected {bad:?} to be rejected");
+        }
+        assert!(new_file(&d, "Console.txt").is_ok());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn terminal_command_builders_skip_cmd_on_unc_and_respect_platforms() {
+        let local = Path::new(if cfg!(windows) { r"C:\Users\Ana" } else { "/tmp/ana" });
+        let win_local = windows_terminal_commands(local);
+        assert_eq!(win_local[0].program, "wt.exe");
+        assert_eq!(win_local[0].args, vec![std::ffi::OsString::from("-d"), local.as_os_str().to_os_string()]);
+        assert!(win_local.iter().any(|c| c.program == "cmd.exe"));
+        assert!(win_local.iter().all(|c| c.program == "wt.exe" || c.current_dir.as_deref() == Some(local)));
+
+        // `std::path::Path` only parses `\\server\share\...` UNC prefixes on Windows.
+        if cfg!(windows) {
+            let unc = Path::new(r"\\wsl.localhost\Ubuntu\home");
+            let win_unc = windows_terminal_commands(unc);
+            assert_eq!(win_unc[0].program, "wt.exe");
+            assert!(win_unc.iter().any(|c| c.program == "pwsh.exe"));
+            assert!(!win_unc.iter().any(|c| c.program == "cmd.exe"), "cmd.exe must be skipped on UNC paths");
+        }
+
+        let mac = macos_terminal_commands(local);
+        assert_eq!(mac.len(), 1);
+        assert_eq!(mac[0].program, "open");
+        assert_eq!(mac[0].args, vec![std::ffi::OsString::from("-a"), std::ffi::OsString::from("Terminal"), local.as_os_str().to_os_string()]);
+
+        let linux = linux_terminal_commands(local, Some("wezterm"));
+        assert_eq!(linux[0].program, "wezterm");
+        assert_eq!(linux[0].current_dir.as_deref(), Some(local));
+        assert!(linux.iter().any(|c| c.program == "x-terminal-emulator"));
+        assert!(linux.iter().any(|c| c.program == "xterm"));
+    }
+
+    #[test]
+    fn reveal_command_builders_format_platform_args_without_quotes() {
+        let item = Path::new(if cfg!(windows) { r"C:\My Docs\report final.pdf" } else { "/tmp/My Docs/report final.pdf" });
+        let win = windows_reveal_command(item);
+        assert_eq!(win.program, "explorer.exe");
+        assert_eq!(win.args.len(), 1);
+        let win_arg = win.args[0].to_string_lossy();
+        assert!(win_arg.starts_with("/select,"));
+        assert!(!win_arg.contains('"'), "must not embed literal quotes in /select arg: {win_arg}");
+        assert!(win_arg.ends_with("report final.pdf"));
+
+        let root = Path::new(if cfg!(windows) { r"C:\" } else { "/" });
+        let win_root = windows_reveal_command(root);
+        assert_eq!(win_root.args, vec![root.as_os_str().to_os_string()]);
+
+        let mac = macos_reveal_command(item);
+        assert_eq!(mac.program, "open");
+        assert_eq!(mac.args, vec![std::ffi::OsString::from("-R"), item.as_os_str().to_os_string()]);
+
+        let (dbus, xdg) = linux_reveal_commands(Path::new("/tmp/My Docs/report final.pdf"));
+        assert_eq!(dbus.program, "dbus-send");
+        assert!(dbus.args.iter().any(|a| a == "org.freedesktop.FileManager1.ShowItems"));
+        assert!(dbus.args.iter().any(|a| a == "array:string:file:///tmp/My%20Docs/report%20final.pdf"));
+        assert_eq!(xdg.program, "xdg-open");
+        assert_eq!(xdg.args, vec![std::ffi::OsString::from("/tmp/My Docs")]);
     }
 }

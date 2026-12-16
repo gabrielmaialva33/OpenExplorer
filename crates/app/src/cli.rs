@@ -55,6 +55,9 @@ pub fn handles(args: &[String]) -> bool {
                 | "speedtest"
                 | "mkdir"
                 | "open-with"
+                | "touch"
+                | "extract"
+                | "compress"
                 | "copy"
                 | "copyto"
                 | "move"
@@ -233,6 +236,9 @@ enum HelpTopic {
     Speedtest,
     Mkdir,
     OpenWith,
+    Touch,
+    Extract,
+    Compress,
     Copy,
     CopyTo,
     Move,
@@ -265,6 +271,9 @@ enum Command {
     Speedtest { target: String, size: u64, files: usize, transfers: Option<u8>, json: bool },
     Mkdir { path: String },
     OpenWith { app: String, paths: Vec<String> },
+    Touch { paths: Vec<String> },
+    Extract { archive: String, dest: Option<String>, here: bool },
+    Compress { sources: Vec<String>, dest: String },
     Copy { source: String, dest: String, transfers: Option<u8>, verbose: bool, progress: bool, update: bool, json: bool },
     CopyTo { source: String, dest: String, transfers: Option<u8>, verbose: bool, progress: bool, update: bool, json: bool },
     Move { source: String, dest: String, transfers: Option<u8>, verbose: bool, progress: bool, update: bool, dry_run: bool, json: bool },
@@ -342,6 +351,9 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 Some("speedtest") => HelpTopic::Speedtest,
                 Some("mkdir") => HelpTopic::Mkdir,
                 Some("open-with") => HelpTopic::OpenWith,
+                Some("touch") => HelpTopic::Touch,
+                Some("extract") => HelpTopic::Extract,
+                Some("compress") => HelpTopic::Compress,
                 Some("copy") => HelpTopic::Copy,
                 Some("copyto") => HelpTopic::CopyTo,
                 Some("move") => HelpTopic::Move,
@@ -445,6 +457,27 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 return Ok(Command::Help(HelpTopic::OpenWith));
             }
             parse_open_with_args(rest)
+        }
+        "touch" => {
+            if rest.iter().any(|a| help_flag(a)) {
+                return Ok(Command::Help(HelpTopic::Touch));
+            }
+            let paths = parse_touch_args(rest)?;
+            Ok(Command::Touch { paths })
+        }
+        "extract" => {
+            if rest.iter().any(|a| help_flag(a)) {
+                return Ok(Command::Help(HelpTopic::Extract));
+            }
+            let (archive, dest, here) = parse_extract_args(rest)?;
+            Ok(Command::Extract { archive, dest, here })
+        }
+        "compress" => {
+            if rest.iter().any(|a| help_flag(a)) {
+                return Ok(Command::Help(HelpTopic::Compress));
+            }
+            let (sources, dest) = parse_compress_args(rest)?;
+            Ok(Command::Compress { sources, dest })
         }
         "copy" => {
             if rest.iter().any(|a| help_flag(a)) {
@@ -835,6 +868,63 @@ fn parse_open_with_args(rest: &[String]) -> Result<Command, String> {
     Ok(Command::OpenWith { app, paths: positional })
 }
 
+fn parse_touch_args(rest: &[String]) -> Result<Vec<String>, String> {
+    let mut paths = Vec::new();
+    for arg in rest {
+        if arg.starts_with('-') {
+            return Err(tr!("cli.unknown_flag", flag = arg));
+        }
+        paths.push(arg.clone());
+    }
+    if paths.is_empty() {
+        return Err(err_missing_arg("touch"));
+    }
+    Ok(paths)
+}
+
+fn parse_extract_args(rest: &[String]) -> Result<(String, Option<String>, bool), String> {
+    let mut here = false;
+    let mut positional = Vec::new();
+    for arg in rest {
+        match arg.as_str() {
+            "--here" => here = true,
+            s if s.starts_with('-') => return Err(tr!("cli.unknown_flag", flag = s)),
+            _ => positional.push(arg.clone()),
+        }
+    }
+    if positional.is_empty() {
+        return Err(err_missing_arg("extract"));
+    }
+    if positional.len() > 2 {
+        return Err(err_too_many_args("extract"));
+    }
+    let archive = positional.remove(0);
+    let dest = positional.pop();
+    if here && dest.is_some() {
+        return Err(t!("cli.extract_here_and_dest").into());
+    }
+    Ok((archive, dest, here))
+}
+
+fn parse_compress_args(rest: &[String]) -> Result<(Vec<String>, String), String> {
+    let mut positional = Vec::new();
+    for arg in rest {
+        if arg.starts_with('-') {
+            return Err(tr!("cli.unknown_flag", flag = arg));
+        }
+        positional.push(arg.clone());
+    }
+    if positional.len() < 2 {
+        return Err(err_missing_arg("compress"));
+    }
+    let dest = positional.pop().unwrap();
+    let lower = dest.to_ascii_lowercase();
+    if !lower.ends_with(".zip") {
+        return Err(tr!("cli.compress_needs_zip", path = &dest));
+    }
+    Ok((positional, dest))
+}
+
 fn parse_transfers(raw: &str) -> Result<u8, String> {
     match raw.parse::<u8>() {
         Ok(n) if (1..=MAX_AT_ONCE).contains(&n) => Ok(n),
@@ -875,6 +965,9 @@ fn help_text_with(topic: HelpTopic, name: &str) -> String {
         HelpTopic::Speedtest => tr!("cli.help_speedtest", name, max = MAX_AT_ONCE),
         HelpTopic::Mkdir => tr!("cli.help_mkdir", name),
         HelpTopic::OpenWith => tr!("cli.help_open_with", name),
+        HelpTopic::Touch => tr!("cli.help_touch", name),
+        HelpTopic::Extract => tr!("cli.help_extract", name),
+        HelpTopic::Compress => tr!("cli.help_compress", name),
         HelpTopic::Copy => tr!("cli.help_copy", name, max = MAX_AT_ONCE),
         HelpTopic::CopyTo => tr!("cli.help_copyto", name, max = MAX_AT_ONCE),
         HelpTopic::Move => tr!("cli.help_move", name, max = MAX_AT_ONCE),
@@ -1179,6 +1272,27 @@ fn execute(s: &mut State, cmd: Command, out: &mut dyn Write, err: &mut dyn Write
             }
         },
         Command::OpenWith { app, paths } => match cmd_open_with(&app, &paths) {
+            Ok(()) => EXIT_OK,
+            Err(e) => {
+                let _ = writeln!(err, "{e}");
+                EXIT_ERR
+            }
+        },
+        Command::Touch { paths } => match cmd_touch(s, &paths) {
+            Ok(()) => EXIT_OK,
+            Err(e) => {
+                let _ = writeln!(err, "{e}");
+                EXIT_ERR
+            }
+        },
+        Command::Extract { archive, dest, here } => match cmd_extract(s, &archive, dest.as_deref(), here) {
+            Ok(()) => EXIT_OK,
+            Err(e) => {
+                let _ = writeln!(err, "{e}");
+                EXIT_ERR
+            }
+        },
+        Command::Compress { sources, dest } => match cmd_compress(s, &sources, &dest) {
             Ok(()) => EXIT_OK,
             Err(e) => {
                 let _ = writeln!(err, "{e}");
@@ -1541,16 +1655,32 @@ fn check_dest_relation(from_loc: &Location, src_is_dir: bool, dest_loc: &Locatio
 /// Resolves a path to its exact `(parent_loc, entry)` for single-item operations (`deletefile`, `purge`).
 /// Refuses root locations (`C:\`, `/`, remote roots, Drive space roots) with a clear error.
 fn resolve_item(s: &mut State, raw: &str) -> Result<(Location, Entry), String> {
+    resolve_item_inner(s, raw, true)
+}
+
+fn resolve_item_for_archive(s: &mut State, raw: &str) -> Result<(Location, Entry), String> {
+    resolve_item_inner(s, raw, false)
+}
+
+fn root_refusal(raw: &str, for_delete: bool) -> String {
+    if for_delete {
+        tr!("cli.cant_delete_root", path = raw)
+    } else {
+        tr!("cli.invalid_archive_source", path = raw)
+    }
+}
+
+fn resolve_item_inner(s: &mut State, raw: &str, for_delete: bool) -> Result<(Location, Entry), String> {
     match parse_spec(raw) {
         PathSpec::Local(local) => {
             let path = parse_local_path(local)?;
             if path.parent().is_none() || path.file_name().is_none() {
-                return Err(tr!("cli.cant_delete_root", path = raw));
+                return Err(root_refusal(raw, for_delete));
             }
             if let Some((_, share)) = crate::network::unc(&path)
                 && share.is_empty()
             {
-                return Err(tr!("cli.cant_delete_root", path = raw));
+                return Err(root_refusal(raw, for_delete));
             }
             let Reached { loc, reveal } = address::reach_local(&path)?;
             match reveal {
@@ -1567,7 +1697,7 @@ fn resolve_item(s: &mut State, raw: &str) -> Result<(Location, Entry), String> {
                         return Err(tr!("cli.unsupported_location", path = raw));
                     };
                     let Some(parent_dir) = dir.parent().filter(|_| dir.file_name().is_some()) else {
-                        return Err(tr!("cli.cant_delete_root", path = raw));
+                        return Err(root_refusal(raw, for_delete));
                     };
                     let entry = entry_from_local_file(&dir)?;
                     Ok((Location::Local(parent_dir.to_path_buf()), entry))
@@ -1595,7 +1725,7 @@ fn resolve_item(s: &mut State, raw: &str) -> Result<(Location, Entry), String> {
                                 return Err(tr!("cli.unsupported_location", path = raw));
                             };
                             let Some((folder_id, _)) = path.pop() else {
-                                return Err(tr!("cli.cant_delete_root", path = raw));
+                                return Err(root_refusal(raw, for_delete));
                             };
                             let parent = Location::Drive { email, space, path };
                             let entries = list_pane(s, parent.clone())?;
@@ -1615,7 +1745,7 @@ fn resolve_item(s: &mut State, raw: &str) -> Result<(Location, Entry), String> {
                     // Named with other capitals, refused all the same (see `opened_typed`).
                     opened_typed(s, servers::folder(&server, segs.clone()), raw)?;
                     let Some(last) = segs.pop() else {
-                        return Err(tr!("cli.cant_delete_root", path = raw));
+                        return Err(root_refusal(raw, for_delete));
                     };
                     let (_, server, mut segs) = split_place(opened_typed(s, servers::folder(&server, segs), raw)?, raw)?;
                     segs.push(last);
@@ -2895,6 +3025,287 @@ fn cmd_sync(s: &mut State, source: &str, dest: &str, opts: SyncOpts, out: &mut d
 
 fn cmd_mkdir(s: &mut State, path: &str) -> Result<(), String> {
     ensure_folder(s, path).map(|_| ())
+}
+
+struct CliTempDir(PathBuf);
+
+impl CliTempDir {
+    fn new(prefix: &str) -> Result<Self, String> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|e| tr!("common.couldnt_create_the_temporary_folder", error = e))?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for CliTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn resolve_new_file_parent(s: &mut State, raw: &str) -> Result<(Location, String), String> {
+    match parse_spec(raw) {
+        PathSpec::Local(local) => {
+            let path = parse_local_path(local)?;
+            let Some(parent) = path.parent() else {
+                return Err(tr!("cli.invalid_dest_path", path = raw));
+            };
+            let Some(leaf) = path.file_name().and_then(|n| n.to_str()) else {
+                return Err(tr!("cli.invalid_dest_path", path = raw));
+            };
+            if let Some(why) = crate::ops::invalid_file_name(leaf) {
+                return Err(why);
+            }
+            if !parent.is_dir() {
+                return Err(tr!("cli.path_not_found", path = parent.display()));
+            }
+            let reached = address::reach_local(parent)?;
+            Ok((reached.loc, leaf.to_string()))
+        }
+        PathSpec::Remote { name, path } => {
+            let trimmed = path.trim_start_matches('/');
+            if trimmed.is_empty() || path.ends_with(['/', '\\']) {
+                return Err(tr!("cli.invalid_dest_path", path = raw));
+            }
+            let (parent_rel, leaf) = match trimmed.rsplit_once('/') {
+                Some((p, l)) => (p, l),
+                None => ("", trimmed),
+            };
+            let trimmed_leaf = leaf.trim();
+            if trimmed_leaf.is_empty()
+                || trimmed_leaf != leaf
+                || trimmed_leaf == "."
+                || trimmed_leaf == ".."
+                || trimmed_leaf.contains('\\')
+            {
+                return Err(tr!("cli.invalid_dest_path", path = raw));
+            }
+            let remote = find_remote(s, name)?;
+            let parent_loc = match remote.kind {
+                RemoteKind::Drive { email } => {
+                    if parent_rel.is_empty() {
+                        Location::drive(&email, Space::MyDrive)
+                    } else {
+                        let way = drive_way(&email, parent_rel)?;
+                        let drive = drive_for(s, &email)?;
+                        let Reached { loc, reveal } = address::reach_drive(&drive, email, way)?;
+                        if reveal.is_some() {
+                            return Err(tr!("cli.dest_is_file", path = raw));
+                        }
+                        loc
+                    }
+                }
+                RemoteKind::Server(server) => {
+                    let loc = server_location(&server, parent_rel, raw)?;
+                    if !parent_rel.is_empty() {
+                        let Some((_, remote_dir)) = servers::target(&loc) else {
+                            return Err(tr!("cli.cant_create_here", path = raw));
+                        };
+                        let stat = servers::with(&s.servers.pool, &server, |c| {
+                            c.stat(&remote_dir).map_err(|e| e.to_string())
+                        })?;
+                        match stat {
+                            Some(item) if item.is_dir => {}
+                            Some(_) => return Err(tr!("cli.dest_is_file", path = raw)),
+                            None => return Err(tr!("cli.path_not_found", path = parent_rel)),
+                        }
+                    }
+                    loc
+                }
+            };
+            if actions::in_any_trash(&parent_loc) || !actions::editable(&parent_loc) {
+                return Err(tr!("cli.cant_create_here", path = raw));
+            }
+            Ok((parent_loc, trimmed_leaf.to_string()))
+        }
+    }
+}
+
+fn cmd_touch(s: &mut State, paths: &[String]) -> Result<(), String> {
+    // Preflight all target paths and check existing targets before creating any file.
+    let mut plan = Vec::with_capacity(paths.len());
+    let mut seen_local = HashSet::new();
+    for raw in paths {
+        let (parent_loc, leaf) = resolve_new_file_parent(s, raw)?;
+        match &parent_loc {
+            Location::Local(dir) => {
+                let target = dir.join(&leaf);
+                let key = if crate::ops::IGNORES_CASE {
+                    target.to_string_lossy().to_lowercase()
+                } else {
+                    target.to_string_lossy().into_owned()
+                };
+                if target.exists() || !seen_local.insert(key) {
+                    return Err(tr!("cli.touch_exists", path = raw));
+                }
+            }
+            Location::Drive { email, .. } => {
+                let Some((_, parent_id)) = actions::drive_folder(&parent_loc) else {
+                    return Err(tr!("cli.cant_create_here", path = raw));
+                };
+                let shared_drive = actions::drive_shared_id(&parent_loc);
+                let typed_name = crate::model::typed(&leaf);
+                let drive = drive_for(s, email)?;
+                if drive
+                    .child_named(&parent_id, shared_drive.as_deref(), &typed_name)?
+                    .is_some()
+                {
+                    return Err(tr!("cli.touch_exists", path = raw));
+                }
+            }
+            Location::Server { .. } => {
+                let Some((sv, dir)) = servers::target(&parent_loc) else {
+                    return Err(tr!("cli.cant_create_here", path = raw));
+                };
+                servers::with(&s.servers.pool, sv, |c| {
+                    if c.stat(&servers::child(&dir, &leaf))
+                        .map_err(|e| e.to_string())?
+                        .is_some()
+                    {
+                        return Err(tr!("cli.touch_exists", path = raw));
+                    }
+                    Ok(())
+                })?;
+            }
+            _ => return Err(tr!("cli.cant_create_here", path = raw)),
+        }
+        plan.push((raw.as_str(), parent_loc, leaf));
+    }
+
+    for (raw, parent_loc, leaf) in plan {
+        match &parent_loc {
+            Location::Local(dir) => {
+                let target = dir.join(&leaf);
+                if target.exists() {
+                    return Err(tr!("cli.touch_exists", path = raw));
+                }
+                crate::ops::new_file(dir, &leaf)?;
+            }
+            Location::Drive { email, .. } => {
+                let Some((_, parent_id)) = actions::drive_folder(&parent_loc) else {
+                    return Err(tr!("cli.cant_create_here", path = raw));
+                };
+                let shared_drive = actions::drive_shared_id(&parent_loc);
+                let typed_name = crate::model::typed(&leaf);
+                let drive = drive_for(s, email)?;
+                if drive
+                    .child_named(&parent_id, shared_drive.as_deref(), &typed_name)?
+                    .is_some()
+                {
+                    return Err(tr!("cli.touch_exists", path = raw));
+                }
+                let stage = CliTempDir::new("oe-cli-touch")?;
+                let empty = stage.path().join("empty");
+                std::fs::File::create(&empty)
+                    .map_err(|e| tr!("common.couldnt_write_the_file_error", error = e))?;
+                drive.upload(&empty, &parent_id, &typed_name, &mut |_| true)?;
+            }
+            Location::Server { .. } => {
+                let Some((sv, dir)) = servers::target(&parent_loc) else {
+                    return Err(tr!("cli.cant_create_here", path = raw));
+                };
+                servers::with(&s.servers.pool, sv, |c| {
+                    if c.stat(&servers::child(&dir, &leaf))
+                        .map_err(|e| e.to_string())?
+                        .is_some()
+                    {
+                        return Err(tr!("cli.touch_exists", path = raw));
+                    }
+                    servers::create_empty_file_on_conn(c, &dir, &leaf, &crate::model::shown(&leaf))?;
+                    Ok(())
+                })?;
+            }
+            _ => return Err(tr!("cli.cant_create_here", path = raw)),
+        }
+    }
+    Ok(())
+}
+
+fn cmd_extract(s: &mut State, archive: &str, dest: Option<&str>, here: bool) -> Result<(), String> {
+    if !matches!(parse_spec(archive), PathSpec::Local(_)) {
+        return Err(tr!("cli.archive_local_only", path = archive));
+    }
+    if let Some(d) = dest
+        && !matches!(parse_spec(d), PathSpec::Local(_))
+    {
+        return Err(tr!("cli.archive_local_only", path = d));
+    }
+    let (src_parent, src_entry) = resolve_item_for_archive(s, archive)?;
+    if src_entry.is_dir {
+        return Err(tr!("cli.extract_not_a_file", path = archive));
+    }
+    if !crate::archive::is_archive(&src_entry.name) {
+        return Err(t!("archive.not_an_archive").into());
+    }
+    let Location::Local(src_dir) = &src_parent else {
+        return Err(tr!("cli.archive_local_only", path = archive));
+    };
+    if crate::network::is_server(src_dir) {
+        return Err(tr!("cli.archive_local_only", path = archive));
+    }
+    let to_folder = if dest.is_none() && !here {
+        Some(crate::archive::folder_stem(&src_entry.name))
+    } else {
+        None
+    };
+    let dest_loc = match dest {
+        Some(d) => ensure_folder(s, d)?,
+        None => src_parent.clone(),
+    };
+    let Location::Local(dst_dir) = &dest_loc else {
+        return Err(tr!("cli.archive_local_only", path = address::text(&dest_loc)));
+    };
+    if crate::network::is_server(dst_dir) {
+        return Err(tr!("cli.archive_local_only", path = address::text(&dest_loc)));
+    }
+    let archive_path = src_dir.join(&src_entry.name);
+    crate::archive::extract_cli(&archive_path, dst_dir, to_folder.as_deref(), &s.settings)
+}
+
+fn cmd_compress(s: &mut State, sources: &[String], dest: &str) -> Result<(), String> {
+    if sources.is_empty() {
+        return Err(t!("cli.compress_missing_source").into());
+    }
+    if !matches!(parse_spec(dest), PathSpec::Local(_)) {
+        return Err(tr!("cli.archive_local_only", path = dest));
+    }
+    for raw_src in sources {
+        if !matches!(parse_spec(raw_src), PathSpec::Local(_)) {
+            return Err(tr!("cli.archive_local_only", path = raw_src));
+        }
+    }
+    let (dest_parent, dest_leaf) = resolve_new_file_parent(s, dest)?;
+    if !dest_leaf.to_ascii_lowercase().ends_with(".zip") {
+        return Err(tr!("cli.compress_needs_zip", path = dest));
+    }
+    let Location::Local(dst_dir) = &dest_parent else {
+        return Err(tr!("cli.archive_local_only", path = dest));
+    };
+    if crate::network::is_server(dst_dir) {
+        return Err(tr!("cli.archive_local_only", path = dest));
+    }
+    let dest_zip = dst_dir.join(&dest_leaf);
+    if dest_zip.exists() {
+        return Err(tr!("cli.compress_dest_exists", path = dest));
+    }
+    let mut local_sources = Vec::with_capacity(sources.len());
+    for raw_src in sources {
+        let (src_parent, src_entry) = resolve_item_for_archive(s, raw_src)?;
+        let Location::Local(src_dir) = &src_parent else {
+            return Err(tr!("cli.archive_local_only", path = raw_src));
+        };
+        if crate::network::is_server(src_dir) {
+            return Err(tr!("cli.archive_local_only", path = raw_src));
+        }
+        local_sources.push(src_dir.join(&src_entry.name));
+    }
+    crate::archive::compress_to_zip_local(&local_sources, &dest_zip)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4583,6 +4994,20 @@ mod tests {
             Act::Expand | Act::Collapse => GuiOnly("opens or closes a folder in the tree on screen"),
             // `about` reads any account's space; which tiles Este Computador shows is the screen's.
             Act::ShowInDrives => GuiOnly("picks which accounts Este Computador's Clouds show on screen"),
+            Act::NewFile => Cli(&["touch"]),
+            Act::ExtractHere | Act::ExtractToFolder => Cli(&["extract"]),
+            Act::CompressToZip => Cli(&["compress"]),
+            Act::CopyPath => GuiOnly("copies the selected item path to the OS clipboard"),
+            Act::PinFolder | Act::UnpinFolder => GuiOnly("pins or unpins a folder in the Quick Access tree"),
+            Act::RemoveRecentFile | Act::ClearRecentFiles => GuiOnly("manages recently opened files in the Quick Access tree"),
+            Act::OpenInNewTab => GuiOnly("opens a folder in a new tab in the window"),
+            Act::Duplicate => GuiOnly("duplicates in place beside the item; the CLI copies to an explicit destination with `copy`"),
+            Act::OpenInTerminal => GuiOnly("launches an OS terminal window in a local folder"),
+            Act::RevealInOs => GuiOnly("opens the OS file manager to highlight a local item"),
+            Act::SelectAll | Act::InvertSelection => GuiOnly("changes selection in the active file pane"),
+            Act::Refresh => GuiOnly("reloads the active pane on screen"),
+            Act::NewFromTemplate => GuiOnly("creates a file from an OS-registered desktop template with inline rename; the CLI creates files with `touch` or `copy`"),
+            Act::CustomizeMenu => GuiOnly("opens the Options dialog to customize the right-click context menu"),
         }
     }
 
@@ -7889,5 +8314,295 @@ mod tests {
         let (code, _, err) = run_on(&mut s, &["open-with", "app.exe", "gdrive-a@b.com:note.txt"]);
         assert_eq!(code, EXIT_ERR);
         assert!(err.contains(&*t!("open_with.only_local_files")), "{err}");
+    }
+
+    #[test]
+    fn touch_creates_empty_files_and_refuses_existing() {
+        let tmp = TempDir::new("cli-touch");
+        let f1 = tmp.path().join("alpha.txt");
+        let f2 = tmp.path().join("beta.md");
+        let mut s = clean_state();
+
+        let (code, _, err) = run_on(&mut s, &["touch", &f1.display().to_string(), &f2.display().to_string()]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert!(f1.is_file() && std::fs::metadata(&f1).unwrap().len() == 0);
+        assert!(f2.is_file() && std::fs::metadata(&f2).unwrap().len() == 0);
+
+        // Existing file must fail and not overwrite content.
+        std::fs::write(&f1, b"preserve").unwrap();
+        let (code, _, err) = run_on(&mut s, &["touch", &f1.display().to_string()]);
+        assert_eq!(code, EXIT_ERR);
+        assert!(!err.is_empty());
+        assert_eq!(std::fs::read(&f1).unwrap(), b"preserve");
+
+        // Missing file argument -> EXIT_USAGE.
+        let (code, _, _) = run_on(&mut s, &["touch"]);
+        assert_eq!(code, EXIT_USAGE);
+    }
+
+    #[test]
+    fn compress_and_extract_round_trip_and_usage_guards() {
+        let tmp = TempDir::new("cli-archive");
+        let src_dir = tmp.path().join("docs");
+        std::fs::create_dir_all(src_dir.join("nested")).unwrap();
+        std::fs::write(tmp.path().join("top.txt"), b"top-content").unwrap();
+        std::fs::write(src_dir.join("nested/inner.txt"), b"inner-content").unwrap();
+
+        let mut s = clean_state();
+
+        // compress destination without .zip -> EXIT_USAGE.
+        let bad_dest = tmp.path().join("out.tar");
+        let (code, _, _) = run_on(
+            &mut s,
+            &["compress", &tmp.path().join("top.txt").display().to_string(), &bad_dest.display().to_string()],
+        );
+        assert_eq!(code, EXIT_USAGE);
+        assert!(!bad_dest.exists());
+
+        // compress into .zip succeeds.
+        let archive_zip = tmp.path().join("bundle.zip");
+        let (code, _, err) = run_on(
+            &mut s,
+            &[
+                "compress",
+                &tmp.path().join("top.txt").display().to_string(),
+                &src_dir.display().to_string(),
+                &archive_zip.display().to_string(),
+            ],
+        );
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert!(archive_zip.is_file());
+
+        // compress refuses to overwrite existing .zip.
+        let before_zip = std::fs::read(&archive_zip).unwrap();
+        let (code, _, _) = run_on(
+            &mut s,
+            &["compress", &tmp.path().join("top.txt").display().to_string(), &archive_zip.display().to_string()],
+        );
+        assert_eq!(code, EXIT_ERR);
+        assert_eq!(std::fs::read(&archive_zip).unwrap(), before_zip);
+
+        // extract with both [dest] and --here -> EXIT_USAGE.
+        let explicit_dest = tmp.path().join("explicit");
+        let (code, _, _) = run_on(
+            &mut s,
+            &["extract", &archive_zip.display().to_string(), &explicit_dest.display().to_string(), "--here"],
+        );
+        assert_eq!(code, EXIT_USAGE);
+
+        // default extract puts contents into folder named after archive (`bundle/`).
+        let (code, _, err) = run_on(&mut s, &["extract", &archive_zip.display().to_string()]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        let default_out = tmp.path().join("bundle");
+        assert_eq!(std::fs::read(default_out.join("top.txt")).unwrap(), b"top-content");
+        assert_eq!(
+            std::fs::read(default_out.join("docs/nested/inner.txt")).unwrap(),
+            b"inner-content"
+        );
+
+        // extract into explicit [dest] succeeds.
+        let (code, _, err) = run_on(
+            &mut s,
+            &["extract", &archive_zip.display().to_string(), &explicit_dest.display().to_string()],
+        );
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert_eq!(std::fs::read(explicit_dest.join("top.txt")).unwrap(), b"top-content");
+
+        // extract --here refuses overwrite when top.txt already exists beside archive.
+        let (code, _, _) = run_on(&mut s, &["extract", &archive_zip.display().to_string(), "--here"]);
+        assert_eq!(code, EXIT_ERR);
+
+        // extract --here in clean folder unpacks directly into parent folder.
+        let here_dir = tmp.path().join("here_dir");
+        std::fs::create_dir_all(&here_dir).unwrap();
+        let here_zip = here_dir.join("bundle.zip");
+        std::fs::copy(&archive_zip, &here_zip).unwrap();
+        let (code, _, err) = run_on(&mut s, &["extract", &here_zip.display().to_string(), "--here"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert_eq!(std::fs::read(here_dir.join("top.txt")).unwrap(), b"top-content");
+
+        // Zip-Slip path traversal in a crafted .zip is refused.
+        let evil_zip = tmp.path().join("evil.zip");
+        write_stored_zip(&evil_zip, &[("../escape.txt", b"pwn")]);
+        let safe_dest = tmp.path().join("safe_dest");
+        let (code, _, _) = run_on(
+            &mut s,
+            &["extract", &evil_zip.display().to_string(), &safe_dest.display().to_string()],
+        );
+        assert_eq!(code, EXIT_ERR);
+        assert!(!tmp.path().join("escape.txt").exists());
+    }
+
+    fn write_stored_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        use std::io::Write as _;
+        let mut data = Vec::new();
+        let mut central = Vec::new();
+        for (name, body) in entries {
+            let name_bytes = name.as_bytes();
+            let crc = crc32fast::hash(body);
+            let len = body.len() as u32;
+            let offset = data.len() as u32;
+            data.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+            data.extend_from_slice(&20u16.to_le_bytes());
+            data.extend_from_slice(&0u16.to_le_bytes());
+            data.extend_from_slice(&0u16.to_le_bytes());
+            data.extend_from_slice(&0u16.to_le_bytes());
+            data.extend_from_slice(&0u16.to_le_bytes());
+            data.extend_from_slice(&crc.to_le_bytes());
+            data.extend_from_slice(&len.to_le_bytes());
+            data.extend_from_slice(&len.to_le_bytes());
+            data.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            data.extend_from_slice(&0u16.to_le_bytes());
+            data.extend_from_slice(name_bytes);
+            data.extend_from_slice(body);
+
+            central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name_bytes);
+        }
+        let cd_offset = data.len() as u32;
+        let cd_size = central.len() as u32;
+        data.extend_from_slice(&central);
+        data.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        data.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        data.extend_from_slice(&cd_size.to_le_bytes());
+        data.extend_from_slice(&cd_offset.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        let mut f = std::fs::File::create(path).unwrap();
+        f.write_all(&data).unwrap();
+    }
+
+    #[test]
+    fn touch_preflight_refuses_multi_target_before_creating_any_file() {
+        let tmp = TempDir::new("cli-touch-preflight");
+        let fresh = tmp.path().join("fresh.txt");
+        let existing = tmp.path().join("existing.txt");
+        std::fs::write(&existing, b"keep").unwrap();
+        let mut s = clean_state();
+
+        let (code, _, _) = run_on(
+            &mut s,
+            &["touch", &fresh.display().to_string(), &existing.display().to_string()],
+        );
+        assert_eq!(code, EXIT_ERR);
+        assert!(!fresh.exists(), "preflight failure on existing second arg must not create first file");
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep");
+
+        // Whitespace-only remote leaf is refused before creating any prior arg.
+        s.servers.list.push(openexplorer_remote::Server {
+            id: "s1".into(),
+            name: "NAS".into(),
+            protocol: openexplorer_remote::Protocol::Sftp,
+            brand: None,
+            host: "127.0.0.1".into(),
+            port: 22,
+            user: "u".into(),
+            root: "/".into(),
+            key: None,
+            host_key: None,
+            cert: None,
+            implicit: false,
+            connections: 0,
+            base_id: String::new(),
+            base_path: Vec::new(),
+            base: None,
+        });
+        let (code, _, _) = run_on(&mut s, &["touch", &fresh.display().to_string(), "NAS:   "]);
+        assert_eq!(code, EXIT_ERR);
+        assert!(!fresh.exists());
+    }
+
+    #[test]
+    fn extract_here_non_first_conflict_leaves_no_partial_files_and_rejects_remote_archive() {
+        let tmp = TempDir::new("cli-extract-atomic");
+        let here_dir = tmp.path().join("here");
+        std::fs::create_dir_all(&here_dir).unwrap();
+        std::fs::write(here_dir.join("b.txt"), b"existing-b").unwrap();
+
+        let conflict_zip = tmp.path().join("two.zip");
+        write_stored_zip(&conflict_zip, &[("a.txt", b"new-a"), ("b.txt", b"new-b")]);
+        let here_zip = here_dir.join("two.zip");
+        std::fs::copy(&conflict_zip, &here_zip).unwrap();
+
+        let mut s = clean_state();
+        let (code, _, _) = run_on(&mut s, &["extract", &here_zip.display().to_string(), "--here"]);
+        assert_eq!(code, EXIT_ERR);
+        assert!(!here_dir.join("a.txt").exists(), "non-first conflict must leave zero partial files");
+        assert_eq!(std::fs::read(here_dir.join("b.txt")).unwrap(), b"existing-b");
+
+        // Multi-source compress from two directories keeps both entries cleanly.
+        let dir_a = tmp.path().join("dir_a");
+        let dir_b = tmp.path().join("dir_b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::write(dir_a.join("alpha.txt"), b"from-a").unwrap();
+        std::fs::write(dir_b.join("beta.txt"), b"from-b").unwrap();
+        let multi_zip = tmp.path().join("multi.zip");
+        let (code, _, err) = run_on(
+            &mut s,
+            &[
+                "compress",
+                &dir_a.join("alpha.txt").display().to_string(),
+                &dir_b.join("beta.txt").display().to_string(),
+                &multi_zip.display().to_string(),
+            ],
+        );
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert!(multi_zip.is_file());
+        let multi_out = tmp.path().join("multi_out");
+        let (code, _, err) = run_on(
+            &mut s,
+            &["extract", &multi_zip.display().to_string(), &multi_out.display().to_string()],
+        );
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert_eq!(std::fs::read(multi_out.join("alpha.txt")).unwrap(), b"from-a");
+        assert_eq!(std::fs::read(multi_out.join("beta.txt")).unwrap(), b"from-b");
+
+        // Remote paths are cleanly refused for archive commands (local only).
+        s.servers.list.push(openexplorer_remote::Server {
+            id: "s1".into(),
+            name: "NAS".into(),
+            protocol: openexplorer_remote::Protocol::Sftp,
+            brand: None,
+            host: "127.0.0.1".into(),
+            port: 22,
+            user: "u".into(),
+            root: "/".into(),
+            key: None,
+            host_key: None,
+            cert: None,
+            implicit: false,
+            connections: 0,
+            base_id: String::new(),
+            base_path: Vec::new(),
+            base: None,
+        });
+        let (code, _, err) = run_on(&mut s, &["extract", "NAS:/pack.zip"]);
+        assert_eq!(code, EXIT_ERR);
+        assert_eq!(err.trim(), tr!("cli.archive_local_only", path = "NAS:/pack.zip"));
+
+        // Bare root source returns invalid_archive_source instead of cant_delete_root.
+        let root_path = crate::test_path("").display().to_string();
+        let (code, _, err) = run_on(&mut s, &["extract", &root_path]);
+        assert_eq!(code, EXIT_ERR);
+        assert_eq!(err.trim(), tr!("cli.invalid_archive_source", path = &root_path));
     }
 }

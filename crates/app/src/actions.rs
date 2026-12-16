@@ -98,6 +98,26 @@ acts! {
         /// Mostrar em Unidades, ticked or not, on a cloud account in the tree: whether it shows
         /// among Este Computador's Clouds.
         ShowInDrives,
+        NewFile,
+        ExtractHere,
+        #[allow(dead_code)]
+        ExtractToFolder,
+        CompressToZip,
+        CopyPath,
+        PinFolder,
+        UnpinFolder,
+        RemoveRecentFile,
+        ClearRecentFiles,
+        OpenInNewTab,
+        Duplicate,
+        OpenInTerminal,
+        RevealInOs,
+        SelectAll,
+        InvertSelection,
+        Refresh,
+        #[allow(dead_code)]
+        NewFromTemplate,
+        CustomizeMenu,
     }
 }
 
@@ -133,6 +153,24 @@ impl Act {
             Act::EmptyTrash => t!("common.empty_trash"),
             Act::Expand => t!("ui.expand"),
             Act::Collapse => t!("ui.collapse"),
+            Act::NewFile => t!("common.new_file"),
+            Act::ExtractHere => t!("actions.extract_here"),
+            Act::ExtractToFolder => t!("actions.extract_to_folder_short"),
+            Act::CompressToZip => t!("actions.compress_to_zip"),
+            Act::CopyPath => t!("actions.copy_path"),
+            Act::PinFolder => t!("actions.pin_folder"),
+            Act::UnpinFolder => t!("actions.unpin_folder"),
+            Act::RemoveRecentFile => t!("actions.remove_from_recent"),
+            Act::ClearRecentFiles => t!("actions.clear_recent"),
+            Act::OpenInNewTab => t!("actions.open_in_new_tab"),
+            Act::Duplicate => t!("actions.duplicate"),
+            Act::OpenInTerminal => t!("actions.open_in_terminal"),
+            Act::RevealInOs => t!("actions.reveal_in_os"),
+            Act::SelectAll => t!("ui.select_all"),
+            Act::InvertSelection => t!("actions.invert_selection"),
+            Act::Refresh => t!("actions.refresh"),
+            Act::NewFromTemplate => t!("ui.new"),
+            Act::CustomizeMenu => t!("ui.customize_menu"),
         }
     }
 }
@@ -165,6 +203,7 @@ pub enum Dialog {
     RemoveAccount { target: AccountTarget, provider: String, who: String },
     /// The name being typed is `State::name_edit`; `loc` is the folder it goes into.
     NewFolder { pane: usize, loc: Location, error: Option<String> },
+    NewFile { pane: usize, loc: Location, error: Option<String> },
     /// Renaming a folder from the navigation tree (`State::name_edit`).
     Rename { pane: usize, loc: Location, item: Entry, error: Option<String> },
     /// Nova pasta criptografada.
@@ -817,6 +856,11 @@ pub fn go_to_address(s: &mut State, p: usize, typed: &str) -> bool {
 /// Copies `text` and says `said` in the status bar. The copy runs off the UI thread; should
 /// the system refuse it (another program holding the clipboard), the status says so instead.
 pub fn copy_and_say(s: &mut State, tx: &mut Tx, text: impl Into<String>, said: impl Into<String>) {
+    let text = text.into();
+    #[cfg(test)]
+    {
+        s.last_copied = Some(text.clone());
+    }
     s.status = said.into();
     tx.copy_then(text, |s: &mut State, result: Result<(), rune::CopyError>, _: &mut Tx| match result {
         // Done, or a newer copy took its place and says its own words.
@@ -2611,7 +2655,117 @@ pub fn ask_new_folder(s: &mut State, p: usize, _: &mut Tx) {
         return not_here(s, p);
     }
     let loc = s.panes[p].loc.clone();
+    // Folder picker ("Procurar pasta") keeps its compact modal dialog; regular local panes
+    // create the folder immediately with a collision-free name and enter inline rename.
+    if p != crate::layout::PICKER_PANE
+        && let Location::Local(dir) = &loc
+    {
+        let base = t!("common.new_folder");
+        let candidate = ops::unique_in(dir, base);
+        let Some(name) = candidate.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            return;
+        };
+        match ops::new_folder(dir, &name) {
+            Ok(path) => {
+                let what = tr!("common.create_the_folder_name", name);
+                s.undo.push(undo::Record {
+                    what,
+                    steps: vec![Step::RemoveDir { path }],
+                    reload: vec![loc.clone()],
+                });
+                s.status = tr!("common.folder_name_created", name);
+                crate::refresh(s, p);
+                if p < s.panes.len() && s.panes[p].loc == loc {
+                    s.panes[p].reveal = Some((name.clone(), name));
+                    s.panes[p].rename_after_reveal = true;
+                }
+                for q in 0..s.panes.len() {
+                    if q != p && s.panes[q].loc == loc {
+                        crate::refresh(s, q);
+                    }
+                }
+            }
+            Err(why) => crate::fail(s, why),
+        }
+        return;
+    }
     new_folder_dialog(s, p, loc);
+}
+
+/// Computes a collision-free name against the pane's currently listed remote entries (`foo.txt`,
+/// `foo (2).txt`, `foo (3).txt`, …).
+pub(crate) fn unique_entry_name(entries: &[Entry], base: &str) -> String {
+    let taken = |cand: &str| entries.iter().any(|e| e.name.eq_ignore_ascii_case(cand));
+    if !taken(base) {
+        return base.to_string();
+    }
+    let (stem, ext) = match base.rfind('.') {
+        Some(i) if i > 0 => (&base[..i], &base[i..]),
+        _ => (base, ""),
+    };
+    for n in 2..=10_000 {
+        let cand = format!("{stem} ({n}){ext}");
+        if !taken(&cand) {
+            return cand;
+        }
+    }
+    format!("{stem} (copy){ext}")
+}
+
+/// Creates a new file from an OS-registered template (local panes) or creates a unique empty
+/// `.txt` file (cloud/server panes), then selects it and starts inline rename when appropriate.
+pub fn create_from_template(s: &mut State, p: usize, tpl: crate::shell_new::NewTemplate) {
+    let loc = s.panes[p].loc.clone();
+    if !can_new_file(&loc) {
+        s.status = if in_any_trash(&loc) {
+            t!("actions.in_trash_read_only").into()
+        } else {
+            why_not_or(&loc, t!("actions.new_file_not_supported"))
+        };
+        return;
+    }
+    let prefix = t!("shell_new.new_prefix").to_string();
+    match loc.clone() {
+        Location::Local(dir) => {
+            let loc_clone = loc.clone();
+            crate::background(s, move |emit| {
+                let result = crate::shell_new::create_in_local_dir(&dir, &tpl, &prefix);
+                emit(crate::Msg::TemplateCreated { pane: p, loc: loc_clone, result });
+            });
+        }
+        Location::Drive { .. } | Location::Server { .. } if tpl.ext.eq_ignore_ascii_case("txt") => {
+            let stem = if prefix.is_empty() || tpl.label.to_lowercase().starts_with(&prefix.to_lowercase()) {
+                tpl.label.clone()
+            } else {
+                format!("{prefix} {}", tpl.label)
+            };
+            let base = format!("{stem}.txt");
+            let name = unique_entry_name(&s.panes[p].entries, &base);
+            if p < s.panes.len() && s.panes[p].loc == loc {
+                s.panes[p].rename_after_reveal = !tpl.dont_rename;
+            }
+            create_remote_new_file(s, p, loc, name, false);
+        }
+        _ => {
+            s.status = t!("actions.new_file_not_supported").into();
+        }
+    }
+}
+
+/// Opens the Options dialog directly on `tab`.
+pub fn open_options_tab(s: &mut State, tab: crate::settings::OptionsTab) {
+    s.dialog = Some(Dialog::Options(Box::new(crate::settings::OptionsView::open(tab, &s.settings))));
+}
+
+/// Truncates `text` to at most `max_chars` Unicode scalar values, appending `…` when shortened.
+pub fn truncate_label(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
 }
 
 fn new_folder_dialog(s: &mut State, p: usize, loc: Location) {
@@ -2644,8 +2798,1410 @@ pub fn submit_name(s: &mut State) {
             s.dialog = None;
             apply_name_in(s, pane, loc, Some(item), name);
         }
+        Some(Dialog::NewFile { .. }) => {
+            submit_new_file(s);
+        }
         _ => {}
     }
+}
+
+pub(crate) fn drive_shared_id(loc: &Location) -> Option<String> {
+    match loc {
+        Location::Drive { space: Space::Shared { id, .. }, .. } => Some(id.clone()),
+        _ => None,
+    }
+}
+
+pub fn in_any_trash(loc: &Location) -> bool {
+    match loc {
+        Location::Drive { space: Space::Trash, .. } => true,
+        Location::Server { server, .. } => {
+            (server.is_mega() && crate::mega::in_bin(loc))
+                || (server.is_onedrive() && crate::onedrive::in_bin(loc))
+        }
+        _ => false,
+    }
+}
+
+fn why_not_or(loc: &Location, fallback: &str) -> String {
+    let w = why_not(loc);
+    if w.is_empty() { fallback.to_string() } else { w }
+}
+
+pub fn can_new_file(loc: &Location) -> bool {
+    editable(loc) && !in_any_trash(loc)
+}
+
+pub fn ask_new_file(s: &mut State, p: usize, _: &mut Tx) {
+    let loc = s.panes[p].loc.clone();
+    ask_new_file_in(s, p, loc);
+}
+
+pub fn ask_new_file_in(s: &mut State, p: usize, loc: Location) {
+    if !can_new_file(&loc) {
+        s.status = if in_any_trash(&loc) {
+            t!("actions.in_trash_read_only").into()
+        } else {
+            why_not_or(&loc, t!("actions.new_file_not_supported"))
+        };
+        return;
+    }
+    let mut edit = TextEdit::new("");
+    edit.focused = true;
+    s.name_edit = edit;
+    s.dialog = Some(Dialog::NewFile { pane: p, loc, error: None });
+}
+
+fn names_equal(a: &str, b: &str) -> bool {
+    if crate::ops::IGNORES_CASE {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+pub fn new_file_problem(s: &State, pane: usize, loc: &Location, raw: &str) -> Option<String> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Some(t!("common.the_name_cant_be_empty").into());
+    }
+    if !can_new_file(loc) {
+        return Some(if in_any_trash(loc) {
+            t!("actions.in_trash_read_only").into()
+        } else {
+            why_not_or(loc, t!("actions.new_file_not_supported"))
+        });
+    }
+    let check_name = match loc {
+        Location::Local(_) => {
+            if let Some(why) = crate::ops::invalid_file_name(name) {
+                return Some(why);
+            }
+            name.to_string()
+        }
+        Location::Drive { .. } => {
+            let typed_name = typed(name);
+            if let Some(why) = name_problem(loc, name) {
+                return Some(why);
+            }
+            typed_name
+        }
+        Location::Server { .. } => {
+            if let Some(why) = name_problem(loc, name) {
+                return Some(why);
+            }
+            name.to_string()
+        }
+        _ => return Some(t!("actions.new_file_not_supported").into()),
+    };
+    if let Some(pane_state) = s.panes.get(pane)
+        && pane_state.loc == *loc
+    {
+        let collision = pane_state.entries.iter().any(|e| match loc {
+            Location::Local(_) => names_equal(&e.name, &check_name),
+            _ => e.name == check_name,
+        });
+        if collision {
+            return Some(tr!("actions.already_exists_name", name = shown(&check_name)));
+        }
+    }
+    None
+}
+
+pub fn submit_new_file(s: &mut State) {
+    let raw = s.name_edit.text.trim().to_string();
+    let Some(Dialog::NewFile { pane, loc, .. }) = &s.dialog else { return };
+    let (pane, loc) = (*pane, loc.clone());
+    if let Some(why) = new_file_problem(s, pane, &loc, &raw) {
+        s.dialog = Some(Dialog::NewFile { pane, loc, error: Some(why) });
+        return;
+    }
+    if pane < s.panes.len() {
+        s.panes[pane].rename_after_reveal = false;
+    }
+    match loc.clone() {
+        Location::Local(dir) => match crate::ops::new_file(&dir, &raw) {
+            Ok(_) => {
+                s.dialog = None;
+                s.status = tr!("actions.file_shown_name_created", shown_name = &raw);
+                crate::refresh(s, pane);
+                if pane < s.panes.len() && s.panes[pane].loc == loc {
+                    s.panes[pane].reveal = Some((raw.clone(), raw));
+                }
+            }
+            Err(why) => {
+                s.dialog = Some(Dialog::NewFile { pane, loc, error: Some(why) });
+            }
+        },
+        Location::Drive { .. } | Location::Server { .. } => {
+            create_remote_new_file(s, pane, loc, raw, true);
+        }
+        _ => {
+            s.dialog = Some(Dialog::NewFile {
+                pane,
+                loc,
+                error: Some(t!("actions.new_file_not_supported").into()),
+            });
+        }
+    }
+}
+
+fn create_remote_new_file(s: &mut State, pane: usize, loc: Location, raw: String, from_dialog: bool) {
+    match loc.clone() {
+        Location::Drive { email, .. } => {
+            let typed_name = typed(&raw);
+            let shown_name = shown(&typed_name);
+            let Some((_, parent_id)) = drive_folder(&loc) else {
+                let msg: String = t!("actions.new_file_not_supported").into();
+                if from_dialog {
+                    s.dialog = Some(Dialog::NewFile { pane, loc, error: Some(msg) });
+                } else {
+                    crate::fail(s, msg);
+                }
+                return;
+            };
+            let shared_drive = drive_shared_id(&loc);
+            if !s.accounts.iter().any(|a| a.email == email) {
+                let msg = tr!("actions.bookmark_account_missing", account = &email);
+                if from_dialog {
+                    s.dialog = Some(Dialog::NewFile { pane, loc, error: Some(msg) });
+                } else {
+                    crate::fail(s, msg);
+                }
+                return;
+            }
+            if from_dialog {
+                s.dialog = None;
+            }
+            s.status = tr!("actions.creating_file_shown_name", shown_name = &shown_name);
+            let aref = crate::AccountRef::of(s, &email);
+            let loc_clone = loc.clone();
+            crate::background(s, move |emit| {
+                let mut entry_id = String::new();
+                let res = (|| -> Result<(), String> {
+                    let drive = aref.open(emit)?;
+                    if drive
+                        .child_named(&parent_id, shared_drive.as_deref(), &typed_name)
+                        .map_err(|e| e.to_string())?
+                        .is_some()
+                    {
+                        return Err(tr!("actions.already_exists_name", name = &shown_name));
+                    }
+                    let stage = TempDirGuard::new("oe-drv-newfile")?;
+                    let empty_path = stage.path().join("empty");
+                    std::fs::File::create(&empty_path)
+                        .map_err(|e| tr!("common.couldnt_write_the_file_error", error = e))?;
+                    let uploaded = drive
+                        .upload(&empty_path, &parent_id, &typed_name, &mut |_| true)
+                        .map_err(|e| e.to_string())?;
+                    entry_id = uploaded.id;
+                    Ok(())
+                })();
+                emit(crate::Msg::NewFileDone {
+                    pane,
+                    loc: loc_clone,
+                    entry_id,
+                    name: shown_name,
+                    res,
+                });
+            });
+        }
+        Location::Server { .. } => {
+            if from_dialog {
+                s.dialog = None;
+            }
+            crate::servers::new_file(s, pane, &loc, raw);
+        }
+        _ => {}
+    }
+}
+
+struct TempDirGuard(std::path::PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Result<Self, String> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| tr!("common.couldnt_create_the_temporary_folder", error = e))?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// R1: Pinned folders & recent files
+
+pub fn bookmark_of_location(loc: &Location) -> Option<crate::tree_bookmarks::BookmarkLocation> {
+    if in_any_trash(loc) {
+        return None;
+    }
+    match loc {
+        Location::Local(path) => {
+            if path.as_os_str().is_empty() || crate::network::is_server(path) {
+                return None;
+            }
+            Some(crate::tree_bookmarks::BookmarkLocation::Local {
+                path: path.clone(),
+            })
+        }
+        Location::Drive { email, space, path } => {
+            let pinned_space = match space {
+                Space::MyDrive => crate::tree_bookmarks::PinnedDriveSpace::MyDrive,
+                Space::Shared { id, name } => crate::tree_bookmarks::PinnedDriveSpace::Shared {
+                    drive_id: id.clone(),
+                    drive_name: name.clone(),
+                },
+                Space::SharedWithMe if !path.is_empty() => {
+                    crate::tree_bookmarks::PinnedDriveSpace::SharedWithMe
+                }
+                Space::SharedWithMe
+                | Space::Starred
+                | Space::SharedDrives
+                | Space::Recent
+                | Space::Trash
+                | Space::Search(_) => return None,
+            };
+            let item_id = match (path.last(), space) {
+                (Some((id, _)), _) => id.clone(),
+                (None, Space::Shared { id, .. }) => id.clone(),
+                (None, _) => String::new(),
+            };
+            let path_names = path.iter().map(|(_, n)| shown(n)).collect();
+            Some(crate::tree_bookmarks::BookmarkLocation::Drive {
+                email: email.clone(),
+                space: pinned_space,
+                item_id,
+                path_names,
+            })
+        }
+        Location::Server { server, path, find: None } => {
+            Some(crate::tree_bookmarks::BookmarkLocation::Server {
+                server_id: server.id.clone(),
+                path: path.clone(),
+                server_label: server.name.clone(),
+            })
+        }
+        Location::Mock(path) => Some(crate::tree_bookmarks::BookmarkLocation::Mock {
+            path: path.clone(),
+        }),
+        _ => None,
+    }
+}
+
+pub fn bookmark_label(loc: &Location) -> String {
+    match loc {
+        Location::Local(path) => path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| path.display().to_string()),
+        Location::Drive { space, path, .. } => path
+            .last()
+            .map(|(_, n)| shown(n))
+            .unwrap_or_else(|| match space {
+                Space::MyDrive => t!("common.my_drive").into(),
+                Space::Shared { name, .. } => name.clone(),
+                Space::SharedDrives => t!("model.shared_drives").into(),
+                Space::SharedWithMe => t!("common.shared_with_me").into(),
+                Space::Recent => t!("tree.recent").into(),
+                Space::Starred => t!("common.starred").into(),
+                Space::Trash => t!("common.trash").into(),
+                Space::Search(_) => t!("common.search").into(),
+            }),
+        Location::Server { server, path, .. } => {
+            path.last().cloned().unwrap_or_else(|| server.name.clone())
+        }
+        Location::Mock(path) => path.last().cloned().unwrap_or_else(|| "Mock".into()),
+        _ => crate::address::text(loc),
+    }
+}
+
+pub fn can_pin_location(loc: &Location) -> bool {
+    bookmark_of_location(loc).is_some()
+}
+
+pub fn is_location_pinned(s: &State, loc: &Location) -> bool {
+    bookmark_of_location(loc).is_some_and(|b| s.bookmarks.is_pinned(&b))
+}
+
+fn save_bookmarks_if_persistent(s: &State) {
+    #[cfg(not(test))]
+    s.bookmarks.save();
+    #[cfg(test)]
+    let _ = s;
+}
+
+pub fn mark_bookmark_missing(s: &mut State, id: &str) {
+    if s.missing_bookmarks.insert(id.to_string()) {
+        s.tree.version += 1;
+    }
+}
+
+pub fn clear_bookmark_missing(s: &mut State, id: &str) {
+    if s.missing_bookmarks.remove(id) {
+        s.tree.version += 1;
+    }
+}
+
+pub fn pin_folder(s: &mut State, loc: &Location) {
+    let Some(target) = bookmark_of_location(loc) else { return };
+    let label = bookmark_label(loc);
+    match s
+        .bookmarks
+        .pin(label.clone(), target, crate::tree_bookmarks::now_ms())
+    {
+        crate::tree_bookmarks::PinOutcome::Pinned(_) => {
+            save_bookmarks_if_persistent(s);
+            s.tree.version += 1;
+            s.status = tr!("actions.pinned_name", name = &label);
+        }
+        crate::tree_bookmarks::PinOutcome::AlreadyPinned => {
+            s.status = tr!("actions.already_pinned_name", name = &label);
+        }
+        crate::tree_bookmarks::PinOutcome::LimitReached => {
+            s.status = tr!(
+                "actions.pin_limit_reached",
+                max = crate::tree_bookmarks::MAX_PINNED
+            );
+        }
+    }
+}
+
+pub fn unpin_folder(s: &mut State, id: &str) {
+    let label = s
+        .bookmarks
+        .pinned_by_id(id)
+        .map(|p| p.label.clone())
+        .unwrap_or_default();
+    if s.bookmarks.unpin(id) {
+        s.missing_bookmarks.remove(id);
+        save_bookmarks_if_persistent(s);
+        s.tree.version += 1;
+        s.status = tr!("actions.unpinned_name", name = &label);
+    }
+}
+
+pub fn unpin_location(s: &mut State, loc: &Location) {
+    let Some(target) = bookmark_of_location(loc) else { return };
+    let existing_id = s.bookmarks.find_pinned(&target).map(|p| p.id.clone());
+    if let Some(id) = existing_id {
+        unpin_folder(s, &id);
+    }
+}
+
+pub fn record_recent_entry(s: &mut State, loc: &Location, entry: &Entry) {
+    if entry.is_dir || in_any_trash(loc) {
+        return;
+    }
+    let label = shown(&entry.name);
+    let target = match loc {
+        Location::Local(dir) => crate::tree_bookmarks::BookmarkLocation::Local {
+            path: dir.join(&entry.name),
+        },
+        Location::Found(_) => crate::tree_bookmarks::BookmarkLocation::Local {
+            path: PathBuf::from(&entry.id),
+        },
+        Location::Drive { email, space, path } => {
+            let pinned_space = match space {
+                Space::Shared { id, name } => crate::tree_bookmarks::PinnedDriveSpace::Shared {
+                    drive_id: id.clone(),
+                    drive_name: name.clone(),
+                },
+                Space::SharedWithMe => crate::tree_bookmarks::PinnedDriveSpace::SharedWithMe,
+                Space::Trash => return,
+                _ => crate::tree_bookmarks::PinnedDriveSpace::MyDrive,
+            };
+            let mut path_names: Vec<String> = path.iter().map(|(_, n)| shown(n)).collect();
+            path_names.push(label.clone());
+            crate::tree_bookmarks::BookmarkLocation::Drive {
+                email: email.clone(),
+                space: pinned_space,
+                item_id: entry.id.clone(),
+                path_names,
+            }
+        }
+        Location::DriveSearch(_) => {
+            let Some(origin) = &entry.drive_origin else { return };
+            let pinned_space = match &origin.shared_drive {
+                Some((id, name)) => crate::tree_bookmarks::PinnedDriveSpace::Shared {
+                    drive_id: id.clone(),
+                    drive_name: name.clone(),
+                },
+                None => crate::tree_bookmarks::PinnedDriveSpace::MyDrive,
+            };
+            crate::tree_bookmarks::BookmarkLocation::Drive {
+                email: origin.email.clone(),
+                space: pinned_space,
+                item_id: entry.id.clone(),
+                path_names: vec![label.clone()],
+            }
+        }
+        Location::Server { server, .. } => {
+            let segs = crate::servers::segs_of(loc, entry);
+            crate::tree_bookmarks::BookmarkLocation::Server {
+                server_id: server.id.clone(),
+                path: segs,
+                server_label: server.name.clone(),
+            }
+        }
+        _ => return,
+    };
+    let id = s.bookmarks.record_recent(
+        label,
+        target,
+        entry.mime.clone(),
+        entry.size,
+        crate::tree_bookmarks::now_ms(),
+    );
+    s.missing_bookmarks.remove(&id);
+    save_bookmarks_if_persistent(s);
+    s.tree.version += 1;
+}
+
+pub fn remove_recent_file(s: &mut State, id: &str) {
+    let label = s
+        .bookmarks
+        .recent_by_id(id)
+        .map(|r| r.name.clone())
+        .unwrap_or_default();
+    if s.bookmarks.remove_recent(id) {
+        s.missing_bookmarks.remove(id);
+        save_bookmarks_if_persistent(s);
+        s.tree.version += 1;
+        s.status = tr!("actions.removed_from_recent", name = &label);
+    }
+}
+
+pub fn clear_recent_files(s: &mut State) {
+    let recent_ids: Vec<String> = s.bookmarks.recent.iter().map(|r| r.id.clone()).collect();
+    if s.bookmarks.clear_recent() {
+        for id in recent_ids {
+            s.missing_bookmarks.remove(&id);
+        }
+        save_bookmarks_if_persistent(s);
+        s.tree.version += 1;
+        s.status = t!("actions.recent_cleared").into();
+    }
+}
+
+fn drive_space_from_pinned(space: &crate::tree_bookmarks::PinnedDriveSpace) -> Space {
+    match space {
+        crate::tree_bookmarks::PinnedDriveSpace::MyDrive => Space::MyDrive,
+        crate::tree_bookmarks::PinnedDriveSpace::Shared { drive_id, drive_name } => Space::Shared {
+            id: drive_id.clone(),
+            name: drive_name.clone(),
+        },
+        crate::tree_bookmarks::PinnedDriveSpace::SharedWithMe => Space::SharedWithMe,
+    }
+}
+
+pub fn open_pinned(s: &mut State, p: usize, id: &str, _tx: &mut Tx) {
+    let Some(entry) = s.bookmarks.pinned_by_id(id).cloned() else { return };
+    match entry.target {
+        crate::tree_bookmarks::BookmarkLocation::Local { path } => {
+            if !path.is_dir() {
+                mark_bookmark_missing(s, id);
+                s.status = tr!("actions.pinned_target_missing", name = &entry.label);
+                return;
+            }
+            clear_bookmark_missing(s, id);
+            crate::navigate(s, p, Location::Local(path));
+        }
+        crate::tree_bookmarks::BookmarkLocation::Drive {
+            email,
+            space,
+            item_id,
+            ..
+        } => {
+            if !s.accounts.iter().any(|a| a.email == email) {
+                mark_bookmark_missing(s, id);
+                s.status = tr!("actions.bookmark_account_missing", account = &email);
+                return;
+            }
+            let target_space = drive_space_from_pinned(&space);
+            let is_space_root = item_id.is_empty()
+                || matches!(
+                    &space,
+                    crate::tree_bookmarks::PinnedDriveSpace::Shared { drive_id: sd_id, .. } if sd_id == &item_id
+                );
+            if is_space_root {
+                clear_bookmark_missing(s, id);
+                crate::navigate(s, p, Location::drive(&email, target_space));
+                return;
+            }
+            let aref = crate::AccountRef::of(s, &email);
+            let label = entry.label.clone();
+            let moves = s.panes[p].moves;
+            let id_owned = id.to_string();
+            crate::background(s, move |emit| {
+                let result = (|| -> Result<crate::address::Reached, String> {
+                    let drive = aref.open(emit)?;
+                    let st = drive.status(&item_id).map_err(|e| e.to_string())?;
+                    if st.trashed {
+                        return Err(tr!("actions.pinned_target_missing", name = &label));
+                    }
+                    let place = drive.place(&item_id).map_err(|e| e.to_string())?;
+                    let mut path = place.folders;
+                    path.push((item_id.clone(), place.name));
+                    let loc_space = match place.top {
+                        openexplorer_gdrive::Top::MyDrive => Space::MyDrive,
+                        openexplorer_gdrive::Top::SharedDrive { id: sid, name: sname } => {
+                            Space::Shared { id: sid, name: sname }
+                        }
+                        openexplorer_gdrive::Top::SharedWithMe => Space::SharedWithMe,
+                    };
+                    Ok(crate::address::Reached {
+                        loc: Location::Drive {
+                            email,
+                            space: loc_space,
+                            path,
+                        },
+                        reveal: None,
+                    })
+                })();
+                match result {
+                    Ok(reached) => {
+                        emit(crate::Msg::BookmarkOk { id: id_owned });
+                        emit(crate::Msg::Reached {
+                            pane: p,
+                            moves,
+                            result: Ok(reached),
+                        });
+                    }
+                    Err(message) => {
+                        emit(crate::Msg::BookmarkMissing { id: id_owned, message });
+                    }
+                }
+            });
+        }
+        crate::tree_bookmarks::BookmarkLocation::Server {
+            server_id,
+            path,
+            server_label,
+        } => {
+            let Some(sv) = s.servers.list.iter().find(|sv| sv.id == server_id).cloned() else {
+                mark_bookmark_missing(s, id);
+                s.status = tr!("actions.bookmark_server_missing", server = &server_label);
+                return;
+            };
+            let at_root = path.is_empty();
+            let dest = crate::servers::folder(&sv, path);
+            if at_root {
+                clear_bookmark_missing(s, id);
+                crate::navigate(s, p, dest);
+                return;
+            }
+            let Some((_, remote_dir)) = crate::servers::target(&dest) else {
+                mark_bookmark_missing(s, id);
+                s.status = tr!("actions.pinned_target_missing", name = &entry.label);
+                return;
+            };
+            let pool = s.servers.pool.clone();
+            let label = entry.label.clone();
+            let moves = s.panes[p].moves;
+            let id_owned = id.to_string();
+            crate::background(s, move |emit| {
+                let result = crate::servers::with(&pool, &sv, |c| {
+                    let Some(item) = c.stat(&remote_dir).map_err(|e| e.to_string())? else {
+                        return Err(tr!("actions.pinned_target_missing", name = &label));
+                    };
+                    if !item.is_dir {
+                        return Err(tr!("actions.pinned_target_missing", name = &label));
+                    }
+                    Ok(crate::address::Reached { loc: dest, reveal: None })
+                });
+                match result {
+                    Ok(reached) => {
+                        emit(crate::Msg::BookmarkOk { id: id_owned });
+                        emit(crate::Msg::Reached {
+                            pane: p,
+                            moves,
+                            result: Ok(reached),
+                        });
+                    }
+                    Err(message) => {
+                        emit(crate::Msg::BookmarkMissing { id: id_owned, message });
+                    }
+                }
+            });
+        }
+        crate::tree_bookmarks::BookmarkLocation::Mock { path } => {
+            clear_bookmark_missing(s, id);
+            crate::navigate(s, p, Location::Mock(path));
+        }
+    }
+}
+
+pub fn open_recent(s: &mut State, _p: usize, id: &str, _tx: &mut Tx) {
+    let Some(entry) = s.bookmarks.recent_by_id(id).cloned() else { return };
+    match entry.target {
+        crate::tree_bookmarks::BookmarkLocation::Local { path } => {
+            if !path.is_file() {
+                mark_bookmark_missing(s, id);
+                s.status = tr!("actions.recent_target_missing", name = &entry.name);
+                return;
+            }
+            match crate::ops::open(&path) {
+                Ok(()) => {
+                    clear_bookmark_missing(s, id);
+                    let _ = s.bookmarks.record_recent(
+                        entry.name.clone(),
+                        crate::tree_bookmarks::BookmarkLocation::Local { path: path.clone() },
+                        entry.mime.clone(),
+                        entry.size,
+                        crate::tree_bookmarks::now_ms(),
+                    );
+                    save_bookmarks_if_persistent(s);
+                    s.tree.version += 1;
+                }
+                Err(e) => {
+                    s.status = e;
+                }
+            }
+        }
+        crate::tree_bookmarks::BookmarkLocation::Drive {
+            email,
+            item_id,
+            ..
+        } => {
+            if !s.accounts.iter().any(|a| a.email == email) {
+                mark_bookmark_missing(s, id);
+                s.status = tr!("actions.bookmark_account_missing", account = &email);
+                return;
+            }
+            let aref = crate::AccountRef::of(s, &email);
+            let label = entry.name.clone();
+            let mime = entry.mime.clone();
+            let size = entry.size;
+            let id_owned = id.to_string();
+            s.status = tr!("actions.opening_shown", shown = &label);
+            crate::background(s, move |emit| {
+                let probe = (|| -> Result<PathBuf, String> {
+                    let drive = aref.open(emit)?;
+                    let st = drive.status(&item_id).map_err(|e| e.to_string())?;
+                    if st.trashed {
+                        return Err(tr!("actions.recent_target_missing", name = &label));
+                    }
+                    if mime
+                        .as_deref()
+                        .is_some_and(|m| m.starts_with("application/vnd.google-apps."))
+                    {
+                        return Ok(PathBuf::from(format!("https://drive.google.com/open?id={item_id}")));
+                    }
+                    let dir = std::env::temp_dir().join("openexplorer-open");
+                    let _ = std::fs::create_dir_all(&dir);
+                    let df = openexplorer_gdrive::DriveFile {
+                        id: item_id,
+                        name: st.name.clone(),
+                        is_dir: false,
+                        mime: mime.unwrap_or_default(),
+                        size,
+                        modified: None,
+                        target: None,
+                        md5: None,
+                        starred: false,
+                        drive_id: None,
+                        owned_by_me: Some(true),
+                    };
+                    let raw_name = openexplorer_gdrive::download::local_name(&df);
+                    let safe_name = crate::ops::windows_name(&raw_name);
+                    let safe_name = if safe_name.is_empty() || safe_name == "." || safe_name == ".." {
+                        "file".to_string()
+                    } else {
+                        safe_name
+                    };
+                    let local_path = crate::ops::unique_in(&dir, &safe_name);
+                    drive
+                        .download(&df, &local_path, false, &mut |_| true)
+                        .map_err(|e| e.to_string())?;
+                    Ok(local_path)
+                })();
+                match probe {
+                    Ok(target) => {
+                        emit(crate::Msg::BookmarkOk { id: id_owned });
+                        if let Err(e) = crate::ops::open(&target) {
+                            emit(crate::Msg::Done {
+                                reload: Vec::new(),
+                                result: Err(e),
+                            });
+                        } else {
+                            emit(crate::Msg::Done {
+                                reload: Vec::new(),
+                                result: Ok(String::new()),
+                            });
+                        }
+                    }
+                    Err(message) => {
+                        emit(crate::Msg::BookmarkMissing { id: id_owned, message });
+                    }
+                }
+            });
+        }
+        crate::tree_bookmarks::BookmarkLocation::Server {
+            server_id,
+            mut path,
+            server_label,
+        } => {
+            let Some(sv) = s.servers.list.iter().find(|sv| sv.id == server_id).cloned() else {
+                mark_bookmark_missing(s, id);
+                s.status = tr!("actions.bookmark_server_missing", server = &server_label);
+                return;
+            };
+            let Some(name) = path.pop() else {
+                mark_bookmark_missing(s, id);
+                s.status = tr!("actions.recent_target_missing", name = &entry.name);
+                return;
+            };
+            crate::servers::open_recent_file(s, sv, path, name, id.to_string());
+        }
+        crate::tree_bookmarks::BookmarkLocation::Mock { .. } => {
+            s.status = t!("actions.bookmark_not_available").into();
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// R2: Archive extraction and compression (local files via external/system tools)
+
+pub fn open_context_menu(s: &mut State, p: usize, at: rune::PointerPress) {
+    s.menu = Some((p, at));
+    s.menu_sub = None;
+    s.pane_new_menu = None;
+    s.pane_sort_menu = None;
+    s.menu_extract_disabled_reason = None;
+
+    let loc = &s.panes[p].loc;
+    let sel = selected(s, p);
+    if sel.len() == 1
+        && !sel[0].is_dir
+        && matches!(loc, Location::Local(dir) if !crate::network::is_server(dir))
+        && crate::archive::is_archive(&sel[0].name)
+    {
+        let detected = crate::archive::detect_extractors();
+        if let Err(err) = crate::archive::check_extract_available(&s.settings, &detected) {
+            s.menu_extract_disabled_reason = Some(err.to_message());
+        }
+    }
+}
+
+pub fn close_context_menu(s: &mut State) {
+    s.menu = None;
+    s.menu_sub = None;
+    s.menu_extract_disabled_reason = None;
+}
+
+pub fn extract_folder_name(entry: &Entry) -> String {
+    crate::archive::folder_stem(&entry.name)
+}
+
+pub fn archive_zip_name(loc: &Location, items: &[Entry]) -> String {
+    if items.len() == 1 {
+        let name = &items[0].name;
+        if items[0].is_dir {
+            return format!("{name}.zip");
+        }
+        let stem = std::path::Path::new(name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(name.as_str());
+        return format!("{stem}.zip");
+    }
+    let parent = match loc {
+        Location::Local(dir) => dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("archive")
+            .to_string(),
+        _ => "archive".into(),
+    };
+    format!("{parent}.zip")
+}
+
+pub fn can_extract_selected(loc: &Location, sel: &[Entry]) -> bool {
+    matches!(loc, Location::Local(dir) if !crate::network::is_server(dir))
+        && sel.len() == 1
+        && !sel[0].is_dir
+        && editable(loc)
+        && !in_any_trash(loc)
+        && crate::archive::is_archive(&sel[0].name)
+}
+
+pub fn why_not_extract(loc: &Location, sel: &[Entry]) -> Option<String> {
+    if !matches!(loc, Location::Local(dir) if !crate::network::is_server(dir))
+        || !editable(loc)
+        || in_any_trash(loc)
+    {
+        return Some(if in_any_trash(loc) {
+            t!("actions.in_trash_read_only").into()
+        } else {
+            why_not_or(loc, t!("archive.cant_extract_from_here"))
+        });
+    }
+    if sel.len() != 1 || sel[0].is_dir {
+        return Some(t!("archive.select_one_archive").into());
+    }
+    if !crate::archive::is_archive(&sel[0].name) {
+        return Some(t!("archive.not_an_archive").into());
+    }
+    None
+}
+
+pub fn can_compress_selected(loc: &Location, sel: &[Entry]) -> bool {
+    matches!(loc, Location::Local(dir) if !crate::network::is_server(dir))
+        && !sel.is_empty()
+        && editable(loc)
+        && !in_any_trash(loc)
+}
+
+pub fn extract_here(s: &mut State, p: usize) {
+    extract_selected(s, p, false);
+}
+
+pub fn extract_to_folder(s: &mut State, p: usize) {
+    extract_selected(s, p, true);
+}
+
+pub(crate) fn free_exact_name(
+    name: &str,
+    is_dir: bool,
+    case_insensitive: bool,
+    taken: &std::collections::HashSet<String>,
+) -> String {
+    let clash = |cand: &str| {
+        if case_insensitive {
+            taken.contains(&cand.to_lowercase())
+        } else {
+            taken.contains(cand)
+        }
+    };
+    if !clash(name) {
+        return name.to_string();
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 && !is_dir => name.split_at(i),
+        _ => (name, ""),
+    };
+    (2..)
+        .map(|k| format!("{stem} ({k}){ext}"))
+        .find(|cand| !clash(cand))
+        .expect("some number is free")
+}
+
+fn extract_selected(s: &mut State, p: usize, to_folder: bool) {
+    let loc = s.panes[p].loc.clone();
+    let sel = selected(s, p);
+    if let Some(why) = why_not_extract(&loc, &sel) {
+        s.status = why;
+        return;
+    }
+    let Location::Local(dir) = &loc else {
+        s.status = t!("archive.cant_extract_from_here").into();
+        return;
+    };
+    let item = sel.into_iter().next().unwrap();
+    let shown_name = shown(&item.name);
+    let archive_path = dir.join(&item.name);
+    let dir_clone = dir.clone();
+    let loc_clone = loc.clone();
+    let settings = s.settings.clone();
+
+    s.status = tr!("archive.extracting_name", name = &shown_name);
+    crate::background(s, move |emit| {
+        let detected = crate::archive::detect_extractors();
+        let res = (|| -> Result<String, String> {
+            let cmd = crate::archive::build_gui_extract_command(
+                &settings,
+                &detected,
+                &archive_path,
+                &dir_clone,
+                to_folder,
+            )
+            .map_err(|e| e.to_message())?;
+            if cmd.is_system {
+                crate::archive::preflight_system_extract(
+                    &cmd,
+                    &archive_path,
+                    &cmd.dest_dir,
+                    !to_folder,
+                )?;
+            }
+            crate::archive::run_tool_command(&cmd)?;
+            Ok(tr!("archive.extracted_name", name = &shown_name))
+        })();
+        emit(crate::Msg::Done {
+            reload: vec![loc_clone],
+            result: res,
+        });
+    });
+}
+
+pub fn compress_to_zip(s: &mut State, p: usize) {
+    let loc = s.panes[p].loc.clone();
+    let sel = selected(s, p);
+    if sel.is_empty() {
+        s.status = t!("archive.select_items_to_compress").into();
+        return;
+    }
+    if !can_compress_selected(&loc, &sel) {
+        s.status = if in_any_trash(&loc) {
+            t!("actions.in_trash_read_only").into()
+        } else {
+            why_not_or(&loc, t!("archive.cant_compress_here"))
+        };
+        return;
+    }
+    let Location::Local(dir) = &loc else {
+        s.status = t!("archive.cant_compress_here").into();
+        return;
+    };
+    let zip_name = archive_zip_name(&loc, &sel);
+    let dest_zip = crate::ops::unique_in(dir, &zip_name);
+    let final_shown_zip = dest_zip
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(shown)
+        .unwrap_or_else(|| shown(&zip_name));
+    let sources: Vec<PathBuf> = sel.iter().map(|e| dir.join(&e.name)).collect();
+    let loc_clone = loc.clone();
+
+    s.status = tr!("archive.compressing_name", name = &final_shown_zip);
+    crate::background(s, move |emit| {
+        let res = crate::archive::compress_to_zip_local(&sources, &dest_zip)
+            .map(|_| tr!("archive.compressed_name", name = &final_shown_zip));
+        emit(crate::Msg::Done {
+            reload: vec![loc_clone],
+            result: res,
+        });
+    });
+}
+
+// -----------------------------------------------------------------------------
+// R3: Copy path, open in new tab, duplicate, terminal, reveal, selection, refresh
+
+pub fn copy_path(s: &mut State, p: usize, tx: &mut Tx) {
+    let loc = &s.panes[p].loc;
+    let sel = selected(s, p);
+    let paths: Vec<String> = if sel.is_empty() {
+        if matches!(loc, Location::Computer) {
+            Vec::new()
+        } else {
+            let t = crate::address::text(loc);
+            if t.is_empty() {
+                Vec::new()
+            } else {
+                vec![t]
+            }
+        }
+    } else {
+        sel.iter()
+            .filter_map(|e| crate::address::item_path_text(loc, e))
+            .collect()
+    };
+    if paths.is_empty() {
+        s.status = t!("actions.nothing_to_copy_path").into();
+        return;
+    }
+    let count = paths.len();
+    let joined = paths.join("\n");
+    let said = tn!("actions.copied_paths", count);
+    copy_and_say(s, tx, joined, said);
+}
+
+pub fn open_in_new_tab(s: &mut State, p: usize) {
+    let sel = selected(s, p);
+    let target_loc = match sel.as_slice() {
+        [one] if one.is_dir => crate::folder_in(&s.panes[p].loc, one),
+        _ => s.panes[p].loc.clone(),
+    };
+    crate::tabs::open_new_tab(s, p, target_loc);
+}
+
+fn next_copy_name(
+    name: &str,
+    is_dir: bool,
+    case_insensitive: bool,
+    taken: &std::collections::HashSet<String>,
+) -> String {
+    let base = tr!("actions.copy_of_name", name = name);
+    free_exact_name(&base, is_dir, case_insensitive, taken)
+}
+
+fn copy_local_path_to(
+    src: &std::path::Path,
+    dest: &std::path::Path,
+    prog: &crate::ops::Progress,
+) -> Result<(), String> {
+    if prog.cancelled() {
+        return Err(crate::ops::CANCELLED.into());
+    }
+    let meta = std::fs::symlink_metadata(src)
+        .map_err(|e| tr!("common.couldnt_read_local_error", local = src.display(), error = e))?;
+    if meta.file_type().is_symlink() {
+        return Err(tr!("archive.symlink_refused", path = src.display()));
+    }
+    if meta.is_dir() {
+        std::fs::create_dir_all(dest)
+            .map_err(|e| tr!("common.couldnt_create_dir_error", dir = dest.display(), error = e))?;
+        let rd = std::fs::read_dir(src).map_err(|e| {
+            tr!("common.couldnt_read_local_error", local = src.display(), error = e)
+        })?;
+        for res in rd {
+            let de = res.map_err(|e| {
+                tr!("common.couldnt_read_local_error", local = src.display(), error = e)
+            })?;
+            copy_local_path_to(&de.path(), &dest.join(de.file_name()), prog)?;
+        }
+    } else {
+        let copied = std::fs::copy(src, dest)
+            .map_err(|e| tr!("common.couldnt_write_the_file_error", error = e))?;
+        prog.bytes
+            .fetch_add(copied, std::sync::atomic::Ordering::Relaxed);
+        if prog.cancelled() {
+            let _ = std::fs::remove_file(dest);
+            return Err(crate::ops::CANCELLED.into());
+        }
+    }
+    Ok(())
+}
+
+fn entry_to_drive_file(e: &Entry) -> openexplorer_gdrive::DriveFile {
+    openexplorer_gdrive::DriveFile {
+        id: e.id.clone(),
+        name: e.name.clone(),
+        is_dir: e.is_dir,
+        mime: e.mime.clone().unwrap_or_default(),
+        size: e.size,
+        modified: e.modified,
+        target: None,
+        md5: e.md5.clone(),
+        starred: e.starred,
+        drive_id: None,
+        owned_by_me: Some(true),
+    }
+}
+
+fn duplicate_drive_folder_recursive(
+    drive: &openexplorer_gdrive::Drive,
+    src_id: &str,
+    dest_parent_id: &str,
+    dest_name: &str,
+    shared_drive: Option<&str>,
+    prog: &crate::ops::Progress,
+) -> Result<(), String> {
+    if prog.cancelled() {
+        return Err(crate::ops::CANCELLED.into());
+    }
+    let new_folder = drive
+        .create_folder(dest_name, dest_parent_id)
+        .map_err(|e| e.to_string())?;
+    let mut children = Vec::new();
+    drive
+        .list(src_id, shared_drive, |page, _more| {
+            children.extend(page);
+            !prog.cancelled()
+        })
+        .map_err(|e| e.to_string())?;
+    if prog.cancelled() {
+        return Err(crate::ops::CANCELLED.into());
+    }
+    for child in &children {
+        if prog.cancelled() {
+            return Err(crate::ops::CANCELLED.into());
+        }
+        if child.is_dir && child.target.is_none() {
+            duplicate_drive_folder_recursive(
+                drive,
+                &child.id,
+                &new_folder.id,
+                &child.name,
+                shared_drive,
+                prog,
+            )?;
+        } else {
+            drive
+                .copy(child, &new_folder.id, &child.name)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+pub fn duplicate(s: &mut State, p: usize) {
+    let loc = s.panes[p].loc.clone();
+    let sel = selected(s, p);
+    if sel.is_empty() {
+        return;
+    }
+    if !editable(&loc) || in_any_trash(&loc) {
+        s.status = if in_any_trash(&loc) {
+            t!("actions.in_trash_read_only").into()
+        } else {
+            why_not_or(&loc, t!("actions.cant_duplicate_here"))
+        };
+        return;
+    }
+    match &loc {
+        Location::Local(dir) => {
+            let rows: Vec<(crate::transfers::End, crate::transfers::End)> = sel
+                .iter()
+                .map(|e| {
+                    let src = dir.join(&e.name);
+                    (
+                        crate::transfers::End::local(&src),
+                        crate::transfers::End::local(dir),
+                    )
+                })
+                .collect();
+            let batch = crate::transfers::queue(
+                &mut s.transfers,
+                s.waker.clone(),
+                crate::transfers::Op::Copy,
+                rows,
+            );
+            let dir_clone = dir.clone();
+            let loc_clone = loc.clone();
+            let items: Vec<(String, bool)> =
+                sel.into_iter().map(|e| (e.name, e.is_dir)).collect();
+            crate::background(s, move |emit| {
+                let mut taken = std::collections::HashSet::new();
+                if let Ok(rd) = std::fs::read_dir(&dir_clone) {
+                    for de in rd.flatten() {
+                        let name = de.file_name().to_string_lossy().into_owned();
+                        taken.insert(if crate::ops::IGNORES_CASE {
+                            name.to_lowercase()
+                        } else {
+                            name
+                        });
+                    }
+                }
+                let done_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let done_ref = done_count.clone();
+                let res = batch.run(|i, prog| {
+                    let (name, is_dir) = &items[i];
+                    let copy_name = next_copy_name(name, *is_dir, crate::ops::IGNORES_CASE, &taken);
+                    taken.insert(if crate::ops::IGNORES_CASE {
+                        copy_name.to_lowercase()
+                    } else {
+                        copy_name.clone()
+                    });
+                    let src = dir_clone.join(name);
+                    let dest = dir_clone.join(&copy_name);
+                    if let Err(e) = copy_local_path_to(&src, &dest, prog) {
+                        if *is_dir {
+                            let _ = std::fs::remove_dir_all(&dest);
+                        } else {
+                            let _ = std::fs::remove_file(&dest);
+                        }
+                        return Err(e);
+                    }
+                    done_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                });
+                let final_res = match res {
+                    Ok(_) => {
+                        let n = done_count.load(std::sync::atomic::Ordering::Relaxed);
+                        Ok(tn!("actions.duplicated_items", n))
+                    }
+                    Err(e) => Err(e),
+                };
+                emit(crate::Msg::Done {
+                    reload: vec![loc_clone],
+                    result: final_res,
+                });
+            });
+        }
+        Location::Drive { email, .. } => {
+            if !s.accounts.iter().any(|a| a.email == *email) {
+                s.status = tr!("actions.bookmark_account_missing", account = email);
+                return;
+            }
+            let Some((_, parent_id)) = drive_folder(&loc) else {
+                s.status = t!("actions.cant_duplicate_here").into();
+                return;
+            };
+            let shared_drive = drive_shared_id(&loc);
+            let rows: Vec<(crate::transfers::End, crate::transfers::End)> = sel
+                .iter()
+                .map(|e| {
+                    (
+                        crate::transfers::End::drive_item(&loc, e),
+                        crate::transfers::End::drive(&loc, None),
+                    )
+                })
+                .collect();
+            let batch = crate::transfers::queue(
+                &mut s.transfers,
+                s.waker.clone(),
+                crate::transfers::Op::Copy,
+                rows,
+            );
+            let aref = crate::AccountRef::of(s, email);
+            let loc_clone = loc.clone();
+            let items: Vec<openexplorer_gdrive::DriveFile> =
+                sel.iter().map(entry_to_drive_file).collect();
+            crate::background(s, move |emit| {
+                let drive = match aref.open(emit) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        batch.abandon(&e);
+                        emit(crate::Msg::Done {
+                            reload: vec![loc_clone],
+                            result: Err(e),
+                        });
+                        return;
+                    }
+                };
+                let mut taken = std::collections::HashSet::new();
+                if let Err(e) = drive.list(&parent_id, shared_drive.as_deref(), |page, _more| {
+                    for f in page {
+                        taken.insert(shown(&f.name));
+                    }
+                    true
+                }) {
+                    let msg = e.to_string();
+                    batch.abandon(&msg);
+                    emit(crate::Msg::Done {
+                        reload: vec![loc_clone],
+                        result: Err(msg),
+                    });
+                    return;
+                }
+                let done_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let done_ref = done_count.clone();
+                let res = batch.run(|i, prog| {
+                    let df = &items[i];
+                    let copy_name = next_copy_name(&shown(&df.name), df.is_dir, false, &taken);
+                    taken.insert(copy_name.clone());
+                    let typed_copy = typed(&copy_name);
+                    if df.is_dir && df.target.is_none() {
+                        duplicate_drive_folder_recursive(
+                            &drive,
+                            &df.id,
+                            &parent_id,
+                            &typed_copy,
+                            shared_drive.as_deref(),
+                            prog,
+                        )?;
+                    } else {
+                        drive
+                            .copy(df, &parent_id, &typed_copy)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    done_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                });
+                let final_res = match res {
+                    Ok(_) => {
+                        let n = done_count.load(std::sync::atomic::Ordering::Relaxed);
+                        Ok(tn!("actions.duplicated_items", n))
+                    }
+                    Err(e) => Err(e),
+                };
+                emit(crate::Msg::Done {
+                    reload: vec![loc_clone],
+                    result: final_res,
+                });
+            });
+        }
+        Location::Server { .. } => {
+            crate::servers::duplicate(s, &loc, sel);
+        }
+        _ => {
+            s.status = t!("actions.cant_duplicate_here").into();
+        }
+    }
+}
+
+pub fn open_in_terminal(s: &mut State, p: usize) {
+    let loc = &s.panes[p].loc;
+    let Location::Local(dir) = loc else {
+        s.status = t!("actions.terminal_local_only").into();
+        return;
+    };
+    if crate::network::is_server(dir) {
+        s.status = t!("actions.terminal_local_only").into();
+        return;
+    }
+    let sel = selected(s, p);
+    let target = match sel.as_slice() {
+        [one] if one.is_dir => dir.join(&one.name),
+        _ => dir.clone(),
+    };
+    if let Err(e) = crate::ops::open_in_terminal(&target) {
+        s.status = e;
+    }
+}
+
+pub fn reveal_in_os(s: &mut State, p: usize) {
+    let loc = &s.panes[p].loc;
+    let sel = selected(s, p);
+    match loc {
+        Location::Local(dir) => {
+            if crate::network::is_server(dir) {
+                s.status = t!("actions.reveal_local_only").into();
+                return;
+            }
+            let res = if let Some(first) = sel.first() {
+                crate::ops::reveal_in_os(&dir.join(&first.name))
+            } else {
+                crate::ops::open_folder_in_os(dir)
+            };
+            if let Err(e) = res {
+                s.status = e;
+            }
+        }
+        Location::Found(_) => {
+            if let Some(first) = sel.first() {
+                let target = PathBuf::from(&first.id);
+                if crate::network::is_server(&target) {
+                    s.status = t!("actions.reveal_local_only").into();
+                    return;
+                }
+                if let Err(e) = crate::ops::reveal_in_os(&target) {
+                    s.status = e;
+                }
+            }
+        }
+        _ => {
+            s.status = t!("actions.reveal_local_only").into();
+        }
+    }
+}
+
+pub fn select_all(s: &mut State, p: usize) {
+    let pane = &mut s.panes[p];
+    pane.selected.clear();
+    for entry in &pane.entries {
+        pane.selected.insert(entry.id.clone());
+    }
+}
+
+pub fn invert_selection(s: &mut State, p: usize) {
+    let pane = &mut s.panes[p];
+    let prev = std::mem::take(&mut pane.selected);
+    for entry in &pane.entries {
+        if !prev.contains(&entry.id) {
+            pane.selected.insert(entry.id.clone());
+        }
+    }
+}
+
+pub fn refresh(s: &mut State, p: usize) {
+    crate::refresh(s, p);
 }
 
 /// Renames `item` to `name`, or with no item creates folder `name`, in pane `pane`'s folder.
@@ -3746,5 +5302,425 @@ sftp ["x"] find=true: editable=0 items=1 trash=0 why="Os resultados da pesquisa 
         clear_search(&mut s, 0);
         assert_eq!(s.panes[0].loc, folder);
         assert!(s.search[0].text.is_empty());
+    }
+
+    fn clean_test_state() -> State {
+        let mut s = crate::init();
+        s.cache = crate::cache::Cache::memory_only();
+        s.bookmarks = crate::tree_bookmarks::TreeBookmarks::default();
+        s.missing_bookmarks.clear();
+        s
+    }
+
+    fn file_entry(name: &str) -> Entry {
+        Entry {
+            id: name.to_string(),
+            name: name.to_string(),
+            is_dir: false,
+            size: Some(12),
+            modified: None,
+            target: None,
+            mime: Some("text/plain".into()),
+            md5: None,
+            starred: false,
+            drive_origin: None,
+        }
+    }
+
+    fn dir_entry(name: &str) -> Entry {
+        Entry {
+            id: name.to_string(),
+            name: name.to_string(),
+            is_dir: true,
+            size: None,
+            modified: None,
+            target: None,
+            mime: None,
+            md5: None,
+            starred: false,
+            drive_origin: None,
+        }
+    }
+
+    #[test]
+    fn in_any_trash_covers_drive_mega_and_onedrive_bins() {
+        use openexplorer_remote::{Protocol, Server};
+
+        assert!(in_any_trash(&Location::drive("a@b", Space::Trash)));
+        assert!(in_any_trash(&Location::Drive {
+            email: "a@b".into(),
+            space: Space::Trash,
+            path: vec![("id1".into(), "Sub".into())],
+        }));
+        assert!(!in_any_trash(&Location::drive("a@b", Space::MyDrive)));
+        assert!(!in_any_trash(&Location::Local(PathBuf::from("."))));
+
+        let mega_sv = Server {
+            id: "m1".into(),
+            name: "MEGA".into(),
+            protocol: Protocol::Mega,
+            brand: None,
+            host: String::new(),
+            port: 0,
+            user: "u@e".into(),
+            root: "/".into(),
+            key: None,
+            host_key: None,
+            cert: None,
+            implicit: false,
+            connections: 0,
+            base_id: String::new(),
+            base_path: Vec::new(),
+            base: None,
+        };
+        assert!(in_any_trash(&crate::servers::folder(
+            &mega_sv,
+            vec!["Rubbish Bin".into()]
+        )));
+        assert!(!in_any_trash(&crate::servers::folder(
+            &mega_sv,
+            vec!["Cloud Drive".into()]
+        )));
+    }
+
+    #[test]
+    fn new_file_guards_validation_and_local_creation() {
+        let dir = TempDirGuard::new("actions-newfile").unwrap();
+        std::fs::write(dir.path().join("existing.txt"), b"hi").unwrap();
+
+        assert!(!editable(&Location::Mock(vec![])));
+        assert!(!can_new_file(&Location::Mock(vec![])));
+        assert!(!can_new_file(&Location::Computer));
+        assert!(!can_new_file(&Location::drive("a@b", Space::Trash)));
+        assert!(!can_new_file(&Location::drive("a@b", Space::SharedWithMe)));
+        assert!(can_new_file(&Location::Local(dir.path().to_path_buf())));
+        assert!(can_new_file(&Location::drive("a@b", Space::MyDrive)));
+
+        let mut s = clean_test_state();
+        let loc = Location::Local(dir.path().to_path_buf());
+        s.panes[0].go(loc.clone());
+        s.panes[0].entries = vec![file_entry("existing.txt")];
+
+        // Validation refuses empty and invalid names.
+        assert!(new_file_problem(&s, 0, &loc, "   ").is_some());
+        assert!(new_file_problem(&s, 0, &loc, "bad/name.txt").is_some());
+        assert!(new_file_problem(&s, 0, &loc, "..").is_some());
+
+        // Live collision hint shows when pane is at `loc`, not when pane is elsewhere.
+        let expected_clash = tr!("actions.already_exists_name", name = "existing.txt");
+        assert_eq!(
+            new_file_problem(&s, 0, &loc, "existing.txt"),
+            Some(expected_clash)
+        );
+        s.panes[0].go(Location::Computer);
+        assert_eq!(new_file_problem(&s, 0, &loc, "existing.txt"), None);
+        s.panes[0].go(loc.clone());
+
+        // Creating a new local file succeeds atomically and leaves a 0-byte file.
+        let mut tx = Tx::default();
+        ask_new_file(&mut s, 0, &mut tx);
+        assert!(matches!(s.dialog, Some(Dialog::NewFile { pane: 0, .. })));
+        s.name_edit = TextEdit::new("notes.txt");
+        submit_name(&mut s);
+        assert!(s.dialog.is_none());
+        assert!(dir.path().join("notes.txt").is_file());
+        assert_eq!(std::fs::metadata(dir.path().join("notes.txt")).unwrap().len(), 0);
+
+        // Submitting an existing name keeps dialog open with error and does not overwrite.
+        std::fs::write(dir.path().join("existing.txt"), b"keep").unwrap();
+        ask_new_file(&mut s, 0, &mut tx);
+        s.name_edit = TextEdit::new("existing.txt");
+        submit_name(&mut s);
+        assert!(matches!(
+            s.dialog,
+            Some(Dialog::NewFile { error: Some(_), .. })
+        ));
+        assert_eq!(std::fs::read(dir.path().join("existing.txt")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn bookmarks_pin_recent_and_missing_target_behavior() {
+        let dir = TempDirGuard::new("actions-bookmarks").unwrap();
+        let pinned_dir = dir.path().join("Docs");
+        let missing_dir = dir.path().join("GoneDir");
+        let existing_file = dir.path().join("readme.txt");
+        std::fs::create_dir_all(&pinned_dir).unwrap();
+        std::fs::create_dir_all(&missing_dir).unwrap();
+        std::fs::write(&existing_file, b"ok").unwrap();
+
+        let mut s = clean_test_state();
+        let mut tx = Tx::default();
+
+        // Trash, Search, Computer, empty Local, network::is_server, empty SharedWithMe, Starred, and Server find cannot be pinned; Mock is allowed.
+        assert!(!can_pin_location(&Location::drive("a@b", Space::Trash)));
+        assert!(!can_pin_location(&Location::Computer));
+        assert!(!can_pin_location(&Location::Local(PathBuf::new())));
+        assert!(!can_pin_location(&Location::Local(PathBuf::from("\\\\server"))));
+        assert!(!can_pin_location(&Location::drive("a@b", Space::SharedWithMe)));
+        assert!(can_pin_location(&Location::Drive {
+            email: "a@b".into(),
+            space: Space::SharedWithMe,
+            path: vec![("f1".into(), "SharedFolder".into())],
+        }));
+        assert!(!can_pin_location(&Location::drive("a@b", Space::Starred)));
+        assert!(!can_pin_location(&Location::Drive {
+            email: "a@b".into(),
+            space: Space::Starred,
+            path: vec![("f1".into(), "StarredFolder".into())],
+        }));
+        let srv = openexplorer_remote::Server {
+            id: "s1".into(),
+            name: "NAS".into(),
+            protocol: openexplorer_remote::Protocol::Sftp,
+            brand: None,
+            host: "127.0.0.1".into(),
+            port: 22,
+            user: "u".into(),
+            root: "/".into(),
+            key: None,
+            host_key: None,
+            cert: None,
+            implicit: false,
+            connections: 0,
+            base_id: String::new(),
+            base_path: Vec::new(),
+            base: None,
+        };
+        assert!(can_pin_location(&Location::Server {
+            server: Box::new(srv.clone()),
+            path: vec!["Docs".into()],
+            find: None,
+        }));
+        assert!(!can_pin_location(&Location::Server {
+            server: Box::new(srv),
+            path: vec!["Docs".into()],
+            find: Some("q".into()),
+        }));
+        assert!(can_pin_location(&Location::Mock(vec!["Folder".into()])));
+
+        let pin_loc = Location::Local(pinned_dir.clone());
+        assert!(can_pin_location(&pin_loc));
+        pin_folder(&mut s, &pin_loc);
+        assert!(is_location_pinned(&s, &pin_loc));
+        assert_eq!(s.bookmarks.pinned.len(), 1);
+        let pin_id = s.bookmarks.pinned[0].id.clone();
+
+        // Duplicate pin does not add a second entry.
+        pin_folder(&mut s, &pin_loc);
+        assert_eq!(s.bookmarks.pinned.len(), 1);
+
+        // Missing pinned folder marks missing_bookmarks instead of panicking or navigating.
+        let missing_loc = Location::Local(missing_dir.clone());
+        pin_folder(&mut s, &missing_loc);
+        let missing_pin_id = s.bookmarks.pinned[1].id.clone();
+        std::fs::remove_dir_all(&missing_dir).unwrap();
+        let prev_ver = s.tree.version;
+        open_pinned(&mut s, 0, &missing_pin_id, &mut tx);
+        assert!(s.missing_bookmarks.contains(&missing_pin_id));
+        assert!(s.tree.version > prev_ver);
+        assert_ne!(s.panes[0].loc, missing_loc);
+
+        // Valid pinned folder navigates pane and clears missing marker.
+        open_pinned(&mut s, 0, &pin_id, &mut tx);
+        assert_eq!(s.panes[0].loc, pin_loc);
+        assert!(!s.missing_bookmarks.contains(&pin_id));
+
+        // Unpin removes bookmark and missing flag.
+        unpin_location(&mut s, &missing_loc);
+        assert!(!s.missing_bookmarks.contains(&missing_pin_id));
+        unpin_folder(&mut s, &pin_id);
+        assert!(s.bookmarks.pinned.is_empty());
+
+        // Recent ignores directories and items in Trash.
+        let local_root = Location::Local(dir.path().to_path_buf());
+        record_recent_entry(&mut s, &local_root, &dir_entry("Docs"));
+        assert!(s.bookmarks.recent.is_empty());
+        record_recent_entry(
+            &mut s,
+            &Location::drive("a@b", Space::Trash),
+            &file_entry("trashed.txt"),
+        );
+        assert!(s.bookmarks.recent.is_empty());
+
+        // Recording an existing file works; missing recent file marks missing_bookmarks.
+        record_recent_entry(&mut s, &local_root, &file_entry("readme.txt"));
+        assert_eq!(s.bookmarks.recent.len(), 1);
+        let rec_id = s.bookmarks.recent[0].id.clone();
+        std::fs::remove_file(&existing_file).unwrap();
+        open_recent(&mut s, 0, &rec_id, &mut tx);
+        assert!(s.missing_bookmarks.contains(&rec_id));
+
+        remove_recent_file(&mut s, &rec_id);
+        assert!(s.bookmarks.recent.is_empty());
+        assert!(!s.missing_bookmarks.contains(&rec_id));
+
+        record_recent_entry(&mut s, &local_root, &file_entry("readme.txt"));
+        clear_recent_files(&mut s);
+        assert!(s.bookmarks.recent.is_empty());
+    }
+
+    #[test]
+    fn archive_guards_local_only_and_open_context_menu() {
+        let local = Location::Local(crate::test_path("tmp"));
+        let drive = Location::drive("a@b", Space::MyDrive);
+        let trash = Location::drive("a@b", Space::Trash);
+
+        assert!(can_extract_selected(&local, &[file_entry("a.zip")]));
+        assert!(can_extract_selected(&local, &[file_entry("a.tar.gz")]));
+        assert!(can_extract_selected(&local, &[file_entry("a.rar")]));
+        assert!(can_extract_selected(&local, &[file_entry("a.7z")]));
+        assert!(!can_extract_selected(&drive, &[file_entry("a.zip")]));
+        assert!(!can_extract_selected(&local, &[file_entry("a.txt")]));
+        assert!(!can_extract_selected(&local, &[dir_entry("folder")]));
+        assert!(!can_extract_selected(
+            &local,
+            &[file_entry("a.zip"), file_entry("b.zip")]
+        ));
+        assert!(!can_extract_selected(&trash, &[file_entry("a.zip")]));
+
+        assert_eq!(why_not_extract(&local, &[file_entry("a.rar")]), None);
+        assert_eq!(
+            why_not_extract(&local, &[file_entry("a.txt")]),
+            Some(t!("archive.not_an_archive").into())
+        );
+        assert!(why_not_extract(&drive, &[file_entry("a.zip")]).is_some());
+
+        assert!(can_compress_selected(&local, &[file_entry("a.txt")]));
+        assert!(!can_compress_selected(&drive, &[file_entry("a.txt")]));
+        assert!(!can_compress_selected(&local, &[]));
+        assert!(!can_compress_selected(&trash, &[file_entry("a.txt")]));
+        assert!(!can_compress_selected(
+            &Location::Mock(vec![]),
+            &[file_entry("a.txt")]
+        ));
+
+        assert_eq!(archive_zip_name(&local, &[file_entry("notes.txt")]), "notes.zip");
+        assert_eq!(archive_zip_name(&local, &[dir_entry("Photos")]), "Photos.zip");
+        assert_eq!(
+            archive_zip_name(&local, &[file_entry("a.txt"), file_entry("b.txt")]),
+            "tmp.zip"
+        );
+
+        let dir = TempDirGuard::new("actions-ctx-menu").unwrap();
+        let file = dir.path().join("pack.zip");
+        std::fs::write(&file, b"").unwrap();
+        let mut s = clean_test_state();
+        s.settings.archive_extractor = crate::settings::ArchiveExtractor::Custom;
+        s.settings.custom_extractor_path = dir.path().join("missing.exe").display().to_string();
+        s.panes[0].go(Location::Local(dir.path().to_path_buf()));
+        s.panes[0].entries = vec![file_entry("pack.zip")];
+        s.panes[0].selected.insert("pack.zip".into());
+        open_context_menu(&mut s, 0, rune::PointerPress { x: 10.0, y: 20.0 });
+        assert_eq!(
+            s.menu_extract_disabled_reason.as_deref(),
+            Some(t!("archive.custom_extractor_missing"))
+        );
+        close_context_menu(&mut s);
+        assert!(s.menu.is_none());
+        assert!(s.menu_extract_disabled_reason.is_none());
+    }
+
+    #[test]
+    fn copy_path_duplicate_terminal_reveal_and_selection_actions() {
+        let dir = TempDirGuard::new("actions-r3").unwrap();
+        let sub = dir.path().join("Sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"alpha").unwrap();
+
+        let mut s = clean_test_state();
+        let mut tx = Tx::default();
+        let loc = Location::Local(dir.path().to_path_buf());
+        s.panes[0].go(loc.clone());
+        s.panes[0].entries = vec![file_entry("a.txt"), dir_entry("Sub")];
+
+        // CopyPath with 0 selection copies current folder path.
+        copy_path(&mut s, 0, &mut tx);
+        assert_eq!(s.last_copied.as_deref(), Some(dir.path().to_string_lossy().as_ref()));
+
+        // SelectAll + CopyPath copies every item path joined by newline.
+        select_all(&mut s, 0);
+        assert_eq!(s.panes[0].selected.len(), 2);
+        copy_path(&mut s, 0, &mut tx);
+        let copied = s.last_copied.clone().unwrap();
+        assert!(copied.contains(&dir.path().join("a.txt").to_string_lossy().to_string()));
+        assert!(copied.contains(&sub.to_string_lossy().to_string()));
+
+        // InvertSelection flips partial selection accurately.
+        s.panes[0].selected.clear();
+        s.panes[0].selected.insert("a.txt".into());
+        invert_selection(&mut s, 0);
+        assert!(!s.panes[0].selected.contains("a.txt"));
+        assert!(s.panes[0].selected.contains("Sub"));
+
+        // Duplicate preserves `s.clip` (does not overwrite clipboard state).
+        let sentinel_clip = Clip {
+            mode: ClipMode::Cut,
+            from: Location::drive("a@b", Space::MyDrive),
+            items: vec![file_entry("keep_me.txt")],
+            picked_at: 1.0,
+        };
+        s.clip = Some(sentinel_clip);
+        s.panes[0].selected.clear();
+        s.panes[0].selected.insert("a.txt".into());
+        duplicate(&mut s, 0);
+        assert!(
+            matches!(&s.clip, Some(c) if c.mode == ClipMode::Cut && c.items[0].name == "keep_me.txt"),
+            "Ctrl+D duplicate must never modify s.clip"
+        );
+
+        // Terminal & Reveal refuse non-local locations with clear messages.
+        s.panes[0].go(Location::drive("a@b", Space::MyDrive));
+        open_in_terminal(&mut s, 0);
+        assert_eq!(s.status, t!("actions.terminal_local_only"));
+        reveal_in_os(&mut s, 0);
+        assert_eq!(s.status, t!("actions.reveal_local_only"));
+
+        // Terminal & Reveal also refuse network::is_server paths.
+        s.panes[0].go(Location::Local(PathBuf::from("\\\\nas")));
+        open_in_terminal(&mut s, 0);
+        assert_eq!(s.status, t!("actions.terminal_local_only"));
+        reveal_in_os(&mut s, 0);
+        assert_eq!(s.status, t!("actions.reveal_local_only"));
+
+        // CopyPath on empty Computer reports nothing_to_copy_path instead of copying "This PC".
+        s.last_copied = None;
+        s.panes[0].go(Location::Computer);
+        copy_path(&mut s, 0, &mut tx);
+        assert_eq!(s.last_copied, None);
+        assert_eq!(s.status, t!("actions.nothing_to_copy_path"));
+    }
+
+    #[test]
+    fn next_copy_name_case_variant_and_local_unique_archive_resolution() {
+        // Case-insensitive next_copy_name detects existing uppercase numbered collisions.
+        let mut taken = std::collections::HashSet::new();
+        let copy1 = tr!("actions.copy_of_name", name = "a.txt");
+        taken.insert(copy1.to_lowercase());
+        let numbered2 = copy1.replace(".txt", " (2).txt").to_lowercase();
+        taken.insert(numbered2);
+        let picked = next_copy_name("a.txt", false, true, &taken);
+        assert!(picked.ends_with(" (3).txt"), "expected (3) avoiding case-variant (2), got {picked:?}");
+
+        // Local compress_to_zip_local + extract_cli with unique destination folder.
+        let dir = TempDirGuard::new("actions-unique-archive").unwrap();
+        let src_file = dir.path().join("hello.txt");
+        std::fs::write(&src_file, b"hi").unwrap();
+        let zip_path = dir.path().join("pack.zip");
+        crate::archive::compress_to_zip_local(&[src_file], &zip_path).unwrap();
+        assert!(zip_path.is_file());
+
+        std::fs::create_dir_all(dir.path().join("pack")).unwrap();
+        let made_dir = crate::ops::unique_in(dir.path(), "pack");
+        assert_ne!(made_dir, dir.path().join("pack"));
+        let mut settings = crate::settings::Settings::default();
+        settings.archive_extractor = crate::settings::ArchiveExtractor::System;
+        crate::archive::extract_cli(&zip_path, dir.path(), Some("pack"), &settings).unwrap();
+        assert!(made_dir.is_dir());
+        assert_eq!(std::fs::read(made_dir.join("hello.txt")).unwrap(), b"hi");
+
+        let unique_zip = crate::ops::unique_in(dir.path(), "pack.zip");
+        assert_ne!(unique_zip, zip_path);
+        crate::archive::compress_to_zip_local(&[made_dir.join("hello.txt")], &unique_zip).unwrap();
+        assert!(unique_zip.is_file());
     }
 }

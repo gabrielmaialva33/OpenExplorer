@@ -126,6 +126,37 @@ pub fn text(loc: &Location) -> String {
     }
 }
 
+/// Formats the path/URI of a single listed `entry` inside `loc` for clipboard copy (`Ctrl+Shift+C`).
+#[allow(dead_code)]
+pub fn item_path_text(loc: &Location, entry: &crate::model::Entry) -> Option<String> {
+    match loc {
+        Location::Local(_) | Location::Found(_) => loc.local_path(entry).map(|p| p.to_string_lossy().into_owned()),
+        Location::Computer => (!entry.id.is_empty()).then(|| entry.id.clone()),
+        Location::DriveSearch(_) | Location::Drive { space: Space::Search(_), .. } => {
+            (!entry.id.is_empty()).then(|| format!("https://drive.google.com/open?id={}", entry.id))
+        }
+        Location::Drive { .. } => {
+            let base = text(loc);
+            let base = base.trim_end_matches('/');
+            if base.is_empty() {
+                None
+            } else {
+                Some(format!("{base}/{}", shown(&entry.name)))
+            }
+        }
+        Location::Server { server, .. } => {
+            let segs = crate::servers::segs_of(loc, entry);
+            if server.is_b2() {
+                Some(crate::b2::address_text(&segs))
+            } else {
+                let path = crate::servers::path_of(loc, entry).unwrap_or_else(|| server.path(&segs));
+                Some(format!("{}{}", server.address(), path))
+            }
+        }
+        Location::Mock(_) => Some(format!("{}/{}", text(loc).trim_end_matches('/'), entry.name)),
+    }
+}
+
 /// Whether `typed` is a Google Drive link, which opens in Drive rather than as a WebDAV server.
 pub fn is_drive_link(typed: &str) -> bool {
     link(typed.trim().trim_matches('"').trim()).is_some()
@@ -750,5 +781,94 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let typed = PathBuf::from(dir.to_str().unwrap().to_lowercase());
         assert_eq!(reach_local(&typed).map(|r| r.loc), Ok(Location::Local(dir)));
+    }
+
+    #[test]
+    fn item_path_text_formats_every_location_kind() {
+        use crate::model::{DriveSearch, Entry, Found};
+        use openexplorer_remote::{Protocol, Server};
+
+        let entry = |id: &str, name: &str, is_dir: bool| Entry {
+            id: id.into(),
+            name: name.into(),
+            is_dir,
+            size: None,
+            modified: None,
+            target: None,
+            mime: None,
+            md5: None,
+            starred: false,
+            drive_origin: None,
+        };
+
+        let local = Location::Local(crate::test_path("Users/Ana"));
+        let expected_local = if cfg!(windows) { r"C:\Users\Ana\notas.txt" } else { "/Users/Ana/notas.txt" };
+        assert_eq!(item_path_text(&local, &entry("notas.txt", "notas.txt", false)).as_deref(), Some(expected_local));
+
+        let found = Location::Found(Box::new(Found { text: "rel".into(), within: None, place: "Tudo".into() }));
+        let found_path = if cfg!(windows) { r"D:\Work\relatorio.pdf" } else { "/work/relatorio.pdf" };
+        assert_eq!(item_path_text(&found, &entry(found_path, "relatorio.pdf", false)).as_deref(), Some(found_path));
+
+        let drive_root = if cfg!(windows) { r"C:\" } else { "/" };
+        assert_eq!(item_path_text(&Location::Computer, &entry(drive_root, "Disco", true)).as_deref(), Some(drive_root));
+
+        let my_drive = drive(Space::MyDrive, &[("f1", "Fotos")]);
+        assert_eq!(
+            item_path_text(&my_drive, &entry("file-1", "a/b.jpg", false)).as_deref(),
+            Some("ana@gmail.com/Meu Drive/Fotos/a／b.jpg")
+        );
+
+        let shared_with_me = drive(Space::SharedWithMe, &[]);
+        assert_eq!(
+            item_path_text(&shared_with_me, &entry("file-2", "Relatório.pdf", false)).as_deref(),
+            Some("ana@gmail.com/Compartilhados comigo/Relatório.pdf")
+        );
+
+        let drive_search = Location::DriveSearch(Box::new(DriveSearch { text: "pdf".into() }));
+        assert_eq!(
+            item_path_text(&drive_search, &entry("1AbCdEf", "Doc.pdf", false)).as_deref(),
+            Some("https://drive.google.com/open?id=1AbCdEf")
+        );
+
+        let srv = Server {
+            id: "s1".into(),
+            name: "NAS".into(),
+            protocol: Protocol::Sftp,
+            brand: None,
+            host: "nas.local".into(),
+            port: 22,
+            user: "ana".into(),
+            root: "/srv".into(),
+            key: None,
+            host_key: None,
+            cert: None,
+            connections: 4,
+            implicit: false,
+            base_id: String::new(),
+            base_path: Vec::new(),
+            base: None,
+        };
+        let srv_find = Location::Server {
+            server: Box::new(srv.clone()),
+            path: vec!["Docs".into()],
+            find: Some("pdf".into()),
+        };
+        assert_eq!(
+            item_path_text(&srv_find, &entry("2026/a.pdf", "a.pdf", false)).as_deref(),
+            Some("sftp://ana@nas.local/srv/Docs/2026/a.pdf")
+        );
+
+        let b2 = Server::b2("k1", "Meu B2");
+        let b2_loc = Location::Server { server: Box::new(b2), path: vec!["meu-bucket".into()], find: None };
+        assert_eq!(
+            item_path_text(&b2_loc, &entry("backup.tar.gz", "backup.tar.gz", false)).as_deref(),
+            Some("b2://meu-bucket/backup.tar.gz")
+        );
+
+        let mock = Location::Mock(vec!["Documentos".into()]);
+        assert_eq!(
+            item_path_text(&mock, &entry("Contrato.pdf", "Contrato.pdf", false)).as_deref(),
+            Some("Drive simulado/Documentos/Contrato.pdf")
+        );
     }
 }

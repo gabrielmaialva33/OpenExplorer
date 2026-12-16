@@ -16,13 +16,14 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use openexplorer_i18n::t;
+use openexplorer_i18n::{t, tn};
 use rune::{Icon, Key, KeyEvent, Tx};
 
 use crate::model::{DriveKind, Entry, Location, Space, shown};
 use crate::network::{self, WSL, is_wsl, server_path, share_path};
 use crate::places::Places;
 use crate::sysicons::IconKey;
+use crate::tree_bookmarks::{BookmarkLocation, PinnedDriveSpace, PinnedFolder, RecentFile};
 use crate::{Msg, State, background, drive_task, icons};
 
 /// Which node: also what its folders are kept by.
@@ -48,6 +49,14 @@ pub enum NodeId {
     Mock(Vec<String>),
     /// A server added, by id, and its folders from its root.
     Server(String, Vec<String>),
+    /// Top-level collapsible group for pinned folders.
+    PinnedGroup,
+    /// A pinned folder entry by bookmark id.
+    Pinned(String),
+    /// Top-level collapsible group for recent files.
+    RecentGroup,
+    /// A recent file entry by bookmark id.
+    Recent(String),
 }
 
 impl NodeId {
@@ -65,6 +74,10 @@ impl NodeId {
             NodeId::Drive(e, id) => format!("d:{e}:{id}"),
             NodeId::Mock(segs) => format!("m:{}", segs.join("/")),
             NodeId::Server(id, segs) => format!("s:{id}:{}", segs.join("/")),
+            NodeId::PinnedGroup => "pinned-group".into(),
+            NodeId::Pinned(id) => format!("pin:{id}"),
+            NodeId::RecentGroup => "recent-group".into(),
+            NodeId::Recent(id) => format!("rec:{id}"),
         }
     }
 }
@@ -419,6 +432,157 @@ fn with_encrypted(list: &[openexplorer_remote::Server], nodes: Vec<Node>) -> Vec
         .collect()
 }
 
+fn pinned_group_node() -> Node {
+    Node {
+        id: NodeId::PinnedGroup,
+        label: t!("tree.pinned").into(),
+        icon: None,
+        fallback: &icons::M_PIN,
+        to: None,
+        opens: true,
+    }
+}
+
+fn recent_group_node() -> Node {
+    Node {
+        id: NodeId::RecentGroup,
+        label: t!("tree.recent").into(),
+        icon: None,
+        fallback: &icons::M_CLOCK,
+        to: None,
+        opens: true,
+    }
+}
+
+pub fn resolve_bookmark_location(s: &State, target: &BookmarkLocation) -> Option<Location> {
+    match target {
+        BookmarkLocation::Local { path } => Some(Location::Local(path.clone())),
+        BookmarkLocation::Drive { email, space, item_id, path_names } => {
+            if !s.accounts.iter().any(|a| a.email == *email) {
+                return None;
+            }
+            let target_space = match space {
+                PinnedDriveSpace::MyDrive => Space::MyDrive,
+                PinnedDriveSpace::Shared { drive_id, drive_name } => Space::Shared {
+                    id: drive_id.clone(),
+                    name: drive_name.clone(),
+                },
+                PinnedDriveSpace::SharedWithMe => Space::SharedWithMe,
+            };
+            let is_space_root = item_id.is_empty()
+                || matches!(space, PinnedDriveSpace::Shared { drive_id, .. } if drive_id == item_id);
+            if is_space_root {
+                Some(Location::drive(email, target_space))
+            } else {
+                let name = path_names.last().cloned().unwrap_or_default();
+                Some(Location::Drive {
+                    email: email.clone(),
+                    space: target_space,
+                    path: vec![(item_id.clone(), name)],
+                })
+            }
+        }
+        BookmarkLocation::Server { server_id, path, .. } => {
+            let sv = s.servers.list.iter().find(|sv| sv.id == *server_id)?;
+            Some(crate::servers::folder(sv, path.clone()))
+        }
+        BookmarkLocation::Mock { path } => Some(Location::Mock(path.clone())),
+    }
+}
+
+fn pinned_node(s: &State, pin: &PinnedFolder) -> Node {
+    let to = resolve_bookmark_location(s, &pin.target);
+    let icon = match &pin.target {
+        BookmarkLocation::Local { path }
+            if s.places.name_of(path).is_some() || s.local_drives.iter().any(|(d, _)| d == path) =>
+        {
+            Some(IconKey::Path(path.clone()))
+        }
+        _ => Some(IconKey::Folder),
+    };
+    Node {
+        id: NodeId::Pinned(pin.id.clone()),
+        label: pin.label.clone(),
+        icon,
+        fallback: &icons::FOLDER,
+        to,
+        opens: false,
+    }
+}
+
+fn recent_node(rec: &RecentFile) -> Node {
+    Node {
+        id: NodeId::Recent(rec.id.clone()),
+        label: rec.name.clone(),
+        icon: None,
+        fallback: &icons::FILE,
+        to: None,
+        opens: false,
+    }
+}
+
+fn bookmark_path_text(s: &State, target: &BookmarkLocation) -> String {
+    match target {
+        BookmarkLocation::Server { .. } => resolve_bookmark_location(s, target)
+            .map(|loc| crate::servers::address_text(&loc))
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| target.display_path()),
+        BookmarkLocation::Drive { .. } => target.display_path(),
+        BookmarkLocation::Local { .. } | BookmarkLocation::Mock { .. } => resolve_bookmark_location(s, target)
+            .map(|loc| crate::address::text(&loc))
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| target.display_path()),
+    }
+}
+
+pub fn node_path_text(s: &State, node: &Node) -> Option<String> {
+    match &node.id {
+        NodeId::PinnedGroup | NodeId::RecentGroup | NodeId::Computer | NodeId::Network => None,
+        NodeId::Pinned(id) => s.bookmarks.pinned_by_id(id).map(|pin| bookmark_path_text(s, &pin.target)),
+        NodeId::Recent(id) => s.bookmarks.recent_by_id(id).map(|rec| bookmark_path_text(s, &rec.target)),
+        _ => node.to.as_ref().map(crate::address::text).filter(|text| !text.is_empty()),
+    }
+}
+
+pub fn open_pinned_in_new_tab(s: &mut State, p: usize, id: &str, tx: &mut Tx) {
+    let Some(pin) = s.bookmarks.pinned_by_id(id).cloned() else { return };
+    match &pin.target {
+        BookmarkLocation::Local { path } if !path.is_dir() => {
+            crate::actions::open_pinned(s, p, id, tx);
+        }
+        BookmarkLocation::Drive { email, space, item_id, .. } => {
+            if !s.accounts.iter().any(|a| a.email == *email) {
+                crate::actions::open_pinned(s, p, id, tx);
+                return;
+            }
+            let target_space = match space {
+                PinnedDriveSpace::MyDrive => Space::MyDrive,
+                PinnedDriveSpace::Shared { drive_id, drive_name } => Space::Shared {
+                    id: drive_id.clone(),
+                    name: drive_name.clone(),
+                },
+                PinnedDriveSpace::SharedWithMe => Space::SharedWithMe,
+            };
+            let is_space_root = item_id.is_empty()
+                || matches!(space, PinnedDriveSpace::Shared { drive_id, .. } if drive_id == item_id);
+            crate::tabs::open_new_tab(s, p, Location::drive(email, target_space));
+            if is_space_root {
+                crate::actions::clear_bookmark_missing(s, id);
+            } else {
+                crate::actions::open_pinned(s, p, id, tx);
+            }
+        }
+        BookmarkLocation::Server { server_id, .. } if !s.servers.list.iter().any(|sv| sv.id == *server_id) => {
+            crate::actions::open_pinned(s, p, id, tx);
+        }
+        _ => {
+            if let Some(to) = resolve_bookmark_location(s, &pin.target) {
+                crate::tabs::open_new_tab(s, p, to);
+            }
+        }
+    }
+}
+
 fn sorted(mut nodes: Vec<Node>) -> Vec<Node> {
     nodes.sort_by(|a, b| rune_kit::natural_cmp(&a.label.to_lowercase(), &b.label.to_lowercase()));
     nodes
@@ -438,6 +602,8 @@ fn kids_of<'a>(s: &'a State, node: &Node) -> Cow<'a, Kids> {
         NodeId::Network => Kids::Ready(sorted(s.tree.servers.iter().map(|sv| server_node(sv)).collect())),
         NodeId::Account(email) => Kids::Ready([Space::MyDrive, Space::SharedDrives, Space::SharedWithMe, Space::Starred, Space::Recent, Space::Trash].into_iter().map(|sp| space_node(email, sp)).collect()),
         NodeId::Mock(segs) => Kids::Ready(sorted(s.mock.list(segs).into_iter().filter(|e| e.is_dir).map(|e| mock_node(segs.iter().cloned().chain([e.name]).collect())).collect())),
+        NodeId::PinnedGroup => Kids::Ready(s.bookmarks.pinned.iter().map(|pin| pinned_node(s, pin)).collect()),
+        NodeId::RecentGroup => Kids::Ready(s.bookmarks.displayed_recent().iter().map(recent_node).collect()),
         id => return s.tree.kids.get(id).map_or(Cow::Owned(Kids::Unknown), Cow::Borrowed),
     })
 }
@@ -913,6 +1079,19 @@ fn opened(e: &Entry) -> &str {
 
 /// The arrow of `node`: opens it (reading its folders the first time) or closes it.
 pub fn toggle(s: &mut State, p: usize, node: &Node) {
+    match node.id {
+        NodeId::PinnedGroup => {
+            s.bookmarks.set_pinned_collapsed(!s.bookmarks.pinned_collapsed);
+            s.tree.version += 1;
+            return;
+        }
+        NodeId::RecentGroup => {
+            s.bookmarks.set_recent_collapsed(!s.bookmarks.recent_collapsed);
+            s.tree.version += 1;
+            return;
+        }
+        _ => {}
+    }
     if !s.tree.open[p].remove(&node.id) {
         s.tree.open[p].insert(node.id.clone());
         // Rede looks again each time it opens: a computer may have come on since.
@@ -1058,6 +1237,12 @@ pub fn lines(s: &State, p: usize) -> Vec<Line> {
         }
     }
     w.node(drives_node(), 0);
+    if !s.bookmarks.pinned.is_empty() {
+        w.node(pinned_group_node(), 0);
+    }
+    if p != crate::layout::PICKER_PANE && !s.bookmarks.recent.is_empty() {
+        w.node(recent_group_node(), 0);
+    }
     // Encrypted folders show inside the folder that holds each, not as accounts.
     let accounts = || s.servers.list.iter().filter(|sv| !crate::ui::is_encrypted(sv));
     if !s.accounts.is_empty() || accounts().next().is_some() {
@@ -1117,7 +1302,12 @@ struct Walk<'a> {
 impl Walk<'_> {
     fn node(&mut self, node: Node, depth: usize) {
         let (s, p) = (self.s, self.p);
-        let open = node.opens && s.tree.open[p].contains(&node.id);
+        let open = node.opens
+            && match &node.id {
+                NodeId::PinnedGroup => !s.bookmarks.pinned_collapsed,
+                NodeId::RecentGroup => !s.bookmarks.recent_collapsed,
+                _ => s.tree.open[p].contains(&node.id),
+            };
         let kids = if open { kids_of(s, &node) } else { Cow::Owned(Kids::Unknown) };
         // Rede keeps its arrow: closing and opening it looks again.
         let network = node.id == NodeId::Network;
@@ -1350,9 +1540,13 @@ pub fn press(s: &mut State, p: usize, m: Move, now: f64) -> Option<String> {
         Move::Close => rows[..here].iter().rev().find(|(_, d)| d < depth).map_or(at, |(i, _)| *i),
         Move::Go => {
             let node = (**node).clone();
-            match &node.to {
-                Some(to) => crate::navigate(s, p, to.clone()),
-                None => toggle(s, p, &node),
+            match &node.id {
+                NodeId::Pinned(id) => crate::actions::open_pinned(s, p, id, &mut Tx::default()),
+                NodeId::Recent(id) => crate::actions::open_recent(s, p, id, &mut Tx::default()),
+                _ => match &node.to {
+                    Some(to) => crate::navigate(s, p, to.clone()),
+                    None => toggle(s, p, &node),
+                },
             }
             at
         }
@@ -1389,6 +1583,26 @@ fn find_typed(s: &mut State, p: usize, all: &[Line], here: usize, t: &str, now: 
 /// act on the files beside it (Delete, F2, copying...), which mean nothing here; the pane's other
 /// keys (the address, Voltar, Atualizar, the search) go on to it.
 pub fn key(s: &mut State, p: usize, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    // Ctrl+Shift+C first: `is_command('c')` matches Shift too and would otherwise swallow Copy Path.
+    if ev.is_command('c') && ev.mods.shift && !ev.mods.alt {
+        let all = lines(s, p);
+        let target_key = s.tree.cursor[p]
+            .clone()
+            .or_else(|| all.iter().find_map(|l| matches!(l, Line::Node { on: true, .. }).then(|| l.key())));
+        let copied = target_key
+            .and_then(|key| {
+                all.iter().find_map(|l| match l {
+                    Line::Node { key: row_key, node, .. } if *row_key == key => node_path_text(s, node),
+                    _ => None,
+                })
+            });
+        if let Some(path) = copied {
+            crate::actions::copy_and_say(s, tx, path, tn!("actions.copied_paths", 1));
+        } else {
+            crate::actions::copy_path(s, p, tx);
+        }
+        return true;
+    }
     let mods = ev.mods;
     let plain = !mods.cmd && !mods.ctrl && !mods.alt && !mods.logo;
     let m = match &ev.key {
@@ -1861,5 +2075,250 @@ mod tests {
         assert_eq!(kids.iter().map(|k| k.label.as_str()).collect::<Vec<_>>(), ["Fotos", "Viagens"]);
         assert_eq!(kids[0].id, NodeId::Drive(email.into(), "f1".into()));
         assert_eq!(kids[0].to, Some(Location::Drive { email: email.into(), space: Space::MyDrive, path: vec![("f1".into(), "Fotos".into())] }));
+    }
+
+    #[test]
+    fn bookmarks_sections_visibility_picker_and_cap() {
+        let (mut s, root) = scene("bookmarks-vis");
+        s.accounts.push(crate::StoredAccount {
+            email: "ana@exemplo.com".into(),
+            name: "Ana".into(),
+            client_id: String::new(),
+        });
+        let has_id = |lines: &[Line], pred: &dyn Fn(&NodeId) -> bool| {
+            lines.iter().any(|l| matches!(l, Line::Node { node, .. } if pred(&node.id)))
+        };
+        let initial = lines(&s, 0);
+        assert!(!has_id(&initial, &|id| matches!(id, NodeId::PinnedGroup)));
+        assert!(!has_id(&initial, &|id| matches!(id, NodeId::RecentGroup)));
+
+        crate::actions::pin_folder(&mut s, &Location::Local(root.join("Disco/Dados")));
+        for i in 0..15 {
+            let file = root.join(format!("Disco/file-{i}.txt"));
+            std::fs::write(&file, b"hi").unwrap();
+            let entry = Entry {
+                id: format!("f{i}"),
+                name: format!("file-{i}.txt"),
+                is_dir: false,
+                size: Some(2),
+                modified: None,
+                target: None,
+                mime: Some("text/plain".into()),
+                md5: None,
+                starred: false,
+                drive_origin: None,
+            };
+            crate::actions::record_recent_entry(&mut s, &Location::Local(root.join("Disco")), &entry);
+        }
+
+        let pane0 = lines(&s, 0);
+        assert!(has_id(&pane0, &|id| matches!(id, NodeId::PinnedGroup)));
+        assert!(has_id(&pane0, &|id| matches!(id, NodeId::Pinned(_))));
+        assert!(has_id(&pane0, &|id| matches!(id, NodeId::RecentGroup)));
+        let recent_count = pane0
+            .iter()
+            .filter(|l| matches!(l, Line::Node { node, .. } if matches!(node.id, NodeId::Recent(_))))
+            .count();
+        assert_eq!(recent_count, crate::tree_bookmarks::MAX_RECENT_DISPLAYED);
+
+        // Placement: PinnedGroup and RecentGroup appear before Accounts heading.
+        let pin_pos = pane0.iter().position(|l| matches!(l, Line::Node { node, .. } if node.id == NodeId::PinnedGroup)).unwrap();
+        let rec_pos = pane0.iter().position(|l| matches!(l, Line::Node { node, .. } if node.id == NodeId::RecentGroup)).unwrap();
+        let acc_pos = pane0.iter().position(|l| matches!(l, Line::Heading(_))).unwrap();
+        assert!(pin_pos < rec_pos && rec_pos < acc_pos);
+
+        // Picker pane shows Pinned, never Recent.
+        let picker = lines(&s, crate::layout::PICKER_PANE);
+        assert!(has_id(&picker, &|id| matches!(id, NodeId::PinnedGroup)));
+        assert!(has_id(&picker, &|id| matches!(id, NodeId::Pinned(_))));
+        assert!(!has_id(&picker, &|id| matches!(id, NodeId::RecentGroup)));
+        assert!(!has_id(&picker, &|id| matches!(id, NodeId::Recent(_))));
+    }
+
+    #[test]
+    fn bookmark_groups_collapse_and_bump_version() {
+        let (mut s, root) = scene("bookmarks-collapse");
+        crate::actions::pin_folder(&mut s, &Location::Local(root.join("Disco")));
+        let f = root.join("Disco/note.txt");
+        std::fs::write(&f, b"x").unwrap();
+        let entry = Entry {
+            id: "n".into(),
+            name: "note.txt".into(),
+            is_dir: false,
+            size: Some(1),
+            modified: None,
+            target: None,
+            mime: Some("text/plain".into()),
+            md5: None,
+            starred: false,
+            drive_origin: None,
+        };
+        crate::actions::record_recent_entry(&mut s, &Location::Local(root.join("Disco")), &entry);
+
+        let v0 = s.tree.version;
+        set_cursor(&mut s, 0, NodeId::PinnedGroup.key());
+        press(&mut s, 0, Move::Close, 0.0);
+        assert!(s.bookmarks.pinned_collapsed);
+        assert!(s.tree.version > v0);
+        assert!(!lines(&s, 0).iter().any(|l| matches!(l, Line::Node { node, .. } if matches!(node.id, NodeId::Pinned(_)))));
+
+        let v1 = s.tree.version;
+        press(&mut s, 0, Move::Open, 0.0);
+        assert!(!s.bookmarks.pinned_collapsed);
+        assert!(s.tree.version > v1);
+        assert!(lines(&s, 0).iter().any(|l| matches!(l, Line::Node { node, .. } if matches!(node.id, NodeId::Pinned(_)))));
+
+        let v2 = s.tree.version;
+        toggle(&mut s, 0, &recent_group_node());
+        assert!(s.bookmarks.recent_collapsed);
+        assert!(s.tree.version > v2);
+        assert!(!lines(&s, 0).iter().any(|l| matches!(l, Line::Node { node, .. } if matches!(node.id, NodeId::Recent(_)))));
+    }
+
+    #[test]
+    fn recent_selects_without_navigating_and_move_go_opens() {
+        let (mut s, root) = scene("recent-go");
+        let missing = root.join("Disco/missing.txt");
+        let rec_id = s.bookmarks.record_recent(
+            "missing.txt".into(),
+            BookmarkLocation::Local { path: missing },
+            Some("text/plain".into()),
+            Some(0),
+            100,
+        );
+        let all = lines(&s, 0);
+        let rec_node = all
+            .iter()
+            .find_map(|l| match l {
+                Line::Node { node, .. } if matches!(node.id, NodeId::Recent(ref id) if id == &rec_id) => Some(node),
+                _ => None,
+            })
+            .unwrap();
+        assert!(rec_node.to.is_none());
+        assert!(!rec_node.opens);
+
+        set_cursor(&mut s, 0, NodeId::Recent(rec_id.clone()).key());
+        assert!(!s.missing_bookmarks.contains(&rec_id));
+
+        press(&mut s, 0, Move::Go, 0.0);
+        assert!(s.missing_bookmarks.contains(&rec_id));
+    }
+
+    #[test]
+    fn tree_key_ctrl_shift_c_copies_node_path_without_swallowing_as_copy() {
+        let (mut s, root) = scene("tree-ctrl-shift-c");
+        let folder = root.join("Disco/Dados");
+        crate::actions::pin_folder(&mut s, &Location::Local(folder.clone()));
+        let pin_id = s.bookmarks.pinned[0].id.clone();
+        set_cursor(&mut s, 0, NodeId::Pinned(pin_id).key());
+
+        let mut tx = Tx::default();
+        let mods_shift = rune::Mods { ctrl: true, cmd: true, shift: true, ..Default::default() };
+        let ev_copy_path = KeyEvent { key: Key::Command('c'), mods: mods_shift };
+        assert!(key(&mut s, 0, &ev_copy_path, &mut tx));
+        assert_eq!(s.status, tn!("actions.copied_paths", 1));
+        assert!(s.clip.is_none());
+
+        // Plain Ctrl+C is still swallowed by the tree without copying files or altering status.
+        s.status.clear();
+        let mods_plain = rune::Mods { ctrl: true, cmd: true, ..Default::default() };
+        let ev_copy = KeyEvent { key: Key::Command('c'), mods: mods_plain };
+        assert!(key(&mut s, 0, &ev_copy, &mut tx));
+        assert!(s.status.is_empty());
+    }
+
+    #[test]
+    fn pinned_drop_allows_only_editable_resolved_locations() {
+        let (mut s, root) = scene("pinned-drop");
+        let local_target = BookmarkLocation::Local { path: root.join("Disco/Dados") };
+        let resolved_local = resolve_bookmark_location(&s, &local_target).unwrap();
+        assert!(crate::actions::editable(&resolved_local));
+
+        let mock_target = BookmarkLocation::Mock { path: vec!["Docs".into()] };
+        let resolved_mock = resolve_bookmark_location(&s, &mock_target).unwrap();
+        assert!(!crate::actions::editable(&resolved_mock));
+
+        let missing_drive = BookmarkLocation::Drive {
+            email: "missing@exemplo.com".into(),
+            space: PinnedDriveSpace::MyDrive,
+            item_id: "f1".into(),
+            path_names: vec!["Folder".into()],
+        };
+        assert!(resolve_bookmark_location(&s, &missing_drive).is_none());
+
+        s.accounts.push(crate::StoredAccount {
+            email: "ana@exemplo.com".into(),
+            name: "Ana".into(),
+            client_id: String::new(),
+        });
+        let shared_root = BookmarkLocation::Drive {
+            email: "ana@exemplo.com".into(),
+            space: PinnedDriveSpace::SharedWithMe,
+            item_id: String::new(),
+            path_names: Vec::new(),
+        };
+        let resolved_shared_root = resolve_bookmark_location(&s, &shared_root).unwrap();
+        assert!(!crate::actions::editable(&resolved_shared_root));
+    }
+
+    #[test]
+    fn node_path_text_preserves_nested_drive_segments_and_server_recent_uri() {
+        let mut s = crate::init();
+        s.accounts.push(crate::StoredAccount {
+            email: "ana@gmail.com".into(),
+            name: "Ana".into(),
+            client_id: String::new(),
+        });
+        let drive_loc = Location::Drive {
+            email: "ana@gmail.com".into(),
+            space: Space::MyDrive,
+            path: vec![("f1".into(), "Projects".into()), ("f2".into(), "2026".into())],
+        };
+        crate::actions::pin_folder(&mut s, &drive_loc);
+        let pin_id = s.bookmarks.pinned[0].id.clone();
+
+        let sv = openexplorer_remote::Server::mega("ana@exemplo.com");
+        s.servers.list.push(sv.clone());
+        let cloud_area = openexplorer_mega::Area::Cloud.label().to_string();
+        let server_loc = crate::servers::folder(&sv, vec![cloud_area.clone(), "Fotos".into()]);
+        let server_file = Entry {
+            id: "praia.jpg".into(),
+            name: "praia.jpg".into(),
+            is_dir: false,
+            size: Some(12),
+            modified: None,
+            target: None,
+            mime: None,
+            md5: None,
+            starred: false,
+            drive_origin: None,
+        };
+        crate::actions::record_recent_entry(&mut s, &server_loc, &server_file);
+        let rec_id = s.bookmarks.recent[0].id.clone();
+
+        let all = lines(&s, 0);
+        let pin_node = all
+            .iter()
+            .find_map(|l| match l {
+                Line::Node { node, .. } if node.id == NodeId::Pinned(pin_id.clone()) => Some(node),
+                _ => None,
+            })
+            .unwrap();
+        let rec_node = all
+            .iter()
+            .find_map(|l| match l {
+                Line::Node { node, .. } if node.id == NodeId::Recent(rec_id.clone()) => Some(node),
+                _ => None,
+            })
+            .unwrap();
+
+        assert_eq!(
+            node_path_text(&s, pin_node).as_deref(),
+            Some(format!("ana@gmail.com/{}/Projects/2026", t!("common.my_drive")).as_str())
+        );
+        assert_eq!(
+            node_path_text(&s, rec_node).as_deref(),
+            Some(format!("mega://ana@exemplo.com/{cloud_area}/Fotos/praia.jpg").as_str())
+        );
     }
 }

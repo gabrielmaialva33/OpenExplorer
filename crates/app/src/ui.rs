@@ -6,12 +6,12 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use rune::{Align, Anim, Color, Cursor, Cx, Drag, DragOutcome, El, GrowthSpec, Icon, KeyEvent, LiveRegion, Phase, ScrollSpec, Span, Tx, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, Kit, MenuItem, Toast, ToastRegion, context_menu};
+use rune_kit::{Button, ButtonVariant, Kit, MenuEntry, MenuItem, Toast, ToastRegion, context_menu};
 
 use crate::conflict::{self, Choice};
 use crate::model::{Kind, Location, SortCol, Space, ViewMode, crumbs, format_bytes, format_long, format_size, format_size_exact, format_time, format_time_secs, shown};
 use crate::actions::{self, Act, ClipMode, Dialog};
-use crate::{MainTab, State, click, drag_item, dragged_ids, dropped, go_back, go_forward, go_up, key, load, navigate, open, pane_key, paths_for, row_key, set_sort};
+use crate::{ContextSub, MainTab, State, click, drag_item, dragged_ids, dropped, go_back, go_forward, go_up, key, load, navigate, open, pane_key, paths_for, row_key, set_sort, set_sort_exact};
 use crate::icons;
 use crate::ops::Stage;
 use openexplorer_i18n::{Key, key, t, tn, tr};
@@ -183,10 +183,19 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         // Fluid 80 ms hover transition when hover animations are on; instant otherwise.
         .hover_motion_within(hover_motion(s), hover_motion(s))
         .on_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
-            if ev.key == rune::Key::Escape && (s.view_menu_open || s.more_menu_open || s.view_mode_menu.is_some() || s.search_scope_menu.is_some()) {
+            if ev.key == rune::Key::Escape
+                && (s.view_menu_open
+                    || s.more_menu_open
+                    || s.view_mode_menu.is_some()
+                    || s.pane_new_menu.is_some()
+                    || s.pane_sort_menu.is_some()
+                    || s.search_scope_menu.is_some())
+            {
                 s.view_menu_open = false;
                 s.more_menu_open = false;
                 s.view_mode_menu = None;
+                s.pane_new_menu = None;
+                s.pane_sort_menu = None;
                 s.search_scope_menu = None;
                 return true;
             }
@@ -811,6 +820,372 @@ pub(crate) fn opt_switch(k: &Kit, key: String, title: &str, on: bool, toggle: im
     sw.child(knob)
 }
 
+/// The picture leading an Opções row: a 32-point tile holding the icon of what the row sets,
+/// on the accent's tint in its ink when that is on, a quiet grey when it is off.
+pub(crate) fn opt_icon_tile(k: &Kit, glyph: &'static rune::Icon, on: bool) -> El {
+    let (fill, line, ink) = if on {
+        (k.alpha(k.c.text_accent, if k.dark { 0.20 } else { 0.11 }), k.alpha(k.c.text_accent, if k.dark { 0.30 } else { 0.20 }), k.c.text_accent)
+    } else {
+        (k.alpha(k.c.text_base, if k.dark { 0.06 } else { 0.05 }), k.alpha(k.c.text_base, 0.08), k.c.icon_muted)
+    };
+    row().size(32.0, 32.0).center().radius(k.radius.md).fill(fill).border(1.0, line).child(icon(glyph, 16.0).color(ink))
+}
+
+/// [`opt_control_row`] led by an [`opt_icon_tile`] of what it sets.
+fn opt_icon_control_row(k: &Kit, key: &'static str, glyph: &'static rune::Icon, title: &str, desc: &str, control: El) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .px(16.0)
+        .py(11.0)
+        .gap(12.0)
+        .center_y()
+        .child(opt_icon_tile(k, glyph, true))
+        .child(opt_words(k, opt_row_title(k, title), desc))
+        .child(control)
+}
+
+/// The line between two rows led by an [`opt_icon_tile`], starting under the rows' words.
+fn opt_icon_divider(k: &Kit) -> El {
+    row().w_full().pl(60.0).pr(16.0).child(el().w_full().h(1.0).fill(k.alpha(k.c.text_base, if k.dark { 0.04 } else { 0.055 })))
+}
+
+/// A small grey capsule beside a row's name saying where what it sets shows (Espaço vazio,
+/// Em itens…), in the look of [`count_chip`].
+fn opt_scope_pill(k: &Kit, words: &str) -> El {
+    let (_, fill, _) = tone(k, Tone::Grey);
+    let ink = rune::color::hex(if k.dark { "#EBEBF5" } else { "#3C3C43" }).unwrap_or(k.c.text_muted);
+    row()
+        .h(18.0)
+        .px(7.0)
+        .center_y()
+        .radius(9.0)
+        .fill(fill)
+        .child(text(words.to_string()).font(rune::TextStyle { weight: 500.0, ..k.ty.caption() }).color(ink))
+}
+
+/// [`opt_switch_row`] led by an [`opt_icon_tile`] of what it turns on, with a [`opt_scope_pill`]
+/// after its name. A press anywhere on the row flips it; the switch is keyed `sw-{key}`.
+#[allow(clippy::too_many_arguments)]
+fn opt_icon_switch_row(
+    k: &Kit,
+    key: &'static str,
+    glyph: &'static rune::Icon,
+    title: &str,
+    scope: &str,
+    desc: &str,
+    on: bool,
+    toggle: impl Fn(&mut State) + Clone + 'static,
+) -> El {
+    let head = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(text(title.to_string()).font(k.ty.text_small).color(k.c.text_base).truncate().shrink().min_w(0.0))
+        .child(opt_scope_pill(k, scope));
+    row()
+        .key(key)
+        .w_full()
+        .px(16.0)
+        .py(11.0)
+        .gap(12.0)
+        .center_y()
+        .hover(k.alpha(k.c.text_base, 0.025))
+        .cursor(Cursor::Pointer)
+        .on_press(toggle.clone())
+        .child(opt_icon_tile(k, glyph, on))
+        .child(opt_words(k, head, desc))
+        .child(opt_switch(k, format!("sw-{key}"), title, on, toggle))
+}
+
+/// A group of an Opções page whose label is led by an icon, with `trailing` (a button) at the
+/// label's right, over its card.
+fn opt_icon_group(k: &Kit, glyph: &'static rune::Icon, label: &str, trailing: Option<El>, card: El) -> El {
+    let mut head = row()
+        .w_full()
+        .h(if trailing.is_some() { 28.0 } else { 18.0 })
+        .px(2.0)
+        .gap(6.0)
+        .center_y()
+        .child(icon(glyph, 13.0).color(k.c.icon_muted))
+        .child(text(label.to_string()).font(k.ty.text_xsmall_medium).color(k.c.text_muted).truncate().grow(1.0).w(0.0).min_w(0.0));
+    if let Some(trailing) = trailing {
+        head = head.child(trailing);
+    }
+    col().w_full().gap(8.0).child(head).child(card)
+}
+
+/// `rows` without a line between groups at either end or right after another.
+fn normalize_mini(rows: Vec<MiniRow>) -> Vec<MiniRow> {
+    let mut lines: Vec<MiniRow> = Vec::with_capacity(rows.len());
+    for r in rows {
+        if matches!(r, MiniRow::Sep) && (lines.is_empty() || matches!(lines.last(), Some(MiniRow::Sep))) {
+            continue;
+        }
+        lines.push(r);
+    }
+    while matches!(lines.last(), Some(MiniRow::Sep)) {
+        lines.pop();
+    }
+    lines
+}
+
+/// What [`mini_menu`] draws of `rows`, by id: `bar` for the icon bar, `|` for a line.
+#[cfg(test)]
+pub(crate) fn mini_rows_normalized(rows: Vec<MiniRow>) -> Vec<&'static str> {
+    normalize_mini(rows)
+        .into_iter()
+        .map(|r| match r {
+            MiniRow::Bar => "bar",
+            MiniRow::Sep => "|",
+            MiniRow::Item { id, .. } => id,
+        })
+        .collect()
+}
+
+/// A line of a drawn miniature of the right-click menu (Opções › Menu de contexto).
+pub(crate) enum MiniRow {
+    /// The Compact style's bar of Recortar, Copiar, Colar, Renomear and Excluir.
+    Bar,
+    Sep,
+    Item { id: &'static str, glyph: &'static rune::Icon, label: &'static str, keys: &'static str, sub: bool, danger: bool },
+}
+
+impl MiniRow {
+    fn item(id: &'static str, glyph: &'static rune::Icon, label: &'static str, keys: &'static str) -> MiniRow {
+        MiniRow::Item { id, glyph, label, keys, sub: false, danger: false }
+    }
+
+    /// An item opening a submenu: a chevron at its right instead of keys.
+    fn sub(id: &'static str, glyph: &'static rune::Icon, label: &'static str) -> MiniRow {
+        MiniRow::Item { id, glyph, label, keys: "", sub: true, danger: false }
+    }
+
+    fn danger(id: &'static str, glyph: &'static rune::Icon, label: &'static str, keys: &'static str) -> MiniRow {
+        MiniRow::Item { id, glyph, label, keys, sub: false, danger: true }
+    }
+}
+
+/// A miniature of the right-click menu, drawn as the real one is (white in the light, a faint
+/// line, a soft shadow, Lucide icons, keys in grey) at a smaller size. Its lines are keyed
+/// `{key}-{id}` (the bar `{key}-bar`); a line between groups never doubles or ends it.
+fn mini_menu(k: &Kit, key: &str, rows: Vec<MiniRow>) -> El {
+    let mut menu = col()
+        .key(key.to_string())
+        .w_full()
+        .px(4.0)
+        .py(4.0)
+        .radius(9.0)
+        .fill(popup_fill(k))
+        .border(1.0, k.alpha(k.c.text_base, if k.dark { 0.10 } else { 0.08 }))
+        .box_shadow(rune::Shadow { y: 3.0, blur: 10.0, color: k.dark_a(if k.dark { 0.35 } else { 0.10 }), ..Default::default() });
+    for line in normalize_mini(rows) {
+        menu = menu.child(match line {
+            MiniRow::Bar => {
+                let cell = |glyph: &'static rune::Icon, ink: Color| row().grow(1.0).w(0.0).h(20.0).center().child(icon(glyph, 12.0).color(ink));
+                row()
+                    .key(format!("{key}-bar"))
+                    .w_full()
+                    .h(24.0)
+                    .px(2.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(k.alpha(k.c.text_accent, if k.dark { 0.16 } else { 0.08 }))
+                    .border(1.0, k.alpha(k.c.text_accent, if k.dark { 0.28 } else { 0.18 }))
+                    .child(cell(&icons::M_CUT, k.c.icon_base))
+                    .child(cell(&icons::M_COPY, k.c.icon_base))
+                    .child(cell(&icons::M_PASTE, k.c.icon_base))
+                    .child(cell(&icons::M_RENAME, k.c.icon_base))
+                    .child(cell(&icons::M_DELETE, k.c.danger.fg))
+            }
+            MiniRow::Sep => row().w_full().px(4.0).py(3.0).child(el().w_full().h(1.0).fill(k.alpha(k.c.text_base, if k.dark { 0.08 } else { 0.07 }))),
+            MiniRow::Item { id, glyph, label, keys, sub, danger } => {
+                let ink = if danger { k.c.danger.fg } else { k.c.text_base };
+                let mut item = row()
+                    .key(format!("{key}-{id}"))
+                    .w_full()
+                    .h(20.0)
+                    .px(6.0)
+                    .gap(7.0)
+                    .center_y()
+                    .child(icon(glyph, 12.0).color(if danger { k.c.danger.fg } else { k.c.icon_muted }))
+                    .child(text(label.to_string()).font(k.ty.text_xsmall).color(ink).truncate().grow(1.0).w(0.0).min_w(0.0));
+                if sub {
+                    item = item.child(icon(&icons::CHEVRON, 10.0).color(k.c.icon_muted));
+                } else if !keys.is_empty() {
+                    item = item.child(text(keys.to_string()).font(k.ty.caption()).color(k.c.text_muted));
+                }
+                item
+            }
+        });
+    }
+    menu
+}
+
+/// The miniature [`mini_menu`] of the menu over a file as `cm` sets it, as the real one in
+/// [`context`] builds it for one file (an archive) on this PC.
+pub(crate) fn ctx_preview_file(cm: &crate::settings::ContextMenuConfig) -> Vec<MiniRow> {
+    use crate::settings::ContextMenuStyle;
+    let mut rows = Vec::new();
+    if cm.style == ContextMenuStyle::Compact {
+        rows.extend([MiniRow::Bar, MiniRow::Sep]);
+    }
+    rows.push(MiniRow::item("open", &icons::M_OPEN, Act::Open.label(), "Enter"));
+    if cm.style == ContextMenuStyle::Classic {
+        rows.extend([
+            MiniRow::Sep,
+            MiniRow::item("cut", &icons::M_CUT, Act::Cut.label(), "Ctrl+X"),
+            MiniRow::item("copy", &icons::M_COPY, Act::Copy.label(), "Ctrl+C"),
+            MiniRow::item("rename", &icons::M_RENAME, Act::Rename.label(), "F2"),
+            MiniRow::danger("delete", &icons::M_DELETE, Act::Delete.label(), "Del"),
+        ]);
+    }
+    rows.push(MiniRow::Sep);
+    if cm.show_duplicate {
+        rows.push(MiniRow::item("duplicate", &icons::M_DUPLICATE, Act::Duplicate.label(), "Ctrl+Shift+D"));
+    }
+    if cm.show_copy_path {
+        rows.push(MiniRow::item("copy-path", &icons::M_COPY_PATH, Act::CopyPath.label(), "Ctrl+Shift+C"));
+    }
+    if cm.show_compare {
+        rows.push(MiniRow::item("compare", &icons::SYNC_COMPARE, Act::Compare.label(), ""));
+    }
+    rows.push(MiniRow::Sep);
+    if cm.show_archives {
+        rows.push(MiniRow::sub("extract", &icons::M_EXTRACT, t!("actions.extract")));
+    }
+    // Over a file, Mais ações holds Novo, Mostrar no gerenciador, the selection's two and
+    // Atualizar; one alone shows in the menu itself.
+    let more = usize::from(cm.show_new_on_items) + usize::from(cm.show_reveal) + 2 * usize::from(cm.show_selection_tools) + usize::from(cm.show_refresh);
+    rows.push(MiniRow::Sep);
+    if more > 1 {
+        rows.push(MiniRow::sub("more", &icons::M_MORE, t!("ui.more_actions")));
+    } else if cm.show_new_on_items {
+        rows.push(MiniRow::sub("new", &icons::M_NEW_PLUS, t!("ui.new")));
+    } else if cm.show_reveal {
+        rows.push(MiniRow::item("reveal", &icons::M_REVEAL, Act::RevealInOs.label(), ""));
+    } else if cm.show_refresh {
+        rows.push(MiniRow::item("refresh", &icons::M_REFRESH, Act::Refresh.label(), "F5"));
+    }
+    if cm.show_properties {
+        rows.extend([MiniRow::Sep, MiniRow::item("properties", &icons::M_PROPERTIES, Act::Properties.label(), "Alt+Enter")]);
+    }
+    rows
+}
+
+/// The miniature [`mini_menu`] of the menu over a local folder's empty space as `cm` sets it,
+/// as the real one in [`context`] builds it.
+pub(crate) fn ctx_preview_empty(cm: &crate::settings::ContextMenuConfig) -> Vec<MiniRow> {
+    let mut rows = vec![MiniRow::item("paste", &icons::M_PASTE, Act::Paste.label(), "Ctrl+V")];
+    if cm.show_new {
+        rows.push(MiniRow::sub("new", &icons::M_NEW_PLUS, t!("ui.new")));
+    }
+    rows.push(MiniRow::Sep);
+    if cm.show_sort {
+        rows.push(MiniRow::sub("sort", &icons::M_SORT, t!("ui.sort_by")));
+    }
+    if cm.show_refresh {
+        rows.push(MiniRow::item("refresh", &icons::M_REFRESH, Act::Refresh.label(), "F5"));
+    }
+    rows.push(MiniRow::Sep);
+    if cm.show_pin {
+        rows.push(MiniRow::item("pin", &icons::M_PIN, Act::PinFolder.label(), ""));
+    }
+    if cm.show_copy_path {
+        rows.push(MiniRow::item("copy-path", &icons::M_COPY_PATH, Act::CopyPath.label(), "Ctrl+Shift+C"));
+    }
+    rows.push(MiniRow::Sep);
+    if cm.show_selection_tools {
+        rows.push(MiniRow::item("select-all", &icons::M_SELECT_ALL, Act::SelectAll.label(), "Ctrl+A"));
+        rows.push(MiniRow::item("invert", &icons::M_INVERT_SEL, Act::InvertSelection.label(), ""));
+    }
+    rows.push(MiniRow::Sep);
+    if cm.show_terminal {
+        rows.push(MiniRow::item("terminal", &icons::M_TERMINAL, Act::OpenInTerminal.label(), ""));
+    }
+    if cm.show_reveal {
+        rows.push(MiniRow::item("reveal", &icons::M_REVEAL, Act::RevealInOs.label(), ""));
+    }
+    if cm.show_properties {
+        rows.extend([MiniRow::Sep, MiniRow::item("properties", &icons::M_PROPERTIES, Act::Properties.label(), "Alt+Enter")]);
+    }
+    rows
+}
+
+/// A card of Opções › Menu de contexto choosing the menu's style: a miniature of the menu in
+/// that style in a well, its name and what sets it apart; the chosen one in the accent's line
+/// and tint, with a check. Keyed `opt-ctx-style-{style:?}`.
+fn ctx_style_card(k: &Kit, style: crate::settings::ContextMenuStyle, chosen: bool) -> El {
+    use crate::settings::ContextMenuStyle;
+    let (title, about, rows) = match style {
+        ContextMenuStyle::Compact => (
+            t!("ui.ctx_card_compact"),
+            t!("ui.ctx_card_compact_desc"),
+            vec![
+                MiniRow::Bar,
+                MiniRow::Sep,
+                MiniRow::item("open", &icons::M_OPEN, Act::Open.label(), ""),
+                MiniRow::sub("extract", &icons::M_EXTRACT, t!("actions.extract")),
+                MiniRow::sub("more", &icons::M_MORE, t!("ui.more_actions")),
+                MiniRow::Sep,
+                MiniRow::item("properties", &icons::M_PROPERTIES, Act::Properties.label(), ""),
+            ],
+        ),
+        ContextMenuStyle::Classic => (
+            t!("ui.ctx_card_classic"),
+            t!("ui.ctx_card_classic_desc"),
+            vec![
+                MiniRow::item("open", &icons::M_OPEN, Act::Open.label(), ""),
+                MiniRow::Sep,
+                MiniRow::item("cut", &icons::M_CUT, Act::Cut.label(), "Ctrl+X"),
+                MiniRow::item("copy", &icons::M_COPY, Act::Copy.label(), "Ctrl+C"),
+                MiniRow::item("rename", &icons::M_RENAME, Act::Rename.label(), "F2"),
+                MiniRow::danger("delete", &icons::M_DELETE, Act::Delete.label(), "Del"),
+            ],
+        ),
+    };
+    let key = format!("opt-ctx-style-{style:?}");
+    let well = col()
+        .w_full()
+        .h(150.0)
+        .px(16.0)
+        .pt(14.0)
+        .radius(7.0)
+        .clip_rounded(7.0)
+        .fill(opt_page_color(k))
+        .border(1.0, k.alpha(k.c.text_base, if k.dark { 0.06 } else { 0.05 }))
+        .child(mini_menu(k, &format!("{key}-mini"), rows));
+    let mut name = row().w_full().gap(6.0).center_y().child(text(title.to_string()).font(k.ty.text_small_medium).color(k.c.text_base).truncate().grow(1.0).w(0.0).min_w(0.0));
+    if chosen {
+        name = name.child(icon(&icons::M_CHECK_CIRCLE, 15.0).color(k.c.text_accent));
+    }
+    let mut card = col()
+        .key(key)
+        .role("button")
+        .label(title.to_string())
+        .checked(chosen)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, k.c.border_focus)
+        .w(0.0)
+        .grow(1.0)
+        .px(10.0)
+        .pt(10.0)
+        .pb(12.0)
+        .gap(10.0)
+        .radius(10.0)
+        .fill(if chosen { k.alpha(k.c.text_accent, if k.dark { 0.12 } else { 0.06 }) } else { k.alpha(k.c.text_base, if k.dark { 0.065 } else { 0.04 }) })
+        .border(if chosen { 1.5 } else { 1.0 }, if chosen { k.c.text_accent } else { k.alpha(k.c.text_base, if k.dark { 0.08 } else { 0.07 }) })
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut State| change_settings(s, |c| c.context_menu.style = style))
+        .child(well)
+        .child(col().w_full().px(4.0).gap(2.0).child(name).child(text(about.to_string()).font(k.ty.text_xsmall).color(k.c.text_muted).truncate().w_full().min_w(0.0)));
+    if !chosen {
+        card = card.hover(k.alpha(k.c.text_base, if k.dark { 0.10 } else { 0.07 }));
+    }
+    card
+}
+
 /// Opens the Opções menu hanging from the field `key`, or closes it if it is the one open.
 fn toggle_opt_menu(s: &mut State, key: &'static str) {
     if let Some(Dialog::Options(opt)) = &mut s.dialog {
@@ -829,7 +1204,7 @@ fn close_opt_menu(s: &mut State) {
 /// choosing it does.
 pub(crate) struct OptChoice {
     key: String,
-    name: &'static str,
+    name: Cow<'static, str>,
     chosen: bool,
     choose: Choose,
     /// Red, under a line, without a check: Remover acesso.
@@ -840,8 +1215,13 @@ pub(crate) struct OptChoice {
 type Choose = Rc<dyn Fn(&mut State, &mut Tx)>;
 
 impl OptChoice {
-    pub(crate) fn new(key: String, name: &'static str, chosen: bool, choose: impl Fn(&mut State, &mut Tx) + 'static) -> OptChoice {
-        OptChoice { key, name, chosen, choose: Rc::new(choose), danger: false }
+    pub(crate) fn new(
+        key: String,
+        name: impl Into<Cow<'static, str>>,
+        chosen: bool,
+        choose: impl Fn(&mut State, &mut Tx) + 'static,
+    ) -> OptChoice {
+        OptChoice { key, name: name.into(), chosen, choose: Rc::new(choose), danger: false }
     }
 
     /// Drawn red, under a line, after the others: an action that takes something away.
@@ -903,7 +1283,7 @@ impl<'a> Dropdown<'a> {
         let Dropdown { key, title, open, disabled, width, choices, toggle, close } = self;
         let open = open && !disabled;
         let trigger = format!("{key}-trigger");
-        let current = choices.iter().find(|c| c.chosen).map_or("", |c| c.name);
+        let current = choices.iter().find(|c| c.chosen).map_or("", |c| c.name.as_ref());
         let order: Vec<Choose> = choices.iter().map(|c| c.choose.clone()).collect();
         let at = choices.iter().position(|c| c.chosen);
         let mut name = text(current.to_string()).font(k.ty.text_small).color(k.c.text_base);
@@ -972,7 +1352,7 @@ impl<'a> Dropdown<'a> {
                     row()
                         .key(choice.key)
                         .role("menuitem")
-                        .label(choice.name)
+                        .label(choice.name.as_ref())
                         .w_full()
                         .h(32.0)
                         .px(10.0)
@@ -986,7 +1366,7 @@ impl<'a> Dropdown<'a> {
                             close(s);
                             choose(s, tx);
                         })
-                        .child(text(choice.name).font(k.ty.text_small).color(k.c.danger.fg)),
+                        .child(text(choice.name.into_owned()).font(k.ty.text_small).color(k.c.danger.fg)),
                 );
                 continue;
             }
@@ -994,7 +1374,7 @@ impl<'a> Dropdown<'a> {
                 row()
                     .key(choice.key)
                     .role("option")
-                    .label(choice.name)
+                    .label(choice.name.as_ref())
                     .checked(choice.chosen)
                     .w_full()
                     .h(32.0)
@@ -1012,7 +1392,7 @@ impl<'a> Dropdown<'a> {
                         close(s);
                         choose(s, tx);
                     })
-                    .child(text(choice.name).font(k.ty.text_small).color(k.c.text_base))
+                    .child(text(choice.name.into_owned()).font(k.ty.text_small).color(k.c.text_base))
                     .child(el().grow(1.0))
                     .child(icon(k.glyph.check_small, 14.0).color(k.c.icon_base).opacity(if choice.chosen { 1.0 } else { 0.0 })),
             );
@@ -1120,11 +1500,32 @@ fn language_pick(current: crate::settings::Language, open: bool, window_h: Optio
         .build(k, layer)
 }
 
+fn opt_custom_path(s: &mut State) -> &mut rune::TextEdit {
+    match &mut s.dialog {
+        Some(Dialog::Options(opt)) => &mut opt.custom_extractor_path,
+        _ => &mut s.name_edit,
+    }
+}
+
+fn opt_custom_here_args(s: &mut State) -> &mut rune::TextEdit {
+    match &mut s.dialog {
+        Some(Dialog::Options(opt)) => &mut opt.custom_extractor_here_args,
+        _ => &mut s.name_edit,
+    }
+}
+
+fn opt_custom_folder_args(s: &mut State) -> &mut rune::TextEdit {
+    match &mut s.dialog {
+        Some(Dialog::Options(opt)) => &mut opt.custom_extractor_folder_args,
+        _ => &mut s.name_edit,
+    }
+}
+
 fn options_dialog(s: &State, k: &Kit, opt: &crate::settings::OptionsView, window: Option<[f32; 2]>, backdrop: bool, layer: &mut Vec<El>) {
     let window_h = window.map(|w| w[1]);
     let [width, height] = options_size(window);
-    use crate::settings::{OptionsTab, Settings, TextFont, TextRender, Theme, at_once};
-    let st = s.settings;
+    use crate::settings::{ArchiveExtractor, OptionsTab, Settings, TextFont, TextRender, Theme, at_once};
+    let st = &s.settings;
 
     // Down the left, as the reference's: Voltar, Pesquisar opções, the sections it finds, and
     // Restaurar padrões under them.
@@ -1234,7 +1635,7 @@ fn options_dialog(s: &State, k: &Kit, opt: &crate::settings::OptionsView, window
         .child(col().w_full().px(2.0).pt(4.0).pb(10.0).child(search))
         .child(sections);
 
-    let modified = st != Settings::default();
+    let modified = *st != Settings::default();
     nav = nav.child(el().grow(1.0)).child(
         Button::new(t!("ui.restore_defaults"))
             .variant(ButtonVariant::Neutral)
@@ -1351,7 +1752,38 @@ fn options_dialog(s: &State, k: &Kit, opt: &crate::settings::OptionsView, window
             }
 
             let purge_badge = st.skip_recycle_bin.then_some((t!("ui.permanent"), rune_kit::BadgeVariant::Accent));
-            let files_card = card_box("card-files")
+            let auto_tool = crate::archive::auto_detected_label(&opt.detected_extractors);
+            let mut ext_choices = vec![OptChoice::new(
+                "ext-Auto".into(),
+                tr!("settings.extractor_auto", tool = auto_tool),
+                st.archive_extractor == ArchiveExtractor::Auto,
+                |s: &mut State, _: &mut Tx| change_settings(s, |c| c.archive_extractor = ArchiveExtractor::Auto),
+            )];
+            for kind in ArchiveExtractor::KNOWN_TOOLS {
+                if opt.detected_extractors.iter().any(|d| d.kind == kind) || st.archive_extractor == kind {
+                    ext_choices.push(OptChoice::new(
+                        format!("ext-{kind:?}"),
+                        kind.display_name(),
+                        st.archive_extractor == kind,
+                        move |s: &mut State, _: &mut Tx| change_settings(s, |c| c.archive_extractor = kind),
+                    ));
+                }
+            }
+            ext_choices.push(OptChoice::new(
+                "ext-System".into(),
+                ArchiveExtractor::System.display_name(),
+                st.archive_extractor == ArchiveExtractor::System,
+                |s: &mut State, _: &mut Tx| change_settings(s, |c| c.archive_extractor = ArchiveExtractor::System),
+            ));
+            ext_choices.push(OptChoice::new(
+                "ext-Custom".into(),
+                ArchiveExtractor::Custom.display_name(),
+                st.archive_extractor == ArchiveExtractor::Custom,
+                |s: &mut State, _: &mut Tx| change_settings(s, |c| c.archive_extractor = ArchiveExtractor::Custom),
+            ));
+            let ext_title = t!("ui.archive_extractor");
+            let ext_menu = opt_dropdown(k, "archive-extractor", ext_title, menu_open("archive-extractor"), ext_choices, &mut menus);
+            let mut files_card = card_box("card-files")
                 .child(switch_row(
                     "opt-hidden",
                     t!("ui.show_hidden_files"),
@@ -1368,7 +1800,129 @@ fn options_dialog(s: &State, k: &Kit, opt: &crate::settings::OptionsView, window
                     purge_badge,
                     st.skip_recycle_bin,
                     |s| change_settings(s, |c| c.skip_recycle_bin = !c.skip_recycle_bin),
-                ));
+                ))
+                .child(divider())
+                .child(opt_icon_control_row(k, "row-archive-extractor", &icons::M_EXTRACT, ext_title, t!("ui.archive_extractor_desc"), ext_menu));
+            if st.archive_extractor == ArchiveExtractor::Custom {
+                let path_input = rune_kit::TextInput::new(&opt.custom_extractor_path)
+                    .width(None)
+                    .label(t!("ui.custom_extractor_path"))
+                    .placeholder(t!("ui.custom_extractor_path_hint"))
+                    .on_edit(opt_custom_path)
+                    .on_change(|s: &mut State, _: &mut Tx| {
+                        let v = opt_custom_path(s).text.clone();
+                        change_settings(s, |c| c.custom_extractor_path = v);
+                    })
+                    .build(k);
+                let browse_btn = Button::new(t!("ui.browse"))
+                    .variant(ButtonVariant::Neutral)
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        let dir = {
+                            let raw = s.settings.custom_extractor_path.trim().trim_matches('"');
+                            if raw.is_empty() {
+                                None
+                            } else {
+                                Path::new(raw).parent().filter(|p| p.is_dir()).map(Path::to_path_buf)
+                            }
+                        };
+                        let mut options = rune::FileDialogOptions {
+                            title: t!("ui.custom_extractor_browse_title").into(),
+                            directory: dir,
+                            ..Default::default()
+                        };
+                        if cfg!(windows) {
+                            options = options.filter(t!("ui.executables_filter"), &["exe", "bat", "cmd"]);
+                        }
+                        tx.open_file(options, |s: &mut State, res, _| {
+                            let Ok(Some(path)) = res else { return };
+                            let value = path.display().to_string();
+                            if let Some(Dialog::Options(opt)) = &mut s.dialog {
+                                opt.custom_extractor_path = rune::TextEdit::new(value.clone());
+                            }
+                            change_settings(s, |c| c.custom_extractor_path = value);
+                        });
+                    })
+                    .build(k)
+                    .cursor(Cursor::Pointer)
+                    .key("opt-custom-ext-browse");
+                let path_control = row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(row().grow(1.0).w(0.0).min_w(0.0).child(path_input))
+                    .child(browse_btn);
+                let here_input = rune_kit::TextInput::new(&opt.custom_extractor_here_args)
+                    .width(None)
+                    .label(t!("ui.custom_extractor_here_args"))
+                    .placeholder(r#"--extract-here "{archive}""#)
+                    .on_edit(opt_custom_here_args)
+                    .on_change(|s: &mut State, _: &mut Tx| {
+                        let v = opt_custom_here_args(s).text.clone();
+                        change_settings(s, |c| c.custom_extractor_here_args = v);
+                    })
+                    .build(k);
+                let folder_input = rune_kit::TextInput::new(&opt.custom_extractor_folder_args)
+                    .width(None)
+                    .label(t!("ui.custom_extractor_folder_args"))
+                    .placeholder(r#"x "{archive}" -o "{dest}""#)
+                    .on_edit(opt_custom_folder_args)
+                    .on_change(|s: &mut State, _: &mut Tx| {
+                        let v = opt_custom_folder_args(s).text.clone();
+                        change_settings(s, |c| c.custom_extractor_folder_args = v);
+                    })
+                    .build(k);
+                let custom_row = |key: &'static str, label: &str, control: El| {
+                    row()
+                        .key(key)
+                        .w_full()
+                        .px(16.0)
+                        .py(8.0)
+                        .gap(12.0)
+                        .center_y()
+                        .child(text(label.to_string()).font(k.ty.text_small).color(k.c.text_base).wrap().w(170.0).shrink().min_w(0.0))
+                        .child(row().grow(1.0).w(0.0).min_w(0.0).child(control))
+                };
+                files_card = files_card
+                    .child(divider())
+                    .child(custom_row("row-custom-ext-path", t!("ui.custom_extractor_path"), path_control));
+                if !st.custom_extractor_path.trim().is_empty() {
+                    let exists = crate::archive::check_extract_available(st, &opt.detected_extractors).is_ok();
+                    let (glyph, ink, msg) = if exists {
+                        (&icons::M_CHECK_CIRCLE, tone(k, Tone::Green).0, t!("ui.custom_extractor_found"))
+                    } else {
+                        (&icons::M_ALERT_CIRCLE, k.c.danger.fg, t!("ui.custom_extractor_not_found"))
+                    };
+                    files_card = files_card.child(
+                        row()
+                            .key("row-custom-ext-status")
+                            .w_full()
+                            .pl(198.0)
+                            .pr(16.0)
+                            .pb(6.0)
+                            .gap(6.0)
+                            .center_y()
+                            .child(icon(glyph, 13.0).color(ink))
+                            .child(text(msg).font(k.ty.text_xsmall).color(ink).wrap().grow(1.0).min_w(0.0)),
+                    );
+                }
+                files_card = files_card
+                    .child(custom_row("row-custom-ext-here", t!("ui.custom_extractor_here_args"), here_input))
+                    .child(custom_row("row-custom-ext-folder", t!("ui.custom_extractor_folder_args"), folder_input))
+                    .child(
+                        row()
+                            .w_full()
+                            .px(16.0)
+                            .pb(10.0)
+                            .child(
+                                text(t!("ui.custom_extractor_args_hint"))
+                                    .font(k.ty.text_xsmall)
+                                    .color(k.c.text_muted)
+                                    .wrap()
+                                    .w_full()
+                                    .min_w(0.0),
+                            ),
+                    );
+            }
 
             let update_desc = if s.updater.checking {
                 t!("ui.checking_github_for_new_versions").to_string()
@@ -1430,6 +1984,105 @@ fn options_dialog(s: &State, k: &Kit, opt: &crate::settings::OptionsView, window
                 .child(opt_group(k, Some(t!("ui.files")), files_card, None))
                 .child(opt_group(k, Some(t!("ui.updates")), updates_card, None))
                 .child(opt_group(k, Some(t!("ui.about")), about_card, None))
+        }
+        OptionsTab::ContextMenu => {
+            use crate::settings::{ContextMenuConfig, ContextMenuStyle};
+            let cm = &st.context_menu;
+            let reset_btn = Button::new(t!("ui.ctx_reset_btn"))
+                .variant(ButtonVariant::Neutral)
+                .disabled(cm.is_default())
+                .on_press(|s: &mut State| change_settings(s, |c| c.context_menu = ContextMenuConfig::default()))
+                .build(k)
+                .cursor(Cursor::Pointer)
+                .key("opt-ctx-reset");
+            // The style as two cards side by side, each showing the menu it gives.
+            let mut styles = row().key("opt-ctx-styles").role("group").label(t!("ui.ctx_style")).w_full().gap(12.0);
+            for style in ContextMenuStyle::ALL {
+                styles = styles.child(ctx_style_card(k, style, cm.style == style));
+            }
+            // The menu over a file and over empty space as the style and the switches below
+            // make it, drawn again at each change.
+            let preview_side = |key: &str, label: &str, rows: Vec<MiniRow>| {
+                col()
+                    .w(0.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .child(row().w_full().px(2.0).child(text(label.to_string()).font(k.ty.text_xsmall_medium).color(k.c.text_muted).truncate().w_full().min_w(0.0)))
+                    .child(mini_menu(k, key, rows))
+            };
+            let preview_card = opt_surface(k, row().key("card-ctx-preview").w_full().px(16.0).pt(12.0).pb(16.0).gap(16.0))
+                .child(preview_side("ctx-pv-file", t!("ui.ctx_preview_file"), ctx_preview_file(cm)))
+                .child(preview_side("ctx-pv-empty", t!("ui.ctx_preview_empty"), ctx_preview_empty(cm)));
+
+            let on_items = t!("ui.ctx_scope_items");
+            let on_empty = t!("ui.ctx_scope_empty");
+            let both = t!("ui.ctx_scope_both");
+            let creation_card = card_box("card-ctx-creation")
+                .child(opt_icon_switch_row(k, "opt-ctx-new", &icons::M_NEW_PLUS, t!("ui.ctx_new"), on_empty, t!("ui.ctx_new_desc"), cm.show_new, |s| {
+                    change_settings(s, |c| c.context_menu.show_new = !c.context_menu.show_new);
+                }))
+                .child(opt_icon_divider(k))
+                .child(opt_icon_switch_row(k, "opt-ctx-new-items", &icons::M_NEW_PLUS, t!("ui.ctx_new_on_items"), on_items, t!("ui.ctx_new_on_items_desc"), cm.show_new_on_items, |s| {
+                    change_settings(s, |c| c.context_menu.show_new_on_items = !c.context_menu.show_new_on_items);
+                }))
+                .child(opt_icon_divider(k))
+                .child(opt_icon_switch_row(k, "opt-ctx-new-tab", &icons::M_NEW_TAB, t!("ui.ctx_open_in_new_tab"), t!("ui.ctx_scope_folders"), t!("ui.ctx_open_in_new_tab_desc"), cm.show_open_in_new_tab, |s| {
+                    change_settings(s, |c| c.context_menu.show_open_in_new_tab = !c.context_menu.show_open_in_new_tab);
+                }))
+                .child(opt_icon_divider(k))
+                .child(opt_icon_switch_row(k, "opt-ctx-pin", &icons::M_PIN, t!("ui.ctx_pin"), both, t!("ui.ctx_pin_desc"), cm.show_pin, |s| {
+                    change_settings(s, |c| c.context_menu.show_pin = !c.context_menu.show_pin);
+                }));
+
+            let files_card = card_box("card-ctx-files")
+                .child(opt_icon_switch_row(k, "opt-ctx-duplicate", &icons::M_DUPLICATE, t!("ui.ctx_duplicate"), on_items, t!("ui.ctx_duplicate_desc"), cm.show_duplicate, |s| {
+                    change_settings(s, |c| c.context_menu.show_duplicate = !c.context_menu.show_duplicate);
+                }))
+                .child(opt_icon_divider(k))
+                .child(opt_icon_switch_row(k, "opt-ctx-copy-path", &icons::M_COPY_PATH, t!("ui.ctx_copy_path"), both, t!("ui.ctx_copy_path_desc"), cm.show_copy_path, |s| {
+                    change_settings(s, |c| c.context_menu.show_copy_path = !c.context_menu.show_copy_path);
+                }))
+                .child(opt_icon_divider(k))
+                .child(opt_icon_switch_row(k, "opt-ctx-compare", &icons::SYNC_COMPARE, t!("ui.ctx_compare"), on_items, t!("ui.ctx_compare_desc"), cm.show_compare, |s| {
+                    change_settings(s, |c| c.context_menu.show_compare = !c.context_menu.show_compare);
+                }))
+                .child(opt_icon_divider(k))
+                .child(opt_icon_switch_row(k, "opt-ctx-archives", &icons::M_EXTRACT, t!("ui.ctx_archives"), t!("ui.ctx_scope_archives"), t!("ui.ctx_archives_desc"), cm.show_archives, |s| {
+                    change_settings(s, |c| c.context_menu.show_archives = !c.context_menu.show_archives);
+                }));
+
+            let system_card = card_box("card-ctx-system")
+                .child(opt_icon_switch_row(k, "opt-ctx-sort", &icons::M_SORT, t!("ui.ctx_sort"), on_empty, t!("ui.ctx_sort_desc"), cm.show_sort, |s| {
+                    change_settings(s, |c| c.context_menu.show_sort = !c.context_menu.show_sort);
+                }))
+                .child(opt_icon_divider(k))
+                .child(opt_icon_switch_row(k, "opt-ctx-refresh", &icons::M_REFRESH, t!("ui.ctx_refresh"), both, t!("ui.ctx_refresh_desc"), cm.show_refresh, |s| {
+                    change_settings(s, |c| c.context_menu.show_refresh = !c.context_menu.show_refresh);
+                }))
+                .child(opt_icon_divider(k))
+                .child(opt_icon_switch_row(k, "opt-ctx-sel-tools", &icons::M_SELECT_ALL, t!("ui.ctx_selection_tools"), both, t!("ui.ctx_selection_tools_desc"), cm.show_selection_tools, |s| {
+                    change_settings(s, |c| c.context_menu.show_selection_tools = !c.context_menu.show_selection_tools);
+                }))
+                .child(opt_icon_divider(k))
+                .child(opt_icon_switch_row(k, "opt-ctx-terminal", &icons::M_TERMINAL, t!("ui.ctx_terminal"), both, t!("ui.ctx_terminal_desc"), cm.show_terminal, |s| {
+                    change_settings(s, |c| c.context_menu.show_terminal = !c.context_menu.show_terminal);
+                }))
+                .child(opt_icon_divider(k))
+                .child(opt_icon_switch_row(k, "opt-ctx-reveal", &icons::M_REVEAL, t!("ui.ctx_reveal"), both, t!("ui.ctx_reveal_desc"), cm.show_reveal, |s| {
+                    change_settings(s, |c| c.context_menu.show_reveal = !c.context_menu.show_reveal);
+                }))
+                .child(opt_icon_divider(k))
+                .child(opt_icon_switch_row(k, "opt-ctx-properties", &icons::M_PROPERTIES, t!("ui.ctx_properties"), both, t!("ui.ctx_properties_desc"), cm.show_properties, |s| {
+                    change_settings(s, |c| c.context_menu.show_properties = !c.context_menu.show_properties);
+                }));
+
+            opt_page(k, "page-context-menu", t!("settings.context_menu"))
+                .child(opt_icon_group(k, &icons::M_SLIDERS, t!("ui.ctx_group_layout"), Some(reset_btn), styles))
+                .child(opt_icon_group(k, k.glyph.eye, t!("ui.ctx_group_preview"), None, preview_card))
+                .child(opt_icon_group(k, &icons::M_NEW_PLUS, t!("ui.ctx_group_creation_nav"), None, creation_card))
+                .child(opt_icon_group(k, &icons::M_COMPRESS, t!("ui.ctx_group_file_actions"), None, files_card))
+                .child(opt_icon_group(k, &icons::M_TERMINAL, t!("ui.ctx_group_system_pane"), None, system_card))
         }
         OptionsTab::Animations => {
             let master_badge = Some(if st.animations {
@@ -2391,11 +3044,34 @@ fn tab_terms(tab: crate::settings::OptionsTab) -> Vec<&'static str> {
             t!("ui.files"),
             t!("ui.show_hidden_files"),
             t!("ui.dont_move_local_files_to"),
+            t!("ui.archive_extractor"),
             t!("ui.updates"),
             t!("ui.update_automatically"),
             t!("ui.check_for_updates"),
             t!("ui.about"),
             t!("ui.third_party_licenses"),
+        ],
+        OptionsTab::ContextMenu => vec![
+            t!("ui.ctx_group_layout"),
+            t!("ui.ctx_style"),
+            t!("ui.ctx_card_compact"),
+            t!("ui.ctx_card_classic"),
+            t!("ui.ctx_group_preview"),
+            t!("ui.ctx_reset_btn"),
+            t!("ui.ctx_new"),
+            t!("ui.ctx_new_on_items"),
+            t!("ui.ctx_open_in_new_tab"),
+            t!("ui.ctx_pin"),
+            t!("ui.ctx_duplicate"),
+            t!("ui.ctx_copy_path"),
+            t!("ui.ctx_compare"),
+            t!("ui.ctx_archives"),
+            t!("ui.ctx_sort"),
+            t!("ui.ctx_refresh"),
+            t!("ui.ctx_selection_tools"),
+            t!("ui.ctx_terminal"),
+            t!("ui.ctx_reveal"),
+            t!("ui.ctx_properties"),
         ],
         OptionsTab::Animations => vec![
             t!("ui.enable_animations"),
@@ -3671,13 +4347,210 @@ pub(crate) fn address_field_context(s: &State, k: &Kit, picker: bool, layer: &mu
 /// Copiar, Colar, Excluir, Renomear, Nova pasta, and Propriedades. Drawn by the window of its
 /// pane: Procurar pasta's (`picker`) for its own, the main window's for the others. Each item
 /// starts from an [`Act`] (see there before adding one).
+fn open_recent_containing_folder(s: &mut State, p: usize, id: &str) {
+    let Some(rec) = s.bookmarks.recent_by_id(id).cloned() else { return };
+    match rec.target {
+        crate::tree_bookmarks::BookmarkLocation::Local { path } => {
+            let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return };
+            let name = name.to_string_lossy().into_owned();
+            actions::arrive(
+                s,
+                p,
+                crate::address::Reached {
+                    loc: Location::Local(dir.to_path_buf()),
+                    reveal: Some((name.clone(), name)),
+                },
+            );
+        }
+        crate::tree_bookmarks::BookmarkLocation::Drive { email, item_id, .. } => {
+            if !s.accounts.iter().any(|a| a.email == email) {
+                s.status = tr!("actions.bookmark_account_missing", account = &email);
+                return;
+            }
+            let moves = s.panes[p].moves;
+            let label = rec.name;
+            let account = email.clone();
+            crate::drive_task(
+                s,
+                &email,
+                t!("actions.find_the_folder"),
+                move |d| {
+                    d.place(&item_id).map(|place| crate::address::Reached {
+                        loc: crate::address::place_location(account, place),
+                        reveal: Some((item_id, label)),
+                    })
+                },
+                move |result| crate::Msg::Reached { pane: p, moves, result },
+            );
+        }
+        crate::tree_bookmarks::BookmarkLocation::Server { server_id, mut path, server_label } => {
+            let Some(sv) = s.servers.list.iter().find(|sv| sv.id == server_id).cloned() else {
+                s.status = tr!("actions.bookmark_server_missing", server = &server_label);
+                return;
+            };
+            let name = path.pop().unwrap_or_default();
+            actions::arrive(
+                s,
+                p,
+                crate::address::Reached {
+                    loc: crate::servers::folder(&sv, path),
+                    reveal: if name.is_empty() { None } else { Some((name.clone(), name)) },
+                },
+            );
+        }
+        crate::tree_bookmarks::BookmarkLocation::Mock { mut path } => {
+            let name = path.pop().unwrap_or_default();
+            actions::arrive(
+                s,
+                p,
+                crate::address::Reached {
+                    loc: Location::Mock(path),
+                    reveal: if name.is_empty() { None } else { Some((name.clone(), name)) },
+                },
+            );
+        }
+    }
+}
+
 pub(crate) fn tree_context(s: &State, k: &Kit, picker: bool, layer: &mut Vec<El>) -> El {
     let anchor = el().key("tree-menu-anchor").size(0.0, 0.0);
     let Some((p, node, open, empty, at)) = s.tree_menu.clone().filter(|m| (m.0 == layout::PICKER_PANE) == picker) else { return anchor };
 
+    let act_item = |act: Act| MenuItem::new(act.label());
+    let toggle = if open { Act::Collapse } else { Act::Expand };
+    let can_expand = node.opens && !empty;
+    let n_toggle = node.clone();
+    let expand_item = act_item(toggle).disabled(!can_expand).on_select(move |s: &mut State| {
+        s.tree_menu = None;
+        crate::tree::toggle(s, p, &n_toggle);
+    });
+    let path_text = crate::tree::node_path_text(s, &node);
+
+    match &node.id {
+        crate::tree::NodeId::PinnedGroup => {
+            return spaced(context_menu("tree-menu", anchor, Some(at)))
+                .min_width(210.0)
+                .item(expand_item)
+                .on_close(|s: &mut State| s.tree_menu = None)
+                .build(&menu_kit(k), layer);
+        }
+        crate::tree::NodeId::RecentGroup => {
+            let clear_item = act_item(Act::ClearRecentFiles).icon(&icons::M_EMPTY_TRASH).on_select(|s: &mut State| {
+                s.tree_menu = None;
+                actions::clear_recent_files(s);
+            });
+            return spaced(context_menu("tree-menu", anchor, Some(at)))
+                .min_width(220.0)
+                .item(expand_item)
+                .separator()
+                .item(clear_item)
+                .on_close(|s: &mut State| s.tree_menu = None)
+                .build(&menu_kit(k), layer);
+        }
+        crate::tree::NodeId::Recent(rec_id) => {
+            let id_open = rec_id.clone();
+            let id_folder = rec_id.clone();
+            let id_remove = rec_id.clone();
+            let copy_val = path_text.clone();
+            let mut menu = spaced(context_menu("tree-menu", anchor, Some(at)))
+                .min_width(230.0)
+                .item(act_item(Act::Open).icon(&icons::M_OPEN).on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    s.tree_menu = None;
+                    actions::open_recent(s, p, &id_open, tx);
+                }))
+                .item(act_item(Act::ShowInFolder).icon(&icons::M_SHOW_IN_FOLDER).on_select(move |s: &mut State| {
+                    s.tree_menu = None;
+                    open_recent_containing_folder(s, p, &id_folder);
+                }))
+                .item(act_item(Act::CopyPath).icon(&icons::M_COPY_PATH).shortcut("Ctrl+Shift+C").disabled(copy_val.is_none()).on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    s.tree_menu = None;
+                    if let Some(path) = copy_val.clone() {
+                        actions::copy_and_say(s, tx, path, tn!("actions.copied_paths", 1));
+                    }
+                }))
+                .separator()
+                .item(act_item(Act::RemoveRecentFile).icon(&icons::M_DELETE).on_select(move |s: &mut State| {
+                    s.tree_menu = None;
+                    actions::remove_recent_file(s, &id_remove);
+                }))
+                .item(act_item(Act::ClearRecentFiles).icon(&icons::M_EMPTY_TRASH).on_select(|s: &mut State| {
+                    s.tree_menu = None;
+                    actions::clear_recent_files(s);
+                }));
+            menu = menu.on_close(|s: &mut State| s.tree_menu = None);
+            return menu.build(&menu_kit(k), layer);
+        }
+        crate::tree::NodeId::Pinned(pin_id) => {
+            let id_open = pin_id.clone();
+            let id_unpin = pin_id.clone();
+            let loc = node.to.clone();
+            let parent_entry = loc.as_ref().and_then(actions::parent_and_entry);
+            let mut menu = spaced(context_menu("tree-menu", anchor, Some(at)))
+                .min_width(230.0)
+                .item(act_item(Act::Open).icon(&icons::M_OPEN).on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    s.tree_menu = None;
+                    actions::open_pinned(s, p, &id_open, tx);
+                }));
+            if !picker {
+                let id_tab = pin_id.clone();
+                menu = menu.item(act_item(Act::OpenInNewTab).icon(&icons::M_NEW_TAB).on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    s.tree_menu = None;
+                    crate::tree::open_pinned_in_new_tab(s, p, &id_tab, tx);
+                }));
+            }
+            let copy_val = path_text.clone();
+            menu = menu
+                .separator()
+                .item(act_item(Act::UnpinFolder).icon(&icons::M_PIN_OFF).on_select(move |s: &mut State| {
+                    s.tree_menu = None;
+                    actions::unpin_folder(s, &id_unpin);
+                }))
+                .item(act_item(Act::CopyPath).icon(&icons::M_COPY_PATH).shortcut("Ctrl+Shift+C").disabled(copy_val.is_none()).on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    s.tree_menu = None;
+                    if let Some(path) = copy_val.clone() {
+                        actions::copy_and_say(s, tx, path, tn!("actions.copied_paths", 1));
+                    }
+                }));
+            if let Some(Location::Local(dir)) = &loc
+                && !crate::network::is_server(dir)
+            {
+                let term_dir = dir.clone();
+                let rev_dir = dir.clone();
+                menu = menu
+                    .separator()
+                    .item(act_item(Act::OpenInTerminal).icon(&icons::M_TERMINAL).on_select(move |s: &mut State| {
+                        s.tree_menu = None;
+                        if let Err(e) = crate::ops::open_in_terminal(&term_dir) {
+                            s.status = e;
+                        }
+                    }))
+                    .item(act_item(Act::RevealInOs).icon(&icons::M_REVEAL).on_select(move |s: &mut State| {
+                        s.tree_menu = None;
+                        if let Err(e) = crate::ops::open_folder_in_os(&rev_dir) {
+                            s.status = e;
+                        }
+                    }));
+            }
+            let props_pe = parent_entry;
+            menu = menu.separator().item(
+                act_item(Act::Properties)
+                    .key("tree-menu-properties")
+                    .icon(&icons::M_PROPERTIES)
+                    .disabled(props_pe.is_none())
+                    .on_select(move |s: &mut State| {
+                        s.tree_menu = None;
+                        if let Some((par, item)) = props_pe.clone() {
+                            actions::properties_of(s, p, par, vec![item]);
+                        }
+                    }),
+            );
+            return menu.on_close(|s: &mut State| s.tree_menu = None).build(&menu_kit(k), layer);
+        }
+        _ => {}
+    }
+
     let loc = node.to.clone();
     let parent_entry = loc.as_ref().and_then(actions::parent_and_entry);
-    let can_expand = node.opens && !empty;
     // Windows' own folders for the user (the desktop, Documentos…) are copied, not moved,
     // deleted or renamed from here, as in Explorer's tree.
     let special = matches!(&loc, Some(Location::Local(path)) if s.places.is_special(path));
@@ -3688,18 +4561,11 @@ pub(crate) fn tree_context(s: &State, k: &Kit, picker: bool, layer: &mut Vec<El>
     let can_delete = can_change;
     let can_rename = can_change;
     let can_new_folder = loc.as_ref().is_some_and(actions::editable);
+    let can_new_file = loc.as_ref().is_some_and(actions::can_new_file);
     let can_props = parent_entry.is_some();
 
-    let act_item = |act: Act| MenuItem::new(act.label());
-    let toggle = if open { Act::Collapse } else { Act::Expand };
-    let n_toggle = node.clone();
-    let expand_item = act_item(toggle).disabled(!can_expand).on_select(move |s: &mut State| {
-        s.tree_menu = None;
-        crate::tree::toggle(s, p, &n_toggle);
-    });
-
     let cut_pe = parent_entry.clone();
-    let cut_item = act_item(Act::Cut).icon(&icons::M_CUT).disabled(!can_cut).on_select(move |s: &mut State| {
+    let cut_item = act_item(Act::Cut).icon(&icons::M_CUT).shortcut("Ctrl+X").disabled(!can_cut).on_select(move |s: &mut State| {
         s.tree_menu = None;
         if let Some((par, item)) = cut_pe.clone() {
             actions::pick_up_item(s, par, item, ClipMode::Cut);
@@ -3707,7 +4573,7 @@ pub(crate) fn tree_context(s: &State, k: &Kit, picker: bool, layer: &mut Vec<El>
     });
 
     let copy_pe = parent_entry.clone();
-    let copy_item = act_item(Act::Copy).icon(&icons::M_COPY).disabled(!can_copy).on_select(move |s: &mut State| {
+    let copy_item = act_item(Act::Copy).icon(&icons::M_COPY).shortcut("Ctrl+C").disabled(!can_copy).on_select(move |s: &mut State| {
         s.tree_menu = None;
         if let Some((par, item)) = copy_pe.clone() {
             actions::pick_up_item(s, par, item, ClipMode::Copy);
@@ -3715,15 +4581,23 @@ pub(crate) fn tree_context(s: &State, k: &Kit, picker: bool, layer: &mut Vec<El>
     });
 
     let paste_loc = loc.clone();
-    let paste_item = act_item(Act::Paste).icon(&icons::M_PASTE).disabled(!can_paste).on_select(move |s: &mut State| {
+    let paste_item = act_item(Act::Paste).icon(&icons::M_PASTE).shortcut("Ctrl+V").disabled(!can_paste).on_select(move |s: &mut State| {
         s.tree_menu = None;
         if let Some(to) = paste_loc.clone() {
             actions::paste_into(s, to);
         }
     });
 
+    let copy_val = path_text;
+    let copy_path_item = act_item(Act::CopyPath).icon(&icons::M_COPY_PATH).shortcut("Ctrl+Shift+C").disabled(copy_val.is_none()).on_select_tx(move |s: &mut State, tx: &mut Tx| {
+        s.tree_menu = None;
+        if let Some(path) = copy_val.clone() {
+            actions::copy_and_say(s, tx, path, tn!("actions.copied_paths", 1));
+        }
+    });
+
     let del_pe = parent_entry.clone();
-    let del_item = act_item(Act::Delete).icon(&icons::M_DELETE).disabled(!can_delete).danger(true).on_select(move |s: &mut State| {
+    let del_item = act_item(Act::Delete).icon(&icons::M_DELETE).shortcut("Del").disabled(!can_delete).danger(true).on_select(move |s: &mut State| {
         s.tree_menu = None;
         if let Some((par, item)) = del_pe.clone() {
             actions::ask_delete_item(s, p, par, item);
@@ -3731,7 +4605,7 @@ pub(crate) fn tree_context(s: &State, k: &Kit, picker: bool, layer: &mut Vec<El>
     });
 
     let ren_pe = parent_entry.clone();
-    let ren_item = act_item(Act::Rename).icon(&icons::M_RENAME).disabled(!can_rename).on_select(move |s: &mut State| {
+    let ren_item = act_item(Act::Rename).icon(&icons::M_RENAME).shortcut("F2").disabled(!can_rename).on_select(move |s: &mut State| {
         s.tree_menu = None;
         if let Some((par, item)) = ren_pe.clone() {
             actions::ask_rename_item(s, p, par, item);
@@ -3739,7 +4613,7 @@ pub(crate) fn tree_context(s: &State, k: &Kit, picker: bool, layer: &mut Vec<El>
     });
 
     let nf_loc = loc.clone();
-    let new_folder_item = act_item(Act::NewFolder).key("tree-menu-new-folder").icon(&icons::M_NEW_FOLDER).disabled(!can_new_folder).on_select_tx(move |s: &mut State, tx: &mut Tx| {
+    let new_folder_item = act_item(Act::NewFolder).key("tree-menu-new-folder").icon(&icons::M_NEW_FOLDER).shortcut("Ctrl+Shift+N").disabled(!can_new_folder).on_select_tx(move |s: &mut State, tx: &mut Tx| {
         s.tree_menu = None;
         if let Some(to) = nf_loc.clone() {
             actions::ask_new_folder_in(s, p, to, tx);
@@ -3762,8 +4636,16 @@ pub(crate) fn tree_context(s: &State, k: &Kit, picker: bool, layer: &mut Vec<El>
         })
     });
 
+    let nfile_loc = loc.clone();
+    let new_file_item = act_item(Act::NewFile).icon(&icons::M_FILE_PLUS).shortcut("Ctrl+Alt+N").disabled(!can_new_file).on_select(move |s: &mut State| {
+        s.tree_menu = None;
+        if let Some(to) = nfile_loc.clone() {
+            actions::ask_new_file_in(s, p, to);
+        }
+    });
+
     let props_pe = parent_entry;
-    let props_item = act_item(Act::Properties).key("tree-menu-properties").icon(&icons::M_PROPERTIES).disabled(!can_props).on_select(move |s: &mut State| {
+    let props_item = act_item(Act::Properties).key("tree-menu-properties").icon(&icons::M_PROPERTIES).shortcut("Alt+Enter").disabled(!can_props).on_select(move |s: &mut State| {
         s.tree_menu = None;
         if let Some((par, item)) = props_pe.clone() {
             actions::properties_of(s, p, par, vec![item]);
@@ -3771,19 +4653,63 @@ pub(crate) fn tree_context(s: &State, k: &Kit, picker: bool, layer: &mut Vec<El>
     });
 
     let mut menu = spaced(menu_at("tree-menu", anchor, at, |s, _| s.tree_menu = None))
-        .min_width(210.0)
-        .item(expand_item)
+        .min_width(240.0)
+        .item(expand_item);
+    if !picker && let Some(tab_loc) = loc.clone() {
+        menu = menu.item(act_item(Act::OpenInNewTab).icon(&icons::M_NEW_TAB).on_select(move |s: &mut State| {
+            s.tree_menu = None;
+            crate::tabs::open_new_tab(s, p, tab_loc.clone());
+        }));
+    }
+    if let Some(pin_loc) = loc.as_ref().filter(|to| actions::can_pin_location(to)).cloned() {
+        let pinned = actions::is_location_pinned(s, &pin_loc);
+        let pin_item = if pinned {
+            act_item(Act::UnpinFolder).icon(&icons::M_PIN_OFF).on_select(move |s: &mut State| {
+                s.tree_menu = None;
+                actions::unpin_location(s, &pin_loc);
+            })
+        } else {
+            act_item(Act::PinFolder).icon(&icons::M_PIN).on_select(move |s: &mut State| {
+                s.tree_menu = None;
+                actions::pin_folder(s, &pin_loc);
+            })
+        };
+        menu = menu.item(pin_item);
+    }
+    menu = menu
         .separator()
         .item(cut_item)
         .item(copy_item)
         .item(paste_item)
+        .item(copy_path_item)
         .separator()
         .item(del_item)
         .item(ren_item)
         .separator()
-        .item(new_folder_item);
+        .item(new_folder_item)
+        .item(new_file_item);
     if let Some(crypt_item) = crypt_item {
         menu = menu.item(crypt_item);
+    }
+    if let Some(Location::Local(dir)) = &loc
+        && !crate::network::is_server(dir)
+    {
+        let term_dir = dir.clone();
+        let rev_dir = dir.clone();
+        menu = menu
+            .separator()
+            .item(act_item(Act::OpenInTerminal).icon(&icons::M_TERMINAL).on_select(move |s: &mut State| {
+                s.tree_menu = None;
+                if let Err(e) = crate::ops::open_in_terminal(&term_dir) {
+                    s.status = e;
+                }
+            }))
+            .item(act_item(Act::RevealInOs).icon(&icons::M_REVEAL).on_select(move |s: &mut State| {
+                s.tree_menu = None;
+                if let Err(e) = crate::ops::open_folder_in_os(&rev_dir) {
+                    s.status = e;
+                }
+            }));
     }
     if let Some(drives_item) = drives_item {
         menu = menu.separator().item(drives_item);
@@ -3796,110 +4722,658 @@ pub(crate) fn tree_context(s: &State, k: &Kit, picker: bool, layer: &mut Vec<El>
 // ---------------------------------------------------------------------------------------------
 // Context menu
 
+/// Strips leading, trailing, and consecutive `MenuEntry::Separator` entries so dynamic menu
+/// toggles never leave orphan dividers behind.
+pub(crate) fn normalize_entries(entries: Vec<MenuEntry>) -> Vec<MenuEntry> {
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if matches!(entry, MenuEntry::Separator)
+            && (out.is_empty() || matches!(out.last(), Some(MenuEntry::Separator)))
+        {
+            continue;
+        }
+        out.push(entry);
+    }
+    while matches!(out.last(), Some(MenuEntry::Separator)) {
+        out.pop();
+    }
+    out
+}
+
+fn push_normalized_entries(mut menu: rune_kit::Menu, entries: Vec<MenuEntry>) -> rune_kit::Menu {
+    for entry in normalize_entries(entries) {
+        menu = match entry {
+            MenuEntry::Item(item) => menu.item(*item),
+            MenuEntry::Separator => menu.separator(),
+            MenuEntry::Label(label) => menu.group_label(label),
+            MenuEntry::Custom(el) => menu.custom(el),
+        };
+    }
+    menu
+}
+
+/// Shared `New` menu entries used by both the pane command bar (`+ New ▾`) and the right-click
+/// context menu (`New ›`).
+fn new_menu_entries(s: &State, _k: &Kit, p: usize, close: fn(&mut State)) -> Vec<MenuEntry> {
+    let loc = &s.panes[p].loc;
+    let editable = actions::editable(loc);
+    let can_new_file = actions::can_new_file(loc);
+    let is_local_non_server = matches!(loc, Location::Local(dir) if !crate::network::is_server(dir));
+    let mut entries = Vec::new();
+    entries.push(MenuEntry::item(
+        MenuItem::new(t!("shell_new.folder"))
+            .key("new-folder")
+            .icon(&icons::M_NEW_FOLDER)
+            .shortcut("Ctrl+Shift+N")
+            .disabled(!editable)
+            .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                close(s);
+                actions::ask_new_folder(s, p, tx);
+            }),
+    ));
+    if crate::encrypted::offered(loc) {
+        entries.push(MenuEntry::item(
+            MenuItem::new(Act::NewEncryptedFolder.label())
+                .key("new-encrypted")
+                .icon(&icons::M_FOLDER_LOCK)
+                .on_select(move |s: &mut State| {
+                    close(s);
+                    let loc = s.panes[p].loc.clone();
+                    crate::encrypted::ask_create(s, p, loc);
+                }),
+        ));
+    }
+    entries.push(MenuEntry::Separator);
+    let templates: Vec<crate::shell_new::NewTemplate> = if is_local_non_server {
+        if s.shell_new_templates.is_empty() {
+            vec![crate::shell_new::fallback_text_template(t!("shell_new.text_document"))]
+        } else {
+            s.shell_new_templates.clone()
+        }
+    } else {
+        vec![
+            s.shell_new_templates
+                .iter()
+                .find(|t| t.ext.eq_ignore_ascii_case("txt"))
+                .cloned()
+                .unwrap_or_else(|| crate::shell_new::fallback_text_template(t!("shell_new.text_document"))),
+        ]
+    };
+    for tpl in templates {
+        let mut mi = MenuItem::new(tpl.label.clone())
+            .key(format!("new-tpl-{}", tpl.id))
+            .disabled(!can_new_file);
+        if !tpl.ext.is_empty()
+            && let Some(img) = s
+                .icons
+                .get_sized(&IconKey::Ext(tpl.ext.clone()), 16.0, text_zoom())
+                .filter(|i| i.is_ready() && i.error().is_none())
+        {
+            mi = mi.lead(row().size(14.0, 14.0).center().child(el().size(14.0, 14.0).pixels(img.pixels())));
+        } else {
+            mi = mi.icon(&icons::M_FILE_PLUS);
+        }
+        let tpl_for_cb = tpl.clone();
+        mi = mi.on_select(move |s: &mut State| {
+            close(s);
+            actions::create_from_template(s, p, tpl_for_cb.clone());
+        });
+        entries.push(MenuEntry::item(mi));
+    }
+    entries.push(MenuEntry::Separator);
+    entries.push(MenuEntry::item(
+        MenuItem::new(t!("shell_new.blank_file"))
+            .key("new-blank-file")
+            .icon(&icons::M_FILE_PLUS)
+            .disabled(!can_new_file)
+            .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                close(s);
+                actions::ask_new_file(s, p, tx);
+            }),
+    ));
+    normalize_entries(entries)
+}
+
+/// Shared `Sort by` entries used by both the pane command bar (`Sort ▾`) and the right-click
+/// context menu (`Sort by ›`).
+fn sort_menu_entries(s: &State, p: usize, close: fn(&mut State)) -> Vec<MenuEntry> {
+    let (cur_col, cur_asc) = s.panes[p].sort;
+    let cols = [
+        (SortCol::Name, "sort-name", t!("common.name")),
+        (SortCol::Size, "sort-size", t!("ui.size")),
+        (SortCol::Modified, "sort-modified", t!("ui.date_modified")),
+        (SortCol::Kind, "sort-type", t!("ui.type")),
+    ];
+    let mut entries = Vec::with_capacity(7);
+    for (col, key, label) in cols {
+        entries.push(MenuEntry::item(
+            MenuItem::new(label)
+                .key(key)
+                .checked(cur_col == col)
+                .on_select(move |s: &mut State| {
+                    close(s);
+                    let asc = s.panes[p].sort.1;
+                    set_sort_exact(s, p, col, asc);
+                }),
+        ));
+    }
+    entries.push(MenuEntry::Separator);
+    entries.push(MenuEntry::item(
+        MenuItem::new(t!("ui.sort_ascending"))
+            .key("sort-asc")
+            .checked(cur_asc)
+            .on_select(move |s: &mut State| {
+                close(s);
+                let col = s.panes[p].sort.0;
+                set_sort_exact(s, p, col, true);
+            }),
+    ));
+    entries.push(MenuEntry::item(
+        MenuItem::new(t!("ui.sort_descending"))
+            .key("sort-desc")
+            .checked(!cur_asc)
+            .on_select(move |s: &mut State| {
+                close(s);
+                let col = s.panes[p].sort.0;
+                set_sort_exact(s, p, col, false);
+            }),
+    ));
+    entries
+}
+
+fn quick_bar_btn(
+    k: &Kit,
+    key: &'static str,
+    glyph: &'static Icon,
+    act: Act,
+    keys: &'static [&'static str],
+    enabled: bool,
+    on_press: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    let danger = act == Act::Delete;
+    let label = act.label();
+    let fg = if !enabled {
+        k.c.icon_faint
+    } else if danger {
+        k.c.danger.fg
+    } else {
+        k.c.icon_base
+    };
+    let mut b = row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .help(label)
+        .help_keys(keys.iter().copied())
+        .disabled(!enabled)
+        .grow(1.0)
+        .h(30.0)
+        .center()
+        .radius(6.0)
+        .child(icon(glyph, 15.0).color(fg));
+    if enabled {
+        let hover = if danger {
+            k.alpha(k.c.danger.fg, if k.dark { 0.16 } else { 0.10 })
+        } else {
+            k.c.hover
+        };
+        b = b.hover(hover).press(k.c.pressed).cursor(Cursor::Pointer).on_press(on_press);
+    }
+    b
+}
+
 /// The right-click menu of the pane it was opened in: on the selection, or on the folder
 /// when opened over empty space. Each item starts from an [`Act`] (see there before adding one).
 pub(crate) fn context(s: &State, k: &Kit, picker: bool, layer: &mut Vec<El>) -> El {
     let anchor = el().key("menu-anchor").size(0.0, 0.0);
     let Some((p, at)) = s.menu.filter(|m| (m.0 == layout::PICKER_PANE) == picker) else { return anchor };
-    let n = s.panes[p].selected.len();
-    let editable = actions::editable(&s.panes[p].loc);
+    let loc = &s.panes[p].loc;
+    let sel = actions::selected(s, p);
+    let n = sel.len();
+    let single_entry = (n == 1).then(|| &sel[0]);
+    let single_dir = single_entry.is_some_and(|e| e.is_dir);
+    let editable = actions::editable(loc);
     let item = |act: Act, glyph: &'static Icon, keys: &str, enabled: bool, f: fn(&mut State, usize, &mut Tx)| {
         MenuItem::new(act.label()).icon(glyph).shortcut(keys).disabled(!enabled).on_select_tx(move |s: &mut State, tx: &mut Tx| {
-            s.menu = None;
+            actions::close_context_menu(s);
             f(s, p, tx);
         })
     };
-    let mut menu = spaced(menu_at("menu", anchor, at, |s, _| s.menu = None)).min_width(220.0);
-    // Lixeira: what can come back, or go for good.
-    if actions::in_trash(&s.panes[p].loc) {
+    let mut menu = spaced(menu_at("menu", anchor, at, |s, _| actions::close_context_menu(s))).min_width(250.0);
+    // Lixeira (and trashed subfolders inside MEGA/OneDrive bins): what can come back, or go for good.
+    if actions::in_any_trash(loc) {
+        let top_trash = actions::in_trash(loc);
+        let can_purge = n > 0 && (top_trash || crate::accounts::Account::at(loc).is_some());
+        let can_copy_path = !matches!(loc, Location::Computer | Location::DriveSearch(_));
         // Wide enough for "Excluir permanentemente" and its key.
         menu = menu.min_width(270.0);
         if n > 0 {
             menu = menu
                 .item(item(Act::Open, &icons::M_OPEN, "Enter", n == 1, actions::open))
-                .separator()
-                .item(item(Act::Restore, &icons::M_RESTORE, "", true, |s, p, _| actions::restore(s, p)))
-                .item(item(Act::DeletePermanently, &icons::M_DELETE, "Del", true, |s, p, _| actions::ask_purge(s, p)).danger(true))
-                .separator()
-                .item(item(Act::Properties, &icons::M_PROPERTIES, "Alt+Enter", true, |s, p, _| actions::properties(s, p)))
                 .separator();
+            if top_trash {
+                menu = menu.item(item(Act::Restore, &icons::M_RESTORE, "", true, |s, p, _| actions::restore(s, p)));
+            }
+            if can_purge {
+                menu = menu.item(item(Act::DeletePermanently, &icons::M_DELETE, "Del", true, |s, p, _| actions::ask_purge(s, p)).danger(true));
+            }
+            menu = menu
+                .item(item(Act::CopyPath, &icons::M_COPY_PATH, "Ctrl+Shift+C", can_copy_path, actions::copy_path))
+                .separator()
+                .item(item(Act::Properties, &icons::M_PROPERTIES, "Alt+Enter", true, |s, p, _| actions::properties(s, p)));
+            if top_trash {
+                menu = menu.separator().item(item(Act::EmptyTrash, &icons::M_EMPTY_TRASH, "", true, |s, p, _| actions::ask_empty_trash(s, p)).danger(true));
+            }
+        } else if top_trash {
+            menu = menu.item(item(Act::EmptyTrash, &icons::M_EMPTY_TRASH, "", true, |s, p, _| actions::ask_empty_trash(s, p)).danger(true));
+        } else {
+            menu = menu.item(item(Act::CopyPath, &icons::M_COPY_PATH, "Ctrl+Shift+C", can_copy_path, actions::copy_path));
+            let folder_pe = actions::parent_and_entry(loc);
+            let has_props = folder_pe.is_some();
+            menu = menu.separator().item(
+                MenuItem::new(Act::Properties.label())
+                    .icon(&icons::M_PROPERTIES)
+                    .shortcut("Alt+Enter")
+                    .disabled(!has_props)
+                    .on_select(move |s: &mut State| {
+                        actions::close_context_menu(s);
+                        if let Some((par, entry)) = folder_pe.clone() {
+                            actions::properties_of(s, p, par, vec![entry]);
+                        }
+                    }),
+            );
         }
-        menu = menu.item(item(Act::EmptyTrash, &icons::M_EMPTY_TRASH, "", true, |s, p, _| actions::ask_empty_trash(s, p)).danger(true));
         return menu.build(&menu_kit(k), layer);
     }
-    let changeable = actions::items_editable(&s.panes[p].loc);
+
+    let cfg = &s.settings.context_menu;
+    let changeable = actions::items_editable(loc);
+    let can_copy_path = !matches!(loc, Location::Computer | Location::DriveSearch(_));
+    let is_local_non_server = matches!(loc, Location::Local(dir) if !crate::network::is_server(dir));
+    let is_local_or_found = is_local_non_server || matches!(loc, Location::Found(_));
+    let has_entries = !s.panes[p].entries.is_empty();
+    let pin_toggle_item = |target_loc: Location| {
+        if actions::is_location_pinned(s, &target_loc) {
+            MenuItem::new(Act::UnpinFolder.label()).icon(&icons::M_PIN_OFF).on_select(move |s: &mut State| {
+                actions::close_context_menu(s);
+                actions::unpin_location(s, &target_loc);
+            })
+        } else {
+            MenuItem::new(Act::PinFolder.label()).icon(&icons::M_PIN).on_select(move |s: &mut State| {
+                actions::close_context_menu(s);
+                actions::pin_folder(s, &target_loc);
+            })
+        }
+    };
+
+    let mut entries: Vec<MenuEntry> = Vec::new();
     if n > 0 {
-        menu = menu.item(item(Act::Open, &icons::M_OPEN, "Enter", n == 1, actions::open));
-        if !picker && s.panes[p].loc.is_local() {
-            let can_open_with = crate::open_with::validate_local_files(&s.panes[p].loc, &actions::selected(s, p)).is_ok();
-            menu = menu.item(item(Act::OpenWith, &icons::M_OPEN, "", can_open_with, actions::open_with));
+        let single_dir_target = single_entry.filter(|e| e.is_dir).map(|e| crate::folder_in(loc, e));
+        let can_paste_on_item = single_dir_target.as_ref().is_some_and(|target| actions::can_paste_to(s, target));
+        let cut_ok = actions::cuttable(loc);
+
+        if cfg.style == crate::settings::ContextMenuStyle::Compact {
+            let paste_target = single_dir_target.clone();
+            let bar = row()
+                .key("ctx-quick-bar")
+                .w_full()
+                .px(2.0)
+                .py(2.0)
+                .gap(2.0)
+                .center_y()
+                .child(quick_bar_btn(k, "ctx-qa-cut", &icons::M_CUT, Act::Cut, &["Ctrl", "X"], cut_ok, move |s, _| {
+                    actions::close_context_menu(s);
+                    actions::pick_up(s, p, ClipMode::Cut);
+                }))
+                .child(quick_bar_btn(k, "ctx-qa-copy", &icons::M_COPY, Act::Copy, &["Ctrl", "C"], changeable, move |s, _| {
+                    actions::close_context_menu(s);
+                    actions::pick_up(s, p, ClipMode::Copy);
+                }))
+                .child(quick_bar_btn(k, "ctx-qa-paste", &icons::M_PASTE, Act::Paste, &["Ctrl", "V"], can_paste_on_item, move |s, _| {
+                    actions::close_context_menu(s);
+                    if let Some(target) = paste_target.clone() {
+                        actions::paste_into(s, target);
+                    }
+                }))
+                .child(quick_bar_btn(k, "ctx-qa-rename", &icons::M_RENAME, Act::Rename, &["F2"], n == 1 && changeable, move |s, tx| {
+                    actions::close_context_menu(s);
+                    actions::ask_rename(s, p, tx);
+                }))
+                .child(quick_bar_btn(k, "ctx-qa-delete", &icons::M_DELETE, Act::Delete, &["Del"], changeable, move |s, _| {
+                    actions::close_context_menu(s);
+                    actions::ask_delete(s, p);
+                }));
+            entries.push(MenuEntry::Custom(bar));
+            entries.push(MenuEntry::Separator);
         }
-        if actions::shows_results(&s.panes[p].loc) {
-            menu = menu.item(item(Act::ShowInFolder, &icons::M_SHOW_IN_FOLDER, "", n == 1, actions::show_in_folder));
+
+        // Primary open & navigation actions
+        if n == 1 {
+            entries.push(MenuEntry::item(item(Act::Open, &icons::M_OPEN, "Enter", true, |s, p, tx| {
+                if let [one] = actions::selected(s, p).as_slice()
+                    && !one.is_dir
+                {
+                    let loc = s.panes[p].loc.clone();
+                    actions::record_recent_entry(s, &loc, one);
+                }
+                actions::open(s, p, tx);
+            })));
+            if !picker && s.panes[p].loc.is_local() {
+                let can_open_with = crate::open_with::validate_local_files(&s.panes[p].loc, &actions::selected(s, p)).is_ok();
+                entries.push(MenuEntry::item(item(Act::OpenWith, &icons::M_OPEN, "", can_open_with, actions::open_with)));
+            }
+            if !picker && single_dir && cfg.show_open_in_new_tab {
+                entries.push(MenuEntry::item(item(Act::OpenInNewTab, &icons::M_NEW_TAB, "", true, |s, p, _| actions::open_in_new_tab(s, p))));
+            }
+            if actions::shows_results(loc) {
+                entries.push(MenuEntry::item(item(Act::ShowInFolder, &icons::M_SHOW_IN_FOLDER, "", true, actions::show_in_folder)));
+            }
+            if crate::encrypted::open_as_target(s, p).is_some() {
+                entries.push(MenuEntry::item(item(Act::OpenAsEncryptedFolder, &icons::M_FOLDER_LOCK, "", true, crate::encrypted::ask_open_as)));
+            }
+            if cfg.show_pin
+                && let Some(target_loc) = single_dir_target.clone()
+                && actions::can_pin_location(&target_loc)
+            {
+                entries.push(MenuEntry::item(pin_toggle_item(target_loc)));
+            }
+        } else if cfg.style == crate::settings::ContextMenuStyle::Compact {
+            entries.push(MenuEntry::item(item(Act::BatchRename, &icons::M_RENAME, "F2", changeable, actions::ask_rename)));
         }
-        // A folder made by rclone or on another computer.
-        if crate::encrypted::open_as_target(s, p).is_some() {
-            menu = menu.min_width(250.0).item(item(Act::OpenAsEncryptedFolder, &icons::M_FOLDER_LOCK, "", true, crate::encrypted::ask_open_as));
+
+        // Classic mode: full text rows for Cut / Copy / Paste / Rename / Delete
+        if cfg.style == crate::settings::ContextMenuStyle::Classic {
+            entries.push(MenuEntry::Separator);
+            entries.push(MenuEntry::item(item(Act::Cut, &icons::M_CUT, "Ctrl+X", cut_ok, |s, p, _| actions::pick_up(s, p, ClipMode::Cut))));
+            entries.push(MenuEntry::item(item(Act::Copy, &icons::M_COPY, "Ctrl+C", changeable, |s, p, _| actions::pick_up(s, p, ClipMode::Copy))));
+            if can_paste_on_item
+                && let Some(target) = single_dir_target.clone()
+            {
+                entries.push(MenuEntry::item(
+                    MenuItem::new(Act::Paste.label())
+                        .icon(&icons::M_PASTE)
+                        .shortcut("Ctrl+V")
+                        .on_select(move |s: &mut State| {
+                            actions::close_context_menu(s);
+                            actions::paste_into(s, target.clone());
+                        }),
+                ));
+            }
+            let rename = if n > 1 { Act::BatchRename } else { Act::Rename };
+            entries.push(MenuEntry::item(item(rename, &icons::M_RENAME, "F2", changeable, actions::ask_rename)));
+            entries.push(MenuEntry::item(item(Act::Delete, &icons::M_DELETE, "Del", changeable, |s, p, _| actions::ask_delete(s, p)).danger(true)));
         }
-        menu = menu
-            .separator()
-            .item(item(Act::Cut, &icons::M_CUT, "Ctrl+X", actions::cuttable(&s.panes[p].loc), |s, p, _| actions::pick_up(s, p, ClipMode::Cut)))
-            .item(item(Act::Copy, &icons::M_COPY, "Ctrl+C", changeable, |s, p, _| actions::pick_up(s, p, ClipMode::Copy)));
-    }
-    menu = menu.item(item(Act::Paste, &icons::M_PASTE, "Ctrl+V", actions::can_paste(s, p), |s, p, _| actions::paste(s, p)));
-    if n > 0 {
-        let rename = if n > 1 { Act::BatchRename } else { Act::Rename };
-        menu = menu
-            .separator()
-            .item(item(Act::Delete, &icons::M_DELETE, "Del", changeable, |s, p, _| actions::ask_delete(s, p)).danger(true))
-            .item(item(rename, &icons::M_RENAME, "F2", changeable, actions::ask_rename))
-            .item(item(Act::Compare, &icons::SYNC_COMPARE, "", crate::compare::resolve_from_panes(s, p).is_ok(), |s, p, _| {
-                actions::compare(s, p);
-            }));
-        if changeable && matches!(s.panes[p].loc, Location::Drive { .. } | Location::DriveSearch(_)) {
-            let star = if actions::stars_to_add(s, p) { Act::AddStar } else { Act::RemoveStar };
-            menu = menu.item(item(star, &icons::M_STAR, "", true, |s, p, _| actions::star(s, p)));
+
+        // File actions (Duplicate, Copy path, Compare, Star)
+        let show_compare = cfg.show_compare && crate::compare::resolve_from_panes(s, p).is_ok();
+        let show_star = changeable && matches!(loc, Location::Drive { .. } | Location::DriveSearch(_));
+        if cfg.show_duplicate || cfg.show_copy_path || show_compare || show_star {
+            entries.push(MenuEntry::Separator);
+            if cfg.show_duplicate {
+                entries.push(MenuEntry::item(item(Act::Duplicate, &icons::M_DUPLICATE, "Ctrl+Shift+D", editable && changeable, |s, p, _| actions::duplicate(s, p))));
+            }
+            if cfg.show_copy_path {
+                entries.push(MenuEntry::item(item(Act::CopyPath, &icons::M_COPY_PATH, "Ctrl+Shift+C", true, actions::copy_path)));
+            }
+            if show_compare {
+                entries.push(MenuEntry::item(item(Act::Compare, &icons::SYNC_COMPARE, "", true, |s, p, _| actions::compare(s, p))));
+            }
+            if show_star {
+                let star = if actions::stars_to_add(s, p) { Act::AddStar } else { Act::RemoveStar };
+                entries.push(MenuEntry::item(item(star, &icons::M_STAR, "", true, |s, p, _| actions::star(s, p))));
+            }
+        }
+
+        // Archives (local non-server only, gated by cfg.show_archives)
+        if cfg.show_archives {
+            let show_extract = single_entry.filter(|e| {
+                is_local_non_server && !e.is_dir && crate::archive::is_archive(&e.name)
+            });
+            let is_single_zip = n == 1 && crate::archive::is_zip(&sel[0].name);
+            let show_compress =
+                is_local_non_server && editable && !is_single_zip && actions::can_compress_selected(loc, &sel);
+            if show_extract.is_some() || show_compress {
+                entries.push(MenuEntry::Separator);
+                if let Some(entry) = show_extract {
+                    let can_extract =
+                        actions::can_extract_selected(loc, &sel) && s.menu_extract_disabled_reason.is_none();
+                    let reason = (!can_extract)
+                        .then(|| {
+                            s.menu_extract_disabled_reason
+                                .clone()
+                                .or_else(|| actions::why_not_extract(loc, &sel))
+                        })
+                        .flatten();
+                    let mut extract_here = item(Act::ExtractHere, &icons::M_EXTRACT, "", can_extract, |s, p, _| actions::extract_here(s, p));
+                    let stem = actions::truncate_label(&actions::extract_folder_name(entry), 28);
+                    let mut extract_to = MenuItem::new(tr!("actions.extract_to_folder", name = &stem))
+                        .icon(&icons::M_EXTRACT)
+                        .disabled(!can_extract)
+                        .on_select(move |s: &mut State| {
+                            actions::close_context_menu(s);
+                            actions::extract_to_folder(s, p);
+                        });
+                    if let Some(why) = reason {
+                        extract_here = extract_here.description(why.clone());
+                        extract_to = extract_to.description(why);
+                    }
+                    entries.push(MenuEntry::item(
+                        MenuItem::new(t!("actions.extract"))
+                            .key("ctx-extract")
+                            .icon(&icons::M_EXTRACT)
+                            .submenu(
+                                vec![MenuEntry::item(extract_here), MenuEntry::item(extract_to)],
+                                s.menu_sub == Some(ContextSub::Extract),
+                            )
+                            .on_submenu(|s: &mut State, open| {
+                                if open {
+                                    s.menu_sub = Some(ContextSub::Extract);
+                                } else if s.menu_sub == Some(ContextSub::Extract) {
+                                    s.menu_sub = None;
+                                }
+                            }),
+                    ));
+                }
+                if show_compress {
+                    entries.push(MenuEntry::item(item(Act::CompressToZip, &icons::M_COMPRESS, "", true, |s, p, _| actions::compress_to_zip(s, p))));
+                }
+            }
+        }
+
+        // Sharing, for one Drive item.
+        if n == 1 && editable && matches!(loc, Location::Drive { .. }) {
+            entries.push(MenuEntry::Separator);
+            entries.push(MenuEntry::item(item(Act::CopyLink, &icons::M_LINK, "", true, crate::sharing::copy_link)));
+            entries.push(MenuEntry::item(item(Act::Share, &icons::M_SHARE, "", true, crate::sharing::ask_share)));
+        }
+        // Public or sharing links, for one item of a cloud account that makes them.
+        if n == 1
+            && changeable
+            && let Some((copy, remove)) = crate::accounts::links(loc)
+        {
+            entries.push(MenuEntry::Separator);
+            entries.push(MenuEntry::item(item(Act::CopyLink, &icons::M_LINK, "", true, copy)));
+            entries.push(MenuEntry::item(item(Act::RemoveLink, &icons::M_LINK, "", true, remove)));
+        }
+        // Every version of a B2 item, for good.
+        if changeable && crate::b2::at(loc).is_some() {
+            entries.push(MenuEntry::item(item(Act::DeleteEveryVersion, &icons::M_DELETE, "", true, crate::b2::ask_purge).danger(true)));
+        }
+        // A B2 bucket's large uploads that stopped midway.
+        if crate::b2::menu_bucket(s, p).is_some() {
+            entries.push(MenuEntry::Separator);
+            entries.push(MenuEntry::item(item(Act::UnfinishedUploads, &icons::M_PROPERTIES, "", true, crate::b2::ask_unfinished)));
+        }
+        // What was deleted from a Dropbox folder, to bring back.
+        if crate::dropbox::shows_folder(s, p) {
+            entries.push(MenuEntry::item(item(Act::DeletedItems, &icons::M_RESTORE, "", true, crate::dropbox::show_deleted)));
+        }
+
+        // Secondary actions grouped under `More actions ›` (or flat if only 1 visible)
+        let show_term = n == 1 && single_dir && is_local_non_server && cfg.show_terminal;
+        let show_rev = n == 1 && is_local_or_found && cfg.show_reveal;
+        let other_secondary_count = usize::from(show_term)
+            + usize::from(show_rev)
+            + if cfg.show_selection_tools { 2 } else { 0 }
+            + usize::from(cfg.show_refresh);
+        let nested_new = cfg.show_new_on_items && other_secondary_count > 0;
+        let mut secondary: Vec<MenuEntry> = Vec::new();
+        if cfg.show_new_on_items {
+            let sub_id = if nested_new { ContextSub::MoreNew } else { ContextSub::New };
+            let new_entries = new_menu_entries(s, k, p, actions::close_context_menu);
+            secondary.push(MenuEntry::item(
+                MenuItem::new(t!("ui.new"))
+                    .key("ctx-new")
+                    .icon(&icons::M_NEW_PLUS)
+                    .submenu(new_entries, s.menu_sub == Some(sub_id))
+                    .on_submenu(move |s: &mut State, open| {
+                        if open {
+                            s.menu_sub = Some(sub_id);
+                        } else if s.menu_sub == Some(sub_id) {
+                            s.menu_sub = nested_new.then_some(ContextSub::More);
+                        }
+                    }),
+            ));
+        }
+        if show_term {
+            secondary.push(MenuEntry::item(item(Act::OpenInTerminal, &icons::M_TERMINAL, "", true, |s, p, _| actions::open_in_terminal(s, p))));
+        }
+        if show_rev {
+            secondary.push(MenuEntry::item(item(Act::RevealInOs, &icons::M_REVEAL, "", true, |s, p, _| actions::reveal_in_os(s, p))));
+        }
+        if cfg.show_selection_tools {
+            secondary.push(MenuEntry::Separator);
+            secondary.push(MenuEntry::item(item(Act::SelectAll, &icons::M_SELECT_ALL, "Ctrl+A", has_entries, |s, p, _| actions::select_all(s, p))));
+            secondary.push(MenuEntry::item(item(Act::InvertSelection, &icons::M_INVERT_SEL, "", has_entries, |s, p, _| actions::invert_selection(s, p))));
+        }
+        if cfg.show_refresh {
+            secondary.push(MenuEntry::item(item(Act::Refresh, &icons::M_REFRESH, "F5", true, |s, p, _| actions::refresh(s, p))));
+        }
+        let secondary = normalize_entries(secondary);
+        if secondary.len() == 1 {
+            entries.push(MenuEntry::Separator);
+            entries.extend(secondary);
+        } else if secondary.len() > 1 {
+            entries.push(MenuEntry::Separator);
+            entries.push(MenuEntry::item(
+                MenuItem::new(t!("ui.more_actions"))
+                    .key("ctx-more")
+                    .icon(&icons::M_MORE)
+                    .submenu(secondary, matches!(s.menu_sub, Some(ContextSub::More | ContextSub::MoreNew)))
+                    .on_submenu(|s: &mut State, open| {
+                        if open {
+                            if s.menu_sub != Some(ContextSub::MoreNew) {
+                                s.menu_sub = Some(ContextSub::More);
+                            }
+                        } else if matches!(s.menu_sub, Some(ContextSub::More | ContextSub::MoreNew)) {
+                            s.menu_sub = None;
+                        }
+                    }),
+            ));
+        }
+
+        if cfg.show_properties {
+            entries.push(MenuEntry::Separator);
+            entries.push(MenuEntry::item(item(Act::Properties, &icons::M_PROPERTIES, "Alt+Enter", true, |s, p, _| actions::properties(s, p))));
+        }
+    } else {
+        // Empty-space context menu (no Cut / Copy / Rename / Delete)
+        entries.push(MenuEntry::item(item(Act::Paste, &icons::M_PASTE, "Ctrl+V", actions::can_paste(s, p), |s, p, _| actions::paste(s, p))));
+        if cfg.show_new {
+            let new_entries = new_menu_entries(s, k, p, actions::close_context_menu);
+            entries.push(MenuEntry::item(
+                MenuItem::new(t!("ui.new"))
+                    .key("ctx-new")
+                    .icon(&icons::M_NEW_PLUS)
+                    .submenu(new_entries, s.menu_sub == Some(ContextSub::New))
+                    .on_submenu(|s: &mut State, open| {
+                        if open {
+                            s.menu_sub = Some(ContextSub::New);
+                        } else if s.menu_sub == Some(ContextSub::New) {
+                            s.menu_sub = None;
+                        }
+                    }),
+            ));
+        }
+
+        let show_sort = cfg.show_sort && *loc != Location::Computer;
+        if show_sort || cfg.show_refresh {
+            entries.push(MenuEntry::Separator);
+            if show_sort {
+                let sort_entries = sort_menu_entries(s, p, actions::close_context_menu);
+                entries.push(MenuEntry::item(
+                    MenuItem::new(t!("ui.sort_by"))
+                        .key("ctx-sort")
+                        .icon(&icons::M_SORT)
+                        .submenu(sort_entries, s.menu_sub == Some(ContextSub::Sort))
+                        .on_submenu(|s: &mut State, open| {
+                            if open {
+                                s.menu_sub = Some(ContextSub::Sort);
+                            } else if s.menu_sub == Some(ContextSub::Sort) {
+                                s.menu_sub = None;
+                            }
+                        }),
+                ));
+            }
+            if cfg.show_refresh {
+                entries.push(MenuEntry::item(item(Act::Refresh, &icons::M_REFRESH, "F5", true, |s, p, _| actions::refresh(s, p))));
+            }
+        }
+
+        let can_pin = cfg.show_pin && actions::can_pin_location(loc);
+        let has_b2 = crate::b2::menu_bucket(s, p).is_some();
+        let has_dbx = crate::dropbox::shows_folder(s, p);
+        if can_pin || cfg.show_copy_path || has_b2 || has_dbx {
+            entries.push(MenuEntry::Separator);
+            if can_pin {
+                entries.push(MenuEntry::item(pin_toggle_item(loc.clone())));
+            }
+            if cfg.show_copy_path {
+                entries.push(MenuEntry::item(item(Act::CopyPath, &icons::M_COPY_PATH, "Ctrl+Shift+C", can_copy_path, actions::copy_path)));
+            }
+            if has_b2 {
+                entries.push(MenuEntry::item(item(Act::UnfinishedUploads, &icons::M_PROPERTIES, "", true, crate::b2::ask_unfinished)));
+            }
+            if has_dbx {
+                entries.push(MenuEntry::item(item(Act::DeletedItems, &icons::M_RESTORE, "", true, crate::dropbox::show_deleted)));
+            }
+        }
+
+        if cfg.show_selection_tools {
+            entries.push(MenuEntry::Separator);
+            entries.push(MenuEntry::item(item(Act::SelectAll, &icons::M_SELECT_ALL, "Ctrl+A", has_entries, |s, p, _| actions::select_all(s, p))));
+            entries.push(MenuEntry::item(item(Act::InvertSelection, &icons::M_INVERT_SEL, "", has_entries, |s, p, _| actions::invert_selection(s, p))));
+        }
+
+        if is_local_non_server && (cfg.show_terminal || cfg.show_reveal) {
+            entries.push(MenuEntry::Separator);
+            if cfg.show_terminal {
+                entries.push(MenuEntry::item(item(Act::OpenInTerminal, &icons::M_TERMINAL, "", true, |s, p, _| actions::open_in_terminal(s, p))));
+            }
+            if cfg.show_reveal {
+                entries.push(MenuEntry::item(item(Act::RevealInOs, &icons::M_REVEAL, "", true, |s, p, _| actions::reveal_in_os(s, p))));
+            }
+        }
+
+        if cfg.show_properties {
+            let folder_pe = actions::parent_and_entry(loc);
+            let has_props = folder_pe.is_some();
+            entries.push(MenuEntry::Separator);
+            entries.push(MenuEntry::item(
+                MenuItem::new(Act::Properties.label())
+                    .icon(&icons::M_PROPERTIES)
+                    .shortcut("Alt+Enter")
+                    .disabled(!has_props)
+                    .on_select(move |s: &mut State| {
+                        actions::close_context_menu(s);
+                        if let Some((par, entry)) = folder_pe.clone() {
+                            actions::properties_of(s, p, par, vec![entry]);
+                        }
+                    }),
+            ));
         }
     }
-    // Sharing, for one Drive item.
-    if n == 1 && editable && matches!(s.panes[p].loc, Location::Drive { .. }) {
-        menu = menu
-            .separator()
-            .item(item(Act::CopyLink, &icons::M_LINK, "", true, crate::sharing::copy_link))
-            .item(item(Act::Share, &icons::M_SHARE, "", true, crate::sharing::ask_share));
-    }
-    // Public or sharing links, for one item of a cloud account that makes them.
-    if n == 1
-        && changeable
-        && let Some((copy, remove)) = crate::accounts::links(&s.panes[p].loc)
-    {
-        menu = menu
-            .separator()
-            .item(item(Act::CopyLink, &icons::M_LINK, "", true, copy))
-            .item(item(Act::RemoveLink, &icons::M_LINK, "", true, remove));
-    }
-    // Every version of a B2 item, for good.
-    if n > 0 && changeable && crate::b2::at(&s.panes[p].loc).is_some() {
-        menu = menu.min_width(250.0).item(item(Act::DeleteEveryVersion, &icons::M_DELETE, "", true, crate::b2::ask_purge).danger(true));
-    }
-    // A B2 bucket's large uploads that stopped midway.
-    if crate::b2::menu_bucket(s, p).is_some() {
-        menu = menu.separator().item(item(Act::UnfinishedUploads, &icons::M_PROPERTIES, "", true, crate::b2::ask_unfinished));
-    }
-    menu = menu.separator().item(item(Act::NewFolder, &icons::M_NEW_FOLDER, "Ctrl+Shift+N", editable, actions::ask_new_folder));
-    if crate::encrypted::offered(&s.panes[p].loc) {
-        menu = menu.item(item(Act::NewEncryptedFolder, &icons::M_FOLDER_LOCK, "", true, |s, p, _| {
-            let loc = s.panes[p].loc.clone();
-            crate::encrypted::ask_create(s, p, loc);
-        }));
-    }
-    // What was deleted from a Dropbox folder, to bring back.
-    if crate::dropbox::shows_folder(s, p) {
-        menu = menu.item(item(Act::DeletedItems, &icons::M_RESTORE, "", true, crate::dropbox::show_deleted));
-    }
-    if n > 0 {
-        menu = menu.separator().item(item(Act::Properties, &icons::M_PROPERTIES, "Alt+Enter", true, |s, p, _| actions::properties(s, p)));
-    }
+
     if !picker
         && matches!(s.panes[p].loc, Location::Local(_))
         && !s.plugins.is_empty()
@@ -3924,7 +5398,7 @@ pub(crate) fn context(s: &State, k: &Kit, picker: bool, layer: &mut Vec<El>) -> 
                     continue;
                 }
                 if !added_sep {
-                    menu = menu.separator();
+                    entries.push(MenuEntry::Separator);
                     added_sep = true;
                 }
                 let pid = plugin_id.clone();
@@ -3933,7 +5407,7 @@ pub(crate) fn context(s: &State, k: &Kit, picker: bool, layer: &mut Vec<El>) -> 
                 let item = if show_view {
                     let active = s.panes[p].plugin_view == Some((pi, ci, s.panes[p].moves));
                     item.checked(active).on_select_tx(move |s: &mut State, _tx: &mut Tx| {
-                        s.menu = None;
+                        actions::close_context_menu(s);
                         let Some((cur_pi, cur_ci)) = s.plugins.find_command(&pid, &cid) else {
                             return;
                         };
@@ -3956,7 +5430,7 @@ pub(crate) fn context(s: &State, k: &Kit, picker: bool, layer: &mut Vec<El>) -> 
                     })
                 } else {
                     item.on_select_tx(move |s: &mut State, tx: &mut Tx| {
-                        s.menu = None;
+                        actions::close_context_menu(s);
                         let Some((cur_pi, cur_ci)) = s.plugins.find_command(&pid, &cid) else {
                             return;
                         };
@@ -3973,10 +5447,25 @@ pub(crate) fn context(s: &State, k: &Kit, picker: bool, layer: &mut Vec<El>) -> 
                         }
                     })
                 };
-                menu = menu.item(item);
+                entries.push(MenuEntry::item(item));
             }
         }
     }
+
+    if !picker {
+        entries.push(MenuEntry::Separator);
+        entries.push(MenuEntry::item(
+            MenuItem::new(Act::CustomizeMenu.label())
+                .key("ctx-customize")
+                .icon(&icons::M_SLIDERS)
+                .on_select(|s: &mut State| {
+                    actions::close_context_menu(s);
+                    actions::open_options_tab(s, crate::settings::OptionsTab::ContextMenu);
+                }),
+        ));
+    }
+
+    menu = push_normalized_entries(menu, entries);
     menu.build(&menu_kit(k), layer)
 }
 
@@ -4219,8 +5708,20 @@ pub(crate) fn dialog(s: &State, k: &Kit, window: Option<[f32; 2]>, backdrop: boo
             let go = danger_button(k, "confirm", t!("ui.remove_account"), actions::confirm_remove_account).default_button();
             small_dialog(k, "remove-account", &title, &note, &icons::TAB_ACCOUNTS, k.c.icon_muted, Vec::new(), el(), vec![cancel, go], 400.0, close, layer);
         }
-        Dialog::NewFolder { error, loc, .. } | Dialog::Rename { error, loc, .. } => {
+        Dialog::NewFolder { error, loc, .. } | Dialog::NewFile { error, loc, .. } | Dialog::Rename { error, loc, .. } => {
             let is_rename = matches!(d, Dialog::Rename { .. });
+            let is_new_file = matches!(d, Dialog::NewFile { .. });
+            let display_error = match d {
+                Dialog::NewFile { pane, loc, error } => error.clone().or_else(|| {
+                    let raw = &s.name_edit.text;
+                    if raw.trim().is_empty() {
+                        None
+                    } else {
+                        actions::new_file_problem(s, *pane, loc, raw)
+                    }
+                }),
+                _ => error.clone(),
+            };
             // Rune's own field, so it can take the dialog's first focus (`autofocus`); Enter
             // confirms.
             let field = name_limit(rune::text_input(&s.name_edit, k.ty.ui_compact), loc)
@@ -4232,7 +5733,12 @@ pub(crate) fn dialog(s: &State, k: &Kit, window: Option<[f32; 2]>, backdrop: boo
                 .min_w(0.0)
                 .color(k.c.text_base)
                 .caret(k.c.text_base, k.selection())
-                .on_edit(|s: &mut State| &mut s.name_edit)
+                .on_edit(|s: &mut State| {
+                    if let Some(Dialog::NewFile { error, .. }) = &mut s.dialog {
+                        *error = None;
+                    }
+                    &mut s.name_edit
+                })
                 .on_submit(|s: &mut State, _: &mut Tx| actions::submit_name(s))
                 .autofocus();
             let input = row()
@@ -4243,18 +5749,19 @@ pub(crate) fn dialog(s: &State, k: &Kit, window: Option<[f32; 2]>, backdrop: boo
                 .center_y()
                 .radius(7.0)
                 .fill(if k.dark { k.alpha(k.c.text_base, 0.06) } else { k.c.bg_base })
-                .border(1.0, if error.is_some() { k.c.danger.fg } else { k.alpha(k.c.text_base, if k.dark { 0.12 } else { 0.14 }) })
+                .border(1.0, if display_error.is_some() { k.c.danger.fg } else { k.alpha(k.c.text_base, if k.dark { 0.12 } else { 0.14 }) })
                 .child(field);
             let mut extra = vec![input];
-            if let Some(e) = error {
+            if let Some(e) = &display_error {
                 extra.push(text(e.clone()).font(k.ty.text_xsmall).color(k.c.danger.fg).wrap().w_full().min_w(0.0));
             }
             let act_label = if is_rename { t!("common.rename") } else { t!("ui.create") };
-            let modal_title = if is_rename { t!("common.rename") } else { t!("common.new_folder") };
-            let glyph = if is_rename { &icons::M_RENAME } else { &icons::M_NEW_FOLDER };
+            let modal_title = if is_rename { t!("common.rename") } else if is_new_file { t!("common.new_file") } else { t!("common.new_folder") };
+            let note = if is_new_file { t!("actions.new_file_hint") } else { "" };
+            let glyph = if is_rename { &icons::M_RENAME } else if is_new_file { &icons::M_FILE_PLUS } else { &icons::M_NEW_FOLDER };
             let cancel = Button::new(t!("common.cancel")).variant(ButtonVariant::Neutral).on_press(close).build(k).cursor(Cursor::Pointer);
             let act = Button::new(act_label).variant(ButtonVariant::Submit).on_press(actions::submit_name).build(k).default_button().cursor(Cursor::Pointer);
-            small_dialog(k, "name", modal_title, "", glyph, k.c.text_accent, extra, el(), vec![cancel, act], 400.0, close, layer);
+            small_dialog(k, "name", modal_title, note, glyph, k.c.text_accent, extra, el(), vec![cancel, act], 400.0, close, layer);
         }
         Dialog::NewEncrypted(c) => crate::encrypted::create_dialog(k, c, layer),
         Dialog::Unlock(u) => crate::encrypted::unlock_dialog(k, u, layer),
@@ -6104,6 +7611,8 @@ fn view_button(s: &State, k: &Kit, layer: &mut Vec<El>, compact: bool) -> El {
             s.address_menu = None;
             s.tab_menu = None;
             s.view_mode_menu = None;
+            s.pane_new_menu = None;
+            s.pane_sort_menu = None;
             s.search_scope_menu = None;
             s.more_menu_open = false;
             s.view_menu_open = next;
@@ -6294,6 +7803,8 @@ fn more_button(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             s.address_menu = None;
             s.tab_menu = None;
             s.view_mode_menu = None;
+            s.pane_new_menu = None;
+            s.pane_sort_menu = None;
             s.search_scope_menu = None;
             s.view_menu_open = false;
             s.more_menu_open = next;
@@ -7657,6 +9168,8 @@ fn close_menus(s: &mut State) {
     s.address_menu = None;
     s.tab_menu = None;
     s.view_mode_menu = None;
+    s.pane_new_menu = None;
+    s.pane_sort_menu = None;
     s.search_scope_menu = None;
     s.view_menu_open = false;
     s.more_menu_open = false;
@@ -8605,22 +10118,30 @@ pub(crate) fn choice_tile(k: &Kit, key: String, glyph: &'static rune::Icon, word
     tile
 }
 
-/// Action strip directly beneath the navigation bar: the view button (its popover picks the
-/// layout, its size and what shows), toggle folder tree visibility, and create a new folder.
+/// Action strip directly beneath the navigation bar: tree toggle, `+ New ▾`, compact file
+/// quick actions (Cut, Copy, Paste, Rename, Delete), `Sort ▾`, and `View options ▾`.
 fn pane_actions(s: &State, k: &Kit, p: usize, layer: &mut Vec<El>) -> El {
     let cur_mode = s.panes[p].shown_mode();
-    // Este Computador always shows tiles: the button shows them, dimmed.
-    let fixed = s.panes[p].loc == Location::Computer;
+    let loc = &s.panes[p].loc;
+    // Este Computador always shows tiles: the view & sort buttons show dimmed.
+    let fixed = *loc == Location::Computer;
+    let picker = p == layout::PICKER_PANE;
+    let pane_w = s.pane_rects[p][2];
+    let compact_sort = pane_w > 0.0 && pane_w < 430.0;
+    let hide_quick_actions = pane_w > 0.0 && pane_w < 340.0;
+
     let menu_open = s.view_mode_menu == Some(p) && !fixed;
     let anchor = format!("view-mode-{p}");
     let help = t!("ui.view_options");
 
-    let view_bg = if menu_open {
-        k.c.hover
-    } else if k.dark {
-        k.alpha(k.c.white, 0.04)
-    } else {
-        k.alpha(k.c.black, 0.03)
+    let pill_bg = |open: bool| {
+        if open {
+            k.c.hover
+        } else if k.dark {
+            k.alpha(k.c.white, 0.04)
+        } else {
+            k.alpha(k.c.black, 0.03)
+        }
     };
     let mut view_button = row()
         .key(anchor.clone())
@@ -8634,7 +10155,7 @@ fn pane_actions(s: &State, k: &Kit, p: usize, layer: &mut Vec<El>) -> El {
         .gap(3.0)
         .center_y()
         .radius(k.radius.sm)
-        .fill(view_bg)
+        .fill(pill_bg(menu_open))
         .border(1.0, k.c.border_weak)
         .hover(k.c.hover)
         .press(k.c.pressed)
@@ -8648,11 +10169,13 @@ fn pane_actions(s: &State, k: &Kit, p: usize, layer: &mut Vec<El>) -> El {
             s.active = p;
             s.view_menu_open = false;
             crate::tabs::close_picker_filter(s);
-            s.menu = None;
+            actions::close_context_menu(s);
             s.tree_menu = None;
             s.address_menu = None;
             s.tab_menu = None;
             s.search_scope_menu = None;
+            s.pane_new_menu = None;
+            s.pane_sort_menu = None;
             s.view_mode_menu = next;
         })
         .child(icon(cur_mode.icon(), 15.0).color(if fixed { k.c.text_faint } else { k.c.text_base }))
@@ -8665,6 +10188,63 @@ fn pane_actions(s: &State, k: &Kit, p: usize, layer: &mut Vec<El>) -> El {
         layer.push(rune_kit::scrim("view-mode-scrim", |s: &mut State| s.view_mode_menu = None));
         layer.push(rune_kit::popover::anchored(k, view_popover(s, k, p), &anchor, rune_kit::Placement::BottomEnd, 4.0));
     }
+
+    let sort_open = s.pane_sort_menu == Some(p) && !fixed;
+    let sort_label = t!("ui.sort");
+    let mut sort_trigger = row()
+        .key(format!("pane-sort-btn-{p}"))
+        .role("button")
+        .label(sort_label)
+        .help(sort_label)
+        .expanded(sort_open)
+        .h(24.0)
+        .pl(6.0)
+        .pr(5.0)
+        .gap(4.0)
+        .center_y()
+        .radius(k.radius.sm)
+        .fill(pill_bg(sort_open))
+        .border(1.0, k.c.border_weak)
+        .cursor(if fixed { Cursor::Default } else { Cursor::Pointer })
+        .disabled(fixed)
+        .child(icon(&icons::M_SORT, 13.0).color(if fixed { k.c.text_faint } else { k.c.text_base }));
+    if !compact_sort {
+        sort_trigger = sort_trigger.child(text(sort_label).font(k.ty.text_xsmall).color(if fixed { k.c.text_faint } else { k.c.text_base }));
+    }
+    sort_trigger = sort_trigger.child(icon(&icons::CHEVRON_DOWN, 10.0).color(if fixed { k.c.text_faint } else { k.c.icon_muted }));
+    if !fixed {
+        sort_trigger = sort_trigger.hover(k.c.hover).press(k.c.pressed).on_press(move |s: &mut State| {
+            let next = if s.pane_sort_menu == Some(p) { None } else { Some(p) };
+            s.active = p;
+            s.view_menu_open = false;
+            crate::tabs::close_picker_filter(s);
+            actions::close_context_menu(s);
+            s.tree_menu = None;
+            s.address_menu = None;
+            s.tab_menu = None;
+            s.search_scope_menu = None;
+            s.view_mode_menu = None;
+            s.pane_new_menu = None;
+            s.pane_sort_menu = next;
+        });
+    }
+    let sort_menu = push_normalized_entries(
+        spaced(
+            rune_kit::Menu::new(format!("pane-sort-{p}"))
+                .trigger(sort_trigger)
+                .placement(rune_kit::Placement::BottomEnd)
+                .gutter(4.0)
+                .min_width(180.0)
+                .open(sort_open)
+                .on_close(move |s: &mut State| {
+                    if s.pane_sort_menu == Some(p) {
+                        s.pane_sort_menu = None;
+                    }
+                }),
+        ),
+        sort_menu_entries(s, p, |s| s.pane_sort_menu = None),
+    )
+    .build(&menu_kit(k), layer);
 
     let tree_on = s.show_tree[p];
     let tree_help = if tree_on {
@@ -8705,45 +10285,200 @@ fn pane_actions(s: &State, k: &Kit, p: usize, layer: &mut Vec<El>) -> El {
         })
         .child(icon(&icons::TOGGLE_TREE, 15.0).color(if tree_on { k.c.text_base } else { k.c.icon_muted }));
 
-    let can_new = actions::editable(&s.panes[p].loc);
-    let new_help = t!("common.new_folder");
-    let mut new_btn = row()
-        .key(format!("pane-new-folder-{p}"))
-        .role("button")
-        .label(new_help.to_string())
-        .help(new_help.to_string())
-        .help_keys(["Ctrl", "Shift", "N"])
-        .size(28.0, 24.0)
-        .center()
-        .radius(k.radius.sm)
-        .child(icon(&icons::M_NEW_FOLDER, 15.0).color(if can_new { k.c.icon_base } else { k.c.icon_faint }));
-    if can_new {
-        new_btn = new_btn
-            .focusable(true)
-            .tab_always(true)
-            .press_on_return()
-            .focus_ring(2.0, 1.0, k.c.border_focus)
-            .hover(k.c.hover)
-            .press(k.c.pressed)
-            .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut State, tx: &mut Tx| {
-                s.active = p;
-                actions::ask_new_folder(s, p, tx);
-            });
+    let vsep = || el().size(1.0, 14.0).fill(k.c.border_weak);
+    let can_new = actions::editable(loc);
+
+    if picker {
+        let new_help = t!("common.new_folder");
+        let mut new_btn = row()
+            .key(format!("pane-new-folder-{p}"))
+            .role("button")
+            .label(new_help.to_string())
+            .help(new_help.to_string())
+            .help_keys(["Ctrl", "Shift", "N"])
+            .size(28.0, 24.0)
+            .center()
+            .radius(k.radius.sm)
+            .child(icon(&icons::M_NEW_FOLDER, 15.0).color(if can_new { k.c.icon_base } else { k.c.icon_faint }));
+        if can_new {
+            new_btn = new_btn
+                .focusable(true)
+                .tab_always(true)
+                .press_on_return()
+                .focus_ring(2.0, 1.0, k.c.border_focus)
+                .hover(k.c.hover)
+                .press(k.c.pressed)
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    s.active = p;
+                    actions::ask_new_folder(s, p, tx);
+                });
+        }
+        return row()
+            .key(format!("pane-actions-{p}"))
+            .w_full()
+            .h(30.0)
+            .px(8.0)
+            .gap(6.0)
+            .center_y()
+            .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+            .child(tree_btn)
+            .child(new_btn)
+            .child(el().grow(1.0))
+            .child(sort_menu)
+            .child(view_button);
     }
 
-    row()
+    let new_open = s.pane_new_menu == Some(p) && can_new;
+    let new_label = t!("ui.new");
+    let mut new_trigger = row()
+        .key(format!("pane-new-btn-{p}"))
+        .role("button")
+        .label(new_label)
+        .help(new_label)
+        .expanded(new_open)
+        .disabled(!can_new)
+        .h(24.0)
+        .pl(6.0)
+        .pr(5.0)
+        .gap(4.0)
+        .center_y()
+        .radius(k.radius.sm)
+        .fill(pill_bg(new_open))
+        .border(1.0, k.c.border_weak)
+        .cursor(if can_new { Cursor::Pointer } else { Cursor::Default })
+        .child(icon(&icons::M_NEW_PLUS, 14.0).color(if can_new { k.c.text_accent } else { k.c.icon_faint }))
+        .child(text(new_label).font(k.ty.text_xsmall).color(if can_new { k.c.text_base } else { k.c.text_faint }))
+        .child(icon(&icons::CHEVRON_DOWN, 10.0).color(if can_new { k.c.icon_muted } else { k.c.icon_faint }));
+    if can_new {
+        new_trigger = new_trigger.hover(k.c.hover).press(k.c.pressed).on_press(move |s: &mut State| {
+            let next = if s.pane_new_menu == Some(p) { None } else { Some(p) };
+            s.active = p;
+            s.view_menu_open = false;
+            crate::tabs::close_picker_filter(s);
+            actions::close_context_menu(s);
+            s.tree_menu = None;
+            s.address_menu = None;
+            s.tab_menu = None;
+            s.search_scope_menu = None;
+            s.view_mode_menu = None;
+            s.pane_sort_menu = None;
+            s.pane_new_menu = next;
+        });
+    }
+    let new_menu = push_normalized_entries(
+        spaced(
+            rune_kit::Menu::new(format!("pane-new-{p}"))
+                .trigger(new_trigger)
+                .placement(rune_kit::Placement::BottomStart)
+                .gutter(4.0)
+                .min_width(220.0)
+                .open(new_open)
+                .on_close(move |s: &mut State| {
+                    if s.pane_new_menu == Some(p) {
+                        s.pane_new_menu = None;
+                    }
+                }),
+        ),
+        new_menu_entries(s, k, p, |s| s.pane_new_menu = None),
+    )
+    .build(&menu_kit(k), layer);
+
+    let sel_count = s.panes[p].selected.len();
+    let has_sel = sel_count > 0;
+    let changeable = actions::items_editable(loc);
+    let can_cut = has_sel && actions::cuttable(loc);
+    let can_copy = has_sel && changeable;
+    let can_paste = actions::can_paste(s, p);
+    let can_rename = has_sel && changeable;
+    let can_delete = has_sel && changeable;
+    let rename_label = if sel_count > 1 { t!("ui.batch_rename") } else { t!("common.rename") };
+
+    let cmd_btn = |key: String, glyph: &'static Icon, help: &str, keys: &[&'static str], enabled: bool, on_press: fn(&mut State, usize, &mut Tx)| {
+        let mut b = row()
+            .key(key)
+            .role("button")
+            .label(help.to_string())
+            .help(help.to_string())
+            .help_keys(keys.iter().copied())
+            .disabled(!enabled)
+            .size(26.0, 24.0)
+            .center()
+            .radius(k.radius.sm)
+            .child(icon(glyph, 14.0).color(if enabled { k.c.icon_base } else { k.c.icon_faint }));
+        if enabled {
+            b = b.hover(k.c.hover).press(k.c.pressed).cursor(Cursor::Pointer).on_press(move |s: &mut State, tx: &mut Tx| {
+                s.active = p;
+                on_press(s, p, tx);
+            });
+        }
+        b
+    };
+
+    let mut bar = row()
         .key(format!("pane-actions-{p}"))
         .w_full()
         .h(30.0)
         .px(8.0)
-        .gap(6.0)
+        .gap(5.0)
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
         .child(tree_btn)
-        .child(new_btn)
-        .child(el().grow(1.0))
-        .child(view_button)
+        .child(vsep())
+        .child(new_menu);
+
+    if !hide_quick_actions {
+        bar = bar
+            .child(vsep())
+            .child(
+                row()
+                    .key(format!("pane-quick-actions-{p}"))
+                    .gap(2.0)
+                    .center_y()
+                    .child(cmd_btn(
+                        format!("pane-cut-{p}"),
+                        &icons::M_CUT,
+                        t!("ui.cut"),
+                        &["Ctrl", "X"],
+                        can_cut,
+                        |s, p, _| actions::pick_up(s, p, ClipMode::Cut),
+                    ))
+                    .child(cmd_btn(
+                        format!("pane-copy-{p}"),
+                        &icons::M_COPY,
+                        t!("common.copy"),
+                        &["Ctrl", "C"],
+                        can_copy,
+                        |s, p, _| actions::pick_up(s, p, ClipMode::Copy),
+                    ))
+                    .child(cmd_btn(
+                        format!("pane-paste-{p}"),
+                        &icons::M_PASTE,
+                        t!("ui.paste"),
+                        &["Ctrl", "V"],
+                        can_paste,
+                        |s, p, _| actions::paste(s, p),
+                    ))
+                    .child(cmd_btn(
+                        format!("pane-rename-{p}"),
+                        &icons::M_RENAME,
+                        rename_label,
+                        &["F2"],
+                        can_rename,
+                        actions::ask_rename,
+                    ))
+                    .child(cmd_btn(
+                        format!("pane-delete-{p}"),
+                        &icons::M_DELETE,
+                        t!("common.delete"),
+                        &["Del"],
+                        can_delete,
+                        |s, p, _| actions::ask_delete(s, p),
+                    )),
+            );
+    }
+
+    bar.child(el().grow(1.0)).child(sort_menu).child(view_button)
 }
 
 /// A square icon button for the navigation bar.
@@ -8888,7 +10623,7 @@ fn navbar(s: &State, k: &Kit, p: usize, layer: &mut Vec<El>) -> El {
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
         .child(nav_button(k, format!("back-{p}"), &icons::BACK, t!("common.back"), &["Alt", "←"], !pane.back.is_empty(), move |s: &mut State, _| go_back(s, p)))
         .child(nav_button(k, format!("forward-{p}"), &icons::FORWARD, t!("common.forward"), &["Alt", "→"], !pane.forward.is_empty(), move |s: &mut State, _| go_forward(s, p)))
-        .child(nav_button(k, format!("up-{p}"), &icons::UP, t!("ui.up"), &["Backspace"], can_go_up(s, &pane.loc), move |s: &mut State, _| go_up(s, p)))
+        .child(nav_button(k, format!("up-{p}"), &icons::UP, t!("ui.up"), &["Alt", "↑"], can_go_up(s, &pane.loc), move |s: &mut State, _| go_up(s, p)))
         .child(path_bar(s, k, p).mx(4.0))
         .child(search_box(s, k, p, layer))
         .child(nav_button(k, format!("reload-{p}"), &icons::REFRESH, t!("common.refresh"), &["Ctrl", "R"], true, move |s: &mut State, tx: &mut Tx| crate::refresh_with_scroll(s, p, tx)))
@@ -9099,8 +10834,10 @@ fn search_box(s: &State, k: &Kit, p: usize, layer: &mut Vec<El>) -> El {
             s.active = p;
             s.view_menu_open = false;
             s.view_mode_menu = None;
+            s.pane_new_menu = None;
+            s.pane_sort_menu = None;
             crate::tabs::close_picker_filter(s);
-            s.menu = None;
+            actions::close_context_menu(s);
             s.tree_menu = None;
             s.address_menu = None;
             s.tab_menu = None;
@@ -9427,14 +11164,46 @@ fn tree_line(s: &State, k: &Kit, p: usize, line: &crate::tree::Line) -> El {
     let keyboard = s.tree.focused[p] && !on && crate::tree::cursor(s, p) == Some(here.as_str());
     // A file drag over the row lands in its folder, lit as a pane is (see `crate::drop_plan`).
     let drop_on = crate::drop_row_of(s, p, false) == Some(here.as_str());
-    let (drop_to, feedback_to, hover_to, move_to, middle_to) = (node.to.clone(), node.to.clone(), node.to.clone(), node.to.clone(), node.to.clone());
+    // Pinned rows only accept drops when their resolved location is editable.
+    let drop_target = match &node.id {
+        crate::tree::NodeId::Pinned(_) => node.to.clone().filter(actions::editable),
+        _ => node.to.clone(),
+    };
+    let (drop_to, feedback_to, hover_to, move_to, middle_to) = (drop_target.clone(), drop_target.clone(), drop_target.clone(), drop_target, node.to.clone());
     let (name, hover_key, move_key) = (node.label.clone(), here.clone(), here.clone());
+    let is_pinned = matches!(node.id, crate::tree::NodeId::Pinned(_));
+    let is_missing = match &node.id {
+        crate::tree::NodeId::Pinned(id) | crate::tree::NodeId::Recent(id) => s.missing_bookmarks.contains(id),
+        _ => false,
+    };
+    let tooltip = match &node.id {
+        crate::tree::NodeId::Pinned(id) => s.bookmarks.pinned_by_id(id).map(|pin| {
+            let path = pin.target.display_path();
+            if is_missing {
+                format!("{path} ({})", t!("actions.bookmark_not_available"))
+            } else {
+                path
+            }
+        }),
+        crate::tree::NodeId::Recent(id) => s.bookmarks.recent_by_id(id).map(|rec| {
+            let path = rec.target.display_path();
+            if is_missing {
+                format!("{path} ({})", t!("actions.bookmark_not_available"))
+            } else {
+                path
+            }
+        }),
+        _ => None,
+    };
     let mut item = row()
         .key(format!("t:{}", line.key()))
         .role("treeitem")
         .label(node.label.clone())
         .level(depth as u32 + 1)
         .checked(on);
+    if let Some(tip) = tooltip {
+        item = item.help(tip);
+    }
     if on {
         // Screen readers say the folder the pane shows is the current one.
         item = item.current(rune::Current::Location);
@@ -9464,10 +11233,37 @@ fn tree_line(s: &State, k: &Kit, p: usize, line: &crate::tree::Line) -> El {
     } else {
         Color::TRANSPARENT
     };
-    let item = item
+    let row_icon = match &node.id {
+        crate::tree::NodeId::Recent(id) => {
+            let glyph = s.bookmarks.recent_by_id(id).map_or(&icons::FILE, |rec| {
+                let dummy = crate::model::Entry {
+                    id: rec.id.clone(),
+                    name: rec.name.clone(),
+                    is_dir: false,
+                    size: rec.size,
+                    modified: None,
+                    target: None,
+                    mime: rec.mime.clone(),
+                    md5: None,
+                    starred: false,
+                    drive_origin: None,
+                };
+                kind_icon(dummy.kind())
+            });
+            icon(glyph, 16.0).color(if is_missing { k.c.text_faint } else { k.c.icon_muted })
+        }
+        crate::tree::NodeId::PinnedGroup | crate::tree::NodeId::RecentGroup => {
+            icon(node.fallback, 15.0).color(k.c.icon_muted)
+        }
+        _ => shell_icon(s, node.icon.as_ref(), node.fallback, 16.0),
+    };
+    let allows_drop_handlers = matches!(node.id, crate::tree::NodeId::Network) || drop_to.is_some();
+    let (silent_hover_key, silent_move_key) = (hover_key.clone(), move_key.clone());
+    let base = item
         .fill(fill)
-        .hover(if on { fill } else { k.alpha(k.c.text_base, 0.05) })
-        .on_drop_files(move |s: &mut State, files: &[PathBuf], tx: &mut Tx| {
+        .hover(if on { fill } else { k.alpha(k.c.text_base, 0.05) });
+    let base = if allows_drop_handlers {
+        base.on_drop_files(move |s: &mut State, files: &[PathBuf], tx: &mut Tx| {
             if let Some(to) = &drop_to {
                 let plan = crate::landing_plan(s, Some(to), files, tx.drag_mods(), tx.drag_operations(), tx.drop_operation());
                 crate::dropped_into(s, p, to.clone(), files, plan);
@@ -9477,22 +11273,40 @@ fn tree_line(s: &State, k: &Kit, p: usize, line: &crate::tree::Line) -> El {
         .on_drop_hover(move |s: &mut State, over, tx: &mut Tx| crate::folder_drop_hover(s, crate::DropRow::Tree(p, hover_key.clone()), hover_to.as_ref(), over, tx))
         // Ctrl and Shift change what the drop does, and so whether it's lit.
         .on_drop_move(move |s: &mut State, _: rune::PointerEvent, tx: &mut Tx| crate::folder_drop_hover(s, crate::DropRow::Tree(p, move_key.clone()), move_to.as_ref(), true, tx))
+    } else {
+        base.on_drop_files(|_: &mut State, _: &[PathBuf], _: &mut Tx| {})
+            .drop_feedback(|_: &State, _: &rune::DropInfo<'_>| rune::DropFeedback::none())
+            .on_drop_hover(move |s: &mut State, _, _| crate::silent_drop_refuse(s, crate::DropRow::Tree(p, silent_hover_key.clone())))
+            .on_drop_move(move |s: &mut State, _: rune::PointerEvent, _| crate::silent_drop_refuse(s, crate::DropRow::Tree(p, silent_move_key.clone())))
+    };
+    let mid_node_id = go.id.clone();
+    let base = base
         .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut State| {
+        .on_press(move |s: &mut State, tx: &mut Tx| {
             crate::tree::set_cursor(s, p, here.clone());
-            match &go.to {
-                Some(to) => navigate(s, p, to.clone()),
-                None => crate::tree::toggle(s, p, &go),
+            match &go.id {
+                crate::tree::NodeId::Pinned(id) => actions::open_pinned(s, p, id, tx),
+                crate::tree::NodeId::Recent(_) => {}
+                _ => match &go.to {
+                    Some(to) => navigate(s, p, to.clone()),
+                    None => crate::tree::toggle(s, p, &go),
+                },
             }
         })
-        .on_double_press(move |s: &mut State| crate::tree::toggle(s, p, &flip))
+        .on_double_press(move |s: &mut State, tx: &mut Tx| match &flip.id {
+            crate::tree::NodeId::Recent(id) => actions::open_recent(s, p, id, tx),
+            crate::tree::NodeId::Pinned(_) => {}
+            _ => crate::tree::toggle(s, p, &flip),
+        })
         // A middle click opens the folder in a new tab behind the one in view, as in Explorer.
-        .on_middle_press(move |s: &mut State, _: &mut Tx| {
-            if let Some(to) = &middle_to
-                && p != crate::layout::PICKER_PANE
-            {
-                let to = crate::encrypted::opened(s, to.clone());
-                crate::tabs::open_tab_behind(s, p, to);
+        .on_middle_press(move |s: &mut State, tx: &mut Tx| {
+            if p != crate::layout::PICKER_PANE {
+                if let crate::tree::NodeId::Pinned(id) = &mid_node_id {
+                    crate::tree::open_pinned_in_new_tab(s, p, id, tx);
+                } else if let Some(to) = &middle_to {
+                    let to = crate::encrypted::opened(s, to.clone());
+                    crate::tabs::open_tab_behind(s, p, to);
+                }
             }
         })
         .on_secondary_press(move |s: &mut State, at: rune::PointerPress, _: &mut Tx| {
@@ -9500,9 +11314,9 @@ fn tree_line(s: &State, k: &Kit, p: usize, line: &crate::tree::Line) -> El {
             crate::tree::set_cursor(s, p, ctx_here.clone());
             s.tree_menu = Some((p, (*ctx_node).clone(), open, empty, at));
         });
-    let item = item.w_full().h(line.height()).pl(indent(depth)).pr(6.0).gap(4.0).center_y();
-    let name = text(node.label.clone()).font(k.ty.text_small).color(k.c.text_base);
-    let inner = row().gap(6.0).center_y().child(shell_icon(s, node.icon.as_ref(), node.fallback, 16.0));
+    let item = base.w_full().h(line.height()).pl(indent(depth)).pr(6.0).gap(4.0).center_y();
+    let name = text(node.label.clone()).font(k.ty.text_small).color(if is_missing { k.c.text_faint } else { k.c.text_base });
+    let inner = row().gap(6.0).center_y().child(row_icon);
     let inner = match tree_meter(s, &node.id) {
         // A disk's free space, or a cloud account's quota, in a bar under its name, as
         // Explorer's Storage rows: the row is taller (`tree::METER_ROW_H`) and the bar one width
@@ -9515,6 +11329,11 @@ fn tree_line(s: &State, k: &Kit, p: usize, line: &crate::tree::Line) -> El {
             inner.grow(1.0).min_w(0.0).child(if help.is_empty() { label } else { label.help(help) })
         }
         None => inner.child(name),
+    };
+    let inner = if is_pinned {
+        inner.child(icon(&icons::M_PIN, 12.0).color(if is_missing { k.c.text_faint } else { k.c.icon_faint }))
+    } else {
+        inner
     };
     item.child(arrow).child(inner)
 }
@@ -9615,7 +11434,8 @@ fn tree_content_width(lines: &[crate::tree::Line]) -> f32 {
                 4.0 + (*depth as f32) * 16.0 + 22.0 + text.chars().count() as f32 * 7.0 + 16.0
             }
             crate::tree::Line::Node { depth, node, .. } => {
-                4.0 + (*depth as f32) * 16.0 + 16.0 + 4.0 + 16.0 + 6.0 + node.label.chars().count() as f32 * 8.0 + 20.0
+                let badge = if matches!(node.id, crate::tree::NodeId::Pinned(_)) { 18.0 } else { 0.0 };
+                4.0 + (*depth as f32) * 16.0 + 16.0 + 4.0 + 16.0 + 6.0 + node.label.chars().count() as f32 * 8.0 + badge + 20.0
             }
         };
         if w > widest {
@@ -9656,6 +11476,8 @@ pub(crate) fn tree_view(s: &State, k: &Kit, p: usize, wrap: impl FnOnce(El) -> E
     let heights: Vec<f32> = lines.iter().map(crate::tree::Line::height).collect();
     // Screen readers say a folder's place among its siblings ("2 of 3"), not among every row.
     let places = crate::tree::set_positions(&lines);
+    let mut missing: Vec<String> = s.missing_bookmarks.iter().cloned().collect();
+    missing.sort();
     let rows = col()
         .key("tree")
         .w_full()
@@ -9666,7 +11488,7 @@ pub(crate) fn tree_view(s: &State, k: &Kit, p: usize, wrap: impl FnOnce(El) -> E
         // A row with a bar under its name is taller than the others.
         .virtual_row_heights(move |_: &State, i| heights.get(i).copied())
         .virtual_row_set_pos(move |i| places.get(i).copied().flatten())
-        .virtual_rows_version((s.tree.version, s.panes[p].moves, s.accounts.len(), s.servers.list.len(), crate::drop_row_of(s, p, false).map(str::to_string)));
+        .virtual_rows_version((s.tree.version, s.panes[p].moves, s.accounts.len(), s.servers.list.len(), missing, crate::drop_row_of(s, p, false).map(str::to_string)));
     let at = crate::tree::cursor(s, p).map(|c| format!("t:{c}")).unwrap_or_default();
     // Opening or closing a node lands at once, as in Explorer, rather than sliding its rows.
     let key = tree_key(p);
@@ -9946,7 +11768,7 @@ fn wire_entry_interactions(el: El, p: usize, id: &str) -> El {
         }
         pane.cursor = Some(id_menu.clone());
         tx.focus(pane_key(p), false);
-        s.menu = Some((p, at));
+        actions::open_context_menu(s, p, at);
     })
     .on_double_press(move |s: &mut State| open(s, p, &id_open))
     .on_middle_press(move |s: &mut State, _: &mut Tx| crate::open_behind(s, p, &id_middle))
@@ -10720,7 +12542,7 @@ fn list(s: &State, k: &Kit, p: usize) -> El {
             s.active = p;
             s.panes[p].selected.clear();
             tx.focus(pane_key(p), false);
-            s.menu = Some((p, at));
+            actions::open_context_menu(s, p, at);
         })
         .child(table);
     let key = list_key(p);
@@ -11041,6 +12863,311 @@ mod tests {
                 ]
             );
         });
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    use crate::model::Entry;
+
+    fn render_context_a11y(s: State, picker: bool) -> serde_json::Value {
+        let view_fn = if picker {
+            |s: &State, _cx: &mut rune::Cx<State>| {
+                let k = kit(false);
+                let mut layer = Vec::new();
+                let anchor = context(s, &k, true, &mut layer);
+                let body = col().key("window").w_full().h_full().child(anchor);
+                window_root(body, layer, k.c.page)
+            }
+        } else {
+            |s: &State, _cx: &mut rune::Cx<State>| {
+                let k = kit(false);
+                let mut layer = Vec::new();
+                let anchor = context(s, &k, false, &mut layer);
+                let body = col().key("window").w_full().h_full().child(anchor);
+                window_root(body, layer, k.c.page)
+            }
+        };
+        let mut rt = rune::Runtime::new(s, view_fn, (1280.0, 800.0), rune::Env::new(false, 1.0));
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt.accessibility_json()
+    }
+
+    fn collect_menu_items(val: &serde_json::Value, out: &mut Vec<(String, bool)>) {
+        if val.get("role").and_then(|r| r.as_str()) == Some("menu-item") {
+            let name = val.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+            let disabled = val
+                .get("states")
+                .and_then(|s| s.as_array())
+                .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("disabled")));
+            out.push((name, disabled));
+        }
+        if let Some(children) = val.get("children").and_then(|c| c.as_array()) {
+            for child in children {
+                collect_menu_items(child, out);
+            }
+        }
+    }
+
+    fn menu_items_for(s: State, picker: bool) -> Vec<(String, bool)> {
+        let tree = render_context_a11y(s, picker);
+        let mut items = Vec::new();
+        collect_menu_items(&tree, &mut items);
+        assert!(!items.is_empty(), "expected menu items in a11y tree: {tree}");
+        items
+    }
+
+    #[test]
+    fn context_omits_open_in_new_tab_when_picker_is_true() {
+        let root = std::env::temp_dir().join("openexplorer-ui-ctx-picker");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Folder")).unwrap();
+        let entry = Entry {
+            id: "Folder".into(),
+            name: "Folder".into(),
+            is_dir: true,
+            size: None,
+            modified: None,
+            target: None,
+            mime: None,
+            md5: None,
+            starred: false,
+            drive_origin: None,
+        };
+
+        let mut s = crate::init();
+        s.panes[0].go(Location::Local(root.clone()));
+        s.panes[0].set_entries(Ok(vec![entry.clone()]));
+        s.panes[0].selected = ["Folder".to_string()].into();
+        s.menu = Some((0, rune::PointerPress { x: 200.0, y: 200.0 }));
+        let regular = menu_items_for(s, false);
+        assert!(regular.iter().any(|(l, _)| l == Act::OpenInNewTab.label()));
+
+        let mut s_pick = crate::init();
+        s_pick.panes[layout::PICKER_PANE].go(Location::Local(root.clone()));
+        s_pick.panes[layout::PICKER_PANE].set_entries(Ok(vec![entry]));
+        s_pick.panes[layout::PICKER_PANE].selected = ["Folder".to_string()].into();
+        s_pick.menu = Some((layout::PICKER_PANE, rune::PointerPress { x: 200.0, y: 200.0 }));
+        let picker = menu_items_for(s_pick, true);
+        assert!(!picker.iter().any(|(l, _)| l == Act::OpenInNewTab.label()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn context_archive_supports_local_rar_7z_and_omits_cloud() {
+        let root = std::env::temp_dir().join("openexplorer-ui-ctx-archive");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = |name: &str| Entry {
+            id: name.into(),
+            name: name.into(),
+            is_dir: false,
+            size: Some(10),
+            modified: None,
+            target: None,
+            mime: None,
+            md5: None,
+            starred: false,
+            drive_origin: None,
+        };
+
+        for name in ["pack.rar", "pack.7z"] {
+            let mut s = crate::init();
+            s.panes[0].go(Location::Local(root.clone()));
+            s.panes[0].set_entries(Ok(vec![file(name)]));
+            s.panes[0].selected = [name.to_string()].into();
+            actions::open_context_menu(&mut s, 0, rune::PointerPress { x: 200.0, y: 200.0 });
+            s.menu_sub = Some(ContextSub::Extract);
+            let items = menu_items_for(s, false);
+            assert!(items.iter().any(|(l, dis)| l == t!("actions.extract") && !dis));
+            let extract_here = items.iter().find(|(l, _)| l == Act::ExtractHere.label()).expect("ExtractHere shown");
+            assert!(!extract_here.1, "{name} should enable ExtractHere locally");
+            let extract_to = items.iter().find(|(l, _)| l.contains("pack")).expect("ExtractToFolder shown");
+            assert!(!extract_to.1, "{name} should enable ExtractToFolder locally");
+            assert!(items.iter().any(|(l, dis)| l == Act::CompressToZip.label() && !dis));
+        }
+
+        let mut s_zip = crate::init();
+        s_zip.panes[0].go(Location::Local(root.clone()));
+        s_zip.panes[0].set_entries(Ok(vec![file("archive.zip")]));
+        s_zip.panes[0].selected = ["archive.zip".to_string()].into();
+        actions::open_context_menu(&mut s_zip, 0, rune::PointerPress { x: 200.0, y: 200.0 });
+        s_zip.menu_sub = Some(ContextSub::Extract);
+        let zip_items = menu_items_for(s_zip, false);
+        assert!(zip_items.iter().any(|(l, dis)| l == Act::ExtractHere.label() && !dis));
+        assert!(!zip_items.iter().any(|(l, _)| l == Act::CompressToZip.label()));
+
+        // Cloud panes omit local-only Extract/Compress actions.
+        let mut s_cloud = crate::init();
+        s_cloud.panes[0].go(Location::drive("a@b", Space::MyDrive));
+        s_cloud.panes[0].set_entries(Ok(vec![file("archive.zip")]));
+        s_cloud.panes[0].selected = ["archive.zip".to_string()].into();
+        actions::open_context_menu(&mut s_cloud, 0, rune::PointerPress { x: 200.0, y: 200.0 });
+        let cloud_items = menu_items_for(s_cloud, false);
+        assert!(!cloud_items.iter().any(|(l, _)| l == t!("actions.extract")));
+        assert!(!cloud_items.iter().any(|(l, _)| l == Act::ExtractHere.label()));
+        assert!(!cloud_items.iter().any(|(l, _)| l == Act::CompressToZip.label()));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn context_mega_rubbish_subfolder_uses_trash_menu_without_editable_items() {
+        let sv = openexplorer_remote::Server::mega("ana@exemplo.com");
+        let rubbish_name = openexplorer_mega::Area::Rubbish.label().to_string();
+        let loc = crate::servers::folder(&sv, vec![rubbish_name, "DeletedFolder".into()]);
+        assert!(actions::in_any_trash(&loc));
+        assert!(!actions::in_trash(&loc));
+
+        let mut s = crate::init();
+        s.servers.list.push(sv);
+        s.panes[0].go(loc);
+        s.panes[0].set_entries(Ok(vec![Entry {
+            id: "item1".into(),
+            name: "old.txt".into(),
+            is_dir: false,
+            size: Some(5),
+            modified: None,
+            target: None,
+            mime: None,
+            md5: None,
+            starred: false,
+            drive_origin: None,
+        }]));
+        s.panes[0].selected = ["item1".to_string()].into();
+        s.menu = Some((0, rune::PointerPress { x: 200.0, y: 200.0 }));
+        let items = menu_items_for(s, false);
+        assert!(items.iter().any(|(l, _)| l == Act::CopyPath.label()));
+        assert!(items.iter().any(|(l, _)| l == Act::Properties.label()));
+        assert!(!items.iter().any(|(l, _)| l == Act::Copy.label()));
+        assert!(!items.iter().any(|(l, _)| l == Act::Rename.label()));
+        assert!(!items.iter().any(|(l, _)| l == Act::Restore.label()));
+        assert!(!items.iter().any(|(l, _)| l == Act::EmptyTrash.label()));
+    }
+
+    #[test]
+    fn context_empty_space_includes_copy_path_enabled_when_addressable() {
+        let root = std::env::temp_dir().join("openexplorer-ui-ctx-empty");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut s_local = crate::init();
+        s_local.panes[0].go(Location::Local(root.clone()));
+        s_local.panes[0].set_entries(Ok(Vec::new()));
+        s_local.panes[0].selected.clear();
+        s_local.menu = Some((0, rune::PointerPress { x: 200.0, y: 200.0 }));
+        let local_items = menu_items_for(s_local, false);
+        assert!(local_items.iter().any(|(l, dis)| l == Act::CopyPath.label() && !dis));
+
+        let mut s_comp = crate::init();
+        s_comp.panes[0].go(Location::Computer);
+        s_comp.panes[0].set_entries(Ok(Vec::new()));
+        s_comp.panes[0].selected.clear();
+        s_comp.menu = Some((0, rune::PointerPress { x: 200.0, y: 200.0 }));
+        let comp_items = menu_items_for(s_comp, false);
+        assert!(comp_items.iter().any(|(l, dis)| l == Act::CopyPath.label() && *dis));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn normalize_entries_strips_leading_trailing_and_consecutive_separators() {
+        let out = normalize_entries(vec![
+            MenuEntry::Separator,
+            MenuEntry::Separator,
+            MenuEntry::item(MenuItem::new("A")),
+            MenuEntry::Separator,
+            MenuEntry::Separator,
+            MenuEntry::item(MenuItem::new("B")),
+            MenuEntry::Separator,
+        ]);
+        assert_eq!(out.len(), 3);
+        assert!(matches!(out[0], MenuEntry::Item(_)));
+        assert!(matches!(out[1], MenuEntry::Separator));
+        assert!(matches!(out[2], MenuEntry::Item(_)));
+        assert!(normalize_entries(vec![MenuEntry::Separator, MenuEntry::Separator]).is_empty());
+    }
+
+    #[test]
+    fn context_menu_honors_style_target_separation_and_modular_toggles() {
+        let root = std::env::temp_dir().join("openexplorer-ui-ctx-modular");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let long_zip = "very-long-archive-name-exceeding-twenty-eight-characters.zip";
+        let file = Entry {
+            id: long_zip.into(),
+            name: long_zip.into(),
+            is_dir: false,
+            size: Some(22),
+            modified: None,
+            target: None,
+            mime: Some("application/zip".into()),
+            md5: None,
+            starred: false,
+            drive_origin: None,
+        };
+
+        // 1) Compact (default): top icon bar (no Cut/Copy/Delete menu-items), hides Compare when no pair,
+        //    hides New on items by default, truncates long archive stem in Extract › submenu.
+        let mut s_compact = crate::init();
+        s_compact.panes[0].go(Location::Local(root.clone()));
+        s_compact.panes[0].set_entries(Ok(vec![file.clone()]));
+        s_compact.panes[0].selected = [long_zip.to_string()].into();
+        actions::open_context_menu(&mut s_compact, 0, rune::PointerPress { x: 200.0, y: 200.0 });
+        s_compact.menu_sub = Some(ContextSub::Extract);
+        let compact_items = menu_items_for(s_compact, false);
+        assert!(!compact_items.iter().any(|(l, _)| l == Act::Cut.label()));
+        assert!(!compact_items.iter().any(|(l, _)| l == Act::Copy.label()));
+        assert!(!compact_items.iter().any(|(l, _)| l == Act::Compare.label()));
+        assert!(!compact_items.iter().any(|(l, _)| l == t!("ui.new")));
+        assert!(compact_items.iter().any(|(l, _)| l == Act::CustomizeMenu.label()));
+        let extract_to = compact_items
+            .iter()
+            .find(|(l, _)| l.contains('…') && l.contains("very-long-archive-name"))
+            .expect("truncated Extract to folder item");
+        assert!(!extract_to.0.contains("characters"), "stem should be truncated: {}", extract_to.0);
+
+        // 2) Classic: Cut / Copy / Rename / Delete appear as standard menu items, Paste omitted on files.
+        let mut s_classic = crate::init();
+        s_classic.settings.context_menu.style = crate::settings::ContextMenuStyle::Classic;
+        s_classic.panes[0].go(Location::Local(root.clone()));
+        s_classic.panes[0].set_entries(Ok(vec![file.clone()]));
+        s_classic.panes[0].selected = [long_zip.to_string()].into();
+        actions::open_context_menu(&mut s_classic, 0, rune::PointerPress { x: 200.0, y: 200.0 });
+        let classic_items = menu_items_for(s_classic, false);
+        assert!(classic_items.iter().any(|(l, _)| l == Act::Cut.label()));
+        assert!(classic_items.iter().any(|(l, _)| l == Act::Copy.label()));
+        assert!(classic_items.iter().any(|(l, _)| l == Act::Rename.label()));
+        assert!(classic_items.iter().any(|(l, _)| l == Act::Delete.label()));
+        assert!(!classic_items.iter().any(|(l, _)| l == Act::Paste.label()));
+
+        // 3) Modular toggles hide disabled sections cleanly.
+        let mut s_min = crate::init();
+        s_min.settings.context_menu = crate::settings::ContextMenuConfig {
+            show_new: false,
+            show_duplicate: false,
+            show_copy_path: false,
+            show_archives: false,
+            show_sort: false,
+            show_refresh: false,
+            show_selection_tools: false,
+            show_terminal: false,
+            show_reveal: false,
+            show_properties: false,
+            ..Default::default()
+        };
+        s_min.panes[0].go(Location::Local(root.clone()));
+        s_min.panes[0].set_entries(Ok(vec![file]));
+        s_min.panes[0].selected.clear();
+        actions::open_context_menu(&mut s_min, 0, rune::PointerPress { x: 200.0, y: 200.0 });
+        let min_empty = menu_items_for(s_min, false);
+        assert!(!min_empty.iter().any(|(l, _)| l == t!("ui.new")));
+        assert!(!min_empty.iter().any(|(l, _)| l == t!("ui.sort_by")));
+        assert!(!min_empty.iter().any(|(l, _)| l == Act::CopyPath.label()));
+        assert!(!min_empty.iter().any(|(l, _)| l == Act::Properties.label()));
+        assert!(!min_empty.iter().any(|(l, _)| l == Act::Cut.label()));
+        assert!(!min_empty.iter().any(|(l, _)| l == Act::Delete.label()));
+        assert!(min_empty.iter().any(|(l, _)| l == Act::CustomizeMenu.label()));
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -325,7 +325,128 @@ fn yes() -> bool {
     true
 }
 
+/// External archive extractor used for local "Extract here" and "Extract to folder".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ArchiveExtractor {
+    HatchZip,
+    SevenZip,
+    NanaZip,
+    WinRar,
+    PeaZip,
+    Bandizip,
+    System,
+    Custom,
+    /// Use the highest-priority detected extractor (HatchZip > 7-Zip > NanaZip > WinRAR > PeaZip > Bandizip > System).
+    #[default]
+    #[serde(other)]
+    Auto,
+}
+
+impl ArchiveExtractor {
+    pub const KNOWN_TOOLS: [ArchiveExtractor; 6] = [
+        ArchiveExtractor::HatchZip,
+        ArchiveExtractor::SevenZip,
+        ArchiveExtractor::NanaZip,
+        ArchiveExtractor::WinRar,
+        ArchiveExtractor::PeaZip,
+        ArchiveExtractor::Bandizip,
+    ];
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            ArchiveExtractor::Auto => "Auto",
+            ArchiveExtractor::HatchZip => "HatchZip",
+            ArchiveExtractor::SevenZip => "7-Zip",
+            ArchiveExtractor::NanaZip => "NanaZip",
+            ArchiveExtractor::WinRar => "WinRAR",
+            ArchiveExtractor::PeaZip => "PeaZip",
+            ArchiveExtractor::Bandizip => "Bandizip",
+            ArchiveExtractor::System => t!("settings.extractor_system"),
+            ArchiveExtractor::Custom => t!("settings.extractor_custom"),
+        }
+    }
+}
+
+/// Visual layout of file and folder context menus.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContextMenuStyle {
+    /// Classic text rows with right-aligned shortcuts and grouped submenus.
+    Classic,
+    /// Top quick-action icon bar for Cut/Copy/Paste/Rename/Delete plus grouped submenus.
+    /// Last so unknown values from newer versions fall back cleanly to `Compact`.
+    #[default]
+    #[serde(other)]
+    Compact,
+}
+
+impl ContextMenuStyle {
+    pub const ALL: [ContextMenuStyle; 2] = [ContextMenuStyle::Compact, ContextMenuStyle::Classic];
+}
+
+/// Modular visibility and layout configuration for right-click context menus.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContextMenuConfig {
+    pub style: ContextMenuStyle,
+    /// Show the `New ›` submenu in empty-space context menus.
+    pub show_new: bool,
+    /// Also show `New ›` when right-clicking an item (off by default to keep item menus focused).
+    pub show_new_on_items: bool,
+    /// Show `Open in new tab` on folders.
+    pub show_open_in_new_tab: bool,
+    /// Show `Pin / Unpin to Quick Access`.
+    pub show_pin: bool,
+    /// Show `Duplicate`.
+    pub show_duplicate: bool,
+    /// Show `Copy path`.
+    pub show_copy_path: bool,
+    /// Show `Compare` (only when a valid comparison pair exists).
+    pub show_compare: bool,
+    /// Show `Extract ›` / `Compress to ZIP` on local items.
+    pub show_archives: bool,
+    /// Show `Open in Terminal` on local folders.
+    pub show_terminal: bool,
+    /// Show `Show in system file manager` on local items.
+    pub show_reveal: bool,
+    /// Show `Select all` / `Invert selection` in empty space.
+    pub show_selection_tools: bool,
+    /// Show `Refresh` in empty space.
+    pub show_refresh: bool,
+    /// Show `Sort by ›` in empty space.
+    pub show_sort: bool,
+    /// Show `Properties`.
+    pub show_properties: bool,
+}
+
+impl Default for ContextMenuConfig {
+    fn default() -> Self {
+        Self {
+            style: ContextMenuStyle::Compact,
+            show_new: true,
+            show_new_on_items: false,
+            show_open_in_new_tab: true,
+            show_pin: true,
+            show_duplicate: true,
+            show_copy_path: true,
+            show_compare: true,
+            show_archives: true,
+            show_terminal: true,
+            show_reveal: true,
+            show_selection_tools: true,
+            show_refresh: true,
+            show_sort: true,
+            show_properties: true,
+        }
+    }
+}
+
+impl ContextMenuConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub language: Language,
@@ -411,6 +532,16 @@ pub struct Settings {
     /// Show desktop notifications when long transfers, folder syncs, or scheduled tasks finish or fail.
     #[serde(default = "yes")]
     pub system_notifications: bool,
+    /// Preferred archive extractor for local files (`Auto` picks detected HatchZip/7-Zip/.../System).
+    pub archive_extractor: ArchiveExtractor,
+    /// Custom archive extractor executable path when `archive_extractor == ArchiveExtractor::Custom`.
+    pub custom_extractor_path: String,
+    /// Custom archive extractor arguments for "Extract here" (`{archive}`, `{dest}`).
+    pub custom_extractor_here_args: String,
+    /// Custom archive extractor arguments for "Extract to folder" (`{archive}`, `{dest}`).
+    pub custom_extractor_folder_args: String,
+    /// Modular layout and visible items for right-click context menus.
+    pub context_menu: ContextMenuConfig,
 }
 
 impl Settings {
@@ -466,6 +597,11 @@ impl Default for Settings {
             start_in_tray: false,
             close_to_tray: false,
             system_notifications: true,
+            archive_extractor: ArchiveExtractor::Auto,
+            custom_extractor_path: String::new(),
+            custom_extractor_here_args: String::new(),
+            custom_extractor_folder_args: String::new(),
+            context_menu: ContextMenuConfig::default(),
         }
     }
 }
@@ -556,22 +692,22 @@ impl Settings {
     }
 
     #[inline]
-    pub fn hover_animated(self) -> bool {
+    pub fn hover_animated(&self) -> bool {
         self.animations && self.animate_hover
     }
 
     #[inline]
-    pub fn clipboard_animated(self) -> bool {
+    pub fn clipboard_animated(&self) -> bool {
         self.animations && self.animate_clipboard
     }
 
     #[inline]
-    pub fn zoom_animated(self) -> bool {
+    pub fn zoom_animated(&self) -> bool {
         self.animations && self.animate_zoom
     }
 
     #[inline]
-    pub fn selection_animated(self) -> bool {
+    pub fn selection_animated(&self) -> bool {
         self.animations && self.animate_selection
     }
 }
@@ -581,6 +717,7 @@ impl Settings {
 pub enum OptionsTab {
     #[default]
     General,
+    ContextMenu,
     Animations,
     Transfers,
     Cache,
@@ -590,8 +727,9 @@ pub enum OptionsTab {
 }
 
 impl OptionsTab {
-    pub const ALL: [OptionsTab; 7] = [
+    pub const ALL: [OptionsTab; 8] = [
         OptionsTab::General,
+        OptionsTab::ContextMenu,
         OptionsTab::Animations,
         OptionsTab::Transfers,
         OptionsTab::Cache,
@@ -603,6 +741,7 @@ impl OptionsTab {
     pub fn label(self) -> &'static str {
         match self {
             OptionsTab::General => t!("common.general"),
+            OptionsTab::ContextMenu => t!("settings.context_menu"),
             OptionsTab::Animations => t!("common.animations"),
             OptionsTab::Transfers => t!("common.transfers"),
             OptionsTab::Cache => "Cache",
@@ -615,6 +754,7 @@ impl OptionsTab {
     pub fn icon(self) -> &'static Icon {
         match self {
             OptionsTab::General => &crate::icons::SETTINGS,
+            OptionsTab::ContextMenu => &crate::icons::M_SLIDERS,
             OptionsTab::Animations => &crate::icons::OPT_ANIMATIONS,
             OptionsTab::Transfers => &crate::icons::OPT_TRANSFERS,
             OptionsTab::Cache => &crate::icons::OPT_CACHE,
@@ -646,6 +786,14 @@ pub struct OptionsView {
     pub language_open: bool,
     /// The page opens scrolled to its end: a scene's, to show its last group.
     pub at_end: bool,
+    /// External archive extractors detected on disk when Options opened (never refreshed in `view()`).
+    pub detected_extractors: Vec<crate::archive::DetectedExtractor>,
+    /// Custom extractor executable path field.
+    pub custom_extractor_path: TextEdit,
+    /// Custom extractor "Extract here" arguments field.
+    pub custom_extractor_here_args: TextEdit,
+    /// Custom extractor "Extract to folder" arguments field.
+    pub custom_extractor_folder_args: TextEdit,
 }
 
 pub const MAX_LOG_LINES: usize = 300;
@@ -666,16 +814,23 @@ impl OptionsView {
             search: TextEdit::default(),
             language_open: false,
             at_end: false,
+            detected_extractors: crate::archive::detect_extractors(),
+            custom_extractor_path: TextEdit::default(),
+            custom_extractor_here_args: TextEdit::default(),
+            custom_extractor_folder_args: TextEdit::default(),
         };
         view.show_counts(settings);
         view
     }
 
-    /// The transfers at once in `settings` into their fields, as when Restaurar padrões puts
+    /// The transfers at once and custom extractor fields in `settings`, as when Restaurar padrões puts
     /// them back.
     pub fn show_counts(&mut self, settings: &Settings) {
         self.uploads = TextEdit::new(settings.uploads.to_string());
         self.downloads = TextEdit::new(settings.downloads.to_string());
+        self.custom_extractor_path = TextEdit::new(settings.custom_extractor_path.clone());
+        self.custom_extractor_here_args = TextEdit::new(settings.custom_extractor_here_args.clone());
+        self.custom_extractor_folder_args = TextEdit::new(settings.custom_extractor_folder_args.clone());
     }
 
     pub fn refresh_logs(&mut self) {
@@ -809,9 +964,79 @@ mod tests {
             search: TextEdit::default(),
             language_open: false,
             at_end: false,
+            detected_extractors: Vec::new(),
+            custom_extractor_path: TextEdit::default(),
+            custom_extractor_here_args: TextEdit::default(),
+            custom_extractor_folder_args: TextEdit::default(),
         };
         assert_eq!(view.filtered_logs(), ["10:01:02.500 Erro ao conectar SFTP nas.local"]);
         view.log_filter = TextEdit::new("");
         assert_eq!(view.filtered_logs().len(), 3);
+    }
+
+    #[test]
+    fn archive_extractor_settings_round_trip_and_unknown_fallback() {
+        let unknown: Settings = serde_json::from_str(r#"{"archive_extractor":"FutureTool"}"#).unwrap();
+        assert_eq!(unknown.archive_extractor, ArchiveExtractor::Auto);
+
+        let custom = Settings {
+            archive_extractor: ArchiveExtractor::Custom,
+            custom_extractor_path: r"C:\Tools\myzip.exe".into(),
+            custom_extractor_here_args: "x {archive} -o {dest}".into(),
+            custom_extractor_folder_args: "xf {archive} -o {dest}".into(),
+            ..Settings::default()
+        };
+        let encoded = serde_json::to_string(&custom).unwrap();
+        let decoded: Settings = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.archive_extractor, ArchiveExtractor::Custom);
+        assert_eq!(decoded.custom_extractor_path, r"C:\Tools\myzip.exe");
+        assert_eq!(decoded.custom_extractor_here_args, "x {archive} -o {dest}");
+        assert_eq!(decoded.custom_extractor_folder_args, "xf {archive} -o {dest}");
+    }
+
+    #[test]
+    fn context_menu_config_round_trip_and_unknown_style_fallback() {
+        let defaults: Settings = serde_json::from_str("{}").unwrap();
+        let cm = defaults.context_menu;
+        assert_eq!(cm.style, ContextMenuStyle::Compact);
+        assert!(cm.is_default());
+        assert!(cm.show_new);
+        assert!(!cm.show_new_on_items);
+        assert!(cm.show_open_in_new_tab);
+        assert!(cm.show_pin);
+        assert!(cm.show_duplicate);
+        assert!(cm.show_copy_path);
+        assert!(cm.show_compare);
+        assert!(cm.show_archives);
+        assert!(cm.show_terminal);
+        assert!(cm.show_reveal);
+        assert!(cm.show_selection_tools);
+        assert!(cm.show_refresh);
+        assert!(cm.show_sort);
+        assert!(cm.show_properties);
+
+        let unknown: Settings = serde_json::from_str(r#"{"context_menu":{"style":"Future","show_pin":false}}"#).unwrap();
+        assert_eq!(unknown.context_menu.style, ContextMenuStyle::Compact);
+        assert!(!unknown.context_menu.show_pin);
+        assert!(!unknown.context_menu.show_new_on_items);
+        assert!(unknown.context_menu.show_new);
+        assert!(!unknown.context_menu.is_default());
+
+        let custom = Settings {
+            context_menu: ContextMenuConfig {
+                style: ContextMenuStyle::Classic,
+                show_new: false,
+                show_new_on_items: true,
+                show_duplicate: false,
+                show_terminal: false,
+                show_properties: false,
+                ..ContextMenuConfig::default()
+            },
+            ..Settings::default()
+        };
+        assert!(!custom.context_menu.is_default());
+        let encoded = serde_json::to_string(&custom).unwrap();
+        let decoded: Settings = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.context_menu, custom.context_menu);
     }
 }

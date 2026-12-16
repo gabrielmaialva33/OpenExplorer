@@ -618,8 +618,11 @@ pub fn open(s: &mut State, p: usize) -> bool {
         rotated_cache: (0, [None, None, None]),
         open_after_save: false,
     };
+    let current_loc = lightbox.loc.clone();
+    let current_entry = lightbox.items[lightbox.at].clone();
     s.preview = Some(lightbox);
     s.preview_zoom.reset();
+    crate::actions::record_recent_entry(s, &current_loc, &current_entry);
     start(s);
     true
 }
@@ -1929,6 +1932,8 @@ fn open_in_app(s: &mut State, tx: &mut Tx) {
     let (p, e) = (lb.pane, lb.items[lb.at].clone());
     // `open_file` acts where the pane is now: only while that's still where the preview opened.
     if s.panes[p].moves == lb.moves {
+        let loc = s.panes[p].loc.clone();
+        crate::actions::record_recent_entry(s, &loc, &e);
         crate::actions::open_file(s, p, &e);
     }
     close(s, tx);

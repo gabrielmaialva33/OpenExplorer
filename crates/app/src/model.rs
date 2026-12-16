@@ -423,6 +423,8 @@ pub struct Pane {
     /// The entry (id, name) to select and scroll to once the listing brings it (Mostrar na
     /// pasta).
     pub reveal: Option<(String, String)>,
+    /// Start inline rename automatically once [`Self::reveal`] selects the newly created item.
+    pub rename_after_reveal: bool,
     /// Counts moves to another location (not reloads), so an answer looked up for where the pane
     /// was (Mostrar na pasta, the address) is dropped once it moved on.
     pub moves: u64,
@@ -516,6 +518,7 @@ impl Pane {
             forward: Vec::new(),
             free: None,
             reveal: None,
+            rename_after_reveal: false,
             moves: 0,
             cursor_was: None,
             adapted: None,
@@ -543,6 +546,7 @@ impl Pane {
         self.cursor = None;
         self.anchor = None;
         self.reveal = None;
+        self.rename_after_reveal = false;
         self.cursor_was = None;
         self.moves += 1;
         self.plugin_view = None;
