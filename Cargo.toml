@@ -19,14 +19,12 @@ rune-psychoscript = { git = "https://github.com/anomalyco/rune", branch = "dev" 
 # Native desktop notifications (Windows Toast, macOS UNUserNotificationCenter, Linux D-Bus/portal).
 rune-notify = { git = "https://github.com/anomalyco/rune", branch = "dev" }
 
-# Rune builds against patched winit, wgpu-hal, parley_engine, sctk-adwaita and naga. A dependency's
-# [patch] doesn't reach us, so an app repeats Rune's table from the same branch (Rune README,
-# "Depending on Rune"). When Rune adds an entry to its root Cargo.toml's [patch.crates-io], add it here.
+# Rune builds against patched wgpu, wgpu-hal and naga. A dependency's [patch] doesn't reach us,
+# so an app repeats Rune's table from the same branch (Rune README, "Depending on Rune"). When
+# Rune adds an entry to its root Cargo.toml's [patch.crates-io], add it here.
 [patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", branch = "dev" }
-parley_engine = { git = "https://github.com/anomalyco/rune", branch = "dev" }
+wgpu = { git = "https://github.com/anomalyco/rune", branch = "dev" }
 wgpu-hal = { git = "https://github.com/anomalyco/rune", branch = "dev" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", branch = "dev" }
 naga = { git = "https://github.com/anomalyco/rune", branch = "dev" }
 
 [profile.dev]

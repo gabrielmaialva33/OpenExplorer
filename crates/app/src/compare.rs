@@ -363,10 +363,20 @@ impl CompareModal {
     }
 }
 
-/// Decodes image bytes through Rune's [`ImageCache`], scaling down if either side exceeds `8192` px.
+/// Decodes image bytes through Rune's [`ImageCache`] (or via `image` for TIFF), scaling down
+/// if either side exceeds `8192` px.
 pub fn decode_image_bytes(images: &ImageCache, bytes: Arc<[u8]>) -> (Image, bool) {
     let size = imagesize::blob_size(&bytes);
-    if size.as_ref().is_ok_and(|s| s.width > MAX_IMAGE_SIDE || s.height > MAX_IMAGE_SIDE) {
+    let oversized = size.as_ref().is_ok_and(|s| s.width > MAX_IMAGE_SIDE || s.height > MAX_IMAGE_SIDE);
+    if crate::preview::is_tiff_bytes(&bytes) {
+        let img = if oversized {
+            crate::preview::load_tiff_bytes(images, bytes, 1 << 20, 1 << 30, Some(MAX_IMAGE_SIDE as u32), BIG_IMAGE_LIMITS)
+        } else {
+            crate::preview::load_tiff_bytes(images, bytes, MAX_IMAGE_SIDE as u32, (MAX_IMAGE_SIDE * MAX_IMAGE_SIDE) as u64, None, ImageLimits::new())
+        };
+        return (img, oversized);
+    }
+    if oversized {
         (images.load_scaled_with_limits(bytes, MAX_IMAGE_SIDE as f32, 1.0, BIG_IMAGE_LIMITS), true)
     } else {
         (images.load(bytes), false)
@@ -1539,6 +1549,15 @@ mod tests {
         assert!(scaled_big);
         let (_, scaled_normal) = decode_image_bytes(&cache, Arc::from(png_head(4000, 3000)));
         assert!(!scaled_normal);
+
+        let (tiff_img, scaled_tiff) = {
+            let mut cur = std::io::Cursor::new(Vec::new());
+            image::RgbImage::from_pixel(6, 4, image::Rgb([12, 34, 56])).write_to(&mut cur, image::ImageFormat::Tiff).unwrap();
+            decode_image_bytes(&cache, Arc::from(cur.into_inner()))
+        };
+        assert!(!scaled_tiff);
+        assert!(tiff_img.wait().is_ok());
+        assert_eq!(tiff_img.intrinsic_size(), Some([6.0, 4.0]));
 
         let left = CompareSide::new("l.png".into(), String::new(), Some(ONE_BY_ONE_PNG.len() as u64), CompareRef::Mock { bytes: Arc::from(ONE_BY_ONE_PNG) });
         let right = CompareSide::new("r.png".into(), String::new(), Some(ONE_BY_ONE_PNG.len() as u64), CompareRef::Mock { bytes: Arc::from(ONE_BY_ONE_PNG) });

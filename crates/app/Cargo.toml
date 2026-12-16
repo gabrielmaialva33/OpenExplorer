@@ -7,8 +7,9 @@ edition.workspace = true
 # `avif`, `jxl`, `exr` and `heif`: the image preview opens AVIF, JPEG XL, OpenEXR (pure Rust)
 # and HEIF/HEIC (system libheif loaded at runtime) photos.
 rune = { workspace = true, features = ["avif", "jxl", "exr", "heif"] }
-# `markdown` and `mermaid`: the release notes in the update window, and Markdown files (with Mermaid diagrams) in the preview.
-rune-kit = { workspace = true, features = ["markdown", "mermaid"] }
+# `syntax`, `markdown` and `mermaid` without unused `studio` widgets: the release notes in the
+# update window, syntax highlighting, and Markdown files (with Mermaid diagrams) in the preview.
+rune-kit = { workspace = true, default-features = false, features = ["syntax", "markdown", "mermaid"] }
 # Plugins: sandboxed JavaScript/TypeScript scripts (`plugins.rs`).
 rune-psychoscript = { workspace = true }
 # Desktop notifications (`notify_badge.rs`).
@@ -42,13 +43,13 @@ sha2 = "0.10"
 semver = "1"
 hex = "0.4"
 ring = "0.17"
-# The resvg Rune draws colour icons with, the version it uses, made to draw raster images inside
-# an SVG too: Koofr's logo comes only as a PNG, which its brand terms say not to redraw.
-resvg = { version = "0.50", default-features = false, features = ["raster-images"] }
-# The one `image` Rune decodes with, the version it uses: Cargo merges a crate's features, so
-# `tiff` here turns TIFF on there too, and the image preview opens TIFF files. `webp` enables
-# direct WebP decoding for preview round-trip validation.
+# Decodes TIFF images (`preview.rs`, `thumbnails.rs`, `compare.rs`); `webp` enables direct
+# WebP decoding for preview round-trip validation (`preview_webp.rs`).
 image = { version = "0.25", default-features = false, features = ["tiff", "webp"] }
+# Preflights TIFF tile/strip dimensions and ModernJPEG chunks before `image` decodes (already in Cargo.lock).
+tiff = { version = "0.11", default-features = false }
+# Validates ModernJPEG TIFF chunk headers with the same decoder `tiff` uses (already in Cargo.lock).
+zune-jpeg = "0.5"
 # PDFs in the preview (`preview_pdf.rs`), drawn in Rust on every platform, with the standard
 # fonts and character maps built in for PDFs that don't embed them.
 hayro = "0.9"
