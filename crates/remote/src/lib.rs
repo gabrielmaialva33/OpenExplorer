@@ -9,6 +9,7 @@ mod dropbox;
 mod ftp;
 mod mega;
 mod onedrive;
+mod seafile;
 mod sftp;
 mod telegram;
 pub mod store;
@@ -57,6 +58,8 @@ pub enum Protocol {
     OneDrive,
     /// A Telegram account's storage channel (see `telegram.rs`), kept apart as MEGA is.
     Telegram,
+    /// A Seafile account (see `seafile.rs`), kept apart from `servers.json` as MEGA is.
+    Seafile,
 }
 
 impl Protocol {
@@ -74,6 +77,7 @@ impl Protocol {
             Protocol::B2 => "Backblaze B2",
             Protocol::OneDrive => "OneDrive",
             Protocol::Telegram => "Telegram",
+            Protocol::Seafile => "Seafile",
         }
     }
 
@@ -99,6 +103,7 @@ impl Protocol {
             Protocol::B2 => "b2",
             Protocol::OneDrive => "onedrive",
             Protocol::Telegram => "telegram",
+            Protocol::Seafile => "seafile",
         }
     }
 
@@ -118,7 +123,7 @@ impl Protocol {
             Protocol::Ftp | Protocol::Ftps => 21,
             Protocol::Sftp => 22,
             Protocol::Dav => 80,
-            Protocol::Davs | Protocol::Mega | Protocol::Dropbox | Protocol::B2 | Protocol::OneDrive | Protocol::Telegram => 443,
+            Protocol::Davs | Protocol::Mega | Protocol::Dropbox | Protocol::B2 | Protocol::OneDrive | Protocol::Telegram | Protocol::Seafile => 443,
         }
     }
 
@@ -329,6 +334,27 @@ impl Server {
         self.protocol == Protocol::Telegram
     }
 
+    /// The server a Seafile account shows as in the panes: `id` is the account key (stored in
+    /// `user` for `openexplorer_seafile::reach`), `url` is the server URL, and `name` is what
+    /// the tree shows.
+    pub fn seafile(id: &str, url: &str, name: &str) -> Server {
+        let (host, port) = parse_host_port(url);
+        Server {
+            id: format!("seafile:{id}"),
+            name: name.to_string(),
+            protocol: Protocol::Seafile,
+            host,
+            port,
+            user: id.to_string(),
+            connections: 6,
+            ..Server::mega("")
+        }
+    }
+
+    pub fn is_seafile(&self) -> bool {
+        self.protocol == Protocol::Seafile
+    }
+
     /// `sftp://ana@host:2222`, the port only when it isn't the usual one. Never the password.
     pub fn address(&self) -> String {
         if self.is_mega() {
@@ -347,6 +373,9 @@ impl Server {
         // The user id: a name on Telegram is neither unique nor fixed.
         if self.is_telegram() {
             return format!("telegram://{}", self.user);
+        }
+        if self.is_seafile() {
+            return format!("seafile://{}", self.user);
         }
         let user = if self.user.is_empty() { String::new() } else { format!("{}@", encode_user(&self.user)) };
         let host = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
@@ -367,6 +396,28 @@ impl Server {
 
 fn encode_user(u: &str) -> String {
     u.replace('%', "%25").replace('@', "%40").replace(':', "%3A").replace('/', "%2F")
+}
+
+/// Extracts `(host, port)` from an `http://` or `https://` URL without extra dependencies.
+fn parse_host_port(url: &str) -> (String, u16) {
+    let (default_port, rest) = if let Some(r) = url.strip_prefix("http://") {
+        (80u16, r)
+    } else if let Some(r) = url.strip_prefix("https://") {
+        (443u16, r)
+    } else {
+        (443u16, url)
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if let Some(bracketed) = authority.strip_prefix('[')
+        && let Some((ipv6, after)) = bracketed.split_once(']')
+    {
+        let port = after.strip_prefix(':').and_then(|p| p.parse().ok()).unwrap_or(default_port);
+        return (ipv6.to_string(), port);
+    }
+    match authority.rsplit_once(':') {
+        Some((h, p)) if !h.is_empty() && p.parse::<u16>().is_ok() => (h.to_string(), p.parse().unwrap()),
+        _ => (authority.to_string(), default_port),
+    }
 }
 
 /// `root` + `segs`, with one `/` between each: `join("/a", ["b"])` is "/a/b".
@@ -583,6 +634,7 @@ fn open(server: &Server, secret: &str, trust: &tls::Trust) -> Result<Box<dyn Con
         Protocol::B2 => Ok(Box::new(b2::B2::connect(server)?)),
         Protocol::OneDrive => Ok(Box::new(onedrive::OneDrive::connect(server)?)),
         Protocol::Telegram => Ok(Box::new(telegram::Telegram::connect(server)?)),
+        Protocol::Seafile => Ok(Box::new(seafile::Seafile::connect(server)?)),
     }
 }
 

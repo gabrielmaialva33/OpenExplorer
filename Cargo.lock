@@ -3985,6 +3985,7 @@ dependencies = [
  "openexplorer-mega",
  "openexplorer-onedrive",
  "openexplorer-remote",
+ "openexplorer-seafile",
  "openexplorer-telegram",
  "rand",
  "read-fonts 0.46.0",
@@ -4141,6 +4142,7 @@ dependencies = [
  "openexplorer-i18n",
  "openexplorer-mega",
  "openexplorer-onedrive",
+ "openexplorer-seafile",
  "openexplorer-telegram",
  "percent-encoding",
  "quick-xml 0.38.4",
@@ -4154,6 +4156,20 @@ dependencies = [
  "tokio",
  "ureq",
  "webpki-roots",
+]
+
+[[package]]
+name = "openexplorer-seafile"
+version = "0.8.0"
+dependencies = [
+ "keyring",
+ "openexplorer-cloud",
+ "openexplorer-i18n",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "ureq",
+ "url",
 ]
 
 [[package]]

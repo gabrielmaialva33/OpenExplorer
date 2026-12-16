@@ -54,6 +54,7 @@ mod rules_rename;
 mod rules_script;
 mod rules_ui;
 mod scrollbars;
+mod seafile;
 mod servers;
 mod services;
 mod sync;
@@ -154,6 +155,8 @@ enum Msg {
     OneDrive(onedrive::Answer),
     /// Something background work on a Telegram account brought back.
     Telegram(telegram::Answer),
+    /// Something background work on a Seafile account brought back.
+    Seafile(seafile::Answer),
     /// What the caches take, measured or cleared for Opções › Cache.
     Caches(caches::Answer),
     /// Background progress or result from folder synchronization.
@@ -2041,6 +2044,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             Msg::B2(answer) => b2::arrived(s, answer),
             Msg::OneDrive(answer) => onedrive::arrived(s, answer, tx, now),
             Msg::Telegram(answer) => telegram::arrived(s, answer),
+            Msg::Seafile(answer) => seafile::arrived(s, answer),
             Msg::Caches(answer) => caches::arrived(s, answer),
             Msg::Sync(answer) => {
                 changed |= sync::arrived(s, answer);
@@ -4593,7 +4597,7 @@ fn clash_scene(s: &mut State, many: bool) {
 /// Opções open on Cache, its sizes fixed, then `then` applied to the page.
 fn cache_scene(s: &mut State, then: fn(&mut caches::Page)) {
     let mut v = settings::OptionsView::open(settings::OptionsTab::Cache, &s.settings);
-    v.cache.usage = Some(caches::Usage { drive: 3_565_158, mega: 48_211_968, dropbox: 1_204_224, b2: 1_204_224, onedrive: 1_310_720, telegram: 524_288 });
+    v.cache.usage = Some(caches::Usage { drive: 3_565_158, mega: 48_211_968, dropbox: 1_204_224, b2: 1_204_224, onedrive: 1_310_720, telegram: 524_288, seafile: 655_360 });
     then(&mut v.cache);
     s.dialog = Some(actions::Dialog::Options(Box::new(v)));
 }
@@ -5088,7 +5092,7 @@ fn main() {
             ("options-cache-confirm", |s| cache_scene(s, |p| p.confirming = true)),
             ("options-cache-error", |s| {
                 cache_scene(s, |p| {
-                    p.usage = Some(caches::Usage { drive: 0, mega: 48_211_968, dropbox: 0, b2: 0, onedrive: 0, telegram: 0 });
+                    p.usage = Some(caches::Usage { drive: 0, mega: 48_211_968, dropbox: 0, b2: 0, onedrive: 0, telegram: 0, seafile: 0 });
                     p.error = Some(tr!("main.couldnt_delete_path_the_process", path = r"C:\Users\voce\AppData\Local\OpenExplorer\mega\3f9a0c1b.tree"));
                 })
             }),
@@ -5405,6 +5409,7 @@ fn main() {
             ("remove-account", |s| {
                 s.dialog = Some(actions::Dialog::RemoveAccount { target: actions::AccountTarget::GoogleDrive("voce@gmail.com".into()), provider: "Google Drive".into(), who: "voce@gmail.com".into() });
             }),
+            ("seafile-unlock", seafile::unlock_scene),
             // The image preview (Space on an image) on a folder of images in %TEMP%: a landscape
             // and the app's icon, a picture this build can't decode, and a text file (which the
             // arrows reach too, so the counter says 4).
@@ -5604,6 +5609,22 @@ fn main() {
                 f.password = rune::TextEdit::new("segredo").secure();
                 f.needs_code = true;
                 f.error = Some(openexplorer_mega::Refused::NeedsCode.text());
+                s.open_account_form(f);
+            }),
+            ("seafile-add", |s| {
+                let mut f = servers::Form::for_provider(servers::Provider::Seafile);
+                f.host = rune::TextEdit::new("https://cloud.seafile.com");
+                f.user = rune::TextEdit::new("ana@exemplo.com");
+                f.password = rune::TextEdit::new("segredo").secure();
+                s.open_account_form(f);
+            }),
+            ("seafile-2fa", |s| {
+                let mut f = servers::Form::for_provider(servers::Provider::Seafile);
+                f.host = rune::TextEdit::new("https://cloud.seafile.com");
+                f.user = rune::TextEdit::new("ana@exemplo.com");
+                f.password = rune::TextEdit::new("segredo").secure();
+                f.needs_code = true;
+                f.error = Some(openexplorer_seafile::Refused::NeedsCode.text());
                 s.open_account_form(f);
             }),
             // Adding a B2 key, turned down.

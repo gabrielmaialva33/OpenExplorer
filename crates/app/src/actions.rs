@@ -168,6 +168,8 @@ pub enum Dialog {
     OneDriveLink(Box<crate::onedrive::MakeLink>),
     /// Envios inacabados of a B2 bucket.
     B2Unfinished(Box<crate::b2::Unfinished>),
+    /// Desbloquear biblioteca criptografada do Seafile.
+    SeafileUnlock(Box<crate::seafile::Unlock>),
     /// Sincronizar - Opções: sync mode, rules and hash comparison.
     SyncOptions(Box<crate::sync::OptionsDialog>),
     /// Sincronizar - Filtro: name/date/size/subfolder filters.

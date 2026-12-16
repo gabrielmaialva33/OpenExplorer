@@ -49,6 +49,9 @@ impl Store {
         if server.is_telegram() {
             return Err(openexplorer_i18n::t!("remote.telegram_accounts_arent_kept_in").into());
         }
+        if server.is_seafile() {
+            return Err(openexplorer_i18n::t!("remote.seafile_accounts_arent_kept_in").into());
+        }
         match secret {
             Some("") => forget_secret(&server.id),
             Some(s) => entry(&server.id)?.set_password(s).map_err(|e| tr!("remote.couldnt_keep_the_password_in", error = e))?,

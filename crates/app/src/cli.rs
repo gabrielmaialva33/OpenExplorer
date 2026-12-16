@@ -920,6 +920,7 @@ fn server_remote_name(sv: &Server) -> String {
         Protocol::Mega => format!("mega-{}", sv.user),
         Protocol::B2 => format!("b2-{}", sv.name),
         Protocol::Telegram => format!("telegram-{}", sv.name),
+        Protocol::Seafile => format!("seafile-{}", sv.name),
         Protocol::Ftp | Protocol::Ftps | Protocol::Sftp | Protocol::Dav | Protocol::Davs => sv.name.clone(),
     }
 }
@@ -1200,6 +1201,9 @@ fn list_pane(s: &mut State, loc: Location) -> Result<Vec<Entry>, String> {
         if s.panes[0].loading {
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+    if matches!(&s.dialog, Some(Dialog::SeafileUnlock(_))) {
+        s.dialog = None;
     }
     if let Some(err) = &s.panes[0].error {
         return Err(err.clone());
@@ -2131,6 +2135,15 @@ fn cmd_about(s: &mut State, raw: &str, json: bool, out: &mut dyn Write) -> Resul
                     used: Some(q.used),
                     free: Some(q.remaining),
                     trashed: Some(q.deleted),
+                }
+            }
+            Protocol::Seafile => {
+                let q = openexplorer_seafile::reach(&sv.user)?.quota()?;
+                AboutQuota {
+                    total: q.limit(),
+                    used: Some(q.usage),
+                    free: q.free(),
+                    trashed: None,
                 }
             }
             // Named one by one, so a new protocol doesn't build until someone decides here.
@@ -4106,6 +4119,7 @@ mod tests {
     use openexplorer_dropbox::fake::Fake as DropboxFake;
     use openexplorer_gdrive::store::StoredAccount;
     use openexplorer_remote::{Protocol, Server};
+    use openexplorer_seafile::fake::Fake as SeafileFake;
     use openexplorer_telegram::fake::Fake as TelegramFake;
 
     use super::*;
@@ -4792,6 +4806,77 @@ mod tests {
         assert_eq!(std::fs::read(down.join("hello.txt")).unwrap(), b"telegram payload");
         assert_eq!(std::fs::read(down.join("docs/note.txt")).unwrap(), b"nested telegram");
         assert_counts(&err, 2, 0, 0);
+    }
+
+    #[test]
+    fn seafile_fake_cli_roundtrip_about_delete_and_locked_library() {
+        let fake = SeafileFake::start();
+        fake.add_repo("repo-enc", "Vault", "rw", Some("secret-pw"), false);
+        fake.set_quota(2 * 1024 * 1024 * 1024, 10 * 1024 * 1024 * 1024);
+
+        let key = format!("cli-seafile-{}", std::process::id());
+        openexplorer_seafile::account::adopt(&key, Arc::new(fake.account()));
+        let server = Server::seafile(&key, &fake.base, "CliSeafile");
+        let mut s = clean_state();
+        s.servers.list = vec![server];
+
+        // listremotes names the remote seafile-<name>.
+        let (code, out, err) = run_on(&mut s, &["listremotes", "--long"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert!(out.contains("seafile-CliSeafile") && out.contains("Seafile"), "{out}");
+
+        // about reports finite quota (total / used / free) and unlimited quota (total <= 0).
+        let (code, out, err) = run_on(&mut s, &["about", "seafile-CliSeafile:"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert!(out.contains(t!("cli.about_total")) && out.contains(t!("cli.about_used")) && out.contains(t!("cli.about_free")), "{out}");
+
+        fake.set_quota(1024 * 1024, -2);
+        let (code, out, err) = run_on(&mut s, &["about", "seafile-CliSeafile:"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert!(out.contains(t!("cli.about_unlimited")) && out.contains(t!("cli.about_used")), "{out}");
+
+        // lsf at account root lists libraries.
+        let (code, out, err) = run_on(&mut s, &["lsf", "seafile-CliSeafile:"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert!(out.contains("My Library/") && out.contains("Vault/"), "{out}");
+
+        // mkdir inside a library works; copy uploads and downloads back.
+        let remote_dir = "seafile-CliSeafile:My Library/Backup";
+        let (code, _, err) = run_on(&mut s, &["mkdir", remote_dir]);
+        assert_eq!(code, EXIT_OK, "{err}");
+
+        let tmp = TempDir::new("seafile");
+        let src = tmp.path().join("up");
+        let down = tmp.path().join("down");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("alpha.txt"), b"seafile payload").unwrap();
+        std::fs::write(src.join("sub/beta.txt"), b"nested seafile").unwrap();
+
+        let (code, _, err) = run_on(&mut s, &["copy", &src.display().to_string(), remote_dir, "--transfers", "2"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert_counts(&err, 2, 0, 0);
+
+        let (code, out, err) = run_on(&mut s, &["ls", remote_dir]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert!(out.contains("alpha.txt") && out.contains("sub/beta.txt"), "{out}");
+
+        let (code, _, err) = run_on(&mut s, &["copy", remote_dir, &down.display().to_string(), "--transfers", "2"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert_eq!(std::fs::read(down.join("alpha.txt")).unwrap(), b"seafile payload");
+        assert_eq!(std::fs::read(down.join("sub/beta.txt")).unwrap(), b"nested seafile");
+
+        // deletefile works without --permanent (Seafile moves items to library trash).
+        let (code, _, err) = run_on(&mut s, &["deletefile", "seafile-CliSeafile:My Library/Backup/alpha.txt"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        let (code, out, err) = run_on(&mut s, &["lsf", remote_dir]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert!(!out.contains("alpha.txt") && out.contains("sub/"), "{out}");
+
+        // Listing a locked encrypted library fails with the localized locked message and leaves no dialog.
+        let (code, _, err) = run_on(&mut s, &["lsf", "seafile-CliSeafile:Vault"]);
+        assert_eq!(code, EXIT_ERR);
+        assert!(err.contains(&tr!("seafile.library_is_locked", name = "Vault")), "{err}");
+        assert!(s.dialog.is_none());
     }
 
     /// End-to-end CLI test against a local `rclone serve webdav` instance.

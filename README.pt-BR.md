@@ -9,7 +9,7 @@
 ![Rust](https://img.shields.io/badge/Rust-b7410e?style=flat-square&logo=rust&logoColor=white)
 
 Gerenciador de arquivos de até quatro painéis, com Google Drive, OneDrive, Dropbox, MEGA,
-Backblaze B2, Telegram, SFTP, FTP e WebDAV integrados. Escrito em Rust.
+Backblaze B2, Telegram, Seafile, SFTP, FTP e WebDAV integrados. Escrito em Rust.
 
 [Recursos](#recursos) • [Instalação](#instalação) • [Velocidade](#velocidade-contra-o-air-explorer) • [Adicionar contas](#adicionar-contas) • [Linha de comando](#linha-de-comando) • [Compilar](#compilar)
 
@@ -32,7 +32,8 @@ comparação automática, com mediana de 4,8 vezes menos tempo, e abre em 0,17 s
   mostra os arquivos em Ícones extra grandes, Ícones grandes, Ícones médios, Lista ou Detalhes.
 - Quantas contas você quiser em cada nuvem: Google Drive (drives compartilhados, com estrela,
   compartilhamento, lixeira), OneDrive (pessoal, corporativa e de estudante), Dropbox (pessoal e
-  de equipe), MEGA (com login em duas etapas e links públicos), Backblaze B2 e Telegram.
+  de equipe), MEGA (com login em duas etapas e links públicos), Backblaze B2, Telegram e Seafile
+  (API REST v2/v2.1 nativa, login em duas etapas e bibliotecas criptografadas).
 - SFTP, FTP e FTPS, WebDAV, Nextcloud e ownCloud. Treze nuvens WebDAV já vêm prontas para
   adicionar, e você digita só o seu login: Koofr, pCloud (EUA e UE), Yandex Disk, Mail.ru Cloud,
   MagentaCLOUD, HiDrive (STRATO e IONOS), kDrive, Stack, InfiniCLOUD, Mail.com Cloud e Onlime
@@ -45,8 +46,8 @@ comparação automática, com mediana de 4,8 vezes menos tempo, e abre em 0,17 s
 - Pesquisa instantânea por nome nos discos NTFS locais, parecida com o Everything. A pesquisa no
   Google Drive vale para uma pasta, uma conta inteira ou todas as contas de uma vez; também dá
   para pesquisar no MEGA e nos servidores.
-- As pastas abertas do Google Drive, OneDrive, Dropbox e MEGA se atualizam quando os arquivos
-  mudam em outro lugar.
+- As pastas abertas do Google Drive, OneDrive, Dropbox, MEGA e Seafile se atualizam quando os
+  arquivos mudam em outro lugar.
 - Desfazer e refazer renomear, mover, excluir e copiar.
 - Arrastar e soltar de e para o Explorer do Windows.
 - Atualiza sozinho pelo GitHub. Cada versão é assinada, e o Open Explorer confere a assinatura
@@ -134,8 +135,8 @@ Cada medição, com o modo como foi feita, está em
 
 ## Adicionar contas
 
-Toda conta começa em Adicionar conta. O MEGA e os servidores pedem só os dados de login. As
-nuvens abaixo pedem um passo no navegador ou uma chave.
+Toda conta começa em Adicionar conta. O MEGA, o Seafile e os servidores pedem só os dados de
+login. As nuvens abaixo pedem um passo no navegador ou uma chave.
 
 ### Google Drive
 
@@ -219,6 +220,15 @@ arquivos enviados em cada um.
 > [!CAUTION]
 > Excluir no Telegram é permanente. Não há lixeira para restaurar.
 
+### Seafile
+
+Adicionar conta → Seafile conecta direto pela API REST nativa do Seafile (v2/v2.1) com o endereço
+do servidor, e-mail (ou usuário) e senha, além do código de 6 dígitos quando a verificação em
+duas etapas estiver ativa. Apenas o token de acesso da API fica salvo no cofre de credenciais do
+sistema. Ao abrir uma biblioteca criptografada, o app pede a senha da biblioteca, que fica apenas
+na memória e nunca é gravada no disco. Excluir envia os itens para a lixeira e o histórico da
+biblioteca do Seafile.
+
 ## Linha de comando
 
 O Open Explorer também funciona pela linha de comando, com os nomes de comando do rclone, para
@@ -259,7 +269,8 @@ mostra. O `listremotes` mostra os nomes dos remotos:
 
 - Google Drive, OneDrive, Dropbox e MEGA: `gdrive-`, `onedrive-`, `dropbox-` ou `mega-` e o
   e-mail da conta.
-- Backblaze B2 e Telegram: `b2-` ou `telegram-` e o nome da conta na árvore de pastas.
+- Backblaze B2, Telegram e Seafile: `b2-`, `telegram-` ou `seafile-` e o nome da conta na árvore
+  de pastas.
 - Servidores FTP, SFTP e WebDAV: o nome deles no Open Explorer. Quando dois têm o mesmo nome,
   renomeie um.
 
@@ -269,7 +280,7 @@ abaixo com o tamanho, o `lsl` o mesmo com as datas, e o `size` conta os arquivos
 abaixo de um caminho. As listagens, o `check` e o `sync` leem no máximo 64 níveis de pastas
 abaixo; quando chegam lá, mostram um aviso e não leem mais fundo. O `about` mostra o espaço de uma
 conta na nuvem: total, usado, livre e,
-quando o serviço informa, na lixeira. Funciona no Google Drive, MEGA, Dropbox e OneDrive; nos
+quando o serviço informa, na lixeira. Funciona no Google Drive, MEGA, Dropbox, OneDrive e Seafile; nos
 outros lugares responde que não há suporte. O `check` compara duas pastas pela presença de cada
 arquivo nos dois lados e pelo tamanho, não pela data, mostra cada diferença e termina com código
 de saída 1 quando algo difere; o `--one-way` ignora arquivos que só existem no destino.
@@ -339,7 +350,7 @@ nisso é tomado pelo mesmo item: os dois são comparados como um só, então ele
 mantido (com `-u`) ou deixado como está, e nunca excluído. Um arquivo e uma pasta não podem ser
 pareados assim: a cópia do da origem falha e é informada como erro, e então nada é excluído. Os
 discos do Windows e do macOS, o OneDrive, o Dropbox e o Telegram não distinguem maiúsculas e
-minúsculas; o Google Drive, o MEGA, o B2 e os servidores FTP, SFTP e WebDAV mantêm esses nomes
+minúsculas; o Google Drive, o MEGA, o B2, o Seafile e os servidores FTP, SFTP e WebDAV mantêm esses nomes
 separados. A janela Sincronizar do app pareia do mesmo jeito. Nomes que diferem só na forma como
 as letras acentuadas são codificadas (normalização Unicode) não são pareados.
 
