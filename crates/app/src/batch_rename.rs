@@ -1966,6 +1966,7 @@ mod tests {
             cert: None,
             connections: 1,
             implicit: false,
+            base_id: String::new(), base_path: Vec::new(), base: None,
         };
         let loc = Location::Server { server: Box::new(server), path: vec![], find: None };
         let mut br = BatchRename::new(loc, vec![file("a.txt"), file("b.txt")], vec![]);
@@ -2213,8 +2214,9 @@ mod tests {
 
     #[test]
     fn the_focused_search_fields_caret_blinks_while_the_window_is_in_front() {
-        // The quads drawn right after typing, 0.3 s, 0.6 s and 1.1 s later, with a 0.5 s on and
-        // 0.5 s off blink.
+        // Visible quads drawn right after typing, 0.3 s, 0.6 s and 1.1 s later, with a 0.5 s on
+        // and 0.5 s off blink (hard blink keeps the instance slot and sets alpha to 0 while hidden).
+        let visible_quads = |rt: &rune::Runtime<State>| rt.instances.iter().filter(|q| q.fill[3] > 0.0).count();
         let quads = |in_front: bool| {
             let mut br = local_br(&["a.txt"], &[]);
             br.search.focused = true;
@@ -2229,10 +2231,10 @@ mod tests {
             // Typing shows the caret for a whole on period.
             rt.key(rune::KeyEvent::from(rune::Key::Text("x".into())));
             rt.frame(0.0);
-            let mut seen = vec![rt.instances.len()];
+            let mut seen = vec![visible_quads(&rt)];
             for dt in [0.3, 0.3, 0.5] {
                 rt.frame(dt);
-                seen.push(rt.instances.len());
+                seen.push(visible_quads(&rt));
             }
             seen
         };
@@ -2312,6 +2314,7 @@ mod tests {
             cert: None,
             connections: 1,
             implicit: false,
+            base_id: String::new(), base_path: Vec::new(), base: None,
         };
         // A search's results there: each item's id is its path under the folder searched.
         let loc = Location::Server { server: Box::new(server), path: vec!["docs".into()], find: Some("x".into()) };

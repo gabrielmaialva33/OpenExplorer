@@ -60,7 +60,7 @@ fn serve_with(kind: &str, port: u16, tls: bool) -> Served {
 }
 
 fn server(protocol: Protocol, port: u16) -> Server {
-    Server { id: format!("t-{port}"), name: "teste".into(), protocol, brand: None, host: "127.0.0.1".into(), port, user: "ana".into(), root: String::new(), key: None, host_key: None, cert: None, connections: 4, implicit: false }
+    Server { id: format!("t-{port}"), name: "teste".into(), protocol, brand: None, host: "127.0.0.1".into(), port, user: "ana".into(), root: String::new(), key: None, host_key: None, cert: None, connections: 4, implicit: false, base_id: String::new(), base_path: Vec::new(), base: None }
 }
 
 /// Everything the panes do with a server, start to end.
@@ -91,7 +91,7 @@ fn round_trip(protocol: Protocol, kind: &str, port: u16) {
     assert_eq!(got, b"areia", "{kind}");
 
     c.mkdir("/Novo").unwrap();
-    let data = vec![7u8; 600_000];
+    let data: Vec<u8> = (0..600_000u32).map(|i| (i * 19 % 251) as u8).collect();
     let mut seen = 0;
     c.upload("/Novo/grande.bin", &mut data.as_slice(), data.len() as u64, &mut |n| {
         seen = n;
@@ -99,6 +99,12 @@ fn round_trip(protocol: Protocol, kind: &str, port: u16) {
     })
     .unwrap();
     assert_eq!(seen, 600_000, "{kind}");
+    if s.supports_stream() {
+        assert_eq!(c.read_range("/Novo/grande.bin", 1, 0, 1024, &|| true).unwrap(), &data[..1024], "{kind}: head range");
+        assert_eq!(c.read_range("/Novo/grande.bin", 1, 250_000, 300_000, &|| true).unwrap(), &data[250_000..300_000], "{kind}: middle range");
+        assert_eq!(c.read_range("/Novo/grande.bin", 1, 599_000, 700_000, &|| true).unwrap(), &data[599_000..], "{kind}: tail range clamped at EOF");
+        assert!(c.read_range("/Novo/grande.bin", 1, 700_000, 701_000, &|| true).unwrap().is_empty(), "{kind}: past EOF");
+    }
     assert_eq!(std::fs::read(served.dir.join("raiz/Novo/grande.bin")).unwrap().len(), 600_000, "{kind}");
     assert_eq!(c.stat("/Novo/grande.bin").unwrap().and_then(|i| i.size), Some(600_000), "{kind}");
     assert!(c.stat("/Novo").unwrap().is_some_and(|i| i.is_dir), "{kind}");

@@ -115,8 +115,10 @@ impl Names {
 
     /// Resolves a destination file conflict (with `resolver`) and claims the target path
     /// without holding any lock while waiting for user input.
+    #[allow(clippy::too_many_arguments)]
     fn resolve_file(
         &self,
+        email: &str,
         dir: &Path,
         raw_name: &str,
         file: &DriveFile,
@@ -155,7 +157,12 @@ impl Names {
             kind: conflict::kind_of(raw_name, false, None),
         });
         let src_info = FileInfo::drive(file, src_place.to_string());
-        let decision = res.resolve(src_info, dst_info, renamed_name, is_cancelled);
+        let src_ref = (!file.is_dir && !email.is_empty()).then(|| crate::compare::CompareRef::Drive {
+            email: email.to_string(),
+            file: file.clone(),
+        });
+        let dst_ref = (!desired.is_dir()).then(|| crate::compare::CompareRef::Local(desired.clone()));
+        let decision = res.resolve_with_refs(src_info, dst_info, src_ref, dst_ref, renamed_name, is_cancelled);
         match decision {
             Decision::Cancel => Claimed::Cancel,
             Decision::Skip => Claimed::Skip,
@@ -190,6 +197,7 @@ fn child_place(place: &str, name: &str) -> String {
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     d: &Drive,
+    email: &str,
     batch: &Batch,
     items: &[DriveFile],
     dst: &Path,
@@ -299,7 +307,7 @@ pub fn run(
                         if skip(row) {
                             st.skipped.store(true, Ordering::Relaxed);
                         } else {
-                            match names.resolve_file(&dir, &raw_name, &file, &src_place, resolver, || skip(row)) {
+                            match names.resolve_file(email, &dir, &raw_name, &file, &src_place, resolver, || skip(row)) {
                                 Claimed::Cancel => st.skipped.store(true, Ordering::Relaxed),
                                 Claimed::Skip => {
                                     if is_top {
@@ -653,7 +661,7 @@ mod tests {
         let mut rows = Vec::new();
         let end = crate::transfers::End::local(&dst);
         let batch = crate::transfers::queue(&mut rows, None, crate::transfers::Op::Download, [(end.clone(), end)]);
-        let out = run(&d, &batch, std::slice::from_ref(&folder), &dst, "", 4, true, &Slots::new(4), None, &|_, _, _, _| Ok(()));
+        let out = run(&d, "", &batch, std::slice::from_ref(&folder), &dst, "", 4, true, &Slots::new(4), None, &|_, _, _, _| Ok(()));
         println!("{out:?}");
         let made: Vec<PathBuf> = walk(&dst);
         let p = &rows[0].progress;

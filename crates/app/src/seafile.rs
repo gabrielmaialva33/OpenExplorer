@@ -160,6 +160,7 @@ fn same(s: &mut State, pane: usize, request: u64) {
     p.loading = false;
     p.prune_selection();
     crate::drop_stale_rename(s, pane);
+    crate::adapt(s, pane);
 }
 
 fn locked(s: &mut State, pane: usize, request: u64, server: Server, repo_id: String, repo_name: String, loc: Location) {
@@ -391,7 +392,7 @@ const RETRY: f64 = 120.0;
 #[derive(Default)]
 pub struct Watch {
     away: bool,
-    locked: bool,
+    pub(crate) locked: bool,
     panes: [Option<Turn>; crate::layout::MAX_PANES],
 }
 
@@ -525,6 +526,8 @@ pub fn arrived(s: &mut State, a: Answer) {
         Answer::Quota { id, result } => match result {
             Ok(q) => {
                 s.servers.seafile_quotas.insert(id, Some(q));
+                // Its bar under Contas in the tree.
+                s.tree.version += 1;
             }
             Err(e) => openexplorer_gdrive::log(&format!("cota do Seafile {id}: {e}")),
         },
@@ -746,7 +749,7 @@ pub fn form(k: &Kit, f: &Form, banner: El, eye: El, close: fn(&mut State, &mut T
         .gap(8.0)
         .center_y()
         .child(rune::el().grow(1.0))
-        .child(Button::new(t!("common.cancel")).variant(ButtonVariant::Neutral).on_press_tx(close).build(k).cursor(Cursor::Pointer))
+        .child(Button::new(t!("common.cancel")).variant(ButtonVariant::Neutral).on_press(close).build(k).cursor(Cursor::Pointer))
         .child(connect);
     (inner, actions)
 }

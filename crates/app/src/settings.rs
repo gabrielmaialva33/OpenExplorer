@@ -148,6 +148,64 @@ impl TextRender {
     }
 }
 
+/// How a notch of a mouse wheel moves a list, in every window. A touchpad's or a free-spinning
+/// wheel's points move it at once whatever is chosen (Rune applies them directly).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WheelScroll {
+    /// The glide the app had before this choice: a critically damped 0.24 s spring (Rune's
+    /// `FastStart`), 7 % of a notch in the first 60 Hz frame and half of it in 64 ms.
+    Smooth,
+    /// No glide: each notch lands in the frame it comes.
+    Off,
+    /// [`FAST_WHEEL`]: a third of a notch in the first frame, as fast as RustyFiles' glide.
+    /// (serde wants that variant last.)
+    #[default]
+    #[serde(other)]
+    Fast,
+}
+
+/// An overdamped spring (ζ = 2.5) that follows the exponential ease-out RustyFiles gives a
+/// notch on Windows (τ = 40 ms) to within a few points of a notch in every frame: 33 % of it in
+/// the first 60 Hz frame, half in 28 ms, 95 % in 116 ms. A critically damped spring as quick at
+/// the start stops short (95 % in about 68 ms); one with the same half time starts at 26 %.
+pub const FAST_WHEEL: rune::Spring = rune::Spring::new(0.05, -0.6);
+
+impl WheelScroll {
+    pub const ALL: [WheelScroll; 3] = [WheelScroll::Fast, WheelScroll::Smooth, WheelScroll::Off];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WheelScroll::Fast => t!("settings.wheel_fast"),
+            WheelScroll::Smooth => t!("settings.wheel_smooth"),
+            WheelScroll::Off => t!("settings.wheel_off"),
+        }
+    }
+
+    /// Whether a notch glides at all.
+    pub fn glides(self) -> bool {
+        self != WheelScroll::Off
+    }
+
+    /// The spring a notch glides on (Off never uses it).
+    pub fn spring(self) -> rune::Spring {
+        match self {
+            WheelScroll::Smooth => rune::WheelCurve::FAST_START_SPRING,
+            WheelScroll::Fast | WheelScroll::Off => FAST_WHEEL,
+        }
+    }
+
+    pub fn curve(self) -> rune::WheelCurve {
+        rune::WheelCurve::Spring(self.spring())
+    }
+
+    /// Hands the choice to a window: its next notches follow it (Off also lands a glide under way;
+    /// a glide under way keeps its spring until the next notch).
+    pub fn apply(self, tx: &mut rune::Tx) {
+        tx.set_wheel_glide(self.glides());
+        tx.set_wheel_curve(self.curve());
+    }
+}
+
 /// Transfers at once: at least one, at most this many.
 pub const MAX_AT_ONCE: u8 = 10;
 
@@ -263,6 +321,10 @@ impl PaneLayout {
     }
 }
 
+fn yes() -> bool {
+    true
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -284,6 +346,14 @@ pub struct Settings {
     pub segmented_downloads: bool,
     /// Show hidden files and `.` dotfiles in local folders, servers and the navigation tree.
     pub show_hidden: bool,
+    /// Show files' extensions ("report.pdf") in the panes' lists. On by default, and for a
+    /// settings file from before the switch existed; off, a file shows as "report". Only the
+    /// lists: the address bar, the tree, dialogs and the transfers keep the whole name.
+    pub show_extensions: bool,
+    /// Adaptive layout: each folder opens in the layout last given to it by hand, and one never
+    /// given any in Grid when it holds mostly pictures and videos, Details otherwise. Off by
+    /// default: a pane keeps one layout everywhere.
+    pub adaptive_layout: bool,
     /// Remove finished transfers from the queue automatically once done. Off by default; kept
     /// under `auto_clear_completed` in JSON so older settings files with `clear_completed: true`
     /// adopt the new default instead of keeping finished rows hidden.
@@ -318,6 +388,8 @@ pub struct Settings {
     pub animate_selection: bool,
     /// Subtle alternating row stripes (zebra stripes) in the file list.
     pub zebra_stripes: bool,
+    /// How a mouse wheel's notch moves a list.
+    pub wheel_scroll: WheelScroll,
     /// Experimental (Windows): the window's content keeps up with a drag of its left or top
     /// edge (Rune's `ResizeSync::On`), from the next start.
     pub resize_sync: bool,
@@ -325,6 +397,20 @@ pub struct Settings {
     /// system's sidebar material (macOS) or blur (Wayland), from the next start. Windows has its
     /// Acrylic through `mica` and `material`.
     pub acrylic: bool,
+    /// Experimental: the main window as a file manager's, the panes' tabs in the title bar and
+    /// Contas, Sincronizar and Agendar in its ⋯ menu, in place of the row of those buttons.
+    pub explorer_mode: bool,
+    /// Opções › Geral › Abrir com o sistema, as last chosen: the system opens the app at login,
+    /// with `--autostart`. The switch shows what the system itself says ([`login_shown`]).
+    pub open_at_login: bool,
+    /// Opened by the system at login, the app starts hidden in the tray (Windows only).
+    pub start_in_tray: bool,
+    /// Closing the main window leaves the app in the tray (Windows only; see
+    /// `tray::close_to_tray`).
+    pub close_to_tray: bool,
+    /// Show desktop notifications when long transfers, folder syncs, or scheduled tasks finish or fail.
+    #[serde(default = "yes")]
+    pub system_notifications: bool,
 }
 
 impl Settings {
@@ -356,6 +442,8 @@ impl Default for Settings {
             downloads: 4,
             segmented_downloads: true,
             show_hidden: false,
+            show_extensions: true,
+            adaptive_layout: false,
             clear_completed: false,
             skip_recycle_bin: false,
             window: None,
@@ -370,9 +458,60 @@ impl Default for Settings {
             animate_zoom: true,
             animate_selection: true,
             zebra_stripes: true,
+            wheel_scroll: WheelScroll::Fast,
             resize_sync: false,
             acrylic: false,
+            explorer_mode: false,
+            open_at_login: false,
+            start_in_tray: false,
+            close_to_tray: false,
+            system_notifications: true,
         }
+    }
+}
+
+/// The login item: this program, opened with `--autostart` (macOS opens the app without it).
+fn login_item() -> rune::LoginItemOptions {
+    rune::LoginItemOptions::new().arg(crate::AUTOSTART)
+}
+
+/// Asks the system, off the window's thread, whether it opens the app at login.
+pub fn read_login_item(s: &crate::State) {
+    if cfg!(test) || rune::is_headless() || crate::in_scene() {
+        return;
+    }
+    crate::background(s, |emit| emit(crate::Msg::LoginItem { status: rune::login_item::status_with(&login_item()), error: None }));
+}
+
+/// Abrir com o sistema turned `on` or off: the choice kept, and the system asked off the window's
+/// thread to open the app at login or not. The switch moves at once; the answer corrects it.
+pub fn set_open_at_login(s: &mut crate::State, on: bool) {
+    s.settings.open_at_login = on;
+    if !crate::in_scene() {
+        s.settings.save();
+    }
+    s.login_item = Some(if on { rune::LoginItemStatus::Enabled } else { rune::LoginItemStatus::Disabled });
+    s.login_item_error = false;
+    // A scene opened in a window shows the switch move, and registers nothing.
+    if cfg!(test) || rune::is_headless() || crate::in_scene() {
+        return;
+    }
+    crate::background(s, move |emit| {
+        let options = login_item();
+        let (status, error) = match rune::login_item::set_enabled_with(on, &options) {
+            Ok(status) => (status, None),
+            Err(e) => (rune::login_item::status_with(&options), Some(e.to_string())),
+        };
+        emit(crate::Msg::LoginItem { status, error });
+    });
+}
+
+/// Whether Abrir com o sistema shows on: as the system says, when it says; else as last chosen.
+pub fn login_shown(s: &crate::State) -> bool {
+    use rune::LoginItemStatus::{Disabled, Enabled, RequiresApproval};
+    match s.login_item {
+        Some(status @ (Enabled | Disabled | RequiresApproval)) => status == Enabled,
+        _ => s.settings.open_at_login,
     }
 }
 
@@ -445,16 +584,18 @@ pub enum OptionsTab {
     Animations,
     Transfers,
     Cache,
+    Plugins,
     Logs,
     Experimental,
 }
 
 impl OptionsTab {
-    pub const ALL: [OptionsTab; 6] = [
+    pub const ALL: [OptionsTab; 7] = [
         OptionsTab::General,
         OptionsTab::Animations,
         OptionsTab::Transfers,
         OptionsTab::Cache,
+        OptionsTab::Plugins,
         OptionsTab::Logs,
         OptionsTab::Experimental,
     ];
@@ -465,6 +606,7 @@ impl OptionsTab {
             OptionsTab::Animations => t!("common.animations"),
             OptionsTab::Transfers => t!("common.transfers"),
             OptionsTab::Cache => "Cache",
+            OptionsTab::Plugins => t!("plugins.tab_label"),
             OptionsTab::Logs => "Logs",
             OptionsTab::Experimental => "Experimental",
         }
@@ -476,6 +618,7 @@ impl OptionsTab {
             OptionsTab::Animations => &crate::icons::OPT_ANIMATIONS,
             OptionsTab::Transfers => &crate::icons::OPT_TRANSFERS,
             OptionsTab::Cache => &crate::icons::OPT_CACHE,
+            OptionsTab::Plugins => &crate::icons::M_PLUGIN,
             OptionsTab::Logs => &crate::icons::OPT_LOGS,
             OptionsTab::Experimental => &crate::icons::OPT_EXPERIMENTAL,
         }
@@ -490,6 +633,8 @@ pub struct OptionsView {
     pub log_bytes: u64,
     /// The Cache page: what the caches take, and clearing them.
     pub cache: crate::caches::Page,
+    /// The Plugins page: active subtab, catalog search/filter, removal prompt.
+    pub plugins: crate::plugin_catalog::Page,
     /// The text of Transferências' Uploads simultâneos and Downloads simultâneos, as typed.
     pub uploads: TextEdit,
     pub downloads: TextEdit,
@@ -514,6 +659,7 @@ impl OptionsView {
             log_lines,
             log_bytes,
             cache: Default::default(),
+            plugins: Default::default(),
             uploads: TextEdit::default(),
             downloads: TextEdit::default(),
             menu: None,
@@ -586,6 +732,21 @@ mod tests {
         assert_eq!(back.material, Material::Acrylic);
     }
 
+    /// The wheel's choice comes back as saved; a file from before it, or with a choice this
+    /// version doesn't know, reads as the fast glide without losing the rest.
+    #[test]
+    fn the_wheel_choice_is_saved_and_read_back() {
+        assert_eq!(Settings::default().wheel_scroll, WheelScroll::Fast);
+        for w in WheelScroll::ALL {
+            let back: Settings = serde_json::from_str(&serde_json::to_string(&Settings { wheel_scroll: w, ..Settings::default() }).unwrap()).unwrap();
+            assert_eq!(back.wheel_scroll, w);
+        }
+        let old: Settings = serde_json::from_str(r#"{"theme": "Dark"}"#).unwrap();
+        assert_eq!((old.theme, old.wheel_scroll), (Theme::Dark, WheelScroll::Fast));
+        let later: Settings = serde_json::from_str(r#"{"theme": "Dark", "wheel_scroll": "Bouncy"}"#).unwrap();
+        assert_eq!((later.theme, later.wheel_scroll), (Theme::Dark, WheelScroll::Fast));
+    }
+
     #[test]
     fn settings_read_back_and_stay_in_bounds() {
         assert!(!Settings::default().clear_completed);
@@ -593,6 +754,10 @@ mod tests {
         // An older settings file with `clear_completed: true` adopts the new `false` default.
         let legacy: Settings = serde_json::from_str(r#"{"theme":"Dark","uploads":7,"show_hidden":true,"clear_completed":true}"#).unwrap();
         assert_eq!((legacy.theme, legacy.uploads, legacy.downloads, legacy.show_hidden, legacy.clear_completed, legacy.skip_recycle_bin), (Theme::Dark, 7, 4, true, false, false));
+        // Extensions show for a file from before their switch.
+        assert!(legacy.show_extensions);
+        // Adaptive layout stays off until turned on.
+        assert!(!legacy.adaptive_layout);
         // Enabling auto-clear under the current key persists across save/load round-trips.
         let auto_clear: Settings = serde_json::from_str(r#"{"auto_clear_completed":true}"#).unwrap();
         assert!(auto_clear.clear_completed);
@@ -620,6 +785,9 @@ mod tests {
         assert_eq!((four.pane_layout, four.pane_layout.count()), (PaneLayout::Four, 4));
         let unknown: Settings = serde_json::from_str(r#"{"pane_layout":"Six"}"#).unwrap();
         assert_eq!(unknown.pane_layout, PaneLayout::Two);
+        assert!(Settings::default().system_notifications);
+        assert!(serde_json::from_str::<Settings>("{}").unwrap().system_notifications);
+        assert!(!serde_json::from_str::<Settings>(r#"{"system_notifications":false}"#).unwrap().system_notifications);
     }
 
     #[test]
@@ -634,6 +802,7 @@ mod tests {
             ],
             log_bytes: 120,
             cache: Default::default(),
+            plugins: Default::default(),
             uploads: TextEdit::default(),
             downloads: TextEdit::default(),
             menu: None,

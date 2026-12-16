@@ -207,15 +207,7 @@ fn run_command(args: &[String]) -> i32 {
 }
 
 fn init_state() -> State {
-    let mut s = crate::init();
-    if !cfg!(test) {
-        openexplorer_i18n::set_locale(openexplorer_i18n::system_locale());
-    }
-    s.cache = crate::cache::Cache::memory_only();
-    s.history = crate::history::History::default();
-    s.settings.clear_completed = false;
-    s.settings.show_hidden = true;
-    s
+    crate::init_cli()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -892,7 +884,7 @@ fn parse_spec(raw: &str) -> PathSpec<'_> {
 #[derive(Clone, Debug)]
 enum RemoteKind {
     Drive { email: String },
-    Server(Server),
+    Server(Box<Server>),
 }
 
 #[derive(Clone, Debug)]
@@ -922,6 +914,8 @@ fn server_remote_name(sv: &Server) -> String {
         Protocol::Telegram => format!("telegram-{}", sv.name),
         Protocol::Seafile => format!("seafile-{}", sv.name),
         Protocol::Ftp | Protocol::Ftps | Protocol::Sftp | Protocol::Dav | Protocol::Davs => sv.name.clone(),
+        // Never a remote (see `collect_remotes`): shown as the place it's kept, by `display_location`.
+        Protocol::Crypt => format!("crypt-{}", sv.name),
     }
 }
 
@@ -934,11 +928,13 @@ fn collect_remotes(s: &State) -> Vec<Remote> {
             kind: RemoteKind::Drive { email: acc.email.clone() },
         });
     }
-    for sv in &s.servers.list {
+    // Not the encrypted folders, as on the Accounts page: they're reached through the folders
+    // that hold them (see `server_place`).
+    for sv in s.servers.list.iter().filter(|sv| !crate::ui::is_encrypted(sv)) {
         out.push(Remote {
             name: server_remote_name(sv),
             service: server_service(sv),
-            kind: RemoteKind::Server(sv.clone()),
+            kind: RemoteKind::Server(Box::new(sv.clone())),
         });
     }
     out
@@ -959,7 +955,8 @@ fn encode_address_path(path: &str) -> String {
 }
 
 /// Builds the address-bar text for `server` + `rel_path`, and resolves it through
-/// `servers::parse_address` + `servers::reach` against that single server.
+/// `servers::parse_address` + `servers::reach` against that single server, as stored there:
+/// use [`server_place`], which goes into an encrypted folder kept on the way.
 fn server_location(server: &Server, rel_path: &str, raw_spec: &str) -> Result<Location, String> {
     let root = servers::address_text(&servers::folder(server, Vec::new()));
     let clean = rel_path.trim_matches('/');
@@ -970,7 +967,56 @@ fn server_location(server: &Server, rel_path: &str, raw_spec: &str) -> Result<Lo
         if root.ends_with('/') { format!("{root}{encoded}") } else { format!("{root}/{encoded}") }
     };
     let parsed = servers::parse_address(&full).ok_or_else(|| tr!("cli.invalid_remote_address", path = raw_spec))?;
-    servers::reach(std::slice::from_ref(server), &parsed).map_err(|e| if e.is_empty() { tr!("cli.invalid_remote_address", path = raw_spec) } else { e })
+    let loc = servers::reach(std::slice::from_ref(server), &parsed).map_err(|e| if e.is_empty() { tr!("cli.invalid_remote_address", path = raw_spec) } else { e })?;
+    // A `.` step is the folder it's in; a `..` one is refused, for the path to be the one
+    // matched against the encrypted folders kept on the server (a server would climb it).
+    let Location::Server { server, path, find } = loc else { return Ok(loc) };
+    if path.iter().any(|step| step == "..") {
+        return Err(tr!("cli.invalid_remote_address", path = raw_spec));
+    }
+    Ok(Location::Server { server, path: path.into_iter().filter(|step| step != ".").collect(), find })
+}
+
+/// [`server_location`] in the encrypted folder kept there or above it, if there's one, as the
+/// app's panes go (`encrypted::opened`), with the server it's on and the steps below that
+/// server's folder. Those come from the location, never from the account holding it, so the
+/// encrypted folder's files are read and written through its encryption, under their real names.
+fn server_place(s: &State, server: &Server, rel_path: &str, raw_spec: &str) -> Result<(Location, Server, Vec<String>), String> {
+    split_place(opened_typed(s, server_location(server, rel_path, raw_spec)?, raw_spec)?, raw_spec)
+}
+
+/// `encrypted::opened` for a path typed here. One that names a kept encrypted folder with other
+/// capitals is refused: most servers would take it for that folder, and put what's sent there
+/// unencrypted among its files.
+fn opened_typed(s: &State, loc: Location, raw_spec: &str) -> Result<Location, String> {
+    let to = crate::encrypted::opened(s, loc.clone());
+    if to != loc {
+        return Ok(to);
+    }
+    let Location::Server { server, path, .. } = &loc else { return Ok(to) };
+    let lower = |steps: &[String]| steps.iter().map(|step| step.to_lowercase()).collect::<Vec<_>>();
+    let typed = lower(path);
+    match s.servers.list.iter().find(|f| crate::ui::is_encrypted(f) && f.base_id == server.id && typed.starts_with(&lower(&f.base_path))) {
+        Some(f) => Err(tr!("cli.encrypted_folder_spelled_differently", path = raw_spec, kept = server_spec(f, &[]))),
+        None => Ok(to),
+    }
+}
+
+fn split_place(loc: Location, raw_spec: &str) -> Result<(Location, Server, Vec<String>), String> {
+    let Location::Server { server, path, .. } = &loc else {
+        return Err(tr!("cli.invalid_remote_address", path = raw_spec));
+    };
+    let (server, path) = (Server::clone(server), path.clone());
+    Ok((loc, server, path))
+}
+
+/// The server and steps where a server location's files are stored: an encrypted folder's are
+/// on the account that holds it, below its folder there.
+fn stored_place(server: &Server, path: &[String]) -> (String, Vec<String>) {
+    match server.base.as_deref().filter(|_| crate::ui::is_encrypted(server)) {
+        Some(base) => (base.id.clone(), server.base_path.iter().chain(path).cloned().collect()),
+        None => (server.id.clone(), path.to_vec()),
+    }
 }
 
 fn current_local() -> Result<Location, String> {
@@ -1277,11 +1323,7 @@ fn resolve_source(s: &mut State, raw: &str) -> Result<ResolvedSource, String> {
                     }
                 }
                 RemoteKind::Server(server) => {
-                    let loc = server_location(&server, path, raw)?;
-                    let segs = match &loc {
-                        Location::Server { path, .. } => path.clone(),
-                        _ => Vec::new(),
-                    };
+                    let (loc, server, segs) = server_place(s, &server, path, raw)?;
                     if segs.is_empty() {
                         let entries = list_pane(s, loc.clone())?;
                         return Ok(ResolvedSource { loc, items: entries, is_dir: true });
@@ -1314,7 +1356,7 @@ fn resolve_source(s: &mut State, raw: &str) -> Result<ResolvedSource, String> {
 fn display_location(loc: &Location) -> String {
     match loc {
         Location::Local(dir) => dir.display().to_string(),
-        Location::Server { server, path, .. } => format!("{}:{}", server_remote_name(server), path.join("/")),
+        Location::Server { server, path, .. } => server_spec(server, path),
         Location::Drive { email, space, path } => {
             let mut parts: Vec<&str> = Vec::new();
             if let Space::Shared { name, .. } = space {
@@ -1328,13 +1370,22 @@ fn display_location(loc: &Location) -> String {
     }
 }
 
+/// `remote:path` for `path` of `server`: an encrypted folder's as the place it's kept, which
+/// typed back leads in again (as its address does, see `servers::address_text`).
+fn server_spec(server: &Server, path: &[String]) -> String {
+    match server.base.as_deref().filter(|_| crate::ui::is_encrypted(server)) {
+        Some(base) => server_spec(base, &server.base_path.iter().chain(path).cloned().collect::<Vec<_>>()),
+        None => format!("{}:{}", server_remote_name(server), path.join("/")),
+    }
+}
+
 fn display_item(parent: &Location, entry: &Entry) -> String {
     match parent {
         Location::Local(dir) => dir.join(&entry.name).display().to_string(),
         Location::Server { server, path, .. } => {
             let mut segs = path.clone();
             segs.push(entry.name.clone());
-            format!("{}:{}", server_remote_name(server), segs.join("/"))
+            server_spec(server, &segs)
         }
         Location::Drive { email, space, path } => {
             let mut parts: Vec<&str> = Vec::new();
@@ -1400,11 +1451,13 @@ fn check_dest_relation(from_loc: &Location, src_is_dir: bool, dest_loc: &Locatio
                 return Err(t!("cli.dest_inside_source").into());
             }
         }
-        (Location::Server { server: a, path: src, .. }, Location::Server { server: b, path: dst, .. }) if a.id == b.id => {
-            if src == dst {
+        // Where each side's files are stored: an encrypted folder's, in the folder holding it.
+        (Location::Server { server: a, path: src, .. }, Location::Server { server: b, path: dst, .. }) => {
+            let ((a, src), (b, dst)) = (stored_place(a, src), stored_place(b, dst));
+            if a == b && src == dst {
                 return Err(t!("cli.same_source_and_dest").into());
             }
-            if src_is_dir && dst.len() > src.len() && dst[..src.len()] == src[..] {
+            if a == b && src_is_dir && dst.len() > src.len() && dst[..src.len()] == src[..] {
                 return Err(t!("cli.dest_inside_source").into());
             }
         }
@@ -1497,14 +1550,17 @@ fn resolve_item(s: &mut State, raw: &str) -> Result<(Location, Entry), String> {
                     }
                 }
                 RemoteKind::Server(server) => {
-                    let loc = server_location(&server, path, raw)?;
-                    let segs = match &loc {
-                        Location::Server { path, .. } => path.clone(),
-                        _ => Vec::new(),
-                    };
-                    if segs.is_empty() {
+                    // The item's folder goes into an encrypted folder kept there, not the item:
+                    // one named itself is an item of the folder holding it, as its row in a pane
+                    // is, and is deleted or moved with what follows it (`encrypted::deleting`).
+                    let (_, _, mut segs) = split_place(server_location(&server, path, raw)?, raw)?;
+                    // Named with other capitals, refused all the same (see `opened_typed`).
+                    opened_typed(s, servers::folder(&server, segs.clone()), raw)?;
+                    let Some(last) = segs.pop() else {
                         return Err(tr!("cli.cant_delete_root", path = raw));
-                    }
+                    };
+                    let (_, server, mut segs) = split_place(opened_typed(s, servers::folder(&server, segs), raw)?, raw)?;
+                    segs.push(last);
                     let full = server.path(&segs);
                     let Some(item) = servers::with(&s.servers.pool, &server, |c| c.stat(&full))? else {
                         return Err(tr!("cli.path_not_found", path = raw));
@@ -1612,11 +1668,7 @@ fn validate_dest(s: &mut State, from_loc: &Location, src_is_dir: bool, dest: &st
                     Ok(format!("gdrive-{email}:{}", path.trim_matches('/')))
                 }
                 RemoteKind::Server(server) => {
-                    let loc = server_location(&server, path, dest)?;
-                    let segs = match &loc {
-                        Location::Server { path, .. } => path.clone(),
-                        _ => Vec::new(),
-                    };
+                    let (loc, server, segs) = server_place(s, &server, path, dest)?;
                     if !segs.is_empty() {
                         let full = server.path(&segs);
                         if let Some(item) = servers::with(&s.servers.pool, &server, |c| c.stat(&full))?
@@ -1713,11 +1765,14 @@ fn ensure_drive_folder(s: &mut State, email: &str, rel_path: &str, raw: &str) ->
 }
 
 fn ensure_server_folder(s: &mut State, server: &Server, rel_path: &str, raw: &str) -> Result<Location, String> {
-    let loc = server_location(server, rel_path, raw)?;
-    let segs = match &loc {
-        Location::Server { path, .. } => path.clone(),
-        _ => Vec::new(),
-    };
+    let (loc, server, segs) = server_place(s, server, rel_path, raw)?;
+    let server = &server;
+    // An encrypted folder is read before anything is written in it, as a pane reads it: a
+    // password missing here, or one that no longer opens it, is said now, never as an
+    // interrupted transfer or files written with a password its others don't share.
+    if crate::ui::is_encrypted(server) {
+        servers::with(&s.servers.pool, server, |c| c.list(&server.path(&[])).map(drop))?;
+    }
     if segs.is_empty() {
         return Ok(loc);
     }
@@ -1809,11 +1864,7 @@ fn resolve_listing_target(s: &mut State, raw: &str) -> Result<ListingTarget, Str
                     }
                 }
                 RemoteKind::Server(server) => {
-                    let loc = server_location(&server, path, raw)?;
-                    let segs = match &loc {
-                        Location::Server { path, .. } => path.clone(),
-                        _ => Vec::new(),
-                    };
+                    let (loc, server, segs) = server_place(s, &server, path, raw)?;
                     if segs.is_empty() {
                         return Ok(ListingTarget::Dir(loc));
                     }
@@ -2102,7 +2153,18 @@ struct AboutQuota {
 fn cmd_about(s: &mut State, raw: &str, json: bool, out: &mut dyn Write) -> Result<(), String> {
     let remote = match parse_spec(raw) {
         PathSpec::Remote { name, .. } => find_remote(s, name)?,
-        PathSpec::Local(_) => return Err(t!("cli.about_not_supported").into()),
+        // The disk holding a local path, as rclone's local backend: what the window's Este
+        // Computador shows.
+        PathSpec::Local(path) => {
+            let at = std::path::Path::new(path);
+            if !at.exists() {
+                return Err(tr!("cli.path_not_found", path));
+            }
+            // A file: the folder holding it, which Windows asks for.
+            let dir = if at.is_dir() { at } else { at.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new(".")) };
+            let sp = crate::mounts::space(dir).ok_or_else(|| tr!("cli.disk_space_unknown", path))?;
+            return print_about(AboutQuota { total: Some(sp.total), used: Some(sp.total.saturating_sub(sp.free)), free: Some(sp.free), trashed: None }, json, out);
+        }
     };
     let quota = match remote.kind {
         RemoteKind::Drive { email } => {
@@ -2146,13 +2208,18 @@ fn cmd_about(s: &mut State, raw: &str, json: bool, out: &mut dyn Write) -> Resul
                     trashed: None,
                 }
             }
-            // Named one by one, so a new protocol doesn't build until someone decides here.
-            Protocol::B2 | Protocol::Telegram | Protocol::Ftp | Protocol::Ftps | Protocol::Sftp | Protocol::Dav | Protocol::Davs => {
+            // Named one by one, so a new protocol doesn't build until someone decides here. An
+            // encrypted folder (Crypt) is never a remote: `find_remote` leaves it out.
+            Protocol::B2 | Protocol::Telegram | Protocol::Ftp | Protocol::Ftps | Protocol::Sftp | Protocol::Dav | Protocol::Davs | Protocol::Crypt => {
                 return Err(t!("cli.about_not_supported").into());
             }
         },
     };
+    print_about(quota, json, out)
+}
 
+/// `about`'s answer: rows of total, used, free and trashed, or one JSON object in bytes.
+fn print_about(quota: AboutQuota, json: bool, out: &mut dyn Write) -> Result<(), String> {
     if json {
         let encoded = serde_json::to_string(&quota).map_err(|e| e.to_string())?;
         let _ = writeln!(out, "{encoded}");
@@ -2290,6 +2357,9 @@ struct SyncTotals {
     deleted: usize,
     /// Destination files newer than the source, left as they are (`--update`).
     kept: usize,
+    /// Destination items whose name differs from the source's only in letter case, not deleted
+    /// (see [`case_only_twins`]).
+    case_kept: usize,
     errors: usize,
 }
 
@@ -2303,6 +2373,7 @@ struct SyncStatsJson {
     replaced: usize,
     deleted: usize,
     kept: usize,
+    case_kept: usize,
     errors: usize,
 }
 
@@ -2318,6 +2389,7 @@ fn emit_sync_totals(out: &mut dyn Write, err: &mut dyn Write, json: bool, update
             replaced: st.replaced,
             deleted: st.deleted,
             kept: st.kept,
+            case_kept: st.case_kept,
             errors: st.errors,
         };
         if let Ok(encoded) = serde_json::to_string(&payload) {
@@ -2333,6 +2405,9 @@ fn emit_sync_totals(out: &mut dyn Write, err: &mut dyn Write, json: bool, update
         tr!("cli.stats_sync_counts", copied = st.copied, replaced = st.replaced, deleted = st.deleted, errors = st.errors)
     };
     let _ = writeln!(err, "{line}");
+    if st.case_kept > 0 {
+        let _ = writeln!(err, "{}", tn!("cli.stats_sync_case_kept", st.case_kept));
+    }
     let _ = writeln!(err, "{}", tr!("cli.stats_elapsed", elapsed = format_elapsed(st.elapsed)));
 }
 
@@ -2345,6 +2420,133 @@ fn sync_dry_run_summary(copied: usize, replaced: usize, deleted: usize, kept: us
     } else {
         tr!("cli.dry_run_sync_summary", copied, replaced, deleted, size)
     }
+}
+
+/// What `sync` changes in the engine's plan for paths that differ only in letter case. The
+/// engine pairs such names where it knows a side ignores case (Windows and macOS disks,
+/// OneDrive, Dropbox, Telegram), and then this finds nothing. It takes every other server for
+/// one that tells case apart, but an FTP, SFTP or WebDAV server on Windows doesn't: there
+/// `Docs/a.txt` (only the source's) and `docs/a.txt` (only the destination's) would be a copy
+/// and a deletion of the same item, and a link spelled otherwise would not be seen as one.
+#[derive(Default)]
+struct CaseTwins {
+    /// The destination's items kept for a source path spelled otherwise (their twin), as
+    /// `(destination row, source row)`: each is said, and counted as `case_kept`.
+    kept: Vec<(usize, usize)>,
+    /// The rows switched off, never run: the kept items' deletions, twin copies with nothing to
+    /// do, and whatever is at or under a link on the other side.
+    off: Vec<usize>,
+    /// The copies that replace their twin: replacements, not copies.
+    replaces: HashSet<usize>,
+    /// Twin files `--update` keeps for being newer at the destination.
+    newer_kept: usize,
+}
+
+/// What the engine decides for a file both sides have, from its dates and sizes, as
+/// `sync::decide_by_time` does (the same [`sync::TIME_TOLERANCE`]).
+fn twin_file_action(l: &sync::SideMeta, r: &sync::SideMeta, rules: &sync::SyncRules) -> SyncAction {
+    match (l.modified, r.modified) {
+        (Some(lm), Some(rm)) if lm > rm + sync::TIME_TOLERANCE => rules.left_newer.to_sync_action(),
+        (Some(lm), Some(rm)) if rm > lm + sync::TIME_TOLERANCE => rules.right_newer.to_sync_action(),
+        _ if l.size != r.size => rules.left_newer.to_sync_action(),
+        _ => SyncAction::None,
+    }
+}
+
+/// Pairs what the engine took for two items where the destination ignores letter case, as it
+/// pairs one name spelled alike on both sides:
+/// - a destination item and a source path only the source has: one item. Its deletion is
+///   switched off. Two folders have nothing to do; two files are decided by date and size
+///   under the run's rules (a replacement, nothing, or kept by `--update`). A file against a
+///   folder keeps its copy, which fails onto the other kind, so nothing is deleted after it.
+/// - a link on one side: nothing at or under the other side's path is copied or deleted, as
+///   under a link spelled alike (said by the link's notice).
+///
+/// On the computer the disk decides, as [`dest_has_name`] lets it: the source's spelling finds
+/// the destination's item only where case is ignored. On a server names compare as
+/// [`names_match`] does. Google Drive keeps names apart by case, and nothing changes there.
+fn case_twins(dest: &Location, rows: &[sync::CompareRow], rules: &sync::SyncRules) -> CaseTwins {
+    let mut twins = CaseTwins::default();
+    let local_root = match dest {
+        Location::Local(root) => Some(root),
+        Location::Server { .. } => None,
+        _ => return twins,
+    };
+    let same_item = |src_spelling: &str| local_root.is_none_or(|root| std::fs::symlink_metadata(local_child(root, src_spelling)).is_ok());
+    // A link is a filtered row with no filtered row above it (under it is what the other side
+    // holds there).
+    let filtered: HashSet<&str> = rows.iter().filter(|r| r.status == RowStatus::Filtered).map(|r| r.rel_path.as_str()).collect();
+    let is_link = |r: &sync::CompareRow| {
+        r.status == RowStatus::Filtered && !r.rel_path.match_indices('/').any(|(at, _)| filtered.contains(&r.rel_path[..at]))
+    };
+    let mut src_links: HashMap<String, &str> = HashMap::new();
+    let mut dest_links: HashSet<String> = HashSet::new();
+    let mut src_only: HashMap<String, usize> = HashMap::new();
+    for r in rows {
+        let folded = r.rel_path.to_lowercase();
+        match (&r.left, &r.right) {
+            (Some(_), None) if is_link(r) => {
+                src_links.insert(folded, r.rel_path.as_str());
+            }
+            (None, Some(_)) if is_link(r) => {
+                dest_links.insert(folded);
+            }
+            (Some(_), None) if r.status != RowStatus::Filtered => {
+                src_only.insert(folded, r.id);
+            }
+            _ => {}
+        }
+    }
+    let planned = |r: &sync::CompareRow| r.enabled && r.action != SyncAction::None;
+    for r in rows.iter().filter(|r| planned(r)) {
+        let segs: Vec<&str> = r.rel_path.split('/').collect();
+        let folded: Vec<String> = segs.iter().map(|seg| seg.to_lowercase()).collect();
+        match r.action {
+            // Into a destination link spelled otherwise: it would write where the link points.
+            SyncAction::CopyRight => {
+                if (1..=segs.len()).any(|k| dest_links.contains(&folded[..k].join("/")) && same_item(&segs[..k].join("/"))) {
+                    twins.off.push(r.id);
+                }
+            }
+            SyncAction::DeleteRight => {
+                // At or under what is a link at the source: the source read nothing there.
+                if (1..=segs.len()).any(|k| src_links.get(&folded[..k].join("/")).is_some_and(|link| same_item(link))) {
+                    twins.off.push(r.id);
+                    continue;
+                }
+                let Some(&twin_id) = src_only.get(&folded.join("/")) else { continue };
+                let twin = &rows[twin_id];
+                if !same_item(&twin.rel_path) {
+                    continue;
+                }
+                twins.kept.push((r.id, twin_id));
+                twins.off.push(r.id);
+                if twin.is_dir != r.is_dir || !planned(twin) || twin.action != SyncAction::CopyRight {
+                    continue;
+                }
+                let (Some(l), Some(dm)) = (&twin.left, &r.right) else { continue };
+                if twin.is_dir {
+                    twins.off.push(twin_id);
+                } else if twin_file_action(l, dm, rules) == SyncAction::CopyRight {
+                    twins.replaces.insert(twin_id);
+                } else {
+                    twins.off.push(twin_id);
+                    if let (Some(lm), Some(rm)) = (l.modified, dm.modified)
+                        && rm > lm + sync::TIME_TOLERANCE
+                    {
+                        twins.newer_kept += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // Switched off once each: a second switch would put it back on.
+    twins.off.sort_unstable();
+    twins.off.dedup();
+    let off = &twins.off;
+    twins.replaces.retain(|id| off.binary_search(id).is_err());
+    twins
 }
 
 /// `sync --dry-run` to a destination that isn't there yet: the source alone is read, with the
@@ -2482,11 +2684,33 @@ fn cmd_sync(s: &mut State, source: &str, dest: &str, opts: SyncOpts, out: &mut d
 
     let shown = |r: &sync::CompareRow| if r.is_dir { format!("{}/", r.rel_path) } else { r.rel_path.clone() };
 
+    // Where the destination ignores letter case, a name spelled otherwise than at the source
+    // is the same item: deleting it would lose what was just copied onto it, replacing it
+    // could overwrite what `--update` keeps, and a link spelled otherwise would be written
+    // through. Those rows are switched off and never run; see [`case_twins`].
+    let twins = case_twins(&dest_loc, &s.sync.rows, &s.sync.options.effective_rules());
+    for &(id, twin_id) in &twins.kept {
+        let (row, twin) = (&s.sync.rows[id], &s.sync.rows[twin_id]);
+        let (path, source) = (shown(row), shown(twin));
+        // A file and a folder are not compared: the source's copy fails onto the other kind
+        // and is said as an error, and then nothing is deleted.
+        let notice = if row.is_dir == twin.is_dir {
+            tr!("cli.notice_case_kept", path, source)
+        } else {
+            tr!("cli.notice_case_kept_other_kind", path, source)
+        };
+        let _ = writeln!(err, "{notice}");
+    }
+    for &id in &twins.off {
+        s.sync.toggle(id);
+    }
+
     let planned = |r: &&sync::CompareRow| r.enabled && r.action != SyncAction::None;
     let copy_ids: Vec<usize> = s.sync.rows.iter().filter(planned).filter(|r| r.action == SyncAction::CopyRight).map(|r| r.id).collect();
     let delete_ids: Vec<usize> = s.sync.rows.iter().filter(planned).filter(|r| r.action == SyncAction::DeleteRight).map(|r| r.id).collect();
+    let replaces = |id: usize, row: &sync::CompareRow| row.right.is_some() || twins.replaces.contains(&id);
 
-    let kept = s
+    let kept_newer = s
         .sync
         .rows
         .iter()
@@ -2496,6 +2720,8 @@ fn cmd_sync(s: &mut State, source: &str, dest: &str, opts: SyncOpts, out: &mut d
             _ => false,
         })
         .count();
+    let kept = kept_newer + twins.newer_kept;
+    let case_kept = twins.kept.len();
     let for_good: Vec<bool> = delete_ids.iter().map(|&id| sync_deletes_for_good(s, &dest_loc, &s.sync.rows[id].rel_path)).collect();
     let permanent_count = for_good.iter().filter(|&&p| p).count();
     if permanent_count > 0 && !opts.permanent {
@@ -2511,7 +2737,7 @@ fn cmd_sync(s: &mut State, source: &str, dest: &str, opts: SyncOpts, out: &mut d
         for &id in &copy_ids {
             let row = &s.sync.rows[id];
             bytes += row.copied_bytes();
-            if row.right.is_some() {
+            if replaces(id, row) {
                 replaced += 1;
                 let _ = writeln!(out, "{}", tr!("cli.dry_run_sync_replace", path = shown(row)));
             } else {
@@ -2532,6 +2758,9 @@ fn cmd_sync(s: &mut State, source: &str, dest: &str, opts: SyncOpts, out: &mut d
             let _ = writeln!(out, "{line}");
         }
         let _ = writeln!(out, "{}", sync_dry_run_summary(copied, replaced, delete_ids.len(), kept, bytes, opts.update));
+        if case_kept > 0 {
+            let _ = writeln!(out, "{}", tn!("cli.stats_sync_case_kept", case_kept));
+        }
         return Ok(true);
     }
 
@@ -2541,7 +2770,7 @@ fn cmd_sync(s: &mut State, source: &str, dest: &str, opts: SyncOpts, out: &mut d
             let _ = writeln!(err, "{}", t!("cli.sync_nothing_to_do"));
         }
         if opts.json || kept > 0 {
-            emit_sync_totals(out, err, opts.json, opts.update, &SyncTotals { kept, ..SyncTotals::default() });
+            emit_sync_totals(out, err, opts.json, opts.update, &SyncTotals { kept, case_kept, ..SyncTotals::default() });
         }
         return Ok(true);
     }
@@ -2574,7 +2803,7 @@ fn cmd_sync(s: &mut State, source: &str, dest: &str, opts: SyncOpts, out: &mut d
     }
     let elapsed = started.elapsed();
 
-    let mut totals = SyncTotals { elapsed, kept, ..SyncTotals::default() };
+    let mut totals = SyncTotals { elapsed, kept, case_kept, ..SyncTotals::default() };
     // The deletions left switched off because a copy failed are said above, not errors.
     let ran = if copies_ok { delete_ids.as_slice() } else { &[] };
     for &id in copy_ids.iter().chain(ran) {
@@ -2582,7 +2811,7 @@ fn cmd_sync(s: &mut State, source: &str, dest: &str, opts: SyncOpts, out: &mut d
         match (&row.status, row.action) {
             (RowStatus::Done, SyncAction::CopyRight) => {
                 totals.bytes += row.copied_bytes();
-                if row.right.is_some() {
+                if replaces(id, row) {
                     totals.replaced += 1;
                 } else {
                     totals.copied += 1;
@@ -2801,18 +3030,77 @@ fn dest_existing_info(s: &mut State, dest_loc: &Location, items: &[Entry], need_
         return Ok(vec![DestExisting::None; items.len()]);
     }
     match dest_loc {
-        Location::Local(dir) => Ok(items
-            .iter()
-            .map(|e| {
-                let meta = std::fs::metadata(dir.join(&e.name))
-                    .or_else(|_| std::fs::metadata(dir.join(crate::ops::windows_name(&e.name))));
-                match meta {
-                    Ok(m) if m.is_dir() => DestExisting::Dir,
-                    Ok(_) => DestExisting::File,
-                    Err(_) => DestExisting::None,
+        Location::Local(dir) => {
+            // Read `dir` once when probing many items and `dir` isn't huge (zero per-item stats on
+            // fresh/small destinations); fall back to per-item `metadata` on large destinations.
+            let dir_map: Option<HashMap<String, DestExisting>> = if items.len() >= 16 {
+                let limit = items.len().saturating_mul(4);
+                let mut map = HashMap::new();
+                let mut ok = true;
+                match std::fs::read_dir(dir) {
+                    Ok(entries) => {
+                        for entry in entries {
+                            let Ok(entry) = entry else {
+                                ok = false;
+                                break;
+                            };
+                            if map.len() >= limit {
+                                ok = false;
+                                break;
+                            }
+                            let key = crate::ops::path_key(std::path::Path::new(&entry.file_name()));
+                            let kind = match entry.file_type() {
+                                Ok(ft) if ft.is_symlink() => match std::fs::metadata(entry.path()) {
+                                    Ok(m) if m.is_dir() => DestExisting::Dir,
+                                    Ok(_) => DestExisting::File,
+                                    Err(_) => DestExisting::None,
+                                },
+                                Ok(ft) if ft.is_dir() => DestExisting::Dir,
+                                Ok(_) => DestExisting::File,
+                                Err(_) => DestExisting::None,
+                            };
+                            map.insert(key, kind);
+                        }
+                    }
+                    Err(_) => ok = false,
                 }
-            })
-            .collect()),
+                ok.then_some(map)
+            } else {
+                None
+            };
+            Ok(items
+                .iter()
+                .map(|e| {
+                    if let Some(map) = &dir_map {
+                        let key = crate::ops::path_key(std::path::Path::new(&e.name));
+                        if let Some(&kind) = map.get(&key) {
+                            return kind;
+                        }
+                        let win = crate::ops::windows_name(&e.name);
+                        if win != e.name {
+                            let win_key = crate::ops::path_key(std::path::Path::new(&win));
+                            if let Some(&kind) = map.get(&win_key) {
+                                return kind;
+                            }
+                        }
+                        return DestExisting::None;
+                    }
+                    let meta = std::fs::metadata(dir.join(&e.name)).or_else(|_| {
+                        let win = crate::ops::windows_name(&e.name);
+                        if win == e.name {
+                            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+                        } else {
+                            std::fs::metadata(dir.join(win))
+                        }
+                    });
+                    match meta {
+                        Ok(m) if m.is_dir() => DestExisting::Dir,
+                        Ok(_) => DestExisting::File,
+                        Err(_) => DestExisting::None,
+                    }
+                })
+                .collect())
+        }
         Location::Server { .. } => {
             let map: HashMap<String, bool> = list_pane(s, dest_loc.clone())?
                 .into_iter()
@@ -3079,6 +3367,7 @@ impl TransferRunResult {
 }
 
 fn apply_transfer_limit(s: &mut State, transfers: Option<u8>) {
+    s.local_transfers_cap = transfers.map(|n| usize::from(n).max(1));
     if let Some(n) = transfers {
         s.settings.uploads = n;
         s.settings.downloads = n;
@@ -3099,6 +3388,16 @@ fn run_transfer_locs(
 ) -> Result<TransferRunResult, String> {
     let (transfers_used, connections, connections_num) = concurrency_used(s, &from_loc, &dest_loc);
     let started = Instant::now();
+    let local_transfers = |mode: ClipMode| match (&from_loc, &dest_loc) {
+        (Location::Local(src_dir), Location::Local(dst)) if items.is_empty() => {
+            crate::ops::copy_threads_for_folders(mode == ClipMode::Cut, &[src_dir.as_path()], dst, s.local_transfers_cap)
+        }
+        (Location::Local(_) | Location::Found(_), Location::Local(dst)) => {
+            let sources: Vec<PathBuf> = items.iter().filter_map(|e| from_loc.local_path(e)).collect();
+            crate::ops::copy_threads_capped(mode == ClipMode::Cut, &sources, dst, s.local_transfers_cap)
+        }
+        _ => transfers_used,
+    };
     if items.is_empty() {
         return Ok(TransferRunResult {
             bytes: 0,
@@ -3108,12 +3407,21 @@ fn run_transfer_locs(
             partly_moved: 0,
             errors: 0,
             elapsed: started.elapsed(),
-            transfers: transfers_used,
+            transfers: local_transfers(opts.mode),
             connections,
             connections_num,
         });
     }
 
+    // As the app does (see `actions::copies_instead`), said here and counted as a copy.
+    let mut opts = opts;
+    if actions::copies_instead(s, opts.mode, &from_loc, &items, &dest_loc) {
+        opts.mode = ClipMode::Copy;
+        let _ = writeln!(err, "{}", t!("encrypted.copying_not_moving_it_holds"));
+    }
+    // A local copy or move goes as many files at once as its disks take, capped by `--transfers`
+    // when given (see `local_transfer`).
+    let transfers_used = local_transfers(opts.mode);
     let existed = dest_existing_info(s, &dest_loc, &items, opts.update)?;
     let before = s.transfers.len();
     s.status.clear();
@@ -3143,6 +3451,11 @@ fn run_transfer_locs(
     let conflict_choice = if opts.update { Choice::ReplaceNewer } else { Choice::Skip };
     let mut clash_renamed: HashMap<String, String> = HashMap::new();
 
+    let poll_interval = if opts.verbose || opts.progress {
+        Duration::from_millis(10)
+    } else {
+        Duration::from_millis(50)
+    };
     STOPPABLE.store(true, Ordering::SeqCst);
     loop {
         crate::poll(s, started.elapsed().as_secs_f64(), &mut tx);
@@ -3187,7 +3500,7 @@ fn run_transfer_locs(
             break;
         }
         progress_line.maybe_draw(&rows, started, false, err);
-        std::thread::sleep(Duration::from_millis(10));
+        crate::poll_wait(s, started.elapsed().as_secs_f64(), &mut tx, poll_interval);
     }
     STOPPABLE.store(false, Ordering::SeqCst);
 
@@ -3201,10 +3514,7 @@ fn run_transfer_locs(
     // speedtest cleanup) don't mistake this transfer's status message for their own.
     let drain_started = Instant::now();
     while s.status.is_empty() && s.status_alert.is_empty() && drain_started.elapsed() < Duration::from_secs(2) {
-        crate::poll(s, started.elapsed().as_secs_f64(), &mut tx);
-        if s.status.is_empty() && s.status_alert.is_empty() {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        crate::poll_wait(s, started.elapsed().as_secs_f64(), &mut tx, Duration::from_millis(50));
     }
     let still_dirs = remaining_source_dirs(s, opts.mode, &from_loc, &rows);
     for row in &mut rows {
@@ -3433,11 +3743,7 @@ fn existing_folder_loc(s: &mut State, raw: &str) -> Result<Option<Location>, Str
                     }
                 }
                 RemoteKind::Server(server) => {
-                    let loc = server_location(&server, path, raw)?;
-                    let segs = match &loc {
-                        Location::Server { path, .. } => path.clone(),
-                        _ => Vec::new(),
-                    };
+                    let (loc, server, segs) = server_place(s, &server, path, raw)?;
                     if segs.is_empty() {
                         return Ok(Some(loc));
                     }
@@ -3548,7 +3854,7 @@ fn cmd_transfer_to(s: &mut State, source: &str, dest: &str, opts: TransferOpts, 
             PathSpec::Remote { name, path } => {
                 let remote = find_remote(s, name)?;
                 match remote.kind {
-                    RemoteKind::Server(sv) => server_location(&sv, path, &dest_parent_spec)?,
+                    RemoteKind::Server(sv) => server_place(s, &sv, path, &dest_parent_spec)?.0,
                     RemoteKind::Drive { email } => Location::Drive { email, space: Space::MyDrive, path: Vec::new() },
                 }
             }
@@ -4196,6 +4502,7 @@ mod tests {
             // moveto to a new name in the same folder renames in place.
             Act::Rename => Cli(&["moveto"]),
             Act::BatchRename => GuiOnly("rules and a preview in a dialog"),
+            Act::Compare => GuiOnly("opens visual side-by-side/swipe image comparison or text diff in a dialog; `check` compares folders and hashes on the command line"),
             Act::AddStar | Act::RemoveStar => GuiOnly("Drive's stars have no command"),
             Act::CopyLink => GuiOnly("puts a sharing or public link on the clipboard; no command makes links"),
             Act::Share => GuiOnly("Drive's sharing dialog"),
@@ -4203,6 +4510,9 @@ mod tests {
             Act::DeleteEveryVersion => GuiOnly("B2's older versions have no command"),
             Act::UnfinishedUploads => GuiOnly("a dialog of a B2 bucket's unfinished uploads"),
             Act::NewFolder => Cli(&["mkdir"]),
+            // Made or found in the window, where its password is asked; the command line then
+            // goes through an encrypted folder the app keeps.
+            Act::NewEncryptedFolder | Act::OpenAsEncryptedFolder => GuiOnly("asks for the encrypted folder's password in a dialog"),
             Act::DeletedItems => GuiOnly("a dialog of what a Dropbox folder lost, to bring back"),
             Act::Properties => GuiOnly("a dialog of details; size and lsjson print some of them"),
             Act::Restore | Act::EmptyTrash => GuiOnly("the command line has no trash commands"),
@@ -4212,6 +4522,8 @@ mod tests {
             // send to a trash wherever there is one.
             Act::DeletePermanently => Cli(&["deletefile", "purge"]),
             Act::Expand | Act::Collapse => GuiOnly("opens or closes a folder in the tree on screen"),
+            // `about` reads any account's space; which tiles Este Computador shows is the screen's.
+            Act::ShowInDrives => GuiOnly("picks which accounts Este Computador's Clouds show on screen"),
         }
     }
 
@@ -4561,6 +4873,9 @@ mod tests {
             cert: None,
             connections: 4,
             implicit: false,
+            base_id: String::new(),
+            base_path: Vec::new(),
+            base: None,
         };
         let sv2 = Server { id: "s2".into(), host: "10.0.0.2".into(), ..sv1.clone() };
         s.servers.list = vec![sv1, sv2, Server::dropbox("ana@db.test")];
@@ -4937,6 +5252,9 @@ mod tests {
             cert: None,
             connections: 4,
             implicit: false,
+            base_id: String::new(),
+            base_path: Vec::new(),
+            base: None,
         };
         let mut s = clean_state();
         s.servers.list = vec![server];
@@ -5672,6 +5990,9 @@ mod tests {
             cert: None,
             connections: 4,
             implicit: false,
+            base_id: String::new(),
+            base_path: Vec::new(),
+            base: None,
         };
         let mut s = clean_state();
         s.servers.list = vec![Server::dropbox(email), webdav, Server::telegram(7199, "CliTGAbout")];
@@ -5700,9 +6021,29 @@ mod tests {
         assert_eq!(q["free"], (2u64 << 30) - 1234);
         assert!(q.get("trashed").is_none() || q["trashed"].is_null(), "{q}");
 
-        // Unsupported places: local path, WebDAV, Telegram.
+        // A local path: the disk holding it, as Este Computador shows it.
+        let (code, out, err) = run_on(&mut s, &["about", &seed.display().to_string(), "--json"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        let q: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let (total, used, free) = (q["total"].as_u64().unwrap(), q["used"].as_u64().unwrap(), q["free"].as_u64().unwrap());
+        assert!(total > 0 && free <= total && used + free == total, "{q}");
+        assert!(q.get("trashed").is_none(), "{q}");
+        let (code, out, err) = run_on(&mut s, &["about", &seed.display().to_string()]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert!(out.contains(t!("cli.about_total")) && out.contains(t!("cli.about_used")) && out.contains(t!("cli.about_free")), "{out}");
+        // A file: the disk holding it.
+        let (code, out, err) = run_on(&mut s, &["about", &seed.join("payload.bin").display().to_string(), "--json"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&out).unwrap()["total"], total, "{out}");
+        // A path that isn't there says so.
+        let gone = tmp.path().join("gone").display().to_string();
+        let (code, _, err) = run_on(&mut s, &["about", &gone]);
+        assert_eq!(code, EXIT_ERR, "{err}");
+        assert!(err.contains(&tr!("cli.path_not_found", path = gone.as_str())), "{err}");
+
+        // Unsupported places: WebDAV, Telegram.
         let unsupported: String = t!("cli.about_not_supported").into();
-        for target in [seed.display().to_string(), "LocalDAV:".to_string(), "telegram-CliTGAbout:".to_string()] {
+        for target in ["LocalDAV:".to_string(), "telegram-CliTGAbout:".to_string()] {
             let (code, _, err) = run_on(&mut s, &["about", &target]);
             assert_eq!(code, EXIT_ERR, "{target}: {err}");
             assert!(err.contains(&unsupported), "{target}: {err}");
@@ -5732,7 +6073,8 @@ mod tests {
         assert!(v.get("partly_moved").is_none(), "copy --json must omit partly_moved: {v}");
         assert!(v.get("kept").is_none(), "copy --json must omit kept: {v}");
         assert_eq!(v["errors"], 0);
-        assert_eq!(v["transfers"], 1);
+        // As many at once as the disk takes.
+        assert_eq!(v["transfers"], crate::ops::copy_threads(false, &[src.join("a.txt"), src.join("b.txt")], &dst));
         assert!(v["connections"].is_null());
         assert!(err.contains("a.txt"), "-v lines stay on stderr: {err}");
         assert!(!err.contains(&tr!("cli.stats_counts", copied = 2, skipped = 0, errors = 0)), "human stats must not print with --json:\n{err}");
@@ -5756,6 +6098,9 @@ mod tests {
             cert: None,
             connections: 3,
             implicit: false,
+            base_id: String::new(),
+            base_path: Vec::new(),
+            base: None,
         };
         let sv_b = Server { id: "sv-b".into(), name: "B".into(), connections: 5, ..sv_a.clone() };
         let loc_a = servers::folder(&sv_a, Vec::new());
@@ -5789,6 +6134,9 @@ mod tests {
         assert_eq!(v["partly_moved"], 1);
         assert_eq!(v["kept"], 2);
         assert_eq!(v["errors"], 0);
+        // A move within one volume is renames: one at a time.
+        let moved = [msrc.join("go.txt"), msrc.join("keep.txt"), msrc.join("sub")];
+        assert_eq!(crate::ops::copy_threads(true, &moved, &mdst), 1);
         assert_eq!(v["transfers"], 1);
         assert!(v["connections"].is_null());
         assert!(err.trim().is_empty(), "stderr must stay quiet without -v or errors:\n{err}");
@@ -5886,6 +6234,9 @@ mod tests {
             cert: None,
             connections: 2,
             implicit: false,
+            base_id: String::new(),
+            base_path: Vec::new(),
+            base: None,
         };
         check(&mut s, &servers::folder(&dav, vec!["Sub".into()]), true, "webdav");
 
@@ -6162,6 +6513,65 @@ mod tests {
         let res = cleanup_speedtest_remote(&mut s, &parent_loc, &test_loc, folder_name, &expected);
         assert!(res.is_ok(), "subset of generated files must clean up: {res:?}");
         assert!(!test_dir.exists(), "speedtest folder with subset of our files must be removed");
+    }
+
+    #[test]
+    fn cli_transfers_flag_caps_local_copy_and_reports_actual_count() {
+        let tmp = TempDir::new("cli-local-cap");
+        let src = tmp.path().join("src");
+        let empty = tmp.path().join("empty");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::write(src.join("a.txt"), b"alpha").unwrap();
+        std::fs::write(src.join("sub/b.txt"), b"beta").unwrap();
+
+        let mut s = clean_state();
+        let auto = crate::ops::copy_threads(false, &[src.join("a.txt"), src.join("sub")], &tmp.path().join("dst1"));
+
+        // Explicit `--transfers 1` caps local copy to 1 and reports 1 in `--json`.
+        let dst1 = tmp.path().join("dst1");
+        let (code, out, err) = run_on(&mut s, &["copy", &src.display().to_string(), &dst1.display().to_string(), "--transfers", "1", "--json"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["transfers"], 1, "explicit --transfers 1 must cap local copy: {v}");
+        assert_eq!(v["copied"], 2);
+        assert_eq!(std::fs::read(dst1.join("sub/b.txt")).unwrap(), b"beta");
+
+        // Explicit `--transfers 2` caps local copy to min(auto, 2).
+        let dst2 = tmp.path().join("dst2");
+        let (code, out, err) = run_on(&mut s, &["copy", &src.display().to_string(), &dst2.display().to_string(), "--transfers", "2", "--json"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["transfers"], auto.min(2), "explicit --transfers 2 must cap local copy: {v}");
+
+        // Without `--transfers`, the cap resets and full auto threads are restored.
+        let dst3 = tmp.path().join("dst3");
+        let (code, out, err) = run_on(&mut s, &["copy", &src.display().to_string(), &dst3.display().to_string(), "--json"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["transfers"], auto, "without --transfers, full auto threads apply: {v}");
+
+        // Empty source folder is consistent with non-empty folders both with and without cap.
+        let dst4 = tmp.path().join("dst4");
+        let (code, out, err) = run_on(&mut s, &["copy", &empty.display().to_string(), &dst4.display().to_string(), "--transfers", "1", "--json"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["transfers"], 1, "empty dir with --transfers 1: {v}");
+
+        let dst5 = tmp.path().join("dst5");
+        let (code, out, err) = run_on(&mut s, &["copy", &empty.display().to_string(), &dst5.display().to_string(), "--json"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["transfers"], auto, "empty dir without --transfers matches auto: {v}");
+
+        // Local speedtest also honours `--transfers 1`.
+        let st_dir = tmp.path().join("speed");
+        std::fs::create_dir_all(&st_dir).unwrap();
+        let (code, out, err) = run_on(&mut s, &["speedtest", &st_dir.display().to_string(), "--size", "64K", "--files", "2", "--transfers", "1", "--json"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["upload"]["transfers"], 1, "speedtest upload cap: {v}");
+        assert_eq!(v["download"]["transfers"], 1, "speedtest download cap: {v}");
     }
 
     #[test]
@@ -6768,7 +7178,7 @@ mod tests {
         assert_eq!(code, EXIT_OK, "{err}");
         let v: serde_json::Value = serde_json::from_str(out.trim()).expect("stdout must be one JSON object");
         let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
-        let mut want = vec!["bytes", "seconds", "bytes_per_second", "copied", "replaced", "deleted", "kept", "errors"];
+        let mut want = vec!["bytes", "seconds", "bytes_per_second", "copied", "replaced", "deleted", "kept", "case_kept", "errors"];
         want.sort_unstable();
         let mut got = keys.clone();
         got.sort_unstable();
@@ -6796,6 +7206,54 @@ mod tests {
         assert_eq!(names, vec!["a.txt", "b.txt"], "{listed}");
     }
 
+    /// Stops the `rclone` it holds when dropped.
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// `rclone serve webdav` of `served` on `port`, listening, and the server "SyncDAV" that
+    /// reaches it. The server stops when the returned [`Kill`] drops.
+    fn serve_webdav(served: &Path, port: u16) -> (Kill, Server) {
+        let child = std::process::Command::new("rclone")
+            .args(["serve", "webdav", &served.display().to_string(), "--addr", &format!("127.0.0.1:{port}")])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("rclone on PATH");
+        let mut guard = Kill(child);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            if let Ok(Some(status)) = guard.0.try_wait() {
+                panic!("rclone serve webdav exited early with {status}");
+            }
+            assert!(Instant::now() < deadline, "rclone serve webdav did not listen on 127.0.0.1:{port} within 10s");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let server = Server {
+            id: "cli-sync-webdav-test".into(),
+            name: "SyncDAV".into(),
+            protocol: Protocol::Dav,
+            brand: None,
+            host: "127.0.0.1".into(),
+            port,
+            user: String::new(),
+            root: "/".into(),
+            key: None,
+            host_key: None,
+            cert: None,
+            connections: 4,
+            implicit: false,
+            base_id: String::new(),
+            base_path: Vec::new(),
+            base: None,
+        };
+        (guard, server)
+    }
+
     /// `sync` to a local `rclone serve webdav`: WebDAV keeps no trash, so deletions need
     /// `--permanent`, and then dest lists as src does.
     /// Run with: `mbx test -p openexplorer -- --ignored cli::tests::sync_webdav_rclone_roundtrip`
@@ -6813,45 +7271,7 @@ mod tests {
         std::fs::write(src.join("a.txt"), b"alpha-new").unwrap();
         std::fs::write(src.join("sub/b.txt"), b"beta").unwrap();
 
-        let port: u16 = 28592;
-        let child = std::process::Command::new("rclone")
-            .args(["serve", "webdav", &served.display().to_string(), "--addr", &format!("127.0.0.1:{port}")])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("rclone on PATH");
-        struct Kill(std::process::Child);
-        impl Drop for Kill {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
-        let mut guard = Kill(child);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-            if let Ok(Some(status)) = guard.0.try_wait() {
-                panic!("rclone serve webdav exited early with {status}");
-            }
-            assert!(Instant::now() < deadline, "rclone serve webdav did not listen on 127.0.0.1:{port} within 10s");
-            std::thread::sleep(Duration::from_millis(100));
-        }
-
-        let server = Server {
-            id: "cli-sync-webdav-test".into(),
-            name: "SyncDAV".into(),
-            protocol: Protocol::Dav,
-            brand: None,
-            host: "127.0.0.1".into(),
-            port,
-            user: String::new(),
-            root: "/".into(),
-            key: None,
-            host_key: None,
-            cert: None,
-            connections: 4,
-            implicit: false,
-        };
+        let (_rclone, server) = serve_webdav(&served, 28592);
         let mut s = clean_state();
         s.servers.list = vec![server];
         let src_s = src.display().to_string();
@@ -6868,6 +7288,34 @@ mod tests {
         assert_eq!((v["copied"].as_u64(), v["replaced"].as_u64(), v["deleted"].as_u64(), v["errors"].as_u64()), (Some(2), Some(1), Some(3), Some(0)), "{v}");
         assert_eq!(tree_of(&served.join("Mirror")), tree_of(&src));
         assert_eq!(std::fs::read(served.join("Mirror/a.txt")).unwrap(), b"alpha-new");
+    }
+
+    /// A WebDAV server on a disk that ignores case (`rclone serve webdav` of a Windows or macOS
+    /// folder): the engine takes a server for one that tells case apart, so the command line's
+    /// own guard keeps `docs/…` and `oe-qa-sync-case.txt` as the source's twins, replaced and
+    /// said, never copied onto and then deleted.
+    /// Run with: `mbx test -p openexplorer -- --ignored cli::tests::sync_keeps_case_twins_on_a_webdav_server_that_ignores_case`
+    #[test]
+    #[ignore]
+    fn sync_keeps_case_twins_on_a_webdav_server_that_ignores_case() {
+        let tmp = TempDir::new("sync-case-webdav");
+        let (src, served) = (tmp.path().join("src"), tmp.path().join("served"));
+        write_case_shape(&src, &served.join("Mirror"));
+        if !served.join("Mirror/DOCS").exists() {
+            return; // Case matters on this disk: two items, nothing to guard.
+        }
+        let (_rclone, server) = serve_webdav(&served, 28593);
+        let mut s = clean_state();
+        s.servers.list = vec![server];
+        let src_s = src.display().to_string();
+
+        let (code, out, err) = run_on(&mut s, &["sync", &src_s, "SyncDAV:Mirror", "--permanent", "--json"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        let v: serde_json::Value = serde_json::from_str(out.trim()).expect("sync --json");
+        assert_eq!(std::fs::read(served.join("Mirror/docs/oe-qa-sync-in.txt")).unwrap(), b"source in", "{v}\n{err}");
+        assert_eq!(std::fs::read(served.join("Mirror/oe-qa-sync-case.txt")).unwrap(), b"source case", "{v}\n{err}");
+        assert_eq!(["copied", "replaced", "deleted", "case_kept", "errors"].map(|k| v[k].as_u64().unwrap()), [0, 2, 0, 3, 0], "{v}");
+        assert!(err.contains(&tr!("cli.notice_case_kept", path = "docs/", source = "Docs/")), "{err}");
     }
 
     /// QA's case: `Docs/…` (source) and `docs/…` (destination) are one item where case is
@@ -7189,5 +7637,157 @@ mod tests {
         let (code, _, err) = run_on(&mut s, &["sync", &tree.display().to_string(), &other.display().to_string(), "--dry-run"]);
         assert_eq!(code, EXIT_OK, "{err}");
         assert_eq!(err.matches(&notice).count(), 1, "expected notice once in sync stderr:\n{err}");
+    }
+
+    fn segs(path: &[&str]) -> Vec<String> {
+        path.iter().map(|p| p.to_string()).collect()
+    }
+
+    /// Server `NAS` holding encrypted folder `Docs/Private`.
+    fn nas_with_private() -> (State, Server, Server) {
+        let nas = Server {
+            id: "nas".into(),
+            name: "NAS".into(),
+            protocol: Protocol::Sftp,
+            brand: None,
+            host: "10.0.0.1".into(),
+            port: 22,
+            user: "ana".into(),
+            root: "/".into(),
+            key: None,
+            host_key: None,
+            cert: None,
+            connections: 4,
+            implicit: false,
+            base_id: String::new(),
+            base_path: Vec::new(),
+            base: None,
+        };
+        let private = crate::encrypted::folder_on(&nas, segs(&["Docs", "Private"]), "Private".into());
+        let mut s = clean_state();
+        s.servers.list = vec![nas.clone(), private.clone()];
+        (s, nas, private)
+    }
+
+    /// An encrypted folder isn't a remote of its own, as it isn't an account on the Accounts
+    /// page: it's reached through the folder that holds it.
+    #[test]
+    fn an_encrypted_folder_is_not_a_remote() {
+        let (mut s, _, private) = nas_with_private();
+        let (code, out, err) = run_on(&mut s, &["listremotes", "--long"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert!(out.contains("NAS:"), "{out}");
+        assert_eq!(out.lines().count(), 1, "{out}");
+        assert!(find_remote(&s, &server_remote_name(&private)).is_err());
+    }
+
+    /// A server path at or inside a kept encrypted folder is that encrypted folder's own place,
+    /// the path below it kept; shown, it's the place it's kept; one beside it stays as stored;
+    /// and a folder copied into the encrypted folder it holds is a copy into itself.
+    #[test]
+    fn a_server_path_in_an_encrypted_folder_goes_into_it() {
+        let (s, nas, private) = nas_with_private();
+        let place = |rel: &str| server_place(&s, &nas, rel, rel).unwrap();
+        let (loc, server, path) = place("Docs/Private/Sub/x");
+        assert_eq!(loc, servers::folder(&private, segs(&["Sub", "x"])));
+        assert_eq!((server.id.as_str(), path), (private.id.as_str(), segs(&["Sub", "x"])));
+        assert_eq!(place("Docs/Private").0, servers::folder(&private, Vec::new()));
+        assert_eq!(place("Docs/Other").0, servers::folder(&nas, segs(&["Docs", "Other"])));
+        assert_eq!(place("Docs/PrivateX").0, servers::folder(&nas, segs(&["Docs", "PrivateX"])));
+        assert_eq!(display_location(&place("Docs/Private/Sub").0), "NAS:Docs/Private/Sub");
+        let docs = servers::folder(&nas, segs(&["Docs"]));
+        assert_eq!(check_dest_relation(&docs, true, &place("Docs/Private/Sub").0).unwrap_err(), t!("cli.dest_inside_source"));
+        assert!(check_dest_relation(&docs, true, &place("Other").0).is_ok());
+        // Read as typed: `.` steps dropped, `..` ones refused; other capitals refused too.
+        assert_eq!(place("Docs/./Private/Sub").0, servers::folder(&private, segs(&["Sub"])));
+        assert_eq!(server_place(&s, &nas, "Docs/X/../Private", "p").unwrap_err(), tr!("cli.invalid_remote_address", path = "p"));
+        let other_case = tr!("cli.encrypted_folder_spelled_differently", path = "p", kept = "NAS:Docs/Private");
+        assert_eq!(server_place(&s, &nas, "docs/PRIVATE/Sub", "p").unwrap_err(), other_case);
+        assert_eq!(server_place(&s, &nas, "Docs/private", "p").unwrap_err(), other_case);
+    }
+
+    /// Through the command line, a kept encrypted folder is used as the app uses it: a copy
+    /// into it is stored encrypted, listed and read back under its real names, an item in it
+    /// is the encrypted folder's, the folder itself an item of the one holding it, and a file
+    /// deleted in it goes through its encryption.
+    #[test]
+    fn a_kept_encrypted_folder_is_used_through_its_encryption() {
+        let fake = DropboxFake::start();
+        let email = "cli-crypt@cli.teste";
+        openexplorer_dropbox::account::adopt(email, Arc::new(fake.account()));
+        let account = Server::dropbox(email);
+        fake.make_dir("/Docs/Private");
+        let private = Server {
+            id: format!("teste-cli-crypt-{}", std::process::id()),
+            ..crate::encrypted::folder_on(&account, segs(&["Docs", "Private"]), "Private".into())
+        };
+        openexplorer_remote::store::hold(&private.id, "s3nha");
+        let mut s = clean_state();
+        s.servers.list = vec![account.clone(), private.clone()];
+
+        let tmp = TempDir::new("crypt");
+        let src = tmp.path().join("up");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("secret.txt"), b"plain words").unwrap();
+        let inside = format!("dropbox-{email}:Docs/Private");
+        let (code, _, err) = run_on(&mut s, &["copy", &src.display().to_string(), &inside]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        // Stored under a name and with bytes only its password reads.
+        assert!(!fake.has("/Docs/Private/secret.txt"));
+        let stored = servers::with(&s.servers.pool, &account, |c| c.list("/Docs/Private")).unwrap();
+        assert_eq!(stored.len(), 1, "{stored:?}");
+        assert_ne!(fake.content(&format!("/Docs/Private/{}", stored[0].name)), b"plain words");
+
+        let (code, out, err) = run_on(&mut s, &["lsf", &inside]);
+        assert_eq!((code, out.trim()), (EXIT_OK, "secret.txt"), "{err}");
+        let down = tmp.path().join("down");
+        let (code, _, err) = run_on(&mut s, &["copy", &inside, &down.display().to_string()]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert_eq!(std::fs::read(down.join("secret.txt")).unwrap(), b"plain words");
+        // Moved to another place under a new name, it's copied there as the app copies it (its
+        // stored files, as kept), the original left in place.
+        let got = tmp.path().join("got");
+        let (code, _, err) = run_on(&mut s, &["moveto", &inside, &got.display().to_string()]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert!(err.contains(&*t!("encrypted.copying_not_moving_it_holds")), "{err}");
+        let copied: Vec<_> = std::fs::read_dir(&got).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(copied, [std::ffi::OsString::from(&stored[0].name)]);
+        assert_eq!(servers::with(&s.servers.pool, &account, |c| c.list("/Docs/Private")).unwrap().len(), 1);
+        // One whose password isn't kept here says so.
+        fake.make_dir("/Docs/Locked");
+        let locked = Server { id: format!("{}-locked", private.id), ..crate::encrypted::folder_on(&account, segs(&["Docs", "Locked"]), "Locked".into()) };
+        s.servers.list.push(locked);
+        let (code, _, err) = run_on(&mut s, &["copy", &src.display().to_string(), &format!("dropbox-{email}:Docs/Locked")]);
+        assert_eq!(code, EXIT_ERR, "{err}");
+        assert!(err.contains(&*t!("remote.crypt_password_needed")), "{err}");
+        assert!(!fake.has("/Docs/Locked/secret.txt"));
+        // One whose kept password no longer opens it (rewritten with another): nothing written.
+        openexplorer_remote::store::hold(&private.id, "other");
+        s.servers.pool.forget(&private.id);
+        let (code, _, err) = run_on(&mut s, &["copy", &src.display().to_string(), &format!("{inside}/Sub")]);
+        assert_eq!(code, EXIT_ERR, "{err}");
+        assert!(err.contains(&*t!("remote.crypt_wrong_password")), "{err}");
+        assert_eq!(servers::with(&s.servers.pool, &account, |c| c.list("/Docs/Private")).unwrap().len(), 1);
+        openexplorer_remote::store::hold(&private.id, "s3nha");
+        s.servers.pool.forget(&private.id);
+        // Spelled with other capitals, which Dropbox takes for the same folder: refused.
+        let (code, _, err) = run_on(&mut s, &["copy", &src.display().to_string(), &format!("dropbox-{email}:docs/private")]);
+        assert_eq!(code, EXIT_ERR, "{err}");
+        assert!(err.contains(&format!("dropbox-{email}:Docs/Private")), "{err}");
+        assert!(!fake.has("/Docs/Private/secret.txt"));
+        assert_eq!(servers::with(&s.servers.pool, &account, |c| c.list("/Docs/Private")).unwrap().len(), 1);
+        // The folder itself named so, to move or delete it: refused too.
+        let other_case = tr!("cli.encrypted_folder_spelled_differently", path = format!("dropbox-{email}:docs/private"), kept = inside.clone());
+        assert_eq!(resolve_item(&mut s, &format!("dropbox-{email}:docs/private")).unwrap_err(), other_case);
+
+        let (parent, item) = resolve_item(&mut s, &format!("{inside}/secret.txt")).unwrap();
+        assert_eq!((parent, item.name.as_str()), (servers::folder(&private, Vec::new()), "secret.txt"));
+        let (parent, item) = resolve_item(&mut s, &inside).unwrap();
+        assert_eq!((parent, item.name.as_str(), item.is_dir), (servers::folder(&account, segs(&["Docs"])), "Private", true));
+
+        let (code, _, err) = run_on(&mut s, &["deletefile", &format!("{inside}/secret.txt"), "--permanent"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert!(servers::with(&s.servers.pool, &account, |c| c.list("/Docs/Private")).unwrap().is_empty());
+        assert!(fake.has("/Docs/Private"));
     }
 }

@@ -7,7 +7,8 @@
 //! set out as spaces, cut into rows and its code coloured. The window then builds only the
 //! rows in view, so a file of 100,000 lines opens as fast as one of ten.
 //!
-//! Markdown up to [`MARKDOWN_CAP`] shows formatted, at reading width. Code shows coloured, line
+//! Markdown up to [`MARKDOWN_CAP`] shows formatted, at reading width (and a single large table
+//! up to [`CAP`] shows formatted row by row). Code shows coloured, line
 //! by line, full width and never wrapped: a line longer than the sheet scrolls sideways. Plain
 //! text (and Markdown too long to format) shows as lines with their numbers, wrapped at the
 //! sheet's width, coloured as Markdown in that case. A line over [`SPLIT`] characters goes on
@@ -32,9 +33,11 @@ use crate::{State, ui};
 
 /// The most bytes of a text file the preview reads: past it, it says it's too large.
 pub const CAP: u64 = 4 << 20;
-/// The longest Markdown shown formatted, which lays out whole: a longer one shows as its lines.
-/// Measured in an optimised build, the frame that first shows it grows with its length (1 MB
-/// held the window over a second, 256 KB 0.2 s); 64 KB takes about 90 to 105 ms.
+/// The longest mixed Markdown shown formatted, which lays out whole: a longer one shows as its
+/// lines. Measured in an optimised build, the frame that first shows it grows with its length
+/// (256 KB ~276–338 ms and ~77–103 ms per scroll frame, 128 KB ~129–142 ms and ~34–46 ms);
+/// 64 KB keeps the first frame around 70–96 ms and scroll frames around 17–20 ms. A single
+/// large table bypasses this cap via [`View::MarkdownTable`] (~114–124 ms at 4 MB).
 pub const MARKDOWN_CAP: usize = 64 << 10;
 /// The most characters on one row: a longer line goes on over the next rows.
 pub const SPLIT: usize = 1000;
@@ -118,6 +121,8 @@ pub struct Doc {
 enum View {
     /// Formatted, from `text` as it is.
     Markdown,
+    /// One large GFM table, formatted and virtualised row by row.
+    MarkdownTable,
     /// Rows of `text`, which has its tabs set out and no carriage returns.
     Lines(Lines),
 }
@@ -156,14 +161,14 @@ impl Doc {
     /// Whether it shows formatted.
     #[cfg(test)]
     pub fn formatted(&self) -> bool {
-        matches!(self.view, View::Markdown)
+        matches!(self.view, View::Markdown | View::MarkdownTable)
     }
 
     /// How many rows it shows as (none when formatted).
     #[cfg(test)]
     pub fn rows(&self) -> usize {
         match &self.view {
-            View::Markdown => 0,
+            View::Markdown | View::MarkdownTable => 0,
             View::Lines(l) => l.rows.len(),
         }
     }
@@ -207,17 +212,33 @@ pub fn read_capped(path: &Path, latest: &AtomicU64, seq: u64, cap: u64) -> Resul
 /// aren't text. Runs on the thread that read them.
 pub fn prepare(bytes: Vec<u8>, form: Form, lang: Option<&str>) -> Result<Doc, String> {
     let text = decode(bytes).ok_or_else(|| t!("preview.this_file_isnt_text").to_string())?;
-    if form == Form::Markdown && text.len() <= MARKDOWN_CAP {
-        return Ok(Doc { text, view: View::Markdown, width: None });
+    if form == Form::Markdown {
+        if text.len() <= MARKDOWN_CAP || looks_like_table(&text) {
+            let blocks = rune_kit::markdown::parse(&text);
+            if blocks.len() == 1 && matches!(&blocks[0], rune_kit::markdown::Block::Table(t) if t.rows.len() > 32 && t.rows.len() <= MAX_ROWS) {
+                return Ok(Doc { text, view: View::MarkdownTable, width: None });
+            }
+        }
+        if text.len() <= MARKDOWN_CAP {
+            return Ok(Doc { text, view: View::Markdown, width: None });
+        }
     }
     let (text, rows, widest) = index(&text);
     if rows.len() > MAX_ROWS {
         return Err(t!("preview.too_many_lines").to_string());
     }
     let last = rows.iter().map(|r| r.number).max().unwrap_or(1);
-    let highlights = if form == Form::Plain { Vec::new() } else { rune_kit::syntax::builtin(lang, &text) };
+    let highlights = if form == Form::Plain { Vec::new() } else { rune_kit::syntax::Highlighter::builtin().highlight(lang, &text).to_vec() };
     // Only code keeps its lines whole; text, and Markdown too long to format, wrap.
     Ok(Doc { text, view: View::Lines(Lines { rows, highlights, widest, last, wrap: form != Form::Code, numbers: true }), width: None })
+}
+
+/// Whether `text` starts with a GFM table header and separator row, so a huge non-table
+/// Markdown file doesn't spend time parsing before falling back to lines.
+fn looks_like_table(text: &str) -> bool {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let (Some(head), Some(sep)) = (lines.next(), lines.next()) else { return false };
+    head.contains('|') && sep.contains('|') && sep.contains('-')
 }
 
 /// `text` as a document to read rather than a file (the app's own, such as its licenses): its
@@ -327,10 +348,12 @@ pub fn sheet(s: &State, k: &Kit, doc: fn(&State) -> Option<&Doc>, seq: u64, leve
         None => full.min(READING_W),
     };
     let h = (window[1] - 2.0 * TOP).max(0.0);
-    let key = scroll_key(seq);
+    let pad = if wide { 48.0 } else { 40.0 };
+    let inner_w = (w - GUTTER - pad - (pad - GUTTER).max(0.0)).max(0.0);
     let inner = match &shown.view {
-        View::Markdown => markdown(k, shown, seq, level, if wide { 48.0 } else { 40.0 }, &key),
-        View::Lines(lines) => rows(s, k, lines, doc, seq, level, &key),
+        View::Markdown => markdown(k, shown, seq, level, pad, inner_w, &scroll_key(seq)),
+        View::MarkdownTable => markdown_table(s, k, shown, seq, level, pad, inner_w),
+        View::Lines(lines) => rows(s, k, lines, doc, seq, level, &scroll_key(seq)),
     };
     let body = col().key("preview-doc-sheet").size(w, h).clip_rounded(10.0).on_background_press(|_: &mut State| {}).child(inner);
     ui::popup_surface(k, body).absolute(((window[0] - w) / 2.0).max(0.0), TOP)
@@ -350,12 +373,14 @@ fn scrolled(seq: u64) -> f32 {
 }
 
 /// Markdown, formatted, `pad` points in from the sheet's sides.
-fn markdown(k: &Kit, doc: &Doc, seq: u64, level: usize, pad: f32, key: &str) -> El {
+fn markdown(k: &Kit, doc: &Doc, seq: u64, level: usize, pad: f32, inner_w: f32, key: &str) -> El {
     // Built again only for another file, size, width or theme: a long one costs.
-    let md = rune::memo(format!("preview-md-{seq}"), (level, pad.to_bits(), k.dark), || {
+    let md = rune::memo(format!("preview-md-{seq}"), (level, pad.to_bits(), inner_w.to_bits(), k.dark), || {
         Markdown::new(doc.text.clone())
-            .style(markdown_style(k, scale(level)))
+            .style(markdown_style(k, scale(level), inner_w))
             .selectable(true)
+            .scroll_wide(true)
+            .autolink_code(true)
             .on_link_tx(|_: &mut State, url: &str, tx: &mut Tx| {
                 if web_link(url) {
                     let _ = tx.open_url(url);
@@ -371,16 +396,67 @@ fn markdown(k: &Kit, doc: &Doc, seq: u64, level: usize, pad: f32, key: &str) -> 
     crate::scrollbars::v_bar(k, key, viewport).w_full().h_full()
 }
 
+/// One large Markdown table, formatted and virtualised row by row, `pad` points in from the
+/// sheet's sides.
+fn markdown_table(s: &State, k: &Kit, doc: &Doc, seq: u64, level: usize, pad: f32, inner_w: f32) -> El {
+    let key = scroll_key(seq);
+    let version = (level, pad.to_bits(), inner_w.to_bits(), k.dark);
+    let page = rune::memo(format!("preview-md-table-{seq}"), version, || {
+        let style = markdown_style(k, scale(level), inner_w);
+        let Some(plan) = Markdown::new(doc.text.clone())
+            .selectable(true)
+            .scroll_wide(true)
+            .autolink_code(true)
+            .on_link_tx(|_: &mut State, url: &str, tx: &mut Tx| {
+                if web_link(url) {
+                    let _ = tx.open_url(url);
+                }
+            })
+            .table_plan(0, &style)
+        else {
+            return col();
+        };
+        let est_h = (22.4 * scale(level) + 12.5).ceil();
+        let row_version = (seq, version);
+        let keys_plan = plan.clone();
+        let rows_plan = plan.clone();
+        let est_plan = plan.clone();
+        let stack = col()
+            .key("preview-md-table-rows")
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                plan.body_row_count() + 1,
+                est_h,
+                move |_: &State, i| Cow::Owned(keys_plan.row_key(i)),
+                move |_: &State, i| if i == 0 { rows_plan.render_header() } else { rows_plan.render_body_row(i - 1) },
+            )
+            .virtual_rows_version(row_version)
+            .virtual_row_estimates(move |_: &State, i| (i > 0).then(|| est_plan.estimate_row_height(i - 1, inner_w)))
+            .virtual_row_estimates_version(row_version);
+        let pr = (pad - GUTTER).max(0.0);
+        col()
+            .w_full()
+            .min_w(plan.content_width() + pad + pr)
+            .pl(pad)
+            .pr(pr)
+            .pt(32.0)
+            .pb(32.0)
+            .child(plan.wrap_rows(stack))
+    });
+    let viewport = track(col().key(key.clone()).w_full().h_full().scroll_xy().child(page), seq);
+    crate::scrollbars::xy_bars(k, &key, viewport, 0.0, 0.0, s.waker.clone()).w_full().h_full()
+}
+
 /// Whether a file's link opens: only a web page's, never a file, another file beside it or
 /// another app's scheme (`mailto:`, `ms-settings:`).
-fn web_link(url: &str) -> bool {
+pub(crate) fn web_link(url: &str) -> bool {
     let scheme = |s: &str| url.get(..s.len()).is_some_and(|start| start.eq_ignore_ascii_case(s));
     scheme("https://") || scheme("http://")
 }
 
 /// Rune's Markdown look with its text `z` times its size and plain words in the text's colour,
 /// its tables full width with a bold header, and faint lines around code and tables.
-fn markdown_style(k: &Kit, z: f32) -> MarkdownStyle {
+fn markdown_style(k: &Kit, z: f32, inner_w: f32) -> MarkdownStyle {
     let line = k.alpha(k.c.text_base, if k.dark { 0.10 } else { 0.08 });
     let body = TextStyle { size: k.ty.body.size * z, line_height: 22.4 * z, ..k.ty.body };
     let heading = |size: f32, lh: f32| TextStyle { size: size * z, weight: 600.0, line_height: lh * z, ..body };
@@ -393,11 +469,15 @@ fn markdown_style(k: &Kit, z: f32) -> MarkdownStyle {
         .syntax(Syntax::Variable, k.c.text_base)
         .syntax(Syntax::Property, k.c.text_base)
         .code_block(k.c.layer_01, line)
+        .diagram_font(TextStyle { size: FONT * z, line_height: 18.0 * z, ..k.ty.body })
+        .diagram_max_width(inner_w)
+        .text_width(inner_w)
         // Tables across the page, as a README's on the web.
         .table_full_width(true)
         .table_header_weight(600.0)
         .table_rules(line)
         .table_outline(Some(line))
+        .table_scroll_bar(k.alpha(k.c.text_base, 0.3), k.alpha(k.c.text_base, 0.5))
 }
 
 /// Lines, with their numbers unless a document to read, which `doc` finds in the state: only
@@ -462,19 +542,19 @@ pub fn zoom_bar(k: &Kit, words: String, zoom: fn(&mut State, i32), close: fn(&mu
         .size(rune_kit::ButtonSize::Small)
         .help(normal)
         .label_with(move |_, ink| text(words).font(tnum).color(ink))
-        .on_press_tx(move |s: &mut State, _: &mut Tx| zoom(s, 0))
+        .on_press(move |s: &mut State, _: &mut Tx| zoom(s, 0))
         .build(k)
         .key("image-preview-zoom-level")
-        .min_w(58.0);
+        .min_w(68.0);
     let button = |glyph, label: rune::Label, key: &'static str, by: i32| {
         IconButton::new(glyph)
             .variant(IconButtonVariant::Ghost)
             .label(rune::labels::label(label))
-            .on_press_tx(move |s: &mut State, _: &mut Tx| zoom(s, by))
+            .on_press(move |s: &mut State, _: &mut Tx| zoom(s, by))
             .build(k)
             .key(key)
     };
-    let close = IconButton::new(k.glyph.close).variant(IconButtonVariant::Ghost).label(rune::labels::label(rune::Label::Close)).on_press_tx(close).build(k).key(rune_kit::image_zoom::CLOSE_KEY);
+    let close = IconButton::new(k.glyph.close).variant(IconButtonVariant::Ghost).label(rune::labels::label(rune::Label::Close)).on_press(close).build(k).key(rune_kit::image_zoom::CLOSE_KEY);
     let bar = row()
         .key("image-preview-controls")
         .gap(2.0)
@@ -641,12 +721,18 @@ mod tests {
         assert_eq!(why, t!("preview.too_many_lines"));
     }
 
-    /// Markdown shows formatted up to [`MARKDOWN_CAP`]; longer, as its lines, wrapped as text
-    /// is (only code keeps its lines whole).
+    /// Markdown shows formatted up to [`MARKDOWN_CAP`]; longer mixed documents show as lines,
+    /// wrapped as text is (only code keeps its lines whole), while a single large table over
+    /// 32 rows formats row by row up to [`CAP`].
     #[test]
     fn long_markdown_shows_as_lines() {
         let short = prepare(b"# Title\n\nText.".to_vec(), Form::Markdown, Some("markdown")).unwrap();
         assert!(short.formatted());
+        assert!(matches!(short.view, View::Markdown));
+        let small_table = prepare(b"| a | b |\n|---|---|\n| 1 | 2 |\n".to_vec(), Form::Markdown, Some("markdown")).unwrap();
+        assert!(small_table.formatted());
+        assert!(matches!(small_table.view, View::Markdown));
+
         let mut long = "# Title\n\n".to_string();
         while long.len() <= MARKDOWN_CAP {
             long.push_str("A paragraph of text that goes on and on.\n\n");
@@ -656,6 +742,23 @@ mod tests {
         assert_eq!(long.row(0), ("# Title", 1));
         assert!(matches!(&long.view, View::Lines(l) if l.wrap), "wrapped");
         assert!(long.coloured(), "coloured as Markdown");
+
+        let mut table = String::from("| Key | Value |\n|---|---|\n");
+        while table.len() <= MARKDOWN_CAP {
+            table.push_str("| item-key-column | value-column-text-long-enough |\n");
+        }
+        let table = prepare(table.into_bytes(), Form::Markdown, Some("markdown")).unwrap();
+        assert!(table.formatted(), "single large table stays formatted past MARKDOWN_CAP");
+        assert!(matches!(table.view, View::MarkdownTable));
+
+        let mut mixed_with_table = String::from("# Heading\n\n| Key | Value |\n|---|---|\n");
+        while mixed_with_table.len() <= MARKDOWN_CAP {
+            mixed_with_table.push_str("| item-key-column | value-column-text-long-enough |\n");
+        }
+        let mixed = prepare(mixed_with_table.into_bytes(), Form::Markdown, Some("markdown")).unwrap();
+        assert!(!mixed.formatted(), "heading + large table falls back to lines");
+        assert!(matches!(&mixed.view, View::Lines(l) if l.wrap));
+
         let code = prepare(b"fn a() {}".to_vec(), Form::Code, Some("rust")).unwrap();
         assert!(matches!(&code.view, View::Lines(l) if !l.wrap), "code isn't wrapped");
     }

@@ -30,6 +30,9 @@ comparação automática, com mediana de 4,8 vezes menos tempo, e abre em 0,17 s
 
 - Um, dois ou quatro painéis, cada um com suas abas, árvore de pastas e histórico. Cada painel
   mostra os arquivos em Ícones extra grandes, Ícones grandes, Ícones médios, Lista ou Detalhes.
+- Espaço livre num relance: o grupo Unidades da árvore mostra uma barra sob cada disco, e cada
+  conta do Google Drive, OneDrive, Dropbox e MEGA com cota uma barra dela. Este Computador mostra os discos como o Explorador de
+  Arquivos do Windows, com as nuvens que você escolher ao lado.
 - Quantas contas você quiser em cada nuvem: Google Drive (drives compartilhados, com estrela,
   compartilhamento, lixeira), OneDrive (pessoal, corporativa e de estudante), Dropbox (pessoal e
   de equipe), MEGA (com login em duas etapas e links públicos), Backblaze B2, Telegram e Seafile
@@ -252,7 +255,7 @@ Isso é no Windows; no Linux e no macOS, digite `openexplorer` no lugar de `open
 
 Os comandos, que `openexplorer-cli <comando> --help` explica um a um:
 
-- Contas: `version`, `listremotes [--long]`, `about <remoto:> [--json]`.
+- Contas: `version`, `listremotes [--long]`, `about <remoto:|caminho> [--json]`.
 - Listar: `lsf <caminho> [--dirs-only|--files-only] [-R] [--max-depth N]`,
   `lsjson <caminho> [-R] [--max-depth N]`, `lsd <caminho> [-R] [--max-depth N]`,
   `ls <caminho> [--max-depth N]`, `lsl <caminho> [--max-depth N]`, `size <caminho> [--json]`.
@@ -280,8 +283,8 @@ abaixo com o tamanho, o `lsl` o mesmo com as datas, e o `size` conta os arquivos
 abaixo de um caminho. As listagens, o `check` e o `sync` leem no máximo 64 níveis de pastas
 abaixo; quando chegam lá, mostram um aviso e não leem mais fundo. O `about` mostra o espaço de uma
 conta na nuvem: total, usado, livre e,
-quando o serviço informa, na lixeira. Funciona no Google Drive, MEGA, Dropbox, OneDrive e Seafile; nos
-outros lugares responde que não há suporte. O `check` compara duas pastas pela presença de cada
+quando o serviço informa, na lixeira. Funciona no Google Drive, MEGA, Dropbox, OneDrive e Seafile,
+e num caminho local mostra o disco onde ele está; nos outros lugares responde que não há suporte. O `check` compara duas pastas pela presença de cada
 arquivo nos dois lados e pelo tamanho, não pela data, mostra cada diferença e termina com código
 de saída 1 quando algo difere; o `--one-way` ignora arquivos que só existem no destino.
 
@@ -342,7 +345,7 @@ vai para uma lixeira ou é permanente, e termina com os totais (com `-u`, també
 mais novos manteria); não muda nada, e um destino que não existe não é criado. Ele recusa
 exclusões permanentes sem `--permanent`, como a execução de verdade. Com `--json`, os totais saem
 como um objeto JSON na saída padrão, no lugar do resumo do fim: `bytes`, `seconds`,
-`bytes_per_second`, `copied`, `replaced`, `deleted`, `kept` e `errors`. O `--json` e o
+`bytes_per_second`, `copied`, `replaced`, `deleted`, `kept`, `case_kept` e `errors`. O `--json` e o
 `--dry-run` não podem ir juntos. As contagens são de arquivos e pastas.
 
 Onde um lado não distingue maiúsculas e minúsculas, um item cujo nome difere do do outro lado só
@@ -350,9 +353,13 @@ nisso é tomado pelo mesmo item: os dois são comparados como um só, então ele
 mantido (com `-u`) ou deixado como está, e nunca excluído. Um arquivo e uma pasta não podem ser
 pareados assim: a cópia do da origem falha e é informada como erro, e então nada é excluído. Os
 discos do Windows e do macOS, o OneDrive, o Dropbox e o Telegram não distinguem maiúsculas e
-minúsculas; o Google Drive, o MEGA, o B2, o Seafile e os servidores FTP, SFTP e WebDAV mantêm esses nomes
-separados. A janela Sincronizar do app pareia do mesmo jeito. Nomes que diferem só na forma como
-as letras acentuadas são codificadas (normalização Unicode) não são pareados.
+minúsculas, e o Google Drive mantém esses nomes separados. Nos servidores FTP, SFTP e WebDAV, no
+MEGA, no B2 e no Seafile a linha de comando não tem como saber (um servidor FTP, SFTP ou WebDAV no
+Windows não distingue), então ali o `sync` mantém um item escrito de outro jeito com o nome que tem
+e nunca o exclui: cada um é informado, e os totais contam esses itens (`case_kept`). A janela
+Sincronizar do app pareia os nomes nos discos e nuvens do mesmo jeito, mas não nos servidores.
+Nomes que diferem só na forma como as letras acentuadas são codificadas (normalização Unicode) não
+são pareados.
 
 O `speedtest <pasta>` mede o envio e o download separadamente. Ele cria arquivos de dados
 aleatórios no PC (um de 100 MiB, a não ser que `--size` e `--files` digam outra coisa; K, M e G

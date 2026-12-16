@@ -32,6 +32,11 @@ pub enum NodeId {
     Computer,
     /// Rede: the computers on the network (each a `Local` node, `\\servidor`).
     Network,
+    /// Unidades: the disks again, each with its free space, as Explorer's Storage group.
+    Drives,
+    /// A disk under Unidades: it goes there, but doesn't open in the tree (Este Computador's
+    /// does).
+    Disk(PathBuf),
     /// WSL's distributions, `\\wsl.localhost`.
     Linux,
     Local(PathBuf),
@@ -52,6 +57,8 @@ impl NodeId {
             NodeId::Desktop => "desktop".into(),
             NodeId::Computer => "computer".into(),
             NodeId::Network => "network".into(),
+            NodeId::Drives => "drives".into(),
+            NodeId::Disk(p) => format!("dr:{}", p.display()),
             NodeId::Linux => "linux".into(),
             NodeId::Local(p) => format!("l:{}", p.display()),
             NodeId::Account(e) => format!("a:{e}"),
@@ -123,12 +130,39 @@ pub enum Line {
         empty: bool,
         /// The node of the folder the pane shows.
         on: bool,
+        /// A bar under its name (a disk under Unidades, an account whose service reports a
+        /// quota): a taller row.
+        meter: bool,
     },
     /// Under an open node whose folders are on their way (`loading`), or failed.
     Note { key: String, depth: usize, text: String, loading: bool },
 }
 
+/// How tall a row with a bar under its name is, as Explorer's Storage rows.
+pub const METER_ROW_H: f32 = 30.0;
+
+/// How tall a group's heading is in the tree (Contas, Testes).
+pub const HEADING_H: f32 = 24.0;
+
+/// The line at `y` points down the tree's rows, which aren't all one height.
+pub fn line_at(lines: &[Line], y: f32) -> Option<&Line> {
+    let mut bottom = 0.0;
+    lines.iter().find(|l| {
+        bottom += l.height();
+        y < bottom
+    })
+}
+
 impl Line {
+    /// How tall the row is.
+    pub fn height(&self) -> f32 {
+        match self {
+            Line::Node { meter: true, .. } => METER_ROW_H,
+            Line::Heading(_) => HEADING_H,
+            _ => crate::ROW_H,
+        }
+    }
+
     pub fn key(&self) -> String {
         match self {
             Line::Heading(h) => format!("h:{h}"),
@@ -138,11 +172,11 @@ impl Line {
 }
 
 impl Tree {
-    /// The nodes open from the start: Este Computador (once Área de Trabalho is expanded) and
-    /// each account. Área de Trabalho itself starts collapsed so each pane expands it
-    /// independently on demand.
+    /// The nodes open from the start: Este Computador (once Área de Trabalho is expanded),
+    /// Unidades and each account. Área de Trabalho itself starts collapsed so each pane expands
+    /// it independently on demand.
     pub fn new(accounts: impl IntoIterator<Item = String>) -> Tree {
-        let open: HashSet<NodeId> = [NodeId::Computer].into_iter().chain(accounts.into_iter().map(NodeId::Account)).collect();
+        let open: HashSet<NodeId> = [NodeId::Computer, NodeId::Drives].into_iter().chain(accounts.into_iter().map(NodeId::Account)).collect();
         Tree { open: std::array::from_fn(|_| open.clone()), ..Tree::default() }
     }
 
@@ -197,6 +231,59 @@ impl Tree {
     }
 }
 
+/// The cloud accounts left out of Este Computador's Clouds, by the Accounts hub's key
+/// (`gdrive:<e-mail>`, `srv:<id>`): the user unticks Show in Drives on an account. Every
+/// account shows until then. Kept in `drives.json` under the config folder.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct DrivesShown {
+    pub hidden: Vec<String>,
+}
+
+impl DrivesShown {
+    fn file() -> PathBuf {
+        openexplorer_gdrive::config_dir().join("drives.json")
+    }
+
+    /// The choices saved; in tests none, never written (as [`crate::settings::Settings`]).
+    pub fn load() -> DrivesShown {
+        if cfg!(test) {
+            return DrivesShown::default();
+        }
+        std::fs::read(Self::file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    /// Whether the account of hub key `key` shows under Clouds.
+    pub fn shows(&self, key: &str) -> bool {
+        !self.hidden.iter().any(|k| k == key)
+    }
+
+    /// Show in Drives, ticked or unticked on the account of hub key `key`; saved at once.
+    pub fn flip(&mut self, key: &str) {
+        if self.shows(key) {
+            self.hidden.push(key.to_string());
+        } else {
+            self.hidden.retain(|k| k != key);
+        }
+        if cfg!(test) {
+            return;
+        }
+        let Ok(text) = serde_json::to_vec_pretty(self) else { return };
+        let _ = std::fs::create_dir_all(openexplorer_gdrive::config_dir());
+        let _ = std::fs::write(Self::file(), text);
+    }
+}
+
+/// The Accounts hub's key of an account's node in the tree: a Google account, or a cloud or
+/// server account (not an encrypted folder's top); `None` for any other node.
+pub fn account_key(s: &State, id: &NodeId) -> Option<String> {
+    match id {
+        NodeId::Account(email) => Some(format!("gdrive:{email}")),
+        NodeId::Server(id, path) if path.is_empty() && s.servers.list.iter().any(|sv| &sv.id == id && !crate::ui::is_encrypted(sv)) => Some(format!("srv:{id}")),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Nodes
 
@@ -207,6 +294,17 @@ fn desktop_node(places: &Places) -> Option<Node> {
 
 fn computer_node() -> Node {
     Node { id: NodeId::Computer, label: t!("common.this_pc").into(), icon: Some(IconKey::Computer), fallback: &icons::COMPUTER, to: Some(Location::Computer), opens: true }
+}
+
+/// Unidades, whose press shows Este Computador's disks with their free space.
+fn drives_node() -> Node {
+    Node { id: NodeId::Drives, label: t!("tree.drives").into(), icon: None, fallback: &icons::DISK, to: Some(Location::Computer), opens: true }
+}
+
+/// A disk under Unidades, named as Explorer names it; its bar shows its free space.
+fn drives_disk_node(s: &State, path: &Path, kind: DriveKind) -> Node {
+    let label = disk_name(s, path, kind);
+    Node { id: NodeId::Disk(path.to_path_buf()), label, icon: Some(IconKey::Path(path.to_path_buf())), fallback: &icons::DISK, to: Some(Location::Local(path.to_path_buf())), opens: false }
 }
 
 fn network_node() -> Node {
@@ -299,12 +397,26 @@ fn remote_node(server: &openexplorer_remote::Server, path: Vec<String>) -> Node 
         Some(name) if server.is_mega() && path.len() == 1 && crate::mega::area_of(&path) == Some(openexplorer_mega::Area::Incoming) => (name.clone(), None, &icons::SHARED_WITH_ME),
         Some(name) if crate::onedrive::bin_node(server, &path) => (name.clone(), None, &icons::TRASH),
         Some(name) => (name.clone(), Some(IconKey::Folder), &icons::FOLDER),
+        // An encrypted folder's top, where the folder that holds it would be.
+        None if crate::ui::is_encrypted(server) => (server.name.clone(), None, &icons::FOLDER_LOCK),
         None => (server.name.clone(), None, crate::servers::Provider::of_server(server).icon()),
     };
     let to = crate::servers::folder(server, path.clone());
     // A OneDrive Lixeira's folders don't open.
     let opens = !crate::onedrive::bin_node(server, &path);
     Node { id: NodeId::Server(server.id.clone(), path), label, icon, fallback, to: Some(to), opens }
+}
+
+/// `nodes`, each folder holding an encrypted folder standing as that encrypted folder's top:
+/// a click opens it, and its folders are the encrypted folder's.
+fn with_encrypted(list: &[openexplorer_remote::Server], nodes: Vec<Node>) -> Vec<Node> {
+    nodes
+        .into_iter()
+        .map(|n| match &n.id {
+            NodeId::Server(id, path) => crate::encrypted::at(list, id, path).map_or(n, |f| remote_node(f, Vec::new())),
+            _ => n,
+        })
+        .collect()
 }
 
 fn sorted(mut nodes: Vec<Node>) -> Vec<Node> {
@@ -320,6 +432,7 @@ fn sorted(mut nodes: Vec<Node>) -> Vec<Node> {
 fn kids_of<'a>(s: &'a State, node: &Node) -> Cow<'a, Kids> {
     Cow::Owned(match &node.id {
         NodeId::Computer => Kids::Ready(s.local_drives.iter().map(|(d, kind)| disk_node(s, d, *kind)).collect()),
+        NodeId::Drives => Kids::Ready(s.local_drives.iter().map(|(d, kind)| drives_disk_node(s, d, *kind)).collect()),
         NodeId::Linux => Kids::Ready(s.places.wsl.iter().map(|d| local_node(&s.places, share_path(WSL, d))).collect()),
         NodeId::Network if !s.tree.searched => Kids::Unknown,
         NodeId::Network => Kids::Ready(sorted(s.tree.servers.iter().map(|sv| server_node(sv)).collect())),
@@ -400,7 +513,7 @@ fn load(s: &mut State, node: &Node) {
             let kept = crate::accounts::kept_folders(&server, &path, show_hidden);
             let shown = kept.is_some();
             if let Some(names) = kept {
-                s.tree.kids.insert(id.clone(), Kids::Ready(nodes(&server, &path, names)));
+                s.tree.kids.insert(id.clone(), Kids::Ready(with_encrypted(&s.servers.list, nodes(&server, &path, names))));
                 s.tree.version += 1;
             }
             background(s, move |emit| {
@@ -617,14 +730,19 @@ pub fn drives_changed(s: &mut State, drives: Vec<(PathBuf, DriveKind)>) {
     for open in &mut s.tree.open {
         open.retain(|id| !under(id));
     }
-    // A letter that changed hands shows by its kind until the shell names the new disk.
+    // A letter that changed hands shows by its kind until the shell names the new disk, and
+    // with an empty bar until its space is read.
     s.drive_names.retain(|d, _| !moved.contains(d));
+    s.disk_space.retain(|d, _| !moved.contains(d));
+    // The new disk is asked now, not after a read still running for the old one.
+    s.space_asking.retain(|d| !moved.contains(d));
     s.local_drives = drives;
     let fixed = fixed_icons(&s.places, &s.local_drives).into_iter().chain(crate::sysicons::home_key());
     s.icons.refix(fixed, moved.into_iter().map(IconKey::Path));
     s.tree.version += 1;
     crate::computer_changed(s);
     read_drive_names(s);
+    read_space(s);
 }
 
 /// Asks the system for the disks' names in the background (see [`crate::mounts::names`]).
@@ -655,6 +773,37 @@ pub fn drive_names(s: &mut State, names: Vec<(PathBuf, String)>) {
     s.drive_names = names;
     s.tree.version += 1;
     crate::computer_changed(s);
+}
+
+/// Asks each disk for its size and free space, each on a thread of its own: a network disk
+/// whose server is down can wait for long, and mustn't hold the others back. A disk still
+/// being asked isn't asked again.
+pub fn read_space(s: &mut State) {
+    let disks: Vec<PathBuf> = s.local_drives.iter().map(|(d, _)| d.clone()).filter(|d| !s.space_asking.contains(d)).collect();
+    for disk in disks {
+        s.space_asking.insert(disk.clone());
+        background(s, move |emit| {
+            let space = crate::mounts::space(&disk);
+            emit(Msg::DiskSpace(disk, space));
+        });
+    }
+}
+
+/// A disk's space arrived: its bars in the trees and in Este Computador show it. True when
+/// what shows changed.
+pub fn space_read(s: &mut State, disk: PathBuf, space: Option<crate::mounts::DiskSpace>) -> bool {
+    s.space_asking.remove(&disk);
+    // A disk removed meanwhile keeps nothing.
+    let space = space.filter(|_| s.local_drives.iter().any(|(d, _)| *d == disk));
+    let changed = match space {
+        Some(sp) => s.disk_space.insert(disk, sp) != Some(sp),
+        None => s.disk_space.remove(&disk).is_some(),
+    };
+    if changed {
+        s.tree.version += 1;
+        crate::computer_changed(s);
+    }
+    changed
 }
 
 /// Re-reads open local and server nodes in the tree after `show_hidden` changes.
@@ -690,6 +839,7 @@ pub fn arrived(s: &mut State, id: NodeId, hidden: Option<bool>, result: Result<V
     if hidden.is_some_and(|h| h != s.settings.show_hidden) {
         return;
     }
+    let result = result.map(|nodes| with_encrypted(&s.servers.list, nodes));
     s.tree.kids.insert(id, result.map_or_else(Kids::Failed, Kids::Ready));
     s.tree.version += 1;
 }
@@ -727,7 +877,7 @@ pub fn learn(s: &mut State, p: usize) {
         (NodeId::Local(at), Location::Local(_)) => dirs.map(|e| local_node(&s.places, at.join(&e.name))).collect(),
         (NodeId::Drive(email, _), Location::Drive { space: Space::SharedDrives, .. }) => dirs.map(|e| shared_drive_node(email, e.id.clone(), e.name.clone())).collect(),
         (NodeId::Drive(email, _), Location::Drive { space, path, .. }) => dirs.map(|e| drive_folder_node(email, space.clone(), extend(path, opened(e), &e.name))).collect(),
-        (NodeId::Server(..), Location::Server { server, path, find: None }) => dirs.map(|e| remote_node(server, extend_segs(path, &e.name))).collect(),
+        (NodeId::Server(..), Location::Server { server, path, find: None }) => with_encrypted(&s.servers.list, dirs.map(|e| remote_node(server, extend_segs(path, &e.name))).collect()),
         _ => return,
     };
     s.tree.kids.insert(node.id, Kids::Ready(sorted(kids)));
@@ -785,7 +935,12 @@ fn chain(s: &State, loc: &Location) -> Vec<Node> {
         Location::Found(f) => f.within.as_ref().map(|w| local_chain(s, w)).unwrap_or_default(),
         Location::Mock(segs) => (0..=segs.len()).map(|i| mock_node(segs[..i].to_vec())).collect(),
         Location::DriveSearch(_) => Vec::new(),
-        Location::Server { server, path, .. } => (0..=path.len()).map(|i| remote_node(server, path[..i].to_vec())).collect(),
+        // An encrypted folder hangs where it's kept: the folders down to it, then its own.
+        Location::Server { server, path, .. } => {
+            let base = server.base.as_deref().filter(|_| crate::ui::is_encrypted(server));
+            let above: Vec<Node> = base.map(|b| (0..server.base_path.len()).map(|i| remote_node(b, server.base_path[..i].to_vec())).collect()).unwrap_or_default();
+            above.into_iter().chain((0..=path.len()).map(|i| remote_node(server, path[..i].to_vec()))).collect()
+        }
         Location::Drive { email, space, path } => {
             let mut out = vec![account_node(email)];
             match space {
@@ -871,7 +1026,15 @@ pub fn follow(s: &mut State, p: usize) {
     {
         s.tree.saw_server(&server);
     }
-    let chain = chain(s, &s.panes[p].loc.clone());
+    // Este Computador and a disk show under Unidades already when it's open: Área de Trabalho
+    // stays as the user left it.
+    let under_drives = s.tree.open[p].contains(&NodeId::Drives)
+        && match &s.panes[p].loc {
+            Location::Computer => true,
+            Location::Local(d) => s.local_drives.iter().any(|(disk, _)| disk == d),
+            _ => false,
+        };
+    let chain = if under_drives { Vec::new() } else { chain(s, &s.panes[p].loc.clone()) };
     for node in chain.iter().take(chain.len().saturating_sub(1)) {
         if node.opens {
             s.tree.open[p].insert(node.id.clone());
@@ -894,13 +1057,16 @@ pub fn lines(s: &State, p: usize) -> Vec<Line> {
             }
         }
     }
-    if !s.accounts.is_empty() || !s.servers.list.is_empty() {
+    w.node(drives_node(), 0);
+    // Encrypted folders show inside the folder that holds each, not as accounts.
+    let accounts = || s.servers.list.iter().filter(|sv| !crate::ui::is_encrypted(sv));
+    if !s.accounts.is_empty() || accounts().next().is_some() {
         w.out.push(Line::Heading(t!("common.accounts")));
     }
     for a in &s.accounts {
         w.node(account_node(&a.email), 0);
     }
-    for server in &s.servers.list {
+    for server in accounts() {
         w.node(remote_node(server, Vec::new()), 0);
     }
     // Sincronizar's Procurar pasta leaves out the simulated drive, which can't be synchronized.
@@ -956,7 +1122,13 @@ impl Walk<'_> {
         // Rede keeps its arrow: closing and opening it looks again.
         let network = node.id == NodeId::Network;
         let empty = matches!(&*kids, Kids::Ready(k) if k.is_empty()) && !network;
-        let on = self.current == Some(&node.id);
+        // A disk under Unidades is the folder shown as much as its row under Este Computador, and
+        // Unidades itself as much as Este Computador.
+        let on = match (&node.id, self.current) {
+            (NodeId::Disk(d), Some(NodeId::Local(c))) => d == c,
+            (NodeId::Drives, Some(NodeId::Computer)) => true,
+            (id, current) => current == Some(id),
+        };
         let id = node.id.key();
         let times = self.seen.entry(id.clone()).or_default();
         *times += 1;
@@ -970,7 +1142,8 @@ impl Walk<'_> {
             Kids::Ready(k) if network && k.is_empty() => Some(note(t!("tree.no_computers_found_type_name").into(), false)),
             Kids::Ready(_) | Kids::Unknown => None,
         };
-        self.out.push(Line::Node { key, depth, node: Box::new(node), open, empty, on });
+        let meter = crate::ui::tree_meter(s, &node.id).is_some();
+        self.out.push(Line::Node { key, depth, node: Box::new(node), open, empty, on, meter });
         if let Kids::Ready(kids) = &*kids {
             for k in kids {
                 self.node(k.clone(), depth + 1);
@@ -1009,6 +1182,18 @@ pub fn stage(s: &mut State, p: usize, siblings: &[&str]) {
     s.tree.version += 1;
 }
 
+/// Pane `p`'s tree with the node of server folder `at` open, holding the folders `names`:
+/// scenes, which mustn't read the accounts they show.
+pub fn stage_server(s: &mut State, p: usize, at: &Location, names: &[&str]) {
+    let Some(node) = chain(s, at).pop() else { return };
+    let Some(Location::Server { server, path, .. }) = &node.to else { return };
+    let kids = with_encrypted(&s.servers.list, names.iter().map(|n| remote_node(server, extend_segs(path, n))).collect());
+    s.tree.open[p].insert(node.id.clone());
+    s.tree.kids.insert(node.id, Kids::Ready(sorted(kids)));
+    s.tree.follow[p] = false;
+    s.tree.version += 1;
+}
+
 /// Whether pane `p`'s tree still has to bring the folder shown into view.
 pub fn following(s: &State, p: usize) -> bool {
     s.tree.follow[p]
@@ -1020,7 +1205,11 @@ pub fn to_reveal(s: &mut State, p: usize, lines: &[Line]) -> Option<String> {
     if !s.tree.follow[p] {
         return None;
     }
-    if let Some(on) = lines.iter().find_map(|l| matches!(l, Line::Node { on: true, .. }).then(|| l.key())) {
+    let lit: Vec<String> = lines.iter().filter(|l| matches!(l, Line::Node { on: true, .. })).map(Line::key).collect();
+    // A folder may show twice (a disk under Unidades and under Este Computador): the row the user
+    // pressed keeps the cursor.
+    let on = cursor(s, p).filter(|c| lit.iter().any(|k| k == c)).map(str::to_string).or_else(|| lit.into_iter().next());
+    if let Some(on) = on {
         s.tree.follow[p] = false;
         // The keyboard picks up from the folder shown, as Explorer's tree does.
         set_cursor(s, p, on.clone());
@@ -1220,12 +1409,12 @@ pub fn key(s: &mut State, p: usize, ev: &KeyEvent, tx: &mut Tx) -> bool {
             tx.focus(crate::pane_key(p), true);
             return true;
         }
-        // Voltar and Avançar work from anywhere in the pane.
-        Key::Left | Key::Right if mods.alt => return false,
+        // Voltar, Avançar and up a folder work from anywhere in the pane.
+        Key::Left | Key::Right | Key::Up if mods.alt => return false,
         // With modifiers these would move or open the files beside it.
         Key::Up | Key::Down | Key::Left | Key::Right | Key::Home | Key::End | Key::PageUp | Key::PageDown | Key::Enter => return true,
         Key::Delete | Key::Function(2) => return true,
-        _ if ['a', 'c', 'n', 'v', 'x'].iter().any(|&c| ev.is_command(c)) => return true,
+        _ if ['a', 'c', 'd', 'n', 'v', 'x'].iter().any(|&c| ev.is_command(c)) => return true,
         _ => return false,
     };
     s.active = p;
@@ -1522,6 +1711,8 @@ mod tests {
         let kids = desktop_kids(&s.places, true);
         s.tree.kids.insert(NodeId::Desktop, Kids::Ready(kids));
         s.tree.open[0].insert(NodeId::Desktop);
+        // Unidades closed: its disks would be the machine's own.
+        s.tree.open[0].remove(&NodeId::Drives);
         s.panes[0].go(Location::Mock(Vec::new()));
         s
     }
@@ -1557,7 +1748,7 @@ mod tests {
         focus(&mut s, 0, true);
         assert_eq!(on_row(&s), "Drive simulado");
         press(&mut s, 0, Move::Up, 0.0);
-        assert_eq!(on_row(&s), "Rede", "the Testes heading is skipped");
+        assert_eq!(on_row(&s), t!("tree.drives"), "the Testes heading is skipped");
         press(&mut s, 0, Move::First, 0.0);
         assert_eq!(on_row(&s), "Área de Trabalho");
         press(&mut s, 0, Move::Up, 0.0);

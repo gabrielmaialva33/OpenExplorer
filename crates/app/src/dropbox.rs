@@ -96,6 +96,8 @@ pub fn arrived(s: &mut State, a: Answer, tx: &mut Tx, now: f64) {
         Answer::Quota { id, result } => match result {
             Ok(q) => {
                 s.servers.dropbox_quotas.insert(id, Some(q));
+                // Its bar under Contas in the tree.
+                s.tree.version += 1;
             }
             Err(e) => openexplorer_gdrive::log(&format!("cota do Dropbox {id}: {e}")),
         },
@@ -311,8 +313,8 @@ pub fn account_step(s: &State, k: &Kit, f: &Form, banner: El, close: fn(&mut Sta
         .gap(8.0)
         .center_y()
         .child(el().grow(1.0))
-        .child(Button::new(t!("common.cancel")).variant(ButtonVariant::Neutral).on_press_tx(close).build(k).cursor(rune::Cursor::Pointer))
-        .child(Button::new(t!("common.connect_in_browser")).variant(ButtonVariant::Submit).on_press_tx(submit).build(k).cursor(rune::Cursor::Pointer).default_button());
+        .child(Button::new(t!("common.cancel")).variant(ButtonVariant::Neutral).on_press(close).build(k).cursor(rune::Cursor::Pointer))
+        .child(Button::new(t!("common.connect_in_browser")).variant(ButtonVariant::Submit).on_press(submit).build(k).cursor(rune::Cursor::Pointer).default_button());
     (inner, actions)
 }
 

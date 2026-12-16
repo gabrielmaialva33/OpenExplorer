@@ -12,8 +12,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use resvg::tiny_skia;
-
 use super::{IconBitmaps, IconKey, JUMBO, LARGE, Rgba, SMALL};
 use crate::model::DriveKind;
 
@@ -536,42 +534,30 @@ fn draw(file: &File, px: u32) -> Option<Rgba> {
 
 /// An SVG (or SVGZ) drawn `px` pixels square, centred if it isn't square.
 fn draw_svg(data: &[u8], px: u32) -> Option<Rgba> {
-    let tree = resvg::usvg::Tree::from_data(data, &resvg::usvg::Options::default()).ok()?;
-    let (w, h) = (tree.size().width(), tree.size().height());
-    let scale = (px as f32 / w).min(px as f32 / h);
-    let (dx, dy) = ((px as f32 - w * scale) / 2.0, (px as f32 - h * scale) / 2.0);
-    let mut pixmap = tiny_skia::Pixmap::new(px, px)?;
-    resvg::render(&tree, tiny_skia::Transform::from_row(scale, 0.0, 0.0, scale, dx, dy), &mut pixmap.as_mut());
-    Some(straight(&pixmap))
-}
-
-/// A PNG at its own size when that's at most `px`, else shrunk to fit `px`: halved while it's
-/// twice as big or more (each half averages 2×2 pixels), then scaled the rest of the way.
-fn draw_png(data: &[u8], px: u32) -> Option<Rgba> {
-    let mut image = tiny_skia::Pixmap::decode_png(data).ok()?;
-    while image.width().max(image.height()) > px {
-        let big = image.width().max(image.height());
-        let scale = if big >= px * 2 { 0.5 } else { px as f32 / big as f32 };
-        let (w, h) = (((image.width() as f32 * scale).round() as u32).max(1), ((image.height() as f32 * scale).round() as u32).max(1));
-        let mut smaller = tiny_skia::Pixmap::new(w, h)?;
-        let paint = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
-        smaller.draw_pixmap(0, 0, image.as_ref(), &paint, tiny_skia::Transform::from_scale(scale, scale), None);
-        image = smaller;
+    let opts = rune::SvgRasterOptions::new(px);
+    let (w, h, rgba) = rune::svg_rgba_with_options(data, &opts).ok()?;
+    if w == px && h == px {
+        return Some((w, h, rgba));
     }
-    Some(straight(&image))
+    if w == 0 || h == 0 || w > px || h > px {
+        return None;
+    }
+    let mut out = vec![0u8; (px as usize) * (px as usize) * 4];
+    let dx = ((px - w) / 2) as usize;
+    let dy = ((px - h) / 2) as usize;
+    let row_bytes = (w as usize) * 4;
+    let dst_stride = (px as usize) * 4;
+    for y in 0..(h as usize) {
+        let src_start = y * row_bytes;
+        let dst_start = (dy + y) * dst_stride + dx * 4;
+        out[dst_start..dst_start + row_bytes].copy_from_slice(&rgba[src_start..src_start + row_bytes]);
+    }
+    Some((px, px, out))
 }
 
-/// A pixmap's pixels as straight-alpha RGBA (tiny-skia keeps them premultiplied).
-fn straight(pixmap: &tiny_skia::Pixmap) -> Rgba {
-    let px = pixmap
-        .pixels()
-        .iter()
-        .flat_map(|p| {
-            let c = p.demultiply();
-            [c.red(), c.green(), c.blue(), c.alpha()]
-        })
-        .collect();
-    (pixmap.width(), pixmap.height(), px)
+/// A PNG at its own size when that's at most `px`, else shrunk to fit `px` in straight-alpha RGBA.
+fn draw_png(data: &[u8], px: u32) -> Option<Rgba> {
+    rune::raster_rgba_contain(data, px, px, rune::ImageLimits::default()).ok()
 }
 
 #[cfg(test)]
@@ -598,9 +584,8 @@ mod tests {
 
     /// A PNG `side` pixels square of one colour.
     fn png(side: u32, rgba: [u8; 4]) -> Vec<u8> {
-        let mut pixmap = tiny_skia::Pixmap::new(side, side).unwrap();
-        pixmap.fill(tiny_skia::Color::from_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]));
-        pixmap.encode_png().unwrap()
+        let pixels: Vec<u8> = rgba.iter().copied().cycle().take((side as usize) * (side as usize) * 4).collect();
+        rune::encode_png_rgba8(side, side, &pixels).unwrap()
     }
 
     /// Two themes as Adwaita and hicolor lay them out: `Mine` (inheriting `Parent`) has a
@@ -809,11 +794,8 @@ mod tests {
             if let Some(dir) = &dump {
                 std::fs::create_dir_all(dir).unwrap();
                 for (size, (w, h, px)) in [Some(("small", &b.small)), b.large.as_ref().map(|l| ("large", l)), b.jumbo.as_ref().map(|j| ("jumbo", j))].into_iter().flatten() {
-                    let mut pixmap = tiny_skia::Pixmap::new(*w, *h).unwrap();
-                    for (dst, src) in pixmap.pixels_mut().iter_mut().zip(px.as_chunks::<4>().0) {
-                        *dst = tiny_skia::ColorU8::from_rgba(src[0], src[1], src[2], src[3]).premultiply();
-                    }
-                    pixmap.save_png(dir.join(format!("{i:02}-{size}.png"))).unwrap();
+                    let encoded = rune::encode_png_rgba8(*w, *h, px).unwrap();
+                    std::fs::write(dir.join(format!("{i:02}-{size}.png")), encoded).unwrap();
                 }
             }
         }

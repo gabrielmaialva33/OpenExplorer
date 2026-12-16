@@ -2,6 +2,120 @@
 
 [Português](CHANGELOG.pt-BR.md)
 
+## 1.0.0-rc.1 - 2026-12-14
+
+Open Explorer 1.0.0-rc.1 adds video and audio playback in the quick preview, a new Layout panel with Cards and real thumbnails, file comparison, sandboxed JavaScript plugins, drag-and-drop tabs, File explorer mode, and parallel SSD copies.
+
+### Quick preview
+
+- Pressing Space on a video or audio file plays it with sound on Windows, Linux and macOS, with play/pause, seek bar, volume and mute controls. 10-bit HDR videos play in their true colors instead of a black screen.
+- Video and audio files over 64 MB stream on demand from Google Drive, OneDrive, Dropbox, Backblaze B2, MEGA, SFTP and WebDAV.
+- Images now preview HEIC, HEIF and OpenEXR photos, high-resolution JPEG XL photos, and images larger than 8192 px (scaled down instead of refused) on every platform.
+- Copy as WebP and Save as WebP buttons export previewed images and PDF pages as WebP in one click.
+- Markdown previews draw Mermaid diagrams, make links inside inline code clickable, and handle wide or very large tables.
+- PDFs with pages of mixed sizes scroll accurately and keep your place when you resize the window.
+- On macOS, `.docx`, `.xlsx` and `.pages` documents preview on Space, locally and from clouds or servers.
+
+### Layout, thumbnails and This PC
+
+- Each pane's Layout button opens a panel with Details, List, Cards and Grid views, a five-stop Size slider, and switches for Hidden items, File extensions and Adaptive layout.
+- Cards view shows each item's icon beside its name, type and size or date, and icons larger than 48 pt use sharp 256 px artwork.
+- Grid view displays real, uncropped thumbnails for local photos, SVGs and videos (with a video badge in the corner).
+- Turning File extensions off hides extensions in the file lists while keeping full names everywhere else, including when renaming.
+- Turning Adaptive layout on remembers your chosen layout and size per folder (for the last 2,000 folders) and opens photo or video folders in Grid by default.
+- The folder tree shows a Drives group with free-space bars for disks and storage bars under Accounts for Google Drive, OneDrive, Dropbox and MEGA. This PC shows Devices and drives and Clouds tiles (pick which clouds appear with Show in Drives), and the command line's `about` accepts local paths too.
+
+### Tabs, File explorer mode and shortcuts
+
+- Drag tabs to reorder them or move them to another pane (hold Ctrl to copy). Right-click a tab to duplicate, rename (`F2`), move to the other pane, open in a new window, close other, left or right tabs, or reopen closed tabs (`Ctrl+Shift+T`, up to 20 kept).
+- A new File explorer mode switch in Options › Experimental places the top panes' tabs directly in the title bar and moves Accounts, Sync, Scheduled tasks and Options into its `⋯` menu. In this mode, `Ctrl+T` opens a new tab on the current folder.
+- Familiar File Explorer shortcuts now work throughout the window: `Ctrl+Tab`/`Ctrl+Shift+Tab` and `Ctrl+1`–`Ctrl+9` switch tabs, middle-click closes a tab or opens a folder in a background tab, `Backspace` goes back, `Alt+Up` goes up, `Ctrl+E`/`F3` open search, `Ctrl+D` moves to trash, `Shift+Del` deletes permanently on local disks and Google Drive, `Ctrl+Shift+1/2/3/5/6` pick views, and `Ctrl+N` opens a new window on the current folder.
+
+### File comparison
+
+- Right-click Compare on two images or text files (in one pane or across panes), or click Compare in the file conflict dialog before overwriting.
+- Images compare Side by side or with Swipe; text files show Unified and Side by side diffs with added and removed line counts.
+
+### Plugins
+
+- Sandboxed JavaScript plugins can add custom views and right-click actions on local folders, with per-plugin Permissions and Settings (secrets are kept in the system credential store).
+- Options › Plugins lets you enable, reload or remove Installed plugins and browse the community Catalog, including sample Games (cover grid with automatic game covers) and Flatten plugins. Plugin views are remembered per folder across restarts.
+
+### Speed and transfers
+
+- Local copies, cross-disk moves and merges into existing folders now copy several files at once on SSDs across Windows, Linux and macOS, with native fast paths on supported file systems. The command line shares the same engine and honors `--transfers`.
+- Desktop notifications (configurable under Options › Transfers) alert you when a long transfer, sync or scheduled task finishes or fails, and the Windows taskbar and macOS Dock show active transfer counts.
+- Mouse wheel scrolling starts faster by default; Options › Animations › Scrolling › Mouse wheel scrolling lets you choose Fast smooth, Smooth (previous) or Off.
+- Lower memory and GPU usage across previews, large folders and closed secondary windows, with faster PDF and text previews.
+
+### Other improvements
+
+- Local folders shown in a pane now refresh automatically when another program adds, renames or deletes files, without locking the folder or blocking USB ejection.
+- Explore's panes and the transfer queue run cleanly to the window's edges without a surrounding strip, and Options scales with the window size.
+
+### Fixes
+
+- Sending files to a cloud or server folder they were already being uploaded to could upload duplicates. Items already on their way to that folder are now skipped with a status notice.
+- On macOS, moving items to Trash used Finder automation, which could prompt for permissions, leave `.DS_Store` files behind and play repeated trash sounds. It now uses the system's native Trash API directly.
+- Clicking a tab, its close button, `+` or the empty tab strip left pane shortcuts (`Ctrl+T`, `Ctrl+W`, `F5` and others) unresponsive until you clicked inside the file list. Tab and pane shortcuts now work regardless of where keyboard focus sits.
+- Pressing `Ctrl+Z` after picking a previous entry with Up or Down in the address or search field did nothing. It now undoes back to what you typed.
+- In List view with Windows set to scroll one screen at a time, the mouse wheel scrolled columns by the list's height instead of its width. It now moves by a screen's width.
+- In the Select folder window, New folder (and Rename, Properties and Delete) could take seconds to appear. Dialogs there now open at once.
+- Pressing `Enter` in multi-line fields of Sync filters and the rule editor closed the dialog instead of adding a line. `Enter` now inserts a new line and `Ctrl+Enter` (`Cmd+Enter` on macOS) confirms.
+- On Windows disks, renaming or creating a folder with emoji could pass the 255-character check and fail on disk because Windows counts UTF-16 units. The input now counts UTF-16 units so names always fit.
+- On Windows, a maximized window restored from the taskbar or tray could come back unmaximized, the tray icon did not return after Explorer restarted, and Mica or Acrylic windows kept redrawing while idle. All three are now fixed, and the tray icon uses crisp multi-size artwork.
+- In the rule editor, scrolling a multi-line field could crash the app. It now scrolls normally.
+- Switching between 1, 2 and 4 panes slid slowly instead of snapping into place, and in single-pane Details view the column header rule stopped short of the right edge. Both are now fixed.
+- On macOS, switching to another user session left Backblaze B2 and Telegram checking in the background. They now pause until your session returns.
+
+## 0.9.0 - 2026-12-04
+
+Open Explorer 0.9.0 previews files on Space, keeps encrypted folders on servers and clouds, runs scheduled tasks even with the app closed, and brings a command line modeled on rclone.
+
+### Quick preview
+
+- Space on a file shows it over the window, from your computer, the clouds and servers. Its buttons go to the previous and next file.
+- Images open in their usual formats and also in TIFF, AVIF and JPEG XL. On Windows, HEIC, camera RAW and very large images show through Windows' own thumbnail.
+- Text, code and Markdown files show on a sheet, and PDFs page by page. Chinese, Japanese and Korean text in a PDF that doesn't carry its fonts is drawn in the system's fonts.
+
+### Encrypted folders
+
+- New encrypted folder makes a folder whose files are encrypted on this computer before they go to a server or cloud. With its password, the pane shows its files as in any folder.
+- Open as encrypted folder opens one made by rclone, which uses the same format.
+- The password can be kept in this computer's credential store, never in a file. Reconnecting an account also reconnects the encrypted folders on it.
+
+### Scheduled tasks
+
+- Scheduled tasks copy, move or sync folders once at a set time, every few days, weeks or months, or each time you sign in to the computer.
+- Tasks run even with Open Explorer closed, on Windows (the portable copy too), Linux and macOS. A task that couldn't run at its time shows as Skipped.
+
+### Command line
+
+- A command line modeled on rclone reaches every place the panes do: list, create folders, copy, move, sync, check, delete, show the space used and measure the speed, with `--dry-run` and `--json` where they apply.
+- On Windows, `openexplorer-cli` is on the PATH after installing, and `copy -P` shows the progress as it goes.
+
+### Other improvements
+
+- Renames on Google Drive, OneDrive, Dropbox, MEGA and servers show in the pane as each item is confirmed.
+- The address field has the app's own right-click menu: Cut, Copy, Paste, Paste and go and Select all, with icons and shortcuts.
+- A right-click menu opens at once where you click, even while another one is closing.
+- The mouse wheel's scroll starts at once instead of easing in, in every window.
+- A click on a list's scroll bar track moves exactly by the rows in view.
+- Screen readers count a folder of the tree among its siblings.
+- Options › General › About lists the third-party licenses.
+
+### Fixes
+
+- In List view, where the items run in columns from left to right, the mouse wheel did nothing. It now scrolls the columns sideways, as in Windows Explorer.
+- Sync could lose a file whose name differs only in letter case between the two sides, such as Docs\a.txt and docs\a.txt: it took them for two files, copying one and deleting the other. It now takes them for the same file.
+- A copy on the computer stopped half-way (the window closed, the app ended) could leave a short file under the real name. Big files now take their name only once whole.
+- On Linux and macOS, Cancel waited for the file being copied to finish, even a file of several gigabytes. It now stops mid-file and takes the half-copied file away.
+- On Linux and macOS, a copied file got today's date, so a sync right after copied everything again. Copies now keep the original's date.
+- On Linux, cloud accounts had to sign in again after every restart. Sign-ins are now kept in the system's keyring (GNOME Keyring, KWallet).
+- On Linux and macOS, Transfers and the copy messages wrote paths with a backslash, as in "Server\file.txt". They now use "/".
+- On a deep path in a narrow window, the address bar shrank every step until only the arrows were left. The open folder now keeps its name.
+- With the light theme on a Windows set to dark apps, some menus and tooltips drawn by Windows came out dark. They now follow the theme chosen in Options.
+
 ## 0.8.0 - 2026-12-01
 
 Open Explorer 0.8.0 gives the whole app one new look, drops files into the folders of the tree and the list, and picks up where it left off after the computer sleeps.

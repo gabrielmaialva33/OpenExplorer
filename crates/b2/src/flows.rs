@@ -770,3 +770,33 @@ fn a_bucket_and_its_folders_are_summed_in_one_listing_and_kept() {
     let s = a.sizes("fotos").unwrap();
     assert_eq!(s.of(""), Some((8, 10)));
 }
+
+#[test]
+fn read_range_locks_file_id_and_renews_on_401() {
+    let m = Mock::start();
+    let v1 = noise(10_000);
+    let v2 = vec![0x5Au8; 10_000];
+    m.lock().add("bkt_fotos", "clip.mp4", &v1);
+    let a = m.account();
+
+    // First range fetches by name and caches X-Bz-File-Id for session 1.
+    assert_eq!(a.read_range("/fotos/clip.mp4", 1, 100, 1100, &|| true).unwrap(), &v1[100..1100]);
+    assert_eq!(m.calls("b2_download_file_by_name"), 1);
+
+    // Overwriting the file with a new version: session 1 stays pinned to v1 via b2_download_file_by_id.
+    m.lock().add("bkt_fotos", "clip.mp4", &v2);
+    assert_eq!(a.read_range("/fotos/clip.mp4", 1, 1100, 2100, &|| true).unwrap(), &v1[1100..2100]);
+    assert_eq!(m.calls("b2_download_file_by_id"), 1);
+
+    // Opening a new preview stream (session 2) resolves the overwritten v2 file instead of reusing v1.
+    assert_eq!(a.read_range("/fotos/clip.mp4", 2, 100, 1100, &|| true).unwrap(), &v2[100..1100]);
+    assert_eq!(m.calls("b2_download_file_by_name"), 2);
+
+    // Expired token (401) renews once and succeeds.
+    m.faults.expire.store(1, Ordering::SeqCst);
+    assert_eq!(a.read_range("/fotos/clip.mp4", 2, 2100, 3100, &|| true).unwrap(), &v2[2100..3100]);
+    assert_eq!(m.calls("b2_authorize_account"), 2);
+
+    // Cancelled immediately.
+    assert_eq!(a.read_range("/fotos/clip.mp4", 2, 0, 100, &|| false).unwrap_err(), crate::CANCELLED);
+}

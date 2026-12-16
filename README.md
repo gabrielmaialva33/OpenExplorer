@@ -30,6 +30,9 @@ comparison, with a median of 4.8 times less time, and it starts in 0.17 s.
 
 - One, two or four panes, each with its own tabs, folder tree and history. Each pane shows its
   files as Extra large, Large or Medium icons, as a List, or in Details.
+- Free space at a glance: the tree's Drives group shows a bar under each disk, and each Google
+  Drive, OneDrive, Dropbox and MEGA account with a quota a bar of it. This PC shows the disks as Windows Explorer does, with the clouds
+  you pick beside them.
 - As many accounts as you like in each cloud: Google Drive (shared drives, starred, sharing,
   trash), OneDrive (personal, work and school), Dropbox (personal and team), MEGA (with
   two-factor sign-in and public links), Backblaze B2, Telegram and Seafile (native REST API
@@ -246,7 +249,7 @@ That is on Windows; on Linux and macOS, type `openexplorer` instead of `openexpl
 
 The commands, explained one by one by `openexplorer-cli <command> --help`:
 
-- Accounts: `version`, `listremotes [--long]`, `about <remote:> [--json]`.
+- Accounts: `version`, `listremotes [--long]`, `about <remote:|path> [--json]`.
 - Listing: `lsf <path> [--dirs-only|--files-only] [-R] [--max-depth N]`,
   `lsjson <path> [-R] [--max-depth N]`, `lsd <path> [-R] [--max-depth N]`,
   `ls <path> [--max-depth N]`, `lsl <path> [--max-depth N]`, `size <path> [--json]`.
@@ -274,7 +277,7 @@ with its size, `lsl` the same with dates, and `size` counts the files and bytes 
 Listings, `check` and `sync` read at most 64 folder levels down; when they reach that, they print
 a notice and don't read deeper. `about` shows a cloud account's space: total, used, free and, when
 the service reports it, in the trash. It works for Google Drive, MEGA, Dropbox, OneDrive and
-Seafile; elsewhere it answers that it isn't supported. `check` compares two folders by whether each file is on both sides and by its
+Seafile, and on a local path shows the disk holding it; elsewhere it answers that it isn't supported. `check` compares two folders by whether each file is on both sides and by its
 size, not its date, prints each difference, and ends with exit code 1 when anything differs;
 `--one-way` ignores files that are only in the destination.
 
@@ -334,16 +337,19 @@ whether it goes to a trash or is permanent, and ends with the totals (with `-u`,
 newer files it would keep); it changes nothing, and a missing destination is not created. It
 refuses permanent deletions without `--permanent` as the real run does. With `--json`, the totals
 come as one JSON object on standard output instead of the closing summary: `bytes`, `seconds`,
-`bytes_per_second`, `copied`, `replaced`, `deleted`, `kept` and `errors`. `--json` and
-`--dry-run` can't go together. Counts are of files and folders.
+`bytes_per_second`, `copied`, `replaced`, `deleted`, `kept`, `case_kept` and `errors`. `--json`
+and `--dry-run` can't go together. Counts are of files and folders.
 
 Where a side ignores letter case, an item whose name differs from the other side's only in case
 is taken for the same item: the two are compared as one, so it is replaced, kept (with `-u`) or
 left as it is, and never deleted. A file against a folder can't be paired that way: copying the
 source's fails and is reported as an error, and then nothing is deleted. Windows and macOS disks,
-OneDrive, Dropbox and Telegram ignore case; Google Drive, MEGA, B2, Seafile and FTP, SFTP and WebDAV
-servers keep such names apart. The app's Sync window pairs them the same way. Names that differ
-only in how their accented letters are encoded (Unicode normalization) are not paired.
+OneDrive, Dropbox and Telegram ignore case, and Google Drive keeps such names apart. On FTP, SFTP
+and WebDAV servers, MEGA, B2 and Seafile the command line can't tell (an FTP, SFTP or WebDAV server
+on Windows ignores case), so there `sync` keeps an item spelled otherwise under its own name and
+never deletes it: each one is reported, and the totals count them (`case_kept`). The app's Sync
+window pairs names on disks and clouds the same way, but not on servers. Names that differ only in
+how their accented letters are encoded (Unicode normalization) are not paired.
 
 `speedtest <folder>` measures upload and download separately. It makes files of random data on
 the PC (one of 100 MiB unless `--size` and `--files` say otherwise; K, M and G count in 1024s),

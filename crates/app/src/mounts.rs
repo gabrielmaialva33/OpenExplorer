@@ -22,6 +22,66 @@ pub fn disk_id(root: &Path) -> String {
     root.display().to_string()
 }
 
+/// A disk's size and the bytes on it this user may still write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskSpace {
+    pub total: u64,
+    pub free: u64,
+}
+
+impl DiskSpace {
+    /// The share in use, from 0 to 1.
+    pub fn used(self) -> f32 {
+        if self.total == 0 { 0.0 } else { (self.total.saturating_sub(self.free) as f64 / self.total as f64).clamp(0.0, 1.0) as f32 }
+    }
+}
+
+/// The space of the disk holding `dir`: `GetDiskFreeSpaceExW` on Windows, `statvfs` elsewhere.
+/// It may wait as long as a network disk's server takes to answer: never call it on the
+/// window's thread. `None` for a drive with nothing in it (an empty card reader) or one that
+/// doesn't answer.
+pub fn space(dir: &Path) -> Option<DiskSpace> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetThreadErrorMode};
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+        let (mut free, mut total) = (0u64, 0u64);
+        // An empty card reader or DVD drive answers "not ready" rather than the system asking
+        // for a disk in a dialog of its own; the thread's old mode comes back after.
+        let mut old = 0;
+        // SAFETY: a valid out pointer for the old mode.
+        let set = unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS, &mut old) } != 0;
+        // SAFETY: a NUL-terminated path and valid out pointers; the last out may be null.
+        let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, std::ptr::null_mut()) } != 0;
+        if set {
+            // SAFETY: puts back the mode read above.
+            unsafe { SetThreadErrorMode(old, std::ptr::null_mut()) };
+        }
+        (ok && total > 0).then_some(DiskSpace { total, free })
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+        // SAFETY: an all-zero statvfs is valid; a NUL-terminated path and a valid out pointer.
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+            return None;
+        }
+        // The counts are 32-bit on macOS: widened before they're multiplied.
+        let unit = st.f_frsize as u64;
+        let total = (st.f_blocks as u64).saturating_mul(unit);
+        let free = (st.f_bavail as u64).saturating_mul(unit);
+        (total > 0).then_some(DiskSpace { total, free })
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
 /// A disk's name until the system's comes (see [`names`]): on Windows by its kind and letter
 /// ("Disco local (C:)"); elsewhere a disk is a folder ("/media/ana/PEN") and shows by its name,
 /// `/` by its kind.
@@ -103,6 +163,33 @@ pub fn list() -> Vec<(PathBuf, DriveKind)> {
     }
 }
 
+/// Whether `dir` is on a file system of this computer, not one a server answers for: the panes
+/// read a local folder's modified time every second, on the window's thread, which for a server
+/// that's slow or off would freeze the window with no one touching it. Asked once, as the folder
+/// is listed (which reads it on that thread anyway). False when it can't be told.
+pub fn on_local_disk(dir: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        !crate::network::is_remote(dir)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Resolved first: a link in the home folder may lead onto a network mount.
+        let Ok(dir) = std::fs::canonicalize(dir) else { return false };
+        let Ok(text) = std::fs::read_to_string("/proc/self/mountinfo") else { return false };
+        linux_on_local_disk(&text, &dir)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        mac::on_local_disk(dir)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = dir;
+        false
+    }
+}
+
 /// Calls `changed` on a thread of its own each time the system says a disk was mounted or
 /// removed. It may call it for other changes too: the caller compares with what it has.
 pub fn watch(changed: impl Fn() + Send + 'static) {
@@ -171,6 +258,31 @@ fn linux_mounts(mountinfo: &str, home: Option<&std::path::Path>) -> Vec<(PathBuf
     }
     out[1..].sort_by(|a, b| a.0.cmp(&b.0));
     out
+}
+
+/// File systems kept on this computer's own disks (or in its memory). Any other, the network's
+/// and FUSE's (gvfs, sshfs, rclone), autofs and those unknown, may wait on a server.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const LOCAL: &[&str] = &[
+    "ext2", "ext3", "ext4", "btrfs", "xfs", "f2fs", "zfs", "bcachefs", "vfat", "exfat", "ntfs", "ntfs3", "fuseblk", "tmpfs", "hfsplus", "jfs", "reiserfs", "nilfs2", "udf",
+    "iso9660", "overlay",
+];
+
+/// Whether the folder `dir` (already resolved, no links in it) is on a [`LOCAL`] file system by
+/// `mountinfo` (the text of `/proc/self/mountinfo`): the last mount, in mount order, whose
+/// point holds it decides. That is the one it is on, even when a folder above it was mounted
+/// over later and hides the disk mounted deeper.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn linux_on_local_disk(mountinfo: &str, dir: &Path) -> bool {
+    let mut on = None;
+    for line in mountinfo.lines() {
+        let Some((left, right)) = line.split_once(" - ") else { continue };
+        let Some(at) = left.split(' ').nth(4).map(unescape) else { continue };
+        if dir.starts_with(&at) {
+            on = right.split(' ').next();
+        }
+    }
+    on.is_some_and(|fs| LOCAL.contains(&fs))
 }
 
 /// Whether `path` is below the home folder `home`, and not inside a hidden folder there.
@@ -271,6 +383,30 @@ mod mac {
         }
         out[1..].sort_by(|a, b| a.0.cmp(&b.0));
         out
+    }
+
+    /// Whether the volume holding `dir` most closely is local (`MNT_LOCAL`): see
+    /// [`super::on_local_disk`].
+    pub fn on_local_disk(dir: &std::path::Path) -> bool {
+        // Resolved first: a link in the home folder may lead onto a network volume.
+        let Ok(dir) = std::fs::canonicalize(dir) else { return false };
+        let mut mounts: *mut libc::statfs = std::ptr::null_mut();
+        // SAFETY: as in `list`; MNT_NOWAIT keeps it from asking a slow network server.
+        let n = unsafe { libc::getmntinfo(&mut mounts, libc::MNT_NOWAIT) };
+        if n <= 0 || mounts.is_null() {
+            return false;
+        }
+        // SAFETY: `n` entries from getmntinfo, read before anything else calls it on this thread.
+        let mounts = unsafe { std::slice::from_raw_parts(mounts, n as usize) };
+        let mut best: Option<(usize, bool)> = None;
+        for m in mounts {
+            // SAFETY: NUL-terminated within its array.
+            let at = unsafe { CStr::from_ptr(m.f_mntonname.as_ptr()) }.to_string_lossy().into_owned();
+            if dir.starts_with(&at) && best.is_none_or(|(len, _)| at.len() >= len) {
+                best = Some((at.len(), m.f_flags as i32 & libc::MNT_LOCAL != 0));
+            }
+        }
+        best.is_some_and(|(_, local)| local)
     }
 
     /// kqueue's `EVFILT_FS` fires on every mount and unmount (and on a disk running low, which
@@ -374,6 +510,17 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    /// A folder's disk says its size and what's free on it; a path that isn't there says nothing.
+    #[test]
+    fn a_disk_says_its_size_and_free_space() {
+        let sp = space(&std::env::temp_dir()).expect("the temp folder's disk");
+        assert!(sp.total > 0 && sp.free <= sp.total, "{sp:?}");
+        assert!((0.0..=1.0).contains(&sp.used()));
+        assert_eq!(space(&std::env::temp_dir().join("openexplorer-no-such-folder").join("deeper")), None);
+        assert_eq!(DiskSpace { total: 200, free: 20 }.used(), 0.9);
+        assert_eq!(DiskSpace { total: 0, free: 0 }.used(), 0.0);
+    }
+
     /// From a Linux mount table only `/`, removable disks, network and rclone mounts, and the
     /// home folder's mounts show; the system's own and hidden folders' don't.
     #[test]
@@ -401,6 +548,39 @@ mod tests {
             ("/run/media/ana/PEN DRIVE", DriveKind::Removable),
         ];
         assert_eq!(got, want.map(|(p, k)| (PathBuf::from(p), k)));
+    }
+
+    /// On Linux a folder counts as on a local disk by the mount it is on: the
+    /// disks' own file systems and memory's do; the network's, GNOME's gvfs and autofs don't.
+    #[test]
+    fn linux_tells_a_local_disk_by_the_mount_holding_the_folder() {
+        let info = "\
+25 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw
+26 25 0:40 / /srv/nas rw shared:2 - nfs4 nas:/export rw
+27 25 0:41 / /run/user/1000/gvfs rw shared:3 - fuse.gvfsd-fuse gvfsd-fuse rw
+28 25 0:42 / /net rw shared:4 - autofs /etc/auto.net rw
+29 25 0:43 / /tmp rw shared:5 - tmpfs tmpfs rw
+30 26 8:17 / /srv/nas/local\\040disk rw shared:6 - ext4 /dev/sdb1 rw
+31 25 0:44 / /mnt/x rw shared:7 - ext4 /dev/sdc1 rw
+32 25 0:45 / /mnt/x rw shared:8 - cifs //nas/x rw
+33 25 8:49 / /media/a/b rw shared:9 - ext4 /dev/sdd1 rw
+34 25 0:46 / /media/a rw shared:10 - nfs4 nas:/a rw
+";
+        let local = |p: &str| linux_on_local_disk(info, Path::new(p));
+        assert!(local("/") && local("/home/ana/Documents"), "ext4 /");
+        assert!(local("/tmp/build"), "tmpfs");
+        assert!(!local("/srv/nas") && !local("/srv/nas/photos/2024"), "nfs4");
+        assert!(!local("/run/user/1000/gvfs/smb-share:server=nas,share=x"), "gvfs");
+        assert!(!local("/net/nas/export"), "autofs");
+        // A disk mounted inside the share holds what's in it, its spaces read from `\040`; a
+        // name only starting alike isn't inside it.
+        assert!(local("/srv/nas/local disk/a"));
+        assert!(!local("/srv/nas/local"));
+        assert!(local("/srv/nasty"));
+        // Mounted again over the same folder, or over a folder above it: the last one holds it.
+        assert!(!local("/mnt/x/y"));
+        assert!(!local("/media/a/b/c"), "the share mounted over /media/a hides the disk at /media/a/b");
+        assert!(!linux_on_local_disk("", Path::new("/")), "no table, no answer");
     }
 
     /// The disks' names are Explorer's. Ignored: it reads this computer's disks (here C: and

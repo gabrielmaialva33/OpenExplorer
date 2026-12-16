@@ -187,6 +187,8 @@ pub struct Drive {
     pub(crate) uploads: ureq::Agent,
     /// Where uploads go: Google's upload endpoint (a local stand-in in tests).
     pub(crate) upload_url: String,
+    /// Where OAuth token refreshes go (a local stand-in in tests).
+    pub(crate) token_url: String,
     /// For downloads: no overall time limit either, but a stalled read gives up.
     pub(crate) downloads: ureq::Agent,
     /// Where Drive calls and downloads go: Google's API (a local stand-in in tests).
@@ -204,6 +206,7 @@ impl Drive {
             agent: agent(),
             uploads: crate::upload_agent(),
             upload_url: crate::upload::UPLOAD.into(),
+            token_url: oauth::TOKEN_URL.into(),
             downloads: crate::download_agent(),
             api_url: API.into(),
             root: std::sync::OnceLock::new(),
@@ -251,7 +254,7 @@ impl Drive {
         {
             return Ok(t.clone());
         }
-        let fresh = oauth::refresh(&self.agent, &self.cfg, &self.refresh_token)?;
+        let fresh = oauth::refresh_at(&self.agent, &self.token_url, &self.cfg, &self.refresh_token)?;
         *access = Some((fresh.access_token.clone(), Instant::now() + Duration::from_secs(fresh.expires_in)));
         Ok(fresh.access_token)
     }

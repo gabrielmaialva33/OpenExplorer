@@ -304,6 +304,45 @@ impl Conn for Dav {
         pump(&mut reader, out, progress).map(|_| ())
     }
 
+    fn read_range(&mut self, path: &str, _session: u64, start: u64, end: u64, keep_going: &dyn Fn() -> bool) -> Result<Vec<u8>> {
+        if !keep_going() {
+            return Err(CANCELLED.into());
+        }
+        if start >= end {
+            return Ok(Vec::new());
+        }
+        let want = usize::try_from(end - start).map_err(|_| t!("remote.the_server_doesnt_allow_that").to_string())?;
+        let res = self.call(
+            "GET",
+            &self.url(path, false),
+            &[("Range", format!("bytes={start}-{}", end - 1)), ("Accept-Encoding", "identity".into())],
+            "",
+        )?;
+        if !keep_going() {
+            return Err(CANCELLED.into());
+        }
+        let status = res.status().as_u16();
+        let content_length = res.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok());
+        match status {
+            206 => {
+                let (expected, exact) = match content_length {
+                    Some(cl) => ((cl as usize).min(want), true),
+                    None => (want, false),
+                };
+                read_exact_range(res.into_body().into_reader(), expected, exact, keep_going)
+            }
+            200 => {
+                if start > 0 || content_length.is_none_or(|total| total > crate::STREAM_CAP) {
+                    return Err(t!("remote.the_server_doesnt_allow_that").into());
+                }
+                let expected = want.min(content_length.unwrap_or(0) as usize);
+                read_exact_range(res.into_body().into_reader(), expected, true, keep_going)
+            }
+            416 => Ok(Vec::new()),
+            s => Err(self.refused(s)),
+        }
+    }
+
     fn upload(&mut self, path: &str, src: &mut dyn Read, len: u64, progress: Progress) -> Result<()> {
         self.put(path, src, len, None, progress)
     }
@@ -333,6 +372,30 @@ impl Conn for Dav {
         // Each request is its own; ureq keeps the connection open itself.
         true
     }
+}
+
+/// Reads up to `want` bytes from `body` in chunks, stopping with [`CANCELLED`] when `keep_going` turns false.
+fn read_exact_range(mut body: impl Read, want: usize, exact: bool, keep_going: &dyn Fn() -> bool) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(want.min(64 << 10));
+    let mut buf = [0u8; 64 << 10];
+    while out.len() < want {
+        if !keep_going() {
+            return Err(CANCELLED.into());
+        }
+        let take = buf.len().min(want - out.len());
+        match body.read(&mut buf[..take]) {
+            Ok(0) => {
+                if exact {
+                    return Err(tr!("remote.the_transfer_stopped_error", error = t!("common.the_connection_ended_early")));
+                }
+                break;
+            }
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(tr!("remote.the_transfer_stopped_error", error = e)),
+        }
+    }
+    Ok(out)
 }
 
 /// Whether two times are the same to the second, give or take one: a date kept by a server
@@ -421,11 +484,74 @@ mod tests {
 
     #[test]
     fn addresses_escape_each_segment() {
-        let server = Server { id: "x".into(), name: "x".into(), protocol: Protocol::Davs, brand: None, host: "h".into(), port: 443, user: String::new(), root: "/".into(), key: None, host_key: None, cert: None, connections: 4, implicit: false };
+        let server = Server { id: "x".into(), name: "x".into(), protocol: Protocol::Davs, brand: None, host: "h".into(), port: 443, user: String::new(), root: "/".into(), key: None, host_key: None, cert: None, connections: 4, implicit: false, base_id: String::new(), base_path: Vec::new(), base: None };
         let dav = Dav { agent: Agent::new_with_defaults(), origin: "https://h".into(), host: server.host.clone(), auth: None, keeps_dates: None };
         assert_eq!(dav.url("/a b/c#d%", false), "https://h/a%20b/c%23d%25");
         assert_eq!(dav.url("/a", true), "https://h/a/");
         assert_eq!(dav.url("/", true), "https://h/");
         assert_eq!(dav.url("", false), "https://h/");
+    }
+
+    #[test]
+    fn read_range_enforces_206_and_rejects_unranged_200_over_cap() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let payload: Vec<u8> = (0..1024u32).map(|i| (i * 7 % 251) as u8).collect();
+        let served = payload.clone();
+        let fake = std::thread::spawn(move || {
+            for idx in 0..4 {
+                let mut sock = server.accept().unwrap().0;
+                let mut r = BufReader::new(sock.try_clone().unwrap());
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                let mut headers = Vec::new();
+                loop {
+                    let mut h = String::new();
+                    r.read_line(&mut h).unwrap();
+                    if h.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':') {
+                        headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+                    }
+                }
+                assert!(headers.iter().any(|(k, v)| k == "accept-encoding" && v == "identity"));
+                match idx {
+                    0 => {
+                        // Valid 206 Partial Content.
+                        let slice = &served[100..300];
+                        let head = format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 100-299/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", served.len(), slice.len());
+                        sock.write_all(head.as_bytes()).unwrap();
+                        sock.write_all(slice).unwrap();
+                    }
+                    1 => {
+                        // Server ignores Range on start > 0 and answers 200 OK -> must be rejected.
+                        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", served.len());
+                        let _ = sock.write_all(head.as_bytes());
+                    }
+                    2 => {
+                        // Server answers 200 OK on start == 0 with Content-Length > STREAM_CAP -> rejected.
+                        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", crate::STREAM_CAP + 1);
+                        let _ = sock.write_all(head.as_bytes());
+                    }
+                    _ => {
+                        // Server answers 200 OK on start == 0 with small Content-Length <= STREAM_CAP -> reads requested prefix.
+                        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", served.len());
+                        let _ = sock.write_all(head.as_bytes());
+                        let _ = sock.write_all(&served);
+                    }
+                }
+            }
+        });
+
+        let mut dav = Dav { agent: Agent::config_builder().http_status_as_error(false).build().into(), origin: format!("http://127.0.0.1:{port}"), host: "127.0.0.1".into(), auth: None, keeps_dates: None };
+        assert_eq!(dav.read_range("/clip.mp4", 1, 100, 300, &|| true).unwrap(), &payload[100..300]);
+        assert!(dav.read_range("/clip.mp4", 1, 100, 300, &|| true).is_err(), "200 OK on start > 0 must fail");
+        assert!(dav.read_range("/clip.mp4", 1, 0, 200, &|| true).is_err(), "200 OK with total > STREAM_CAP must fail");
+        assert_eq!(dav.read_range("/clip.mp4", 1, 0, 200, &|| true).unwrap(), &payload[0..200]);
+        assert_eq!(dav.read_range("/clip.mp4", 1, 0, 100, &|| false).unwrap_err(), CANCELLED);
+        fake.join().unwrap();
     }
 }

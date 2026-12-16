@@ -86,7 +86,7 @@ impl Entry {
             _ => {}
         }
         match self.ext().as_deref() {
-            Some("jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "heic" | "heif" | "svg" | "tif" | "tiff" | "raw" | "ico" | "avif" | "jxl" | "cr2" | "cr3" | "nef" | "arw" | "dng" | "raf" | "orf" | "rw2") => Kind::Image,
+            Some("jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "heic" | "heif" | "svg" | "tif" | "tiff" | "raw" | "ico" | "avif" | "jxl" | "exr" | "cr2" | "cr3" | "nef" | "arw" | "dng" | "raf" | "orf" | "rw2") => Kind::Image,
             Some("mp4" | "mkv" | "avi" | "mov" | "wmv" | "webm" | "m4v" | "flv" | "mpg" | "mpeg" | "m2ts") => Kind::Video,
             Some("mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" | "opus" | "wma") => Kind::Audio,
             Some("pdf") => Kind::Pdf,
@@ -287,68 +287,114 @@ pub enum SortCol {
     Kind,
 }
 
-/// How a pane displays its folder's entries, as in Windows Explorer.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+/// How a pane displays its folder's entries: the rows of Details, the columns of List, or
+/// tiles in rows at one of [`ViewMode::GRID_STOPS`] sizes (0 the smallest): Cards (the icon at
+/// the left of the name, the type and the size or date, as Windows Explorer's Tiles) and Grid
+/// (the icon over the name).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ViewMode {
-    ExtraLargeIcons,
-    LargeIcons,
-    MediumIcons,
-    List,
     #[default]
-    #[serde(other)]
     Details,
+    List,
+    Cards(u8),
+    Grid(u8),
+    /// Este Computador's disks, each with its free space, as Explorer's Devices and drives.
+    /// Never a pane's chosen mode, only the one it shows there (see [`Pane::shown_mode`]).
+    Tiles,
 }
 
-impl ViewMode {
-    pub const ALL: [ViewMode; 5] = [
-        ViewMode::ExtraLargeIcons,
-        ViewMode::LargeIcons,
-        ViewMode::MediumIcons,
-        ViewMode::List,
-        ViewMode::Details,
-    ];
+/// `(tile_w, tile_h, icon_size)` of each Grid size. Stops 0, 2 and 4 are Windows Explorer's
+/// Medium, Large and Extra large icons; 1 and 3 sit between them, with room for a name of two
+/// lines under the icon.
+const GRID_TILES: [(f32, f32, f32); ViewMode::GRID_STOPS] = [
+    (96.0, 102.0, 48.0),
+    (112.0, 122.0, 64.0),
+    (128.0, 152.0, 96.0),
+    (184.0, 206.0, 144.0),
+    (236.0, 268.0, 200.0),
+];
 
-    /// Advances directly to the next view mode (clicking the main icon half of the split button).
-    pub fn next(self) -> ViewMode {
-        match self {
-            ViewMode::ExtraLargeIcons => ViewMode::LargeIcons,
-            ViewMode::LargeIcons => ViewMode::MediumIcons,
-            ViewMode::MediumIcons => ViewMode::List,
-            ViewMode::List => ViewMode::Details,
-            ViewMode::Details => ViewMode::ExtraLargeIcons,
-        }
-    }
+/// `(tile_w, tile_h, icon_size)` of each Cards size: wider as the icon grows, and as tall as the
+/// icon or the card's three lines (the name, the type, the size or date: 58 pt), whichever is
+/// taller, plus its 8 pt above and below.
+const CARD_TILES: [(f32, f32, f32); ViewMode::GRID_STOPS] = [
+    (240.0, 74.0, 32.0),
+    (260.0, 74.0, 40.0),
+    (280.0, 74.0, 48.0),
+    (300.0, 80.0, 64.0),
+    (340.0, 112.0, 96.0),
+];
+
+impl ViewMode {
+    /// How many sizes Grid and Cards have (Details has as many: `anim::DETAILS_STOPS`).
+    pub const GRID_STOPS: usize = 5;
+    /// The size Grid and Cards take when chosen from another layout.
+    pub const GRID_DEFAULT: u8 = 2;
 
     pub fn label(self) -> &'static str {
         match self {
-            ViewMode::ExtraLargeIcons => t!("model.extra_large_icons"),
-            ViewMode::LargeIcons => t!("model.large_icons"),
-            ViewMode::MediumIcons => t!("model.medium_icons"),
-            ViewMode::List => t!("model.list"),
             ViewMode::Details => t!("common.details"),
+            ViewMode::List => t!("model.list"),
+            ViewMode::Cards(_) => t!("model.cards"),
+            ViewMode::Grid(_) => t!("model.grid"),
+            ViewMode::Tiles => t!("ui.devices_and_drives"),
         }
     }
 
     pub fn icon(self) -> &'static rune::Icon {
         match self {
-            ViewMode::ExtraLargeIcons => &crate::icons::VM_EXTRA_LARGE,
-            ViewMode::LargeIcons => &crate::icons::VM_LARGE,
-            ViewMode::MediumIcons => &crate::icons::VM_MEDIUM,
-            ViewMode::List => &crate::icons::VM_LIST,
             ViewMode::Details => &crate::icons::VM_DETAILS,
+            ViewMode::List => &crate::icons::VM_LIST,
+            ViewMode::Cards(_) => &crate::icons::VM_CARDS,
+            ViewMode::Grid(_) => &crate::icons::VM_GRID,
+            ViewMode::Tiles => &crate::icons::VM_CARDS,
         }
     }
 
     pub fn is_grid(self) -> bool {
-        matches!(self, ViewMode::ExtraLargeIcons | ViewMode::LargeIcons | ViewMode::MediumIcons)
+        matches!(self, ViewMode::Grid(_))
     }
 
-    /// `(tile_w, tile_h, icon_size)` for grid modes, sized to match Windows Explorer.
+    /// Whether this view mode shows content thumbnails for local photos and videos.
+    pub fn shows_thumbnails(self) -> bool {
+        matches!(self, ViewMode::Grid(_))
+    }
+
+    /// Logical square thumbnail icon size in points for this view mode.
+    pub fn thumbnail_px(self) -> u32 {
+        self.tile_metrics().2.round() as u32
+    }
+
+    /// Tiles laid out in rows, as many to a row as fit: Grid, Cards, and Este Computador's Tiles.
+    pub fn is_tiled(self) -> bool {
+        matches!(self, ViewMode::Grid(_) | ViewMode::Cards(_) | ViewMode::Tiles)
+    }
+
+    /// The size of Grid or Cards; Details' is its zoom, and List and Tiles have none.
+    pub fn stop(self) -> Option<u8> {
+        match self {
+            ViewMode::Grid(stop) | ViewMode::Cards(stop) => Some(stop),
+            ViewMode::Details | ViewMode::List | ViewMode::Tiles => None,
+        }
+    }
+
+    /// The same layout at size `stop` (Grid and Cards; the others have no stops).
+    pub fn at_stop(self, stop: u8) -> ViewMode {
+        let stop = stop.min(Self::GRID_STOPS as u8 - 1);
+        match self {
+            ViewMode::Grid(_) => ViewMode::Grid(stop),
+            ViewMode::Cards(_) => ViewMode::Cards(stop),
+            other => other,
+        }
+    }
+
+    /// `(tile_w, tile_h, icon_size)` for Grid and Cards at their size; Grid's sized to match
+    /// Windows Explorer.
     pub fn tile_metrics(self) -> (f32, f32, f32) {
         match self {
-            ViewMode::ExtraLargeIcons => (236.0, 268.0, 200.0),
-            ViewMode::LargeIcons => (128.0, 152.0, 96.0),
-            ViewMode::MediumIcons => (96.0, 102.0, 48.0),
+            ViewMode::Grid(stop) => GRID_TILES[usize::from(stop).min(Self::GRID_STOPS - 1)],
+            ViewMode::Cards(stop) => CARD_TILES[usize::from(stop).min(Self::GRID_STOPS - 1)],
+            ViewMode::Tiles => (264.0, 66.0, 48.0),
             ViewMode::List | ViewMode::Details => (0.0, 0.0, 16.0),
         }
     }
@@ -385,6 +431,18 @@ pub struct Pane {
     /// goes to the item now there rather than pointing at nothing. Kept across a listing's
     /// pages, since the item may be on one still to come.
     pub cursor_was: Option<(usize, bool)>,
+    /// The visit (`moves`) whose layout Adaptive layout already chose: a folder is decided once
+    /// as it opens, and its reloads, or the pages after a cached listing, never change it again.
+    pub adapted: Option<u64>,
+    /// The local folder the listing was read from, and its modified time taken just before
+    /// (None when it couldn't be read): once a second the panes compare it with the folder's
+    /// time now, and list it again when another program changed what it holds. None while the
+    /// listing wasn't read from the disk (another place, or rows put there by hand), and for a
+    /// folder a server answers for (see [`crate::mounts::on_local_disk`]): Atualizar only there.
+    /// Time of the local folder when last listed, if read from disk.
+    pub folder_time: Option<(PathBuf, Option<SystemTime>)>,
+    /// Active plugin view on this pane: `(plugin_index, command_index, pane_moves)`.
+    pub plugin_view: Option<(usize, usize, u64)>,
 }
 
 /// How a pane orders entries: folders first, as in Explorer, then by the column (`by`), ties
@@ -418,6 +476,19 @@ fn by_column(col: SortCol, a: &Entry, b: &Entry) -> Ordering {
 }
 
 impl Pane {
+    /// Whether this pane is currently showing a plugin's custom view for its local folder.
+    pub fn has_active_plugin_view(&self) -> bool {
+        self.plugin_view.is_some_and(|(_, _, moves)| moves == self.moves)
+            && self.error.is_none()
+            && matches!(self.loc, Location::Local(_))
+    }
+
+    /// How the pane lays out its items: Este Computador's disks always as tiles with their
+    /// free space, as Explorer shows them; any other folder as the pane's chosen mode.
+    pub fn shown_mode(&self) -> ViewMode {
+        if self.loc == Location::Computer { ViewMode::Tiles } else { self.view_mode }
+    }
+
     pub fn new(loc: Location) -> Pane {
         Pane {
             loc,
@@ -437,6 +508,9 @@ impl Pane {
             reveal: None,
             moves: 0,
             cursor_was: None,
+            adapted: None,
+            folder_time: None,
+            plugin_view: None,
         }
     }
 
@@ -457,8 +531,10 @@ impl Pane {
         self.reveal = None;
         self.cursor_was = None;
         self.moves += 1;
+        self.plugin_view = None;
         self.entries.clear();
         self.version += 1;
+        self.folder_time = None;
     }
 
     /// Lists a local or simulated folder in place. Drive folders, and the network's, load in the
@@ -466,6 +542,12 @@ impl Pane {
     pub fn load_now(&mut self, mock: &MockDrive, show_hidden: bool) {
         self.free = match &self.loc {
             Location::Local(dir) => free_space(dir),
+            _ => None,
+        };
+        // Taken before the entries: a change made while they're read then shows at the next
+        // check rather than being missed.
+        self.folder_time = match &self.loc {
+            Location::Local(dir) if crate::mounts::on_local_disk(dir) => Some((dir.clone(), folder_time(dir))),
             _ => None,
         };
         let entries = match &self.loc {
@@ -629,6 +711,12 @@ pub fn is_hidden(name: &str, meta: Option<&std::fs::Metadata>) -> bool {
     false
 }
 
+/// When a folder on the computer was last changed: adding, renaming or deleting an entry in it
+/// moves this time on NTFS, ext4 and APFS. None when it can't be read (the folder is gone).
+pub fn folder_time(dir: &Path) -> Option<SystemTime> {
+    std::fs::metadata(dir).and_then(|m| m.modified()).ok()
+}
+
 /// What a folder on the computer holds; a computer on the network (`\\servidor`) holds its
 /// shared folders.
 pub fn read_local(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
@@ -743,7 +831,7 @@ impl MockDrive {
 }
 
 pub fn format_size(b: u64) -> String {
-    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    const UNITS: [&str; 5] = ["KB", "MB", "GB", "TB", "PB"];
     if b < 1024 {
         return format!("{b} B");
     }
@@ -787,7 +875,7 @@ pub fn format_bytes(b: u64) -> String {
     if b < 1024 {
         return format!("{grouped} bytes");
     }
-    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    const UNITS: [&str; 5] = ["KB", "MB", "GB", "TB", "PB"];
     let (mut v, mut u) = (b as f64 / 1024.0, 0);
     while v >= 1024.0 && u < UNITS.len() - 1 {
         v /= 1024.0;
@@ -808,7 +896,7 @@ pub fn format_date(t: SystemTime) -> String {
 
 /// A size with two decimal places ("807,33 MB"), or `"512 B"` below 1 KB.
 pub fn format_size_exact(b: u64) -> String {
-    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    const UNITS: [&str; 5] = ["KB", "MB", "GB", "TB", "PB"];
     if b < 1024 {
         return format!("{b} B");
     }
@@ -825,7 +913,7 @@ pub fn format_size_exact(b: u64) -> String {
 /// write ("12,5 MB", "512 B", "1.024 bytes", "3,0 MB/s"), as byte ranges: a wrapped line keeps
 /// each number with its unit (`El::no_wrap_ranges`), and the text itself stays as written.
 pub fn size_spans(text: &str) -> Vec<std::ops::Range<usize>> {
-    const UNITS: [&str; 7] = ["bytes", "byte", "KB", "MB", "GB", "TB", "B"];
+    const UNITS: [&str; 8] = ["bytes", "byte", "KB", "MB", "GB", "TB", "PB", "B"];
     let b = text.as_bytes();
     let mut spans = Vec::new();
     let mut i = 0;
@@ -987,7 +1075,16 @@ pub fn crumbs(loc: &Location) -> Vec<Crumb> {
         }],
         Location::Server { server, path, find } => {
             let at = |path: &[String]| Location::Server { server: server.clone(), path: path.to_vec(), find: None };
-            let mut out = vec![Crumb { label: server.name.clone(), to: at(&[]) }];
+            let mut out = match server.base.as_deref().filter(|_| server.protocol == openexplorer_remote::Protocol::Crypt) {
+                // An encrypted folder: the path down to it where it's kept, its step its own.
+                Some(base) => {
+                    let mut out = crumbs(&Location::Server { server: Box::new(base.clone()), path: server.base_path.clone(), find: None });
+                    out.pop();
+                    out
+                }
+                None => Vec::new(),
+            };
+            out.push(Crumb { label: server.name.clone(), to: at(&[]) });
             for i in 0..path.len() {
                 out.push(Crumb { label: path[i].clone(), to: at(&path[..=i]) });
             }
@@ -1051,26 +1148,15 @@ pub fn drive_kind(dir: &Path) -> DriveKind {
     }
 }
 
-/// Free bytes on the disk holding `dir`. Only asked of fixed disks: on a network share the
-/// call can block the window for as long as the server takes to answer.
+/// Free bytes on the disk holding `dir`, for the status bar. Only asked of fixed disks on
+/// Windows, as it runs on the window's thread: on a network share (and on Linux and macOS,
+/// where any folder may be a network mount) it could block the window for as long as the
+/// server takes to answer.
 pub fn free_space(dir: &Path) -> Option<u64> {
-    if drive_kind(dir) != DriveKind::Fixed {
+    if !cfg!(windows) || drive_kind(dir) != DriveKind::Fixed {
         return None;
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
-        let mut free = 0u64;
-        // SAFETY: a NUL-terminated path and a valid out pointer; the other outs may be null.
-        let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
-        (ok != 0).then_some(free)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = dir;
-        None
-    }
+    crate::mounts::space(dir).map(|s| s.free)
 }
 
 #[cfg(test)]
@@ -1177,6 +1263,9 @@ mod tests {
     fn kinds_come_from_the_extension_or_google_mime() {
         assert_eq!(file("photo_2025.JPG").kind(), Kind::Image);
         assert_eq!(file("photo_2025.JPG").kind_label(), "Arquivo JPG");
+        assert_eq!(file("IMG_2041.HEIC").kind(), Kind::Image);
+        assert_eq!(file("photo.heif").kind(), Kind::Image);
+        assert_eq!(file("render.exr").kind(), Kind::Image);
         assert_eq!(file("Life.Is.Beautiful.mkv").kind(), Kind::Video);
         assert_eq!(file("Assinantes Plex").kind_label(), "Arquivo");
         assert_eq!(file(".bashrc").kind_label(), "Arquivo");
@@ -1253,20 +1342,41 @@ mod tests {
     }
 
     #[test]
-    fn view_mode_cycles_through_all_five_modes() {
-        let mut m = ViewMode::default();
-        assert_eq!(m, ViewMode::Details);
-        let mut seen = Vec::new();
-        for _ in 0..5 {
-            m = m.next();
-            seen.push(m);
-        }
-        assert_eq!(seen, ViewMode::ALL);
-        assert!(ViewMode::ExtraLargeIcons.is_grid());
-        assert!(ViewMode::LargeIcons.is_grid());
-        assert!(ViewMode::MediumIcons.is_grid());
+    fn grid_sizes_grow_stop_by_stop_and_only_grid_is_a_grid() {
+        assert_eq!(ViewMode::default(), ViewMode::Details);
+        let tiles: Vec<(f32, f32, f32)> = (0..ViewMode::GRID_STOPS as u8).map(|i| ViewMode::Grid(i).tile_metrics()).collect();
+        assert_eq!(tiles[0], (96.0, 102.0, 48.0));
+        assert_eq!(tiles[2], (128.0, 152.0, 96.0));
+        assert_eq!(tiles[4], (236.0, 268.0, 200.0));
+        assert_eq!(tiles.iter().map(|t| t.2).collect::<Vec<_>>(), [48.0, 64.0, 96.0, 144.0, 200.0]);
+        assert!(tiles.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 < w[1].1), "{tiles:?}");
+        assert!(ViewMode::Grid(0).is_grid() && ViewMode::Grid(4).is_grid());
         assert!(!ViewMode::List.is_grid());
         assert!(!ViewMode::Details.is_grid());
+        assert!(ViewMode::Grid(0).shows_thumbnails());
+        assert!(ViewMode::Grid(2).shows_thumbnails());
+        assert!(ViewMode::Grid(4).shows_thumbnails());
+        assert!(!ViewMode::Cards(2).shows_thumbnails());
+        assert!(!ViewMode::List.shows_thumbnails());
+        assert!(!ViewMode::Details.shows_thumbnails());
+        assert!(!ViewMode::Tiles.shows_thumbnails());
+        assert_eq!(ViewMode::Grid(0).thumbnail_px(), 48);
+        assert_eq!(ViewMode::Grid(2).thumbnail_px(), 96);
+        assert_eq!(ViewMode::Grid(4).thumbnail_px(), 200);
+    }
+
+    #[test]
+    fn cards_grow_stop_by_stop_and_keep_their_three_lines() {
+        let cards: Vec<(f32, f32, f32)> = (0..ViewMode::GRID_STOPS as u8).map(|i| ViewMode::Cards(i).tile_metrics()).collect();
+        assert_eq!(cards.iter().map(|t| t.2).collect::<Vec<_>>(), [32.0, 40.0, 48.0, 64.0, 96.0]);
+        assert_eq!((cards[0].0, cards[4].0), (240.0, 340.0));
+        assert!(cards.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 <= w[1].1), "{cards:?}");
+        // The icon or the three lines (58 pt), and 8 pt above and below.
+        assert!(cards.iter().all(|t| t.1 >= t.2.max(58.0) + 16.0), "{cards:?}");
+        assert!(ViewMode::Cards(3).is_tiled() && ViewMode::Grid(0).is_tiled() && !ViewMode::Cards(3).is_grid());
+        assert!(!ViewMode::List.is_tiled() && !ViewMode::Details.is_tiled());
+        assert_eq!((ViewMode::Cards(1).stop(), ViewMode::Grid(4).stop(), ViewMode::Details.stop()), (Some(1), Some(4), None));
+        assert_eq!((ViewMode::Cards(1).at_stop(3), ViewMode::Grid(1).at_stop(9), ViewMode::List.at_stop(2)), (ViewMode::Cards(3), ViewMode::Grid(4), ViewMode::List));
     }
 
     #[test]

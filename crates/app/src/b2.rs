@@ -309,6 +309,7 @@ fn same(s: &mut State, pane: usize, request: u64) {
     p.loading = false;
     p.prune_selection();
     crate::drop_stale_rename(s, pane);
+    crate::adapt(s, pane);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -323,8 +324,9 @@ const RETRY: f64 = 120.0;
 pub struct Watch {
     /// The window lost the focus: nothing is read until it's back.
     away: bool,
-    /// The screen is locked: nothing is read until it's unlocked.
-    locked: bool,
+    /// The screen is locked, or another user's session is in front: nothing is read until
+    /// someone can see the window again.
+    pub(crate) locked: bool,
     panes: [Option<Turn>; crate::layout::MAX_PANES],
 }
 
@@ -354,8 +356,9 @@ pub fn window_focus(s: &mut State, focused: bool, tx: &mut Tx) {
     }
 }
 
-/// The screen was locked or unlocked. Unlocked with the window in front, a folder whose turn
-/// came meanwhile is read at once.
+/// The screen was locked or unlocked, or another user's session came in front or left
+/// (`locked` is either). Once it's over, with the window in front, a folder whose turn came
+/// meanwhile is read at once.
 pub fn screen_lock(s: &mut State, locked: bool, tx: &mut Tx) {
     s.servers.b2_watch.locked = locked;
     if !s.servers.b2_watch.paused() {
@@ -667,7 +670,7 @@ pub fn purge_note() -> &'static str {
 }
 
 /// Excluir todas as versões, confirmed.
-pub fn purge(s: &mut State, loc: &Location, items: Vec<Entry>) {
+pub fn purge(s: &mut State, loc: &Location, items: Vec<Entry>, gone: crate::encrypted::Gone) {
     let Some((server, _)) = at(loc) else { return };
     let server = server.clone();
     let reload = panes_on(s, &server.id);
@@ -679,6 +682,7 @@ pub fn purge(s: &mut State, loc: &Location, items: Vec<Entry>) {
             let mut versions = 0;
             for (i, (path, is_dir)) in paths.iter().enumerate() {
                 versions += a.purge(path, *is_dir).map_err(|e| if i == 0 { e } else { tr!("b2.error_already_deleted_for_good", error = e, done = i) })?;
+                gone.done(path);
             }
             Ok(tn!("b2.deleted_for_good_versions", versions, items = crate::actions::count(paths.len())))
         });
@@ -1096,7 +1100,7 @@ pub fn form(k: &Kit, f: &Form, banner: El, eye: El, close: fn(&mut State, &mut T
         .gap(8.0)
         .center_y()
         .child(rune::el().grow(1.0))
-        .child(Button::new(t!("common.cancel")).variant(ButtonVariant::Neutral).on_press_tx(close).build(k).cursor(rune::Cursor::Pointer))
+        .child(Button::new(t!("common.cancel")).variant(ButtonVariant::Neutral).on_press(close).build(k).cursor(rune::Cursor::Pointer))
         .child(connect);
     (inner, actions)
 }
@@ -1381,5 +1385,22 @@ mod tests {
         assert!(missing(&all).is_empty());
         let read_only = b2::Allowed { capabilities: ["listBuckets", "listFiles", "readFiles"].map(String::from).to_vec(), ..all };
         assert_eq!(missing(&read_only).len(), 2);
+    }
+
+    #[test]
+    fn same_reply_adapts_cached_b2_folder() {
+        let mut s = crate::init();
+        s.cache = crate::cache::Cache::memory_only();
+        s.panes[0].go(at_path(&["fotos"]));
+        s.panes[0].set_entries(Ok(vec![file("a.jpg"), file("b.jpg")]));
+        s.panes[0].loading = true;
+        assert_eq!(s.panes[0].view_mode, crate::model::ViewMode::Details);
+
+        s.settings.adaptive_layout = true;
+        crate::adapt_shown(&mut s);
+        let request = s.live[0].load(Ordering::Relaxed);
+        same(&mut s, 0, request);
+        assert_eq!(s.panes[0].view_mode, crate::model::ViewMode::Grid(2));
+        assert!(!s.panes[0].loading);
     }
 }

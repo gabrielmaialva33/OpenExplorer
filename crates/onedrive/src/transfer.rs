@@ -15,7 +15,7 @@ use openexplorer_cloud::fill;
 use openexplorer_i18n::{t, tn, tr};
 use serde_json::{Value, json};
 
-use crate::account::{Account, Item};
+use crate::account::{Account, Item, StreamUrl};
 use crate::graph::{Counted, transfer_agent};
 use crate::quickxor::QuickXor;
 use crate::tree::Seen;
@@ -123,6 +123,86 @@ impl Account {
             return Err(mismatch(&name));
         }
         Ok(())
+    }
+
+    /// Reads bytes `[start, end)` of the file at `path` for preview `session`, caching
+    /// `@microsoft.graph.downloadUrl` for that session and renewing it once on 401/403/410.
+    /// Stops with [`CANCELLED`] when `keep_going` turns false.
+    pub fn read_range(&self, path: &str, session: u64, start: u64, end: u64, keep_going: &dyn Fn() -> bool) -> Result<Vec<u8>> {
+        if !keep_going() {
+            return Err(CANCELLED.into());
+        }
+        if start >= end {
+            return Ok(Vec::new());
+        }
+        let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or(path).to_string();
+        let key = path.to_lowercase();
+        let agent = transfer_agent();
+        for renewed in [false, true] {
+            if !keep_going() {
+                return Err(CANCELLED.into());
+            }
+            let StreamUrl { url, size, .. } = self.cached_download_url(path, &key, session, &name)?;
+            let end = end.min(size);
+            if start >= end {
+                return Ok(Vec::new());
+            }
+            let want = usize::try_from(end - start).map_err(|_| tr!("onedrive.the_download_of_name_stopped", name, dropped = "range too large"))?;
+            if !keep_going() {
+                return Err(CANCELLED.into());
+            }
+            let req = agent
+                .get(&url)
+                .header("Accept-Encoding", "identity")
+                .header("Range", format!("bytes={start}-{}", end - 1));
+            match req.call() {
+                Ok(resp) => match resp.status().as_u16() {
+                    206 => return read_exact_range(resp.into_body().into_reader(), want, &name, keep_going),
+                    200 if start == 0 && size <= end => {
+                        return read_exact_range(resp.into_body().into_reader(), want, &name, keep_going);
+                    }
+                    200 => return Err(tr!("onedrive.the_download_of_name_stopped", name, dropped = "HTTP 200")),
+                    401 | 403 | 410 if !renewed => {
+                        self.download_urls.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+                        continue;
+                    }
+                    404 => {
+                        self.download_urls.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+                        return Err(tr!("onedrive.the_download_of_name_stopped", name, dropped = "HTTP 404"));
+                    }
+                    416 if start >= size => return Ok(Vec::new()),
+                    s => return Err(tr!("onedrive.the_download_of_name_stopped", name, dropped = format!("HTTP {s}"))),
+                },
+                Err(e) => {
+                    return Err(tr!("onedrive.the_download_of_name_stopped", name, dropped = safe_net_error(&e)));
+                }
+            }
+        }
+        Err(tr!("onedrive.the_download_of_name_stopped", name, dropped = "HTTP 403"))
+    }
+
+    fn cached_download_url(&self, path: &str, key: &str, session: u64, fallback_name: &str) -> Result<StreamUrl> {
+        if let Some(cached) = self.download_urls.lock().unwrap_or_else(|e| e.into_inner()).get(key).filter(|c| c.session == session).cloned() {
+            return Ok(cached);
+        }
+        let item = self.item_with_url(path)?;
+        let name = item.get("name").and_then(Value::as_str).unwrap_or(fallback_name);
+        if item.get("folder").is_some() {
+            return Err(tr!("onedrive.name_is_a_folder", name));
+        }
+        let size = item.get("size").and_then(Value::as_u64).unwrap_or(0);
+        let url = item
+            .get("@microsoft.graph.downloadUrl")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| t!("onedrive.onedrive_gave_no_address_for").to_string())?;
+        let entry = StreamUrl { session, url, size };
+        let mut map = self.download_urls.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= 8 {
+            map.retain(|_, v| v.session == session);
+        }
+        map.insert(key.to_string(), entry.clone());
+        Ok(entry)
     }
 
     /// The item at `path` with its download address (which `$select` can't ask for).
@@ -247,6 +327,32 @@ impl Account {
                 return Err(tr!("onedrive.onedrive_didnt_confirm_the_upload", name));
             }
         }
+    }
+}
+
+/// Reads `want` bytes from `body` in chunks, stopping with [`CANCELLED`] when `keep_going` turns false.
+fn read_exact_range(mut body: impl Read, want: usize, name: &str, keep_going: &dyn Fn() -> bool) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(want.min(64 << 10));
+    let mut buf = [0u8; 64 << 10];
+    while out.len() < want {
+        if !keep_going() {
+            return Err(CANCELLED.into());
+        }
+        let take = buf.len().min(want - out.len());
+        match body.read(&mut buf[..take]) {
+            Ok(0) => return Err(tr!("onedrive.the_download_of_name_stopped", name, dropped = t!("common.the_connection_ended_early"))),
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(tr!("onedrive.the_download_of_name_stopped", name, dropped = e.to_string())),
+        }
+    }
+    Ok(out)
+}
+
+fn safe_net_error(e: &ureq::Error) -> String {
+    match e {
+        ureq::Error::BadUri(_) | ureq::Error::RequireHttpsOnly(_) => "invalid address".into(),
+        other => other.to_string(),
     }
 }
 

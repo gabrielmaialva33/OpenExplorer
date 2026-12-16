@@ -51,7 +51,8 @@ const WRITE_AFTER: Duration = Duration::from_secs(1);
 /// program was ended without closing (a crash, Task Manager). Wayland never calls it: there the
 /// place is kept only on close (`remember`).
 pub fn placed(s: &mut State, p: rune::WindowPlacement, tx: &mut Tx) -> bool {
-    if s.is_placeholder {
+    // A window Ctrl+N opened keeps no place: the first window's is the app's.
+    if s.is_placeholder || crate::new_window() {
         return false;
     }
     if let Some(saved) = Saved::of(&p, WAS_MAXIMIZED.with(std::cell::Cell::get))
@@ -90,6 +91,15 @@ pub fn resized() {
     if !p.minimized {
         WAS_MAXIMIZED.with(|w| w.set(p.maximized));
     }
+}
+
+/// Updates the main window's taskbar / Dock progress and badge overlay, if open.
+pub(crate) fn set_taskbar(state: rune::Taskbar) {
+    MAIN.with(|m| {
+        if let Some(win) = m.borrow().as_ref() {
+            win.set_taskbar(state);
+        }
+    });
 }
 
 /// `App::on_window`: the main window was created. On macOS and Linux the displays can only be
@@ -131,7 +141,7 @@ fn reachable(top_left: (i32, i32), width: u32, displays: &[Area]) -> bool {
 
 /// `App::on_close`: keeps where the main window is, for the next start.
 pub fn remember(s: &mut State) {
-    if s.is_placeholder {
+    if s.is_placeholder || crate::new_window() {
         return;
     }
     // A place `placed` took in but has not written yet is written now.
@@ -152,7 +162,7 @@ pub fn remember(s: &mut State) {
 /// title bar (one unplugged since, or a resolution changed, would leave it out of reach).
 pub fn options(saved: Option<Saved>) -> Option<rune::WindowOptions> {
     let saved = saved.filter(on_screen)?;
-    Some(rune::WindowOptions { position: Some(saved.position), physical_size: Some(saved.size), ..Default::default() })
+    Some(rune::WindowOptions::default().position(saved.position).physical_size(saved.size))
 }
 
 /// Whether a monitor shows the top of the window, where it is grabbed to move it.
