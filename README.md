@@ -9,7 +9,7 @@
 ![Rust](https://img.shields.io/badge/Rust-b7410e?style=flat-square&logo=rust&logoColor=white)
 
 A file manager with up to four panes, and Google Drive, OneDrive, Dropbox, MEGA, Backblaze B2,
-Telegram, SFTP, FTP and WebDAV built in. Written in Rust.
+Telegram, Seafile, SFTP, FTP and WebDAV built in. Written in Rust.
 
 [Features](#features) • [Install](#install) • [Speed](#speed-against-air-explorer) • [Adding accounts](#adding-accounts) • [Command line](#command-line) • [Building](#building-from-source)
 
@@ -35,7 +35,8 @@ comparison, with a median of 4.8 times less time, and it starts in 0.17 s.
   you pick beside them.
 - As many accounts as you like in each cloud: Google Drive (shared drives, starred, sharing,
   trash), OneDrive (personal, work and school), Dropbox (personal and team), MEGA (with
-  two-factor sign-in and public links), Backblaze B2 and Telegram.
+  two-factor sign-in and public links), Backblaze B2, Telegram and Seafile (native REST API
+  v2/v2.1, two-factor sign-in and encrypted libraries).
 - SFTP, FTP and FTPS, WebDAV, Nextcloud and ownCloud. Thirteen WebDAV clouds come ready to add,
   so you type only your login: Koofr, pCloud (US and EU), Yandex Disk, Mail.ru Cloud,
   MagentaCLOUD, HiDrive (STRATO and IONOS), kDrive, Stack, InfiniCLOUD, Mail.com Cloud and Onlime
@@ -47,7 +48,8 @@ comparison, with a median of 4.8 times less time, and it starts in 0.17 s.
   merged.
 - Instant file name search on local NTFS drives, like Everything. Google Drive search covers a
   folder, a whole account or every account at once; MEGA and servers can be searched too.
-- Open folders of Google Drive, OneDrive, Dropbox and MEGA update when files change elsewhere.
+- Open folders of Google Drive, OneDrive, Dropbox, MEGA and Seafile update when files change
+  elsewhere.
 - Undo and redo for renames, moves, deletes and copies.
 - Drag and drop to and from Windows Explorer.
 - Updates itself from GitHub. Each release is signed, and Open Explorer checks the signature
@@ -133,8 +135,8 @@ says how to run the comparison.
 
 ## Adding accounts
 
-Every account starts at Add account. MEGA and the servers need only their sign-in details. The
-clouds below need a step in the browser or a key.
+Every account starts at Add account. MEGA, Seafile and the servers need only their sign-in
+details. The clouds below need a step in the browser or a key.
 
 ### Google Drive
 
@@ -216,6 +218,14 @@ each.
 > [!CAUTION]
 > Deleting on Telegram is permanent. There is no trash to restore from.
 
+### Seafile
+
+Add account → Seafile connects directly through Seafile's native REST API (v2/v2.1) with your
+server URL, e-mail (or username) and password, plus a 6-digit code when two-factor
+authentication is enabled. Only the API access token is stored in the system's credential store.
+Opening an encrypted library prompts for its library password, which stays in memory only and
+is never written to disk. Deleting removes items into the Seafile library's trash and history.
+
 ## Command line
 
 Open Explorer also works from the command line, with rclone's command names, for scripts, AI
@@ -256,7 +266,8 @@ A path is a local path or `<remote>:<folders>`, with the folders as the address 
 
 - Google Drive, OneDrive, Dropbox and MEGA: `gdrive-`, `onedrive-`, `dropbox-` or `mega-` and
   the account's email.
-- Backblaze B2 and Telegram: `b2-` or `telegram-` and the account's name in the folder tree.
+- Backblaze B2, Telegram and Seafile: `b2-`, `telegram-` or `seafile-` and the account's name in
+  the folder tree.
 - FTP, SFTP and WebDAV servers: their name in Open Explorer. When two have the same name, rename
   one.
 
@@ -265,8 +276,8 @@ levels down (1 is the folder alone). `lsd` lists folders with their dates, `ls` 
 with its size, `lsl` the same with dates, and `size` counts the files and bytes below a path.
 Listings, `check` and `sync` read at most 64 folder levels down; when they reach that, they print
 a notice and don't read deeper. `about` shows a cloud account's space: total, used, free and, when
-the service reports it, in the trash. It works for Google Drive, MEGA, Dropbox and OneDrive, and
-on a local path shows the disk holding it; elsewhere it answers that it isn't supported. `check` compares two folders by whether each file is on both sides and by its
+the service reports it, in the trash. It works for Google Drive, MEGA, Dropbox, OneDrive and
+Seafile, and on a local path shows the disk holding it; elsewhere it answers that it isn't supported. `check` compares two folders by whether each file is on both sides and by its
 size, not its date, prints each difference, and ends with exit code 1 when anything differs;
 `--one-way` ignores files that are only in the destination.
 
@@ -334,11 +345,11 @@ is taken for the same item: the two are compared as one, so it is replaced, kept
 left as it is, and never deleted. A file against a folder can't be paired that way: copying the
 source's fails and is reported as an error, and then nothing is deleted. Windows and macOS disks,
 OneDrive, Dropbox and Telegram ignore case, and Google Drive keeps such names apart. On FTP, SFTP
-and WebDAV servers, MEGA and B2 the command line can't tell (an FTP, SFTP or WebDAV server on
-Windows ignores case), so there `sync` keeps an item spelled otherwise under its own name and never
-deletes it: each one is reported, and the totals count them (`case_kept`). The app's Sync window
-pairs names on disks and clouds the same way, but not on servers. Names that differ only in how
-their accented letters are encoded (Unicode normalization) are not paired.
+and WebDAV servers, MEGA, B2 and Seafile the command line can't tell (an FTP, SFTP or WebDAV server
+on Windows ignores case), so there `sync` keeps an item spelled otherwise under its own name and
+never deletes it: each one is reported, and the totals count them (`case_kept`). The app's Sync
+window pairs names on disks and clouds the same way, but not on servers. Names that differ only in
+how their accented letters are encoded (Unicode normalization) are not paired.
 
 `speedtest <folder>` measures upload and download separately. It makes files of random data on
 the PC (one of 100 MiB unless `--size` and `--files` say otherwise; K, M and G count in 1024s),

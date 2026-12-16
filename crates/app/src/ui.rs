@@ -2520,6 +2520,7 @@ fn cache_page(k: &Kit, page: &crate::caches::Page) -> El {
         .child(line("cache-b2", t!("ui.backblaze_b2_listings"), openexplorer_b2::cache::dir().map_or_else(String::new, |d| d.display().to_string()), usage.map(|u| u.b2)))
         .child(line("cache-onedrive", t!("ui.onedrive_accounts"), openexplorer_onedrive::cache::dir().map_or_else(String::new, |d| d.display().to_string()), usage.map(|u| u.onedrive)))
         .child(line("cache-telegram", t!("ui.telegram_accounts"), openexplorer_telegram::cache::dir().map_or_else(String::new, |d| d.display().to_string()), usage.map(|u| u.telegram)))
+        .child(line("cache-seafile", t!("ui.seafile_accounts"), openexplorer_seafile::cache::dir().map_or_else(String::new, |d| d.display().to_string()), usage.map(|u| u.seafile)))
         .child(divider())
         .child(actions);
 
@@ -4264,6 +4265,7 @@ pub(crate) fn dialog(s: &State, k: &Kit, window: Option<[f32; 2]>, backdrop: boo
         Dialog::DropboxDeleted(v) => crate::dropbox::deleted_dialog(k, v, layer),
         Dialog::OneDriveLink(m) => crate::onedrive::link_dialog(k, m, layer),
         Dialog::B2Unfinished(d) => crate::b2::unfinished_dialog(k, d, layer),
+        Dialog::SeafileUnlock(d) => crate::seafile::unlock_dialog(k, d, layer),
         Dialog::SyncOptions(o) => crate::sync_ui::options_dialog(s, k, o, window_h, layer),
         Dialog::SyncFilter(f) => crate::sync_ui::filter_dialog(s, k, f, window_h, layer),
         Dialog::SyncSave(d) => crate::sync_ui::save_dialog(s, k, d, layer),
@@ -4850,6 +4852,7 @@ fn account_configure_body(
         (Provider::Dropbox, _) => (t!("ui.secure_oauth_2_0_pkce"), "OAuth 2.0"),
         (Provider::B2, _) => crate::b2::summary(),
         (Provider::Telegram, _) => crate::telegram::summary(),
+        (Provider::Seafile, _) => crate::seafile::summary(),
         (Provider::Nextcloud, Protocol::Davs) => (t!("ui.nextcloud_server_encrypted_connection"), "HTTPS"),
         (Provider::Nextcloud, _) => (t!("ui.nextcloud_server_unencrypted_connection"), "HTTP"),
         (Provider::OwnCloud, Protocol::Davs) => (t!("ui.owncloud_server_encrypted_connection"), "HTTPS"),
@@ -4909,6 +4912,14 @@ fn account_configure_body(
                 }
             });
             crate::telegram::form(k, f, banner, eye, layer)
+        }
+        Provider::Seafile => {
+            let eye = eye_toggle(k, "pass-eye", f.reveal_password, |s| {
+                if let Some(f) = &mut s.account_form {
+                    f.reveal_password = !f.reveal_password;
+                }
+            });
+            crate::seafile::form(k, f, banner, eye, close_account_win, layer)
         }
         Provider::GoogleDrive => {
             let mut inner = col().w_full().gap(16.0).child(banner);
@@ -5081,7 +5092,7 @@ fn account_configure_body(
                 Provider::OwnCloud => t!("ui.owncloud_example_com_or_https"),
                 Provider::Sftp => t!("ui.sftp_host_hint"),
                 Provider::Ftp => t!("ui.ftp_host_hint"),
-                Provider::WebDav | Provider::GoogleDrive | Provider::Mega | Provider::Dropbox | Provider::B2 | Provider::OneDrive | Provider::Telegram => t!("ui.webdav_host_hint"),
+                Provider::WebDav | Provider::GoogleDrive | Provider::Mega | Provider::Dropbox | Provider::B2 | Provider::OneDrive | Provider::Telegram | Provider::Seafile => t!("ui.webdav_host_hint"),
                 Provider::Service(_) => match service.map(|svc| svc.host) {
                     Some(crate::services::Host::Part { hint, .. }) => openexplorer_i18n::text(hint),
                     Some(crate::services::Host::Pasted { hint }) => hint,
@@ -5096,7 +5107,7 @@ fn account_configure_body(
                     _ => t!("ui.the_top_folder_if_empty"),
                 },
                 Provider::Sftp => t!("ui.the_home_folder_if_empty"),
-                Provider::Ftp | Provider::GoogleDrive | Provider::Mega | Provider::Dropbox | Provider::B2 | Provider::OneDrive | Provider::Telegram => t!("ui.the_login_folder_if_empty"),
+                Provider::Ftp | Provider::GoogleDrive | Provider::Mega | Provider::Dropbox | Provider::B2 | Provider::OneDrive | Provider::Telegram | Provider::Seafile => t!("ui.the_login_folder_if_empty"),
             };
             let name_hint = match f.provider {
                 Provider::Nextcloud => t!("ui.nextcloud_server_if_empty"),
@@ -5163,7 +5174,7 @@ fn account_configure_body(
                         .key("tls-toggle"),
                     );
                 }
-                Provider::Sftp | Provider::GoogleDrive | Provider::Mega | Provider::Dropbox | Provider::B2 | Provider::OneDrive | Provider::Telegram | Provider::Service(_) => {}
+                Provider::Sftp | Provider::GoogleDrive | Provider::Mega | Provider::Dropbox | Provider::B2 | Provider::OneDrive | Provider::Telegram | Provider::Seafile | Provider::Service(_) => {}
             }
             let how = if proto == Protocol::Sftp {
                 Some(t!("ui.with_no_password_or_key"))
@@ -6566,6 +6577,24 @@ pub(crate) fn server_quota(s: &State, sv: &openexplorer_remote::Server) -> HubQu
         },
         Provider::B2 => HubQuota::Info(t!("ui.pay_as_you_go_storage").into()),
         Provider::Telegram => HubQuota::Info(t!("ui.unlimited_storage_private_channel").into()),
+        Provider::Seafile => match s.servers.seafile_quotas.get(&sv.id) {
+            Some(Some(q)) => match q.limit() {
+                Some(total) => {
+                    let free = total.saturating_sub(q.usage);
+                    HubQuota::Known {
+                        total,
+                        free,
+                        used_frac: (q.usage as f64 / total as f64).clamp(0.0, 1.0) as f32,
+                        help: tr!("common.used_size_of_whole_size", size = format_size(q.usage), whole_size = whole_size(total)),
+                    }
+                }
+                None => HubQuota::UnlimitedUsed {
+                    used: q.usage,
+                    help: tr!("ui.used_size", size = format_size(q.usage)),
+                },
+            },
+            Some(None) | None => HubQuota::Loading,
+        },
         Provider::Nextcloud | Provider::OwnCloud | Provider::Sftp | Provider::Ftp | Provider::WebDav | Provider::GoogleDrive | Provider::Service(_) => HubQuota::Info(sv.address()),
     }
 }
@@ -6685,6 +6714,20 @@ pub(crate) fn hub_cards(s: &State) -> Vec<HubCard> {
                     email_or_addr: format!("ID {}", sv.user),
                     quota: server_quota(s, sv),
                     open_loc: crate::servers::folder(sv, Vec::new()),
+                    in_pane: std::array::from_fn(&in_pane),
+                    edit_id: None,
+                    remove_target: actions::AccountTarget::Server(sv.id.clone()),
+                });
+            }
+            Provider::Seafile => {
+                out.push(HubCard {
+                    key: format!("srv:{}", sv.id),
+                    provider,
+                    drive_name: "Seafile".into(),
+                    user_name: None,
+                    email_or_addr: sv.name.clone(),
+                    quota: server_quota(s, sv),
+                    open_loc: crate::seafile::top(sv),
                     in_pane: std::array::from_fn(&in_pane),
                     edit_id: None,
                     remove_target: actions::AccountTarget::Server(sv.id.clone()),

@@ -52,6 +52,10 @@ pub struct Servers {
     pub telegram: openexplorer_telegram::Store,
     /// When each Telegram account a pane shows next asks what changed elsewhere.
     pub telegram_watch: crate::telegram::Watch,
+    /// The Seafile accounts' own list, quotas and polling watch (see `seafile.rs`).
+    pub seafile: openexplorer_seafile::Store,
+    pub seafile_quotas: std::collections::HashMap<String, Option<openexplorer_seafile::Quota>>,
+    pub seafile_watch: crate::seafile::Watch,
     /// Counts the add dialog's connection checks, to drop a stale answer.
     pub attempts: u64,
 }
@@ -62,7 +66,7 @@ impl Servers {
     pub fn empty() -> Servers {
         let dropbox = openexplorer_dropbox::store::Store::at(PathBuf::new());
         let onedrive = crate::onedrive::Side { store: openexplorer_onedrive::Store::at(PathBuf::new()), accounts: Vec::new(), quotas: HashMap::new(), watch: HashMap::new(), login: None };
-        Servers { list: Vec::new(), pool: Arc::default(), store: Store::at(PathBuf::new()), mega: openexplorer_mega::Store::at(PathBuf::new()), mega_quotas: Default::default(), mega_watch: Default::default(), dropbox, dropbox_accounts: Vec::new(), dropbox_quotas: Default::default(), dropbox_watch: Default::default(), dropbox_login: None, b2: openexplorer_b2::Store::at(PathBuf::new()), b2_watch: Default::default(), onedrive, telegram: openexplorer_telegram::Store::at(PathBuf::new()), telegram_watch: Default::default(), attempts: 0 }
+        Servers { list: Vec::new(), pool: Arc::default(), store: Store::at(PathBuf::new()), mega: openexplorer_mega::Store::at(PathBuf::new()), mega_quotas: Default::default(), mega_watch: Default::default(), dropbox, dropbox_accounts: Vec::new(), dropbox_quotas: Default::default(), dropbox_watch: Default::default(), dropbox_login: None, b2: openexplorer_b2::Store::at(PathBuf::new()), b2_watch: Default::default(), onedrive, telegram: openexplorer_telegram::Store::at(PathBuf::new()), telegram_watch: Default::default(), seafile: openexplorer_seafile::Store::at(PathBuf::new()), seafile_quotas: Default::default(), seafile_watch: Default::default(), attempts: 0 }
     }
 
     pub fn load() -> Servers {
@@ -82,9 +86,11 @@ impl Servers {
         list.extend(onedrive.servers());
         let telegram = crate::telegram::store();
         list.extend(crate::telegram::servers(&telegram));
+        let seafile = crate::seafile::store();
+        list.extend(crate::seafile::servers(&seafile));
         let crypts = encrypted_folders(&store, &list);
         list.extend(crypts);
-        Servers { list, pool: Arc::default(), store, mega, mega_quotas: Default::default(), mega_watch: Default::default(), dropbox, dropbox_accounts, dropbox_quotas: Default::default(), dropbox_watch: Default::default(), dropbox_login: None, b2, b2_watch: Default::default(), onedrive, telegram, telegram_watch: Default::default(), attempts: 0 }
+        Servers { list, pool: Arc::default(), store, mega, mega_quotas: Default::default(), mega_watch: Default::default(), dropbox, dropbox_accounts, dropbox_quotas: Default::default(), dropbox_watch: Default::default(), dropbox_login: None, b2, b2_watch: Default::default(), onedrive, telegram, telegram_watch: Default::default(), seafile, seafile_quotas: Default::default(), seafile_watch: Default::default(), attempts: 0 }
     }
 
     /// The store `server` is kept in: an encrypted folder's is `crypt.json`, beside the servers'
@@ -1262,6 +1268,7 @@ pub enum Provider {
     B2,
     OneDrive,
     Telegram,
+    Seafile,
     Nextcloud,
     OwnCloud,
     Sftp,
@@ -1288,6 +1295,7 @@ pub enum ProviderVariant {
     OneDriveCustom,
     OneDriveBusiness,
     OwnCloud,
+    Seafile,
     Sftp,
     Telegram,
     WebDav,
@@ -1298,7 +1306,7 @@ pub enum ProviderVariant {
 impl ProviderVariant {
     /// All supported variants sorted alphabetically (A–Z) for "Todas as nuvens": these and
     /// the services.
-    const BUILT_IN: [ProviderVariant; 17] = [
+    const BUILT_IN: [ProviderVariant; 18] = [
         ProviderVariant::B2,
         ProviderVariant::Dropbox,
         ProviderVariant::DropboxCustom,
@@ -1312,6 +1320,7 @@ impl ProviderVariant {
         ProviderVariant::OneDriveCustom,
         ProviderVariant::OneDriveBusiness,
         ProviderVariant::OwnCloud,
+        ProviderVariant::Seafile,
         ProviderVariant::Sftp,
         ProviderVariant::Telegram,
         ProviderVariant::WebDav,
@@ -1336,6 +1345,7 @@ impl ProviderVariant {
             ProviderVariant::Nextcloud => Provider::Nextcloud,
             ProviderVariant::OneDrive | ProviderVariant::OneDriveBusiness | ProviderVariant::OneDriveCustom => Provider::OneDrive,
             ProviderVariant::OwnCloud => Provider::OwnCloud,
+            ProviderVariant::Seafile => Provider::Seafile,
             ProviderVariant::Sftp => Provider::Sftp,
             ProviderVariant::Telegram => Provider::Telegram,
             ProviderVariant::WebDav | ProviderVariant::WebDavHttp => Provider::WebDav,
@@ -1357,6 +1367,7 @@ impl ProviderVariant {
             ProviderVariant::OneDriveCustom => "OneDrive Custom Client Id",
             ProviderVariant::OneDriveBusiness => "OneDrive For Business",
             ProviderVariant::OwnCloud => "OwnCloud",
+            ProviderVariant::Seafile => "Seafile",
             ProviderVariant::Sftp => "SFTP",
             ProviderVariant::Telegram => "Telegram",
             ProviderVariant::WebDav => "WebDav",
@@ -1380,6 +1391,7 @@ impl ProviderVariant {
             ProviderVariant::OneDriveBusiness => t!("servers.sign_in_with_your_work"),
             ProviderVariant::OneDriveCustom => t!("servers.use_your_own_microsoft_entra"),
             ProviderVariant::OwnCloud => t!("servers.connect_your_owncloud_server_via"),
+            ProviderVariant::Seafile => t!("servers.sign_in_to_your_seafile_server"),
             ProviderVariant::Sftp => t!("servers.secure_transfer_over_ssh_port"),
             ProviderVariant::Telegram => t!("servers.private_storage_channel_in_your"),
             ProviderVariant::WebDav => t!("servers.secure_webdav_server_over_https"),
@@ -1414,6 +1426,7 @@ impl ProviderVariant {
                     | ProviderVariant::DropboxCustom
                     | ProviderVariant::Mega
                     | ProviderVariant::Telegram
+                    | ProviderVariant::Seafile
                     | ProviderVariant::Nextcloud
                     | ProviderVariant::OwnCloud
             ),
@@ -1426,6 +1439,7 @@ impl ProviderVariant {
                     | ProviderVariant::Dropbox
                     | ProviderVariant::DropboxCustom
                     | ProviderVariant::B2
+                    | ProviderVariant::Seafile
                     | ProviderVariant::Nextcloud
                     | ProviderVariant::OwnCloud
                     | ProviderVariant::Sftp
@@ -1433,7 +1447,8 @@ impl ProviderVariant {
             ),
             Category::Nas => matches!(
                 self,
-                ProviderVariant::Nextcloud
+                ProviderVariant::Seafile
+                    | ProviderVariant::Nextcloud
                     | ProviderVariant::OwnCloud
                     | ProviderVariant::Sftp
                     | ProviderVariant::Ftp
@@ -1463,13 +1478,14 @@ impl ProviderVariant {
 
 impl Provider {
     /// Every supported provider in canonical display order.
-    pub const ALL: [Provider; 11] = [
+    pub const ALL: [Provider; 12] = [
         Provider::GoogleDrive,
         Provider::OneDrive,
         Provider::Dropbox,
         Provider::Mega,
         Provider::B2,
         Provider::Telegram,
+        Provider::Seafile,
         Provider::Nextcloud,
         Provider::OwnCloud,
         Provider::Sftp,
@@ -1497,6 +1513,7 @@ impl Provider {
             Provider::B2 => "Backblaze B2",
             Provider::OneDrive => "OneDrive",
             Provider::Telegram => "Telegram",
+            Provider::Seafile => "Seafile",
             Provider::Nextcloud => "Nextcloud",
             Provider::OwnCloud => "ownCloud",
             Provider::Sftp => "SFTP",
@@ -1519,6 +1536,7 @@ impl Provider {
             Provider::B2 => t!("servers.object_storage_application_key"),
             Provider::OneDrive => t!("servers.personal_or_work_oauth_in"),
             Provider::Telegram => t!("servers.your_accounts_private_channel_phone"),
+            Provider::Seafile => t!("servers.seafile_subtitle"),
             Provider::Nextcloud => t!("servers.cloud_via_webdav"),
             Provider::OwnCloud => t!("servers.cloud_via_webdav"),
             Provider::Sftp => t!("servers.secure_ssh_port_22"),
@@ -1536,6 +1554,7 @@ impl Provider {
             Provider::B2 => &crate::icons::PROVIDER_B2,
             Provider::OneDrive => &crate::icons::PROVIDER_ONEDRIVE,
             Provider::Telegram => &crate::icons::PROVIDER_TELEGRAM,
+            Provider::Seafile => &crate::icons::PROVIDER_SEAFILE,
             Provider::Nextcloud => &crate::icons::PROVIDER_NEXTCLOUD,
             Provider::OwnCloud => &crate::icons::PROVIDER_OWNCLOUD,
             Provider::Sftp => &crate::icons::PROVIDER_SFTP,
@@ -1557,6 +1576,7 @@ impl Provider {
             Provider::B2 => &[ProviderVariant::B2],
             Provider::Mega => &[ProviderVariant::Mega],
             Provider::Telegram => &[ProviderVariant::Telegram],
+            Provider::Seafile => &[ProviderVariant::Seafile],
             Provider::Nextcloud => &[ProviderVariant::Nextcloud],
             Provider::OwnCloud => &[ProviderVariant::OwnCloud],
             Provider::Sftp => &[ProviderVariant::Sftp],
@@ -1583,6 +1603,7 @@ impl Provider {
             Provider::B2 => "backblaze b2 bucket s3 nuvem cloud objetos object storage chave key",
             Provider::OneDrive => "onedrive one drive microsoft office 365 sharepoint nuvem cloud oauth business empresa empresarial trabalho escola work school pessoal personal entra",
             Provider::Telegram => "telegram canal channel mensagens messages nuvem cloud ilimitado unlimited mtproto",
+            Provider::Seafile => "seafile cfile nuvem cloud biblioteca library criptografada encrypted 2fa api self-hosted nas",
             Provider::Nextcloud => "nextcloud webdav dav https nas nuvem cloud",
             Provider::OwnCloud => "owncloud webdav dav https nas nuvem cloud",
             Provider::Sftp => "sftp ssh servidor linux nas chave 22 server key secure",
@@ -1601,6 +1622,7 @@ impl Provider {
             Provider::B2 => Protocol::B2,
             Provider::OneDrive => Protocol::OneDrive,
             Provider::Telegram => Protocol::Telegram,
+            Provider::Seafile => Protocol::Seafile,
             Provider::Ftp => Protocol::Ftp,
             Provider::Nextcloud | Provider::OwnCloud | Provider::WebDav | Provider::Service(_) => Protocol::Davs,
         }
@@ -1628,6 +1650,7 @@ impl Provider {
             (_, Protocol::B2) => Provider::B2,
             (_, Protocol::OneDrive) => Provider::OneDrive,
             (_, Protocol::Telegram) => Provider::Telegram,
+            (_, Protocol::Seafile) => Provider::Seafile,
             // The provider of the place it's kept; a plain server's once that's gone.
             (_, Protocol::Crypt) => server.base.as_deref().map_or(Provider::WebDav, Provider::of_server),
         }
@@ -1643,6 +1666,7 @@ impl Provider {
             Protocol::B2 => Provider::B2,
             Protocol::OneDrive => Provider::OneDrive,
             Protocol::Telegram => Provider::Telegram,
+            Protocol::Seafile => Provider::Seafile,
             // No address names an encrypted folder (`Protocol::from_scheme`).
             Protocol::Crypt => Provider::WebDav,
         }
@@ -1812,7 +1836,7 @@ impl Form {
             ProviderVariant::WebDavHttp => {
                 self.protocol = Protocol::Dav;
             }
-            ProviderVariant::B2 | ProviderVariant::Mega | ProviderVariant::Telegram | ProviderVariant::Nextcloud | ProviderVariant::OwnCloud | ProviderVariant::Sftp | ProviderVariant::Service(_) => {}
+            ProviderVariant::B2 | ProviderVariant::Mega | ProviderVariant::Telegram | ProviderVariant::Seafile | ProviderVariant::Nextcloud | ProviderVariant::OwnCloud | ProviderVariant::Sftp | ProviderVariant::Service(_) => {}
         }
     }
 
@@ -1857,6 +1881,15 @@ impl Form {
         }
         if provider == Provider::Telegram {
             return crate::telegram::prepare(self);
+        }
+        if provider == Provider::Seafile {
+            if changed_provider && self.editing.is_none() {
+                self.host = TextEdit::new("");
+            }
+            self.host.focused = true;
+            self.needs_code = false;
+            self.code = TextEdit::new("");
+            return;
         }
         if let Provider::Service(b) = provider
             && let Some(svc) = crate::services::of(b)
@@ -2243,6 +2276,10 @@ pub fn ask_edit(s: &mut State, id: &str) {
         s.status = t!("servers.dropbox_accounts_have_nothing_to").into();
         return;
     }
+    if id.starts_with("seafile:") {
+        s.status = t!("servers.seafile_accounts_have_nothing_to").into();
+        return;
+    }
     if let Some(server) = s.servers.list.iter().find(|sv| sv.id == id).cloned() {
         // The account form would make it a plain server of the place it's kept.
         if server.protocol == Protocol::Crypt {
@@ -2340,7 +2377,7 @@ pub fn toggle_tls(s: &mut State) {
             Protocol::Ftps => Protocol::Ftp,
             Protocol::Dav => Protocol::Davs,
             Protocol::Davs => Protocol::Dav,
-            p @ (Protocol::Sftp | Protocol::Mega | Protocol::Dropbox | Protocol::B2 | Protocol::OneDrive | Protocol::Telegram | Protocol::Crypt) => p,
+            p @ (Protocol::Sftp | Protocol::Mega | Protocol::Dropbox | Protocol::B2 | Protocol::OneDrive | Protocol::Telegram | Protocol::Seafile | Protocol::Crypt) => p,
         };
         let trimmed = f.host.text.trim_start();
         if let Some((scheme, rest)) = trimmed.split_once("://") {
@@ -2707,6 +2744,9 @@ pub fn parse_address(text: &str) -> Option<Address> {
         let (email, path) = crate::onedrive::address(&decode(rest))?;
         return Some(Address { protocol: Protocol::OneDrive, user: email, password: None, host: "graph.microsoft.com".into(), port: None, path });
     }
+    if scheme.eq_ignore_ascii_case("seafile") {
+        return crate::seafile::address(rest, decode);
+    }
     let protocol = Protocol::from_scheme(scheme)?;
     let (authority, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
@@ -2761,6 +2801,9 @@ pub fn address_text(loc: &Location) -> String {
 pub fn reach(servers: &[Server], a: &Address) -> Result<Location, String> {
     if a.protocol == Protocol::B2 {
         return crate::b2::reach_address(servers, a);
+    }
+    if a.protocol == Protocol::Seafile {
+        return crate::seafile::reach_address(servers, a);
     }
     let port = a.port.unwrap_or(a.protocol.default_port());
     // A OneDrive account's address names its e-mail (the server's name), not its drive id.
@@ -3296,17 +3339,17 @@ pub(crate) mod tests {
         let mut f = Form::new();
         assert_eq!(f.step, Step::Pick);
         let services = crate::services::all().len();
-        assert_eq!(f.visible_providers().len(), 11 + services);
-        assert_eq!(f.visible_variants().len(), 17 + services);
+        assert_eq!(f.visible_providers().len(), 12 + services);
+        assert_eq!(f.visible_variants().len(), 18 + services);
         assert_eq!(f.visible_popular().len(), 8);
         // The built-in providers per category; the WebDAV services are checked on their own.
         let built_in = |f: &Form| f.visible_providers().into_iter().filter(|p| !matches!(p, Provider::Service(_))).collect::<Vec<_>>();
         f.category = Category::Personal;
-        assert_eq!(built_in(&f), [Provider::GoogleDrive, Provider::OneDrive, Provider::Dropbox, Provider::Mega, Provider::Telegram, Provider::Nextcloud, Provider::OwnCloud]);
+        assert_eq!(built_in(&f), [Provider::GoogleDrive, Provider::OneDrive, Provider::Dropbox, Provider::Mega, Provider::Telegram, Provider::Seafile, Provider::Nextcloud, Provider::OwnCloud]);
         f.category = Category::Business;
-        assert_eq!(built_in(&f), [Provider::GoogleDrive, Provider::OneDrive, Provider::Dropbox, Provider::B2, Provider::Nextcloud, Provider::OwnCloud, Provider::Sftp, Provider::WebDav]);
+        assert_eq!(built_in(&f), [Provider::GoogleDrive, Provider::OneDrive, Provider::Dropbox, Provider::B2, Provider::Seafile, Provider::Nextcloud, Provider::OwnCloud, Provider::Sftp, Provider::WebDav]);
         f.category = Category::Nas;
-        assert_eq!(f.visible_providers(), [Provider::Nextcloud, Provider::OwnCloud, Provider::Sftp, Provider::Ftp, Provider::WebDav]);
+        assert_eq!(f.visible_providers(), [Provider::Seafile, Provider::Nextcloud, Provider::OwnCloud, Provider::Sftp, Provider::Ftp, Provider::WebDav]);
         f.category = Category::All;
         f.filter = TextEdit::new("ftps");
         assert_eq!(f.visible_providers(), [Provider::Ftp]);

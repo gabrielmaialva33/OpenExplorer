@@ -55,6 +55,9 @@ impl Store {
         if server.is_telegram() {
             return Err(openexplorer_i18n::t!("remote.telegram_accounts_arent_kept_in").into());
         }
+        if server.is_seafile() {
+            return Err(openexplorer_i18n::t!("remote.seafile_accounts_arent_kept_in").into());
+        }
         if server.protocol == Protocol::Crypt && self.file.file_name().is_none_or(|n| n != CRYPT_FILE) {
             return Err(openexplorer_i18n::t!("remote.encrypted_folders_arent_kept_in").into());
         }

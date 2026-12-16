@@ -5038,7 +5038,7 @@ mod tests {
         }
 
         // Non-streaming servers/wrappers: keep CAP = 64 MB limit.
-        for p in [Protocol::Crypt, Protocol::Ftp, Protocol::Ftps, Protocol::Telegram] {
+        for p in [Protocol::Crypt, Protocol::Ftp, Protocol::Ftps, Protocol::Telegram, Protocol::Seafile] {
             let loc = Location::Server { server: Box::new(server(p)), path: Vec::new(), find: None };
             assert_eq!(media_plan(&over, &loc), MediaPlan::TooLarge, "{p:?}");
             assert_eq!(media_plan(&under, &loc), MediaPlan::Buffered, "{p:?}");

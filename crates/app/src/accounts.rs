@@ -14,7 +14,7 @@ use rune::Tx;
 
 use crate::encrypted::Gone;
 use crate::model::{Entry, Location};
-use crate::{State, b2, dropbox, mega, onedrive, telegram};
+use crate::{State, b2, dropbox, mega, onedrive, seafile, telegram};
 
 /// The kind of account a server is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +24,7 @@ pub enum Account {
     B2,
     OneDrive,
     Telegram,
+    Seafile,
 }
 
 /// A context menu item's action, on pane `p`.
@@ -31,7 +32,7 @@ pub type MenuAction = fn(&mut State, usize, &mut Tx);
 
 impl Account {
     /// In the order they're asked each frame (see [`tick`]).
-    pub const ALL: [Account; 5] = [Account::Mega, Account::Dropbox, Account::OneDrive, Account::B2, Account::Telegram];
+    pub const ALL: [Account; 6] = [Account::Mega, Account::Dropbox, Account::OneDrive, Account::B2, Account::Telegram, Account::Seafile];
 
     /// The account server `server` is, `None` for a server reached by a protocol of its own
     /// (SFTP, FTP, WebDAV).
@@ -42,6 +43,7 @@ impl Account {
             Protocol::B2 => Some(Account::B2),
             Protocol::OneDrive => Some(Account::OneDrive),
             Protocol::Telegram => Some(Account::Telegram),
+            Protocol::Seafile => Some(Account::Seafile),
             Protocol::Ftp | Protocol::Ftps | Protocol::Sftp | Protocol::Dav | Protocol::Davs | Protocol::Crypt => None,
         }
     }
@@ -67,6 +69,7 @@ impl Account {
             Account::B2 => "b2:",
             Account::OneDrive => "onedrive:",
             Account::Telegram => "telegram:",
+            Account::Seafile => "seafile:",
         }
     }
 }
@@ -95,6 +98,9 @@ pub fn start() {
     // Each Telegram account's tree, sealed, so a start asks the channel only what changed.
     openexplorer_telegram::cache::set_dir(Some(telegram::cache_dir()));
     openexplorer_telegram::set_store(telegram::store());
+    // Each Seafile account's folder listings, sealed, so a folder seen before shows at once.
+    openexplorer_seafile::set_log(openexplorer_gdrive::log);
+    openexplorer_seafile::set_cache_dir(Some(seafile::cache_dir()));
 }
 
 /// As the app closes: what each open account changed since it was last kept goes to disk.
@@ -106,6 +112,7 @@ pub fn save_caches() {
             Account::OneDrive => openexplorer_onedrive::save_caches(),
             Account::B2 => openexplorer_b2::save_caches(),
             Account::Telegram => openexplorer_telegram::save_caches(),
+            Account::Seafile => openexplorer_seafile::save_caches(),
         }
     }
 }
@@ -120,6 +127,7 @@ pub fn why_not(loc: &Location) -> Option<String> {
         Account::Mega => mega::why_not(loc),
         Account::B2 => b2::why_not(loc),
         Account::OneDrive => onedrive::why_not(loc),
+        Account::Seafile => seafile::why_not(loc),
         Account::Dropbox | Account::Telegram => None,
     }
 }
@@ -131,6 +139,7 @@ pub fn items_fixed(loc: &Location) -> bool {
         Some(Account::Mega) => mega::items_fixed(loc),
         Some(Account::B2) => b2::items_fixed(loc),
         Some(Account::OneDrive) => onedrive::items_fixed(loc),
+        Some(Account::Seafile) => seafile::items_fixed(loc),
         Some(Account::Dropbox | Account::Telegram) | None => false,
     }
 }
@@ -141,7 +150,7 @@ pub fn bin_top(loc: &Location) -> bool {
     match Account::at(loc) {
         Some(Account::Mega) => mega::bin_top(loc),
         Some(Account::OneDrive) => onedrive::bin_top(loc),
-        Some(Account::Dropbox | Account::B2 | Account::Telegram) | None => false,
+        Some(Account::Dropbox | Account::B2 | Account::Telegram | Account::Seafile) | None => false,
     }
 }
 
@@ -149,12 +158,13 @@ pub fn bin_top(loc: &Location) -> bool {
 // Deleting
 
 /// Whether Excluir in `loc` keeps what it deletes somewhere it comes back from (MEGA's Rubbish
-/// Bin, Dropbox's deleted files, B2's hidden versions, OneDrive's recycle bin), rather than
-/// deleting for good: not in MEGA's Rubbish Bin itself, nor in a folder shared with the account.
+/// Bin, Dropbox's deleted files, B2's hidden versions, OneDrive's recycle bin, Seafile's library
+/// trash/history), rather than deleting for good: not in MEGA's Rubbish Bin itself, nor in a
+/// folder shared with the account.
 pub fn keeps_deleted(loc: &Location) -> bool {
     match Account::at(loc) {
         Some(Account::Mega) => !mega::deletes_for_good(loc),
-        Some(Account::Dropbox | Account::B2 | Account::OneDrive) => true,
+        Some(Account::Dropbox | Account::B2 | Account::OneDrive | Account::Seafile) => true,
         // Telegram has no bin: the servers' deleting, after asking.
         Some(Account::Telegram) | None => false,
     }
@@ -169,6 +179,7 @@ pub fn delete(s: &mut State, loc: &Location, items: Vec<Entry>) -> Result<(), Ve
         Some(Account::Dropbox) => dropbox::delete(s, loc, items),
         Some(Account::B2) => b2::hide(s, loc, items),
         Some(Account::OneDrive) => onedrive::trash(s, loc, items),
+        Some(Account::Seafile) => seafile::delete(s, loc, items),
         Some(Account::Telegram) | None => return Err(items),
     }
     Ok(())
@@ -183,7 +194,7 @@ pub fn purge(s: &mut State, loc: &Location, items: Vec<Entry>, gone: Gone) -> Re
         Some(Account::Mega) => mega::purge(s, loc, items, gone),
         Some(Account::B2) => b2::purge(s, loc, items, gone),
         Some(Account::OneDrive) if onedrive::in_bin(loc) => onedrive::purge(s, loc, items),
-        Some(Account::OneDrive | Account::Dropbox | Account::Telegram) | None => return Err(items),
+        Some(Account::OneDrive | Account::Dropbox | Account::Telegram | Account::Seafile) | None => return Err(items),
     }
     Ok(())
 }
@@ -197,7 +208,7 @@ pub fn restore(s: &mut State, p: usize) -> bool {
     match Account::at(loc) {
         Some(Account::Mega) => mega::restore(s, p),
         Some(Account::OneDrive) => onedrive::restore(s, p),
-        Some(Account::Dropbox | Account::B2 | Account::Telegram) | None => return false,
+        Some(Account::Dropbox | Account::B2 | Account::Telegram | Account::Seafile) | None => return false,
     }
     true
 }
@@ -216,7 +227,7 @@ pub fn empty_bin(s: &mut State, id: &str) -> bool {
     match Account::of_id(id) {
         Some(Account::Mega) => mega::empty_bin(s, id),
         Some(Account::OneDrive) => onedrive::empty_bin(s, id),
-        Some(Account::Dropbox | Account::B2 | Account::Telegram) | None => return false,
+        Some(Account::Dropbox | Account::B2 | Account::Telegram | Account::Seafile) | None => return false,
     }
     true
 }
@@ -229,6 +240,7 @@ pub fn delete_note(s: &State, loc: &Location) -> Option<Cow<'static, str>> {
         Account::B2 => Some(b2::delete_note(loc).into()),
         Account::OneDrive => onedrive::delete_note(s, loc).map(Cow::from),
         Account::Telegram => Some(telegram::delete_note().into()),
+        Account::Seafile => Some(seafile::delete_note().into()),
     }
 }
 
@@ -239,7 +251,7 @@ pub fn purge_note(loc: &Location) -> Option<&'static str> {
         Account::Mega => Some(mega::purge_note(loc)),
         Account::B2 => Some(b2::purge_note()),
         Account::OneDrive => onedrive::purge_note(loc),
-        Account::Dropbox => None,
+        Account::Dropbox | Account::Seafile => None,
         Account::Telegram => Some(telegram::delete_note()),
     }
 }
@@ -254,7 +266,7 @@ pub fn links(loc: &Location) -> Option<(MenuAction, MenuAction)> {
         Account::Mega if !mega::in_bin(loc) => Some((mega::copy_link, mega::remove_link)),
         Account::Dropbox => Some((dropbox::copy_link, dropbox::remove_link)),
         Account::OneDrive if !onedrive::in_bin(loc) => Some((onedrive::copy_link, onedrive::remove_link)),
-        Account::Mega | Account::OneDrive | Account::B2 | Account::Telegram => None,
+        Account::Mega | Account::OneDrive | Account::B2 | Account::Telegram | Account::Seafile => None,
     }
 }
 
@@ -271,6 +283,7 @@ pub fn remove(s: &mut State, account: Account, server: &Server) -> bool {
         Account::B2 => b2::remove(s, server),
         Account::OneDrive => onedrive::remove(s, server),
         Account::Telegram => telegram::remove(s, server),
+        Account::Seafile => seafile::remove(s, server),
     }
 }
 
@@ -282,6 +295,7 @@ pub fn removed(account: Account, name: &str) -> String {
         Account::B2 => tr!("accounts.b2_account_removed_name", name),
         Account::OneDrive => tr!("accounts.onedrive_account_removed_name", name),
         Account::Telegram => tr!("accounts.telegram_account_removed_name_the", name),
+        Account::Seafile => tr!("accounts.seafile_account_removed_name", name),
     }
 }
 
@@ -294,6 +308,7 @@ pub fn ask_quota(s: &mut State, server: &Server) {
         Some(Account::Mega) => mega::ask_quota(s, server),
         Some(Account::Dropbox) => dropbox::ask_quota(s, server),
         Some(Account::OneDrive) => onedrive::ask_quota(s, server),
+        Some(Account::Seafile) => seafile::ask_quota(s, server),
         Some(Account::B2 | Account::Telegram) | None => {}
     }
 }
@@ -304,6 +319,7 @@ pub fn quota_unasked(s: &State, server: &Server) -> bool {
         Some(Account::Mega) => !s.servers.mega_quotas.contains_key(&server.id),
         Some(Account::Dropbox) => !s.servers.dropbox_quotas.contains_key(&server.id),
         Some(Account::OneDrive) => !s.servers.onedrive.quotas.contains_key(&server.id),
+        Some(Account::Seafile) => !s.servers.seafile_quotas.contains_key(&server.id),
         Some(Account::B2 | Account::Telegram) | None => false,
     }
 }
@@ -315,6 +331,7 @@ pub fn quota_bar(s: &State, loc: &Location) -> Option<(String, Option<f64>, Stri
         Account::Dropbox => dropbox::quota_status(s, loc),
         Account::OneDrive => onedrive::quota_bar(s, loc),
         Account::B2 => b2::quota_bar(loc),
+        Account::Seafile => seafile::quota_bar(s, loc),
         Account::Telegram => None,
     }
 }
@@ -337,14 +354,19 @@ pub fn kept_folders(server: &Server, path: &[String], show_hidden: bool) -> Opti
         Account::OneDrive => Some(openexplorer_onedrive::cached(&server.user)?.kept_list(&dir)?.into_iter().filter(|i| i.is_dir && shown(&i.name)).map(|i| i.name).collect()),
         Account::Dropbox => Some(openexplorer_dropbox::cached(&server.user)?.kept(&dir)?.into_iter().filter(|e| e.dir && shown(&e.name)).map(|e| e.name).collect()),
         Account::Telegram => telegram::kept_folders(server, &dir, shown),
+        Account::Seafile => {
+            let kept = openexplorer_seafile::cached(&server.user)?.cached(&dir)?;
+            Some(kept.items.iter().filter(|i| i.is_dir && shown(&i.name)).map(|i| i.name.clone()).collect())
+        }
     }
 }
 
-/// Lists pane `p`'s folder where the account lists its own way (B2, from its kept listings);
-/// `false` where the servers' listing does it.
+/// Lists pane `p`'s folder where the account lists its own way (B2, Seafile, from their kept
+/// listings); `false` where the servers' listing does it.
 pub fn load(s: &mut State, p: usize, request: u64, fresh: bool) -> bool {
     match Account::at(&s.panes[p].loc) {
         Some(Account::B2) => b2::load(s, p, request, fresh),
+        Some(Account::Seafile) => seafile::load(s, p, request, fresh),
         Some(Account::OneDrive) => return onedrive::load(s, p, request),
         Some(Account::Mega | Account::Dropbox | Account::Telegram) | None => return false,
     }
@@ -360,6 +382,7 @@ pub fn tick(s: &mut State, now: f64) {
             Account::OneDrive => onedrive::tick(s, now),
             Account::B2 => b2::tick(s, now),
             Account::Telegram => telegram::tick(s, now),
+            Account::Seafile => seafile::tick(s, now),
         }
     }
 }
@@ -374,15 +397,17 @@ pub fn next_ask(s: &State) -> Option<f64> {
             Account::OneDrive => onedrive::next_ask(s),
             Account::B2 => b2::next_ask(s),
             Account::Telegram => telegram::next_ask(s),
+            Account::Seafile => seafile::next_ask(s),
         })
         .reduce(f64::min)
 }
 
 /// The window gained or lost the focus: the accounts that look for changes only while it's in
-/// front (B2, Telegram) stop, or catch up at once.
+/// front (B2, Telegram, Seafile) stop, or catch up at once.
 pub fn window_focus(s: &mut State, focused: bool, tx: &mut Tx) {
     b2::window_focus(s, focused, tx);
     telegram::window_focus(s, focused);
+    seafile::window_focus(s, focused, tx);
 }
 
 /// The screen was locked or unlocked, or another user's session came in front or left
@@ -391,6 +416,7 @@ pub fn window_focus(s: &mut State, focused: bool, tx: &mut Tx) {
 pub fn screen_lock(s: &mut State, locked: bool, tx: &mut Tx) {
     b2::screen_lock(s, locked, tx);
     telegram::screen_lock(s, locked);
+    seafile::screen_lock(s, locked, tx);
 }
 
 /// The system woke: each account on screen asks what changed at `at` (app clock), once the
@@ -400,6 +426,7 @@ pub fn catch_up(s: &mut State, at: f64) {
     onedrive::catch_up(s, at);
     b2::catch_up(s, at);
     telegram::catch_up(s, at);
+    seafile::catch_up(s, at);
 }
 
 #[cfg(test)]
@@ -408,8 +435,14 @@ mod tests {
 
     #[test]
     fn each_account_is_told_by_its_server_and_its_id() {
-        let servers = [Server::mega("a@b"), Server::dropbox("a@b"), Server::b2("000k", "chave"), Server::onedrive("d1", "a@b")];
-        for (server, account) in servers.iter().zip([Account::Mega, Account::Dropbox, Account::B2, Account::OneDrive]) {
+        let servers = [
+            Server::mega("a@b"),
+            Server::dropbox("a@b"),
+            Server::b2("000k", "chave"),
+            Server::onedrive("d1", "a@b"),
+            Server::seafile("a@b@cloud.seafile.com", "https://cloud.seafile.com", "a@b (cloud.seafile.com)"),
+        ];
+        for (server, account) in servers.iter().zip([Account::Mega, Account::Dropbox, Account::B2, Account::OneDrive, Account::Seafile]) {
             assert_eq!(Account::of(server), Some(account));
             assert_eq!(Account::of_id(&server.id), Some(account), "{}", server.id);
             assert_eq!(Account::at(&crate::servers::folder(server, vec!["x".into()])), Some(account));
