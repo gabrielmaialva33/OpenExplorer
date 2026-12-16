@@ -199,7 +199,7 @@ mod tests {
     #[test]
     fn the_notices_read_as_text() {
         let doc = preview_text::reading(NOTICES, WIDTH);
-        assert!(doc.rows() > 9000, "{} rows", doc.rows());
+        assert!(doc.rows() >= NOTICES.lines().count() && doc.rows() > 1000, "{} rows", doc.rows());
         assert_eq!(doc.row(0).0, "Open Explorer uses the following open-source software. Their licenses follow.");
         assert!(!doc.numbered(), "no line numbers");
     }
