@@ -2830,6 +2830,315 @@ pub fn reach(servers: &[Server], a: &Address) -> Result<Location, String> {
     Ok(folder(sv, path))
 }
 
+struct TempDirGuard(std::path::PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Result<Self, String> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|e| tr!("common.couldnt_create_the_temporary_folder", error = e))?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+pub(crate) fn create_empty_file_on_conn(
+    c: &mut dyn Conn,
+    dir: &str,
+    name: &str,
+    shown_name: &str,
+) -> Result<Entry, String> {
+    let target = child(dir, name);
+    if c.stat(&target).map_err(|e| e.to_string())?.is_some() {
+        return Err(tr!("actions.already_exists_name", name = shown_name));
+    }
+    let mut empty = std::io::empty();
+    c.upload(&target, &mut empty, 0, &mut |_| true).map_err(|e| e.to_string())?;
+    Ok(c.stat(&target)
+        .ok()
+        .flatten()
+        .map(entry)
+        .unwrap_or_else(|| Entry {
+            id: target,
+            name: name.to_string(),
+            is_dir: false,
+            size: Some(0),
+            modified: None,
+            target: None,
+            mime: None,
+            md5: None,
+            starred: false,
+            drive_origin: None,
+        }))
+}
+
+pub(crate) fn download_tree_from_conn(
+    c: &mut dyn Conn,
+    remote_dir: &str,
+    name: &str,
+    is_dir: bool,
+    local_parent: &std::path::Path,
+    progress: Option<&crate::ops::Progress>,
+) -> Result<std::path::PathBuf, String> {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+        return Err(tr!("archive.invalid_entry_path", path = name));
+    }
+    if progress.is_some_and(crate::ops::Progress::cancelled) {
+        return Err(crate::ops::CANCELLED.into());
+    }
+    let remote_path = child(remote_dir, name);
+    let safe_name = crate::ops::windows_name(name);
+    let safe_name = if safe_name.is_empty() || safe_name == "." || safe_name == ".." {
+        "item".to_string()
+    } else {
+        safe_name
+    };
+    let local_target = local_parent.join(safe_name);
+    if is_dir {
+        std::fs::create_dir_all(&local_target).map_err(|e| tr!("common.couldnt_create_dir_error", dir = local_target.display(), error = e))?;
+        let children = c.list(&remote_path).map_err(|e| e.to_string())?;
+        for item in children {
+            download_tree_from_conn(c, &remote_path, &item.name, item.is_dir, &local_target, progress)?;
+        }
+    } else {
+        if let Some(parent) = local_target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| tr!("common.couldnt_create_dir_error", dir = parent.display(), error = e))?;
+        }
+        let mut out = std::fs::File::create(&local_target)
+            .map_err(|e| tr!("common.couldnt_write_the_file_error", error = e))?;
+        let mut prev = 0u64;
+        c.download(&remote_path, &mut out, &mut |n| {
+            let delta = n.saturating_sub(prev);
+            prev = n;
+            if let Some(p) = progress {
+                p.bytes.fetch_add(delta, std::sync::atomic::Ordering::Relaxed);
+                !p.cancelled()
+            } else {
+                true
+            }
+        })
+        .map_err(|e| {
+            if progress.is_some_and(crate::ops::Progress::cancelled) {
+                crate::ops::CANCELLED.into()
+            } else {
+                e.to_string()
+            }
+        })?;
+        drop(out);
+    }
+    Ok(local_target)
+}
+
+pub(crate) fn upload_dir_to_conn(
+    c: &mut dyn Conn,
+    local_dir: &std::path::Path,
+    remote_dir: &str,
+    progress: Option<&crate::ops::Progress>,
+) -> Result<usize, String> {
+    let mut uploaded = 0usize;
+    let rd = std::fs::read_dir(local_dir).map_err(|e| tr!("common.couldnt_read_local_error", local = local_dir.display(), error = e))?;
+    let mut entries = Vec::new();
+    for res in rd {
+        let de = res.map_err(|e| tr!("common.couldnt_read_local_error", local = local_dir.display(), error = e))?;
+        entries.push(de);
+    }
+    entries.sort_by_key(|e| e.file_name());
+    for de in entries {
+        if progress.is_some_and(crate::ops::Progress::cancelled) {
+            return Err(crate::ops::CANCELLED.into());
+        }
+        let name = de.file_name().to_string_lossy().into_owned();
+        let path = de.path();
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| tr!("common.couldnt_read_local_error", local = path.display(), error = e))?;
+        let remote_target = child(remote_dir, &name);
+        if meta.is_dir() {
+            c.mkdir(&remote_target).map_err(|e| e.to_string())?;
+            uploaded += 1;
+            uploaded += upload_dir_to_conn(c, &path, &remote_target, progress)?;
+        } else {
+            let len = meta.len();
+            let mut file = std::fs::File::open(&path).map_err(|e| tr!("common.couldnt_read_local_error", local = path.display(), error = e))?;
+            let mut prev = 0u64;
+            c.upload(&remote_target, &mut file, len, &mut |n| {
+                let delta = n.saturating_sub(prev);
+                prev = n;
+                if let Some(p) = progress {
+                    p.bytes.fetch_add(delta, std::sync::atomic::Ordering::Relaxed);
+                    !p.cancelled()
+                } else {
+                    true
+                }
+            })
+            .map_err(|e| {
+                if progress.is_some_and(crate::ops::Progress::cancelled) {
+                    crate::ops::CANCELLED.into()
+                } else {
+                    e.to_string()
+                }
+            })?;
+            uploaded += 1;
+        }
+    }
+    Ok(uploaded)
+}
+
+pub fn new_file(s: &mut State, pane: usize, loc: &Location, name: String) {
+    let Some((sv, dir)) = target(loc) else { return };
+    let sv = sv.clone();
+    let loc = loc.clone();
+    let shown = crate::model::shown(&name);
+    s.status = tr!("actions.creating_file_shown_name", shown_name = &shown);
+    let pool = s.servers.pool.clone();
+    crate::background(s, move |emit| {
+        let created = with(&pool, &sv, |c| create_empty_file_on_conn(c, &dir, &name, &shown));
+        let (entry_id, res) = match created {
+            Ok(entry) => (entry.id, Ok(())),
+            Err(e) => (String::new(), Err(e)),
+        };
+        emit(Msg::NewFileDone { pane, loc, entry_id, name: shown, res });
+    });
+}
+
+pub(crate) fn duplicate_on_conn(
+    c: &mut dyn Conn,
+    dir: &str,
+    items: &[(String, bool)],
+    batch: &crate::transfers::Batch,
+) -> Result<String, String> {
+    let mut taken: HashSet<String> = c
+        .list(dir)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|i| i.name.to_lowercase())
+        .collect();
+    let mut done = 0usize;
+    for (idx, (name, is_dir)) in items.iter().enumerate() {
+        let p = &batch.rows()[idx];
+        if p.cancelled() || !p.begin() {
+            p.end(Err(crate::ops::CANCELLED.into()));
+            continue;
+        }
+        let copy_candidate = tr!("actions.copy_of_name", name = name);
+        let copy_name = free_name(&copy_candidate, *is_dir, &taken);
+        taken.insert(copy_name.to_lowercase());
+        let remote_copy = child(dir, &copy_name);
+        let res = (|| -> Result<(), String> {
+            let stage = TempDirGuard::new("oe-srv-dup")?;
+            let downloaded = download_tree_from_conn(c, dir, name, *is_dir, stage.path(), Some(p))?;
+            if *is_dir {
+                c.mkdir(&remote_copy).map_err(|e| e.to_string())?;
+                upload_dir_to_conn(c, &downloaded, &remote_copy, Some(p))?;
+            } else {
+                let len = std::fs::metadata(&downloaded)
+                    .map_err(|e| tr!("common.couldnt_read_local_error", local = downloaded.display(), error = e))?
+                    .len();
+                let mut file = std::fs::File::open(&downloaded)
+                    .map_err(|e| tr!("common.couldnt_read_local_error", local = downloaded.display(), error = e))?;
+                let mut prev = 0u64;
+                c.upload(&remote_copy, &mut file, len, &mut |n| {
+                    let delta = n.saturating_sub(prev);
+                    prev = n;
+                    p.bytes.fetch_add(delta, std::sync::atomic::Ordering::Relaxed);
+                    !p.cancelled()
+                })
+                .map_err(|e| {
+                    if p.cancelled() {
+                        let _ = c.remove_file(&remote_copy);
+                        crate::ops::CANCELLED.into()
+                    } else {
+                        e.to_string()
+                    }
+                })?;
+            }
+            Ok(())
+        })();
+        if res.is_ok() {
+            done += 1;
+        }
+        p.end(res);
+    }
+    if let Err(e) = batch.summary() {
+        Err(e)
+    } else {
+        Ok(tn!("actions.duplicated_items", done))
+    }
+}
+
+pub fn duplicate(s: &mut State, loc: &Location, items: Vec<Entry>) {
+    let Some((sv, dir)) = target(loc) else { return };
+    let sv = sv.clone();
+    let loc_clone = loc.clone();
+    let rows: Vec<(crate::transfers::End, crate::transfers::End)> = items
+        .iter()
+        .map(|e| (end(loc, Some(&e.name)), end(loc, None)))
+        .collect();
+    let batch = crate::transfers::queue(&mut s.transfers, s.waker.clone(), crate::transfers::Op::Copy, rows);
+    let item_pairs: Vec<(String, bool)> = items.into_iter().map(|e| (e.name, e.is_dir)).collect();
+    let pool = s.servers.pool.clone();
+    crate::background(s, move |emit| {
+        let result = with(&pool, &sv, |c| duplicate_on_conn(c, &dir, &item_pairs, &batch));
+        if result.is_err() {
+            batch.abandon(result.as_ref().err().unwrap());
+        }
+        emit(Msg::Done { reload: vec![loc_clone], result });
+    });
+}
+
+pub fn open_recent_file(s: &mut State, server: Server, path: Vec<String>, name: String, id: String) {
+    let loc = folder(&server, path);
+    let Some((_, dir)) = target(&loc) else {
+        let shown = crate::model::shown(&name);
+        crate::actions::mark_bookmark_missing(s, &id);
+        s.status = tr!("actions.recent_target_missing", name = &shown);
+        return;
+    };
+    let remote_file = child(&dir, &name);
+    let shown = crate::model::shown(&name);
+    s.status = tr!("actions.opening_shown", shown = &shown);
+    let pool = s.servers.pool.clone();
+    crate::background(s, move |emit| {
+        let dl = with(&pool, &server, |c| {
+            let Some(item) = c.stat(&remote_file).map_err(|e| e.to_string())? else {
+                return Err(tr!("actions.recent_target_missing", name = &shown));
+            };
+            if item.is_dir {
+                return Err(tr!("actions.recent_target_missing", name = &shown));
+            }
+            let dir_local = std::env::temp_dir().join("openexplorer-open");
+            let _ = std::fs::create_dir_all(&dir_local);
+            let local_file = crate::ops::unique_in(&dir_local, &name);
+            let mut out = std::fs::File::create(&local_file)
+                .map_err(|e| tr!("common.couldnt_write_the_file_error", error = e))?;
+            c.download(&remote_file, &mut out, &mut |_| true).map_err(|e| e.to_string())?;
+            drop(out);
+            Ok(local_file)
+        });
+        match dl {
+            Ok(local_file) => {
+                emit(Msg::BookmarkOk { id });
+                if let Err(e) = crate::ops::open(&local_file) {
+                    emit(Msg::Done { reload: Vec::new(), result: Err(e) });
+                } else {
+                    emit(Msg::Done { reload: Vec::new(), result: Ok(String::new()) });
+                }
+            }
+            Err(message) => {
+                emit(Msg::BookmarkMissing { id, message });
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -3909,5 +4218,159 @@ mod real {
         let name = crate::model::shown(&file.name);
         assert_eq!(std::fs::metadata(base.join(crate::ops::windows_name(&name))).map(|m| m.len()).ok(), file.size, "{name}");
         s.servers.store.remove(&server.id).unwrap();
+    }
+
+    struct MemConn {
+        files: std::collections::BTreeMap<String, Vec<u8>>,
+        dirs: std::collections::BTreeSet<String>,
+        case_insensitive: bool,
+    }
+
+    impl MemConn {
+        fn new(case_insensitive: bool) -> Self {
+            let mut dirs = std::collections::BTreeSet::new();
+            dirs.insert("/".into());
+            Self {
+                files: std::collections::BTreeMap::new(),
+                dirs,
+                case_insensitive,
+            }
+        }
+
+        fn key_eq(&self, a: &str, b: &str) -> bool {
+            if self.case_insensitive { a.eq_ignore_ascii_case(b) } else { a == b }
+        }
+
+        fn norm_dir(p: &str) -> String {
+            let trimmed = p.trim_end_matches('/');
+            if trimmed.is_empty() { "/".into() } else { trimmed.to_string() }
+        }
+    }
+
+    impl Conn for MemConn {
+        fn list(&mut self, dir: &str) -> remote::Result<Vec<Item>> {
+            let dir = Self::norm_dir(dir);
+            let prefix = if dir == "/" { "/".to_string() } else { format!("{dir}/") };
+            let mut out = Vec::new();
+            for d in &self.dirs {
+                if d != "/" && let Some(rest) = d.strip_prefix(&prefix) && !rest.is_empty() && !rest.contains('/') {
+                    out.push(Item { name: rest.to_string(), is_dir: true, size: None, modified: None, link: false });
+                }
+            }
+            for (f, data) in &self.files {
+                if let Some(rest) = f.strip_prefix(&prefix) && !rest.is_empty() && !rest.contains('/') {
+                    out.push(Item { name: rest.to_string(), is_dir: false, size: Some(data.len() as u64), modified: None, link: false });
+                }
+            }
+            Ok(out)
+        }
+
+        fn stat(&mut self, path: &str) -> remote::Result<Option<Item>> {
+            let norm = Self::norm_dir(path);
+            if self.dirs.iter().any(|d| self.key_eq(d, &norm)) {
+                let name = norm.rsplit('/').next().unwrap_or("").to_string();
+                return Ok(Some(Item { name, is_dir: true, size: None, modified: None, link: false }));
+            }
+            if let Some((k, data)) = self.files.iter().find(|(k, _)| self.key_eq(k, &norm)) {
+                let name = k.rsplit('/').next().unwrap_or("").to_string();
+                return Ok(Some(Item { name, is_dir: false, size: Some(data.len() as u64), modified: None, link: false }));
+            }
+            Ok(None)
+        }
+
+        fn mkdir(&mut self, path: &str) -> remote::Result<()> {
+            self.dirs.insert(Self::norm_dir(path));
+            Ok(())
+        }
+
+        fn rename(&mut self, _: &str, _: &str) -> remote::Result<()> {
+            Ok(())
+        }
+
+        fn remove_file(&mut self, path: &str) -> remote::Result<()> {
+            self.files.remove(&Self::norm_dir(path));
+            Ok(())
+        }
+
+        fn remove_dir(&mut self, path: &str) -> remote::Result<()> {
+            self.dirs.remove(&Self::norm_dir(path));
+            Ok(())
+        }
+
+        fn download(&mut self, path: &str, out: &mut dyn std::io::Write, progress: remote::Progress) -> remote::Result<()> {
+            let norm = Self::norm_dir(path);
+            let Some((_, data)) = self.files.iter().find(|(k, _)| self.key_eq(k, &norm)) else {
+                return Err("not found".into());
+            };
+            out.write_all(data).map_err(|e| e.to_string())?;
+            let _ = progress(data.len() as u64);
+            Ok(())
+        }
+
+        fn upload(&mut self, path: &str, src: &mut dyn std::io::Read, _len: u64, progress: remote::Progress) -> remote::Result<()> {
+            let mut buf = Vec::new();
+            src.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+            let n = buf.len() as u64;
+            let norm = Self::norm_dir(path);
+            if self.case_insensitive {
+                self.files.retain(|k, _| !k.eq_ignore_ascii_case(&norm));
+            }
+            self.files.insert(norm, buf);
+            let _ = progress(n);
+            Ok(())
+        }
+
+        fn home(&mut self) -> remote::Result<String> {
+            Ok("/".into())
+        }
+
+        fn is_link(&mut self, _: &str) -> remote::Result<bool> {
+            Ok(false)
+        }
+
+        fn alive(&mut self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn duplicate_on_conn_handles_mixed_case_without_overwriting() {
+        let mut conn = MemConn::new(true);
+        conn.files.insert("/Report.txt".into(), b"original".to_vec());
+
+        let mut list = Vec::new();
+        let batch1 = crate::transfers::queue(
+            &mut list,
+            None,
+            Op::Copy,
+            [(End { text: "a".into(), disk: None }, End { text: "b".into(), disk: None })],
+        );
+        duplicate_on_conn(&mut conn, "/", &[("Report.txt".into(), false)], &batch1).unwrap();
+        let copy1 = tr!("actions.copy_of_name", name = "Report.txt");
+        assert_eq!(conn.files.get("/Report.txt").map(Vec::as_slice), Some(&b"original"[..]));
+        assert_eq!(conn.files.get(&format!("/{copy1}")).map(Vec::as_slice), Some(&b"original"[..]));
+
+        // Simulate existing uppercase collision for Copy of Report.txt -> picks numbered "(2)".
+        let upper_copy = copy1.to_uppercase();
+        conn.files.remove(&format!("/{copy1}"));
+        conn.files.insert(format!("/{upper_copy}"), b"existing-upper".to_vec());
+        let batch2 = crate::transfers::queue(
+            &mut list,
+            None,
+            Op::Copy,
+            [(End { text: "a".into(), disk: None }, End { text: "b".into(), disk: None })],
+        );
+        duplicate_on_conn(&mut conn, "/", &[("Report.txt".into(), false)], &batch2).unwrap();
+        assert_eq!(conn.files.get(&format!("/{upper_copy}")).map(Vec::as_slice), Some(&b"existing-upper"[..]));
+        assert!(conn.files.keys().any(|k| k.contains("(2).txt")));
+    }
+
+    #[test]
+    fn server_new_file_helper_creates_once_and_refuses_existing() {
+        let mut conn = MemConn::new(true);
+        // Empty file creation succeeds once and refuses existing name.
+        create_empty_file_on_conn(&mut conn, "/", "notes.txt", "notes.txt").unwrap();
+        assert_eq!(conn.files.get("/notes.txt").map(Vec::as_slice), Some(&b""[..]));
+        assert!(create_empty_file_on_conn(&mut conn, "/", "notes.txt", "notes.txt").is_err());
     }
 }

@@ -325,7 +325,49 @@ fn yes() -> bool {
     true
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// External archive extractor used for local "Extract here" and "Extract to folder".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ArchiveExtractor {
+    HatchZip,
+    SevenZip,
+    NanaZip,
+    WinRar,
+    PeaZip,
+    Bandizip,
+    System,
+    Custom,
+    /// Use the highest-priority detected extractor (HatchZip > 7-Zip > NanaZip > WinRAR > PeaZip > Bandizip > System).
+    #[default]
+    #[serde(other)]
+    Auto,
+}
+
+impl ArchiveExtractor {
+    pub const KNOWN_TOOLS: [ArchiveExtractor; 6] = [
+        ArchiveExtractor::HatchZip,
+        ArchiveExtractor::SevenZip,
+        ArchiveExtractor::NanaZip,
+        ArchiveExtractor::WinRar,
+        ArchiveExtractor::PeaZip,
+        ArchiveExtractor::Bandizip,
+    ];
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            ArchiveExtractor::Auto => "Auto",
+            ArchiveExtractor::HatchZip => "HatchZip",
+            ArchiveExtractor::SevenZip => "7-Zip",
+            ArchiveExtractor::NanaZip => "NanaZip",
+            ArchiveExtractor::WinRar => "WinRAR",
+            ArchiveExtractor::PeaZip => "PeaZip",
+            ArchiveExtractor::Bandizip => "Bandizip",
+            ArchiveExtractor::System => t!("settings.extractor_system"),
+            ArchiveExtractor::Custom => t!("settings.extractor_custom"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub language: Language,
@@ -411,6 +453,14 @@ pub struct Settings {
     /// Show desktop notifications when long transfers, folder syncs, or scheduled tasks finish or fail.
     #[serde(default = "yes")]
     pub system_notifications: bool,
+    /// Preferred archive extractor for local files (`Auto` picks detected HatchZip/7-Zip/.../System).
+    pub archive_extractor: ArchiveExtractor,
+    /// Custom archive extractor executable path when `archive_extractor == ArchiveExtractor::Custom`.
+    pub custom_extractor_path: String,
+    /// Custom archive extractor arguments for "Extract here" (`{archive}`, `{dest}`).
+    pub custom_extractor_here_args: String,
+    /// Custom archive extractor arguments for "Extract to folder" (`{archive}`, `{dest}`).
+    pub custom_extractor_folder_args: String,
 }
 
 impl Settings {
@@ -466,6 +516,10 @@ impl Default for Settings {
             start_in_tray: false,
             close_to_tray: false,
             system_notifications: true,
+            archive_extractor: ArchiveExtractor::Auto,
+            custom_extractor_path: String::new(),
+            custom_extractor_here_args: String::new(),
+            custom_extractor_folder_args: String::new(),
         }
     }
 }
@@ -556,22 +610,22 @@ impl Settings {
     }
 
     #[inline]
-    pub fn hover_animated(self) -> bool {
+    pub fn hover_animated(&self) -> bool {
         self.animations && self.animate_hover
     }
 
     #[inline]
-    pub fn clipboard_animated(self) -> bool {
+    pub fn clipboard_animated(&self) -> bool {
         self.animations && self.animate_clipboard
     }
 
     #[inline]
-    pub fn zoom_animated(self) -> bool {
+    pub fn zoom_animated(&self) -> bool {
         self.animations && self.animate_zoom
     }
 
     #[inline]
-    pub fn selection_animated(self) -> bool {
+    pub fn selection_animated(&self) -> bool {
         self.animations && self.animate_selection
     }
 }
@@ -646,6 +700,14 @@ pub struct OptionsView {
     pub language_open: bool,
     /// The page opens scrolled to its end: a scene's, to show its last group.
     pub at_end: bool,
+    /// External archive extractors detected on disk when Options opened (never refreshed in `view()`).
+    pub detected_extractors: Vec<crate::archive::DetectedExtractor>,
+    /// Custom extractor executable path field.
+    pub custom_extractor_path: TextEdit,
+    /// Custom extractor "Extract here" arguments field.
+    pub custom_extractor_here_args: TextEdit,
+    /// Custom extractor "Extract to folder" arguments field.
+    pub custom_extractor_folder_args: TextEdit,
 }
 
 pub const MAX_LOG_LINES: usize = 300;
@@ -666,16 +728,23 @@ impl OptionsView {
             search: TextEdit::default(),
             language_open: false,
             at_end: false,
+            detected_extractors: crate::archive::detect_extractors(),
+            custom_extractor_path: TextEdit::default(),
+            custom_extractor_here_args: TextEdit::default(),
+            custom_extractor_folder_args: TextEdit::default(),
         };
         view.show_counts(settings);
         view
     }
 
-    /// The transfers at once in `settings` into their fields, as when Restaurar padrões puts
+    /// The transfers at once and custom extractor fields in `settings`, as when Restaurar padrões puts
     /// them back.
     pub fn show_counts(&mut self, settings: &Settings) {
         self.uploads = TextEdit::new(settings.uploads.to_string());
         self.downloads = TextEdit::new(settings.downloads.to_string());
+        self.custom_extractor_path = TextEdit::new(settings.custom_extractor_path.clone());
+        self.custom_extractor_here_args = TextEdit::new(settings.custom_extractor_here_args.clone());
+        self.custom_extractor_folder_args = TextEdit::new(settings.custom_extractor_folder_args.clone());
     }
 
     pub fn refresh_logs(&mut self) {
@@ -809,9 +878,33 @@ mod tests {
             search: TextEdit::default(),
             language_open: false,
             at_end: false,
+            detected_extractors: Vec::new(),
+            custom_extractor_path: TextEdit::default(),
+            custom_extractor_here_args: TextEdit::default(),
+            custom_extractor_folder_args: TextEdit::default(),
         };
         assert_eq!(view.filtered_logs(), ["10:01:02.500 Erro ao conectar SFTP nas.local"]);
         view.log_filter = TextEdit::new("");
         assert_eq!(view.filtered_logs().len(), 3);
+    }
+
+    #[test]
+    fn archive_extractor_settings_round_trip_and_unknown_fallback() {
+        let unknown: Settings = serde_json::from_str(r#"{"archive_extractor":"FutureTool"}"#).unwrap();
+        assert_eq!(unknown.archive_extractor, ArchiveExtractor::Auto);
+
+        let custom = Settings {
+            archive_extractor: ArchiveExtractor::Custom,
+            custom_extractor_path: r"C:\Tools\myzip.exe".into(),
+            custom_extractor_here_args: "x {archive} -o {dest}".into(),
+            custom_extractor_folder_args: "xf {archive} -o {dest}".into(),
+            ..Settings::default()
+        };
+        let encoded = serde_json::to_string(&custom).unwrap();
+        let decoded: Settings = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.archive_extractor, ArchiveExtractor::Custom);
+        assert_eq!(decoded.custom_extractor_path, r"C:\Tools\myzip.exe");
+        assert_eq!(decoded.custom_extractor_here_args, "x {archive} -o {dest}");
+        assert_eq!(decoded.custom_extractor_folder_args, "xf {archive} -o {dest}");
     }
 }

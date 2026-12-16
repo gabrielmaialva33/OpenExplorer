@@ -255,7 +255,8 @@ The commands, explained one by one by `openexplorer-cli <command> --help`:
   `ls <path> [--max-depth N]`, `lsl <path> [--max-depth N]`, `size <path> [--json]`.
 - Comparing and measuring: `check <source> <dest> [--one-way]`,
   `speedtest <folder> [--size 100M] [--files N] [--transfers N] [--json]`.
-- Changing: `mkdir <path>`, `copy` and `copyto <source> <dest> [--transfers N] [-u] [-v] [-P]
+- Changing: `mkdir <path>`, `touch <path...>`, `extract <archive> [dest] [--here]`,
+  `compress <source...> <dest.zip>`, `copy` and `copyto <source> <dest> [--transfers N] [-u] [-v] [-P]
   [--json]`, `move` and `moveto <source> <dest> [--transfers N] [-u] [-v] [-P] [--dry-run]
   [--json]`, `sync <source> <dest> [--dry-run] [-u] [--permanent] [--json]`,
   `deletefile <file> [--dry-run] [--permanent]`, `purge <folder> [--dry-run] [--permanent]`.
@@ -280,6 +281,15 @@ the service reports it, in the trash. It works for Google Drive, MEGA, Dropbox, 
 Seafile, and on a local path shows the disk holding it; elsewhere it answers that it isn't supported. `check` compares two folders by whether each file is on both sides and by its
 size, not its date, prints each difference, and ends with exit code 1 when anything differs;
 `--one-way` ignores files that are only in the destination.
+
+`mkdir <path>` creates a folder (and missing parent folders). `touch <path...>` creates one or
+more empty files in existing folders (on local disks, Google Drive and connected servers) and
+refuses if any target already exists. `extract <archive> [dest] [--here]` unpacks local archives
+using the configured extractor (HatchZip, 7-Zip, NanaZip, WinRAR, PeaZip, Bandizip, custom
+executable, or the OS built-in tool) into a folder named after the archive beside it, into
+`[dest]`, or into the archive's own folder with `--here`, refusing unsafe paths and overwrites.
+`compress <source...> <dest.zip>` packs local files or folders into a new `.zip` archive using the
+OS archive tool and refuses to overwrite an existing destination.
 
 `copy` copies a file, or what a folder holds, into the destination folder, and creates that
 folder when it's missing. Files already at the destination are skipped, like rclone's

@@ -261,7 +261,8 @@ Os comandos, que `openexplorer-cli <comando> --help` explica um a um:
   `ls <caminho> [--max-depth N]`, `lsl <caminho> [--max-depth N]`, `size <caminho> [--json]`.
 - Comparar e medir: `check <origem> <destino> [--one-way]`,
   `speedtest <pasta> [--size 100M] [--files N] [--transfers N] [--json]`.
-- Alterar: `mkdir <caminho>`, `copy` e `copyto <origem> <destino> [--transfers N] [-u] [-v] [-P]
+- Alterar: `mkdir <caminho>`, `touch <caminho...>`, `extract <arquivo> [destino] [--here]`,
+  `compress <origem...> <destino.zip>`, `copy` e `copyto <origem> <destino> [--transfers N] [-u] [-v] [-P]
   [--json]`, `move` e `moveto <origem> <destino> [--transfers N] [-u] [-v] [-P] [--dry-run]
   [--json]`, `sync <origem> <destino> [--dry-run] [-u] [--permanent] [--json]`,
   `deletefile <arquivo> [--dry-run] [--permanent]`, `purge <pasta> [--dry-run] [--permanent]`.
@@ -287,6 +288,16 @@ quando o serviço informa, na lixeira. Funciona no Google Drive, MEGA, Dropbox, 
 e num caminho local mostra o disco onde ele está; nos outros lugares responde que não há suporte. O `check` compara duas pastas pela presença de cada
 arquivo nos dois lados e pelo tamanho, não pela data, mostra cada diferença e termina com código
 de saída 1 quando algo difere; o `--one-way` ignora arquivos que só existem no destino.
+
+O `mkdir <caminho>` cria uma pasta (e as pastas pai que faltarem). O `touch <caminho...>` cria
+um ou mais arquivos vazios em pastas existentes (em discos locais, no Google Drive e em servidores
+conectados) e recusa se o destino já existir. O `extract <arquivo> [destino] [--here]` extrai
+arquivos compactados locais usando o extrator configurado (HatchZip, 7-Zip, NanaZip, WinRAR,
+PeaZip, Bandizip, executável personalizado ou a ferramenta nativa do sistema) para uma pasta com
+o nome do arquivo ao lado dele, para `[destino]` ou para a própria pasta do arquivo com `--here`,
+recusando caminhos inseguros e sobrescritas. O `compress <origem...> <destino.zip>` compacta
+arquivos ou pastas locais em um novo `.zip` usando a ferramenta do sistema e recusa sobrescrever
+um destino já existente.
 
 O `copy` copia um arquivo, ou o que uma pasta contém, para a pasta de destino, e cria essa pasta
 quando ela não existe. Arquivos que já estão no destino são pulados, como no `--ignore-existing`

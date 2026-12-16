@@ -12,6 +12,7 @@ mod accounts;
 mod actions;
 mod address;
 mod anim;
+mod archive;
 mod autoscroll;
 mod b2;
 mod batch_rename;
@@ -85,6 +86,7 @@ mod transfers;
 mod tray;
 mod tray_memory;
 mod tree;
+mod tree_bookmarks;
 mod undo;
 mod updater;
 mod uploads;
@@ -225,6 +227,15 @@ enum Msg {
     /// Text file number `seq` for the preview, read and ready (see [`preview::arrived_doc`]),
     /// or why not.
     PreviewDoc { seq: u64, result: Result<preview_text::Doc, String> },
+    /// A background bookmark probe failed: mark bookmark missing and show `message`.
+    #[allow(dead_code)]
+    BookmarkMissing { id: String, message: String },
+    /// A background bookmark probe succeeded: clear any missing state.
+    #[allow(dead_code)]
+    BookmarkOk { id: String },
+    /// A background new-file creation finished (`entry_id` empty falls back to `name` for reveal).
+    #[allow(dead_code)]
+    NewFileDone { pane: usize, loc: Location, entry_id: String, name: String, res: Result<(), String> },
     /// What PDF number `seq`'s thread brought for the preview: its pages, or one drawn (see
     /// [`preview::arrived_pdf`]).
     PreviewPdf { seq: u64, got: preview_pdf::Got },
@@ -303,6 +314,8 @@ struct State {
     show_tree: [bool; MAX_PANES],
     /// The context menu: the pane it was opened in and where.
     menu: Option<(usize, rune::PointerPress)>,
+    /// Cached disabled reason for archive extraction when `menu` opened on a local archive.
+    menu_extract_disabled_reason: Option<String>,
     /// The tree's right-click menu: pane, node, whether it's open, whether it's empty, and where.
     tree_menu: Option<(usize, tree::Node, bool, bool, rune::PointerPress)>,
     /// Folders being renamed that a pane or a tab is in: the folder they're in, the folder and
@@ -604,6 +617,16 @@ struct State {
     plugin_catalog: plugin_catalog::CatalogStore,
     /// Tray / minimized GPU & cache trim idle timer (`R1.1`).
     tray_memory: tray_memory::TrayMemoryState,
+    /// Left navigation tree pinned folders and recent files.
+    #[allow(dead_code)]
+    bookmarks: tree_bookmarks::TreeBookmarks,
+    /// Bookmark IDs that failed to resolve during this session (missing/unavailable).
+    #[allow(dead_code)]
+    missing_bookmarks: std::collections::HashSet<String>,
+    /// Last clipboard text set via `copy_and_say` (for deterministic tests).
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub last_copied: Option<String>,
 }
 
 /// Receipt or error passed via `--update-receipt` / `--update-error` on relaunch after an update.
@@ -858,6 +881,7 @@ impl State {
             tabs: std::array::from_fn(|_| tabs::PaneTabs::initial()),
             show_tree: [true; MAX_PANES],
             menu: None,
+            menu_extract_disabled_reason: None,
             tree_menu: None,
             renamed: Vec::new(),
             lasso: None,
@@ -1012,6 +1036,10 @@ impl State {
             plugins: Default::default(),
             plugin_catalog: Default::default(),
             tray_memory: tray_memory::TrayMemoryState::new(),
+            bookmarks: tree_bookmarks::TreeBookmarks::default(),
+            missing_bookmarks: std::collections::HashSet::new(),
+            #[cfg(test)]
+            last_copied: None,
         }
     }
 
@@ -1441,6 +1469,7 @@ fn init() -> State {
         tabs: std::array::from_fn(|_| tabs::PaneTabs::initial()),
         show_tree: [true; MAX_PANES],
         menu: None,
+        menu_extract_disabled_reason: None,
         tree_menu: None,
         renamed: Vec::new(),
         lasso: None,
@@ -1595,6 +1624,10 @@ fn init() -> State {
         plugins: Default::default(),
         plugin_catalog: Default::default(),
         tray_memory: tray_memory::TrayMemoryState::new(),
+        bookmarks: tree_bookmarks::TreeBookmarks::load(),
+        missing_bookmarks: std::collections::HashSet::new(),
+        #[cfg(test)]
+        last_copied: None,
     };
     if let Some(notice) = STARTUP_UPDATE_NOTICE.lock().unwrap_or_else(|e| e.into_inner()).take() {
         match notice {
@@ -2473,6 +2506,30 @@ fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed: &mut bool
                 Err(e) => fail(s, e),
             }
         }
+        Msg::BookmarkMissing { id, message } => {
+            actions::mark_bookmark_missing(s, &id);
+            s.status = message;
+        }
+        Msg::BookmarkOk { id } => {
+            actions::clear_bookmark_missing(s, &id);
+        }
+        Msg::NewFileDone { pane, loc, entry_id, name, res } => match res {
+            Ok(()) => {
+                changed_here(s, std::slice::from_ref(&loc));
+                s.status = tr!("actions.file_shown_name_created", shown_name = &name);
+                let reveal_id = if entry_id.is_empty() { name.clone() } else { entry_id };
+                if pane < MAX_PANES && s.panes[pane].loc == loc {
+                    refresh(s, pane);
+                    s.panes[pane].reveal = Some((reveal_id, name));
+                }
+                for q in 0..MAX_PANES {
+                    if q != pane && s.panes[q].loc == loc {
+                        refresh(s, q);
+                    }
+                }
+            }
+            Err(e) => fail(s, e),
+        },
         Msg::Update(ans) => match ans {
             updater::Answer::Checked { manual, result } => {
                 s.updater.checking = false;
@@ -4166,6 +4223,8 @@ fn open(s: &mut State, p: usize, id: &str) {
     let pane = &mut s.panes[p];
     let Some(e) = pane.entry(id).cloned() else { return };
     if !e.is_dir {
+        let loc = pane.loc.clone();
+        actions::record_recent_entry(s, &loc, &e);
         return actions::open_file(s, p, &e);
     }
     if actions::found_folder(&pane.loc, &e).is_some() {
@@ -4620,8 +4679,18 @@ fn key(s: &mut State, p: usize, ev: &KeyEvent, tx: &mut Tx) -> bool {
             menu_from_keys(s, p, tx);
             return true;
         }
+        // Ctrl+Shift+C first: `is_command('c')` matches Shift too.
+        _ if ev.is_command('c') && ev.mods.shift && !ev.mods.alt => {
+            actions::copy_path(s, p, tx);
+            return true;
+        }
         _ if ev.is_command('c') => {
             actions::pick_up(s, p, actions::ClipMode::Copy);
+            return true;
+        }
+        // Ctrl+Shift+D: Duplicate (`Ctrl+D` stays Delete as in Windows Explorer).
+        _ if ev.is_command('d') && ev.mods.shift && !ev.mods.alt => {
+            actions::duplicate(s, p);
             return true;
         }
         _ if ev.is_command('x') => {
@@ -4639,6 +4708,10 @@ fn key(s: &mut State, p: usize, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         _ if ev.is_command('z') => {
             undo::undo(s, false);
+            return true;
+        }
+        _ if ev.is_command('n') && ev.mods.alt && !ev.mods.shift => {
+            actions::ask_new_file(s, p, tx);
             return true;
         }
         _ if ev.is_command('n') && ev.mods.shift => {
@@ -4787,6 +4860,12 @@ fn key(s: &mut State, p: usize, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Home => step(-(n as isize)),
         Key::End => step(n as isize),
         Key::Enter => {
+            if let [one] = actions::selected(s, p).as_slice()
+                && !one.is_dir
+            {
+                let loc = s.panes[p].loc.clone();
+                actions::record_recent_entry(s, &loc, one);
+            }
             actions::open(s, p, tx);
             return true;
         }
@@ -4876,7 +4955,7 @@ fn menu_from_keys(s: &mut State, p: usize, tx: &mut Tx) {
     if let Some([x, y]) = scroll {
         tx.scroll_to_instant(ui::list_key(p), x, y);
     }
-    s.menu = Some((p, at));
+    actions::open_context_menu(s, p, at);
 }
 
 fn set_sort(s: &mut State, p: usize, col: SortCol) {
@@ -5274,10 +5353,18 @@ pub(crate) fn drop_map(s: &State, from: usize, ids: &[String]) -> DropMap {
                     .map(|line| {
                         bottom += line.height();
                         let spot = match line {
-                            tree::Line::Node { node, .. } => match &node.to {
-                                Some(to) => spot(to),
+                            tree::Line::Node { node, .. } => match &node.id {
                                 // Rede, which lists the computers.
-                                None => Spot::Refused(Some(format!("{}.", t!("main.drop_in_one_of_the")))),
+                                tree::NodeId::Network => Spot::Refused(Some(format!("{}.", t!("main.drop_in_one_of_the")))),
+                                tree::NodeId::PinnedGroup | tree::NodeId::RecentGroup | tree::NodeId::Recent(_) => Spot::Refused(None),
+                                tree::NodeId::Pinned(_) => match &node.to {
+                                    Some(to) if actions::editable(to) => spot(to),
+                                    _ => Spot::Refused(None),
+                                },
+                                _ => match &node.to {
+                                    Some(to) => spot(to),
+                                    None => Spot::Refused(None),
+                                },
                             },
                             _ => Spot::Refused(None),
                         };
@@ -5586,6 +5673,17 @@ pub(crate) fn folder_drop_hover(s: &mut State, row: DropRow, to: Option<&Locatio
         s.drop_row = None;
     }
     drop_note(s, plan);
+}
+
+pub(crate) fn silent_drop_refuse(s: &mut State, row: DropRow) {
+    if s.drop_row.as_ref() == Some(&row) {
+        s.drop_row = None;
+    }
+    if let Some(note) = s.drop_note.take()
+        && s.status == note
+    {
+        s.status.clear();
+    }
 }
 
 /// The key of the line of pane `p`'s tree, or the id of the folder of its list, that a file
@@ -7199,6 +7297,15 @@ fn main() {
                 view.at_end = true;
                 s.dialog = Some(actions::Dialog::Options(Box::new(view)));
             }),
+            ("options-extractor", |s| {
+                s.settings.archive_extractor = settings::ArchiveExtractor::Custom;
+                s.settings.custom_extractor_path = r"C:\Tools\hatchzip-gui.exe".into();
+                s.settings.custom_extractor_here_args = r#"--extract-here "{archive}""#.into();
+                s.settings.custom_extractor_folder_args = r#"--extract-to "{archive}""#.into();
+                let mut view = settings::OptionsView::open(settings::OptionsTab::General, &s.settings);
+                view.at_end = true;
+                s.dialog = Some(actions::Dialog::Options(Box::new(view)));
+            }),
             ("options-experimental", |s| s.dialog = Some(actions::Dialog::Options(Box::new(settings::OptionsView::open(settings::OptionsTab::Experimental, &s.settings))))),
             // Opções › Geral at its end, where Sobre holds Licenças de terceiros.
             ("options-about", |s| about_scene(s, false, false)),
@@ -7723,6 +7830,218 @@ fn main() {
             ("compare-images-zoomed", compare_images_zoomed_scene),
             ("compare-text", compare_text_scene),
             ("clash-compare", clash_compare_scene),
+            ("tree-bookmarks", |s| {
+                s.accounts.clear();
+                s.servers.list.clear();
+                s.bookmarks = Default::default();
+                s.missing_bookmarks.clear();
+                let synth_projects = if cfg!(windows) {
+                    PathBuf::from(r"D:\Projects\OpenExplorer")
+                } else {
+                    PathBuf::from("/srv/projects/OpenExplorer")
+                };
+                let synth_archive = if cfg!(windows) {
+                    PathBuf::from(r"E:\Archives\2025")
+                } else {
+                    PathBuf::from("/srv/archives/2025")
+                };
+                let synth_desktop = if cfg!(windows) {
+                    PathBuf::from(r"D:\Desktop")
+                } else {
+                    PathBuf::from("/srv/desktop")
+                };
+                let synth_drive = if cfg!(windows) {
+                    PathBuf::from(r"D:\")
+                } else {
+                    PathBuf::from("/srv")
+                };
+                s.places = places::Places {
+                    desktop: Some((synth_desktop, "Desktop".into())),
+                    desktop_also: Vec::new(),
+                    documents: None,
+                    pictures: None,
+                    user: Vec::new(),
+                    wsl: Vec::new(),
+                };
+                s.local_drives = vec![(synth_drive, model::DriveKind::Fixed)];
+                s.accounts = vec![StoredAccount { email: "voce@gmail.com".into(), name: "Você".into(), client_id: String::new() }];
+                let file_entry = |name: &str, mime: Option<&str>| Entry {
+                    id: name.into(),
+                    name: name.into(),
+                    is_dir: false,
+                    size: Some(4096),
+                    modified: None,
+                    target: None,
+                    mime: mime.map(str::to_string),
+                    md5: None,
+                    starred: false,
+                    drive_origin: None,
+                };
+                let dir_entry = |name: &str| Entry {
+                    id: name.into(),
+                    name: name.into(),
+                    is_dir: true,
+                    size: None,
+                    modified: None,
+                    target: None,
+                    mime: None,
+                    md5: None,
+                    starred: false,
+                    drive_origin: None,
+                };
+                actions::pin_folder(s, &Location::Local(synth_projects.clone()));
+                actions::pin_folder(
+                    s,
+                    &Location::Drive {
+                        email: "voce@gmail.com".into(),
+                        space: Space::MyDrive,
+                        path: vec![("f-shared".into(), "Shared Assets".into())],
+                    },
+                );
+                if let tree_bookmarks::PinOutcome::Pinned(offline_id) = s.bookmarks.pin(
+                    "Offline Archive".into(),
+                    tree_bookmarks::BookmarkLocation::Local { path: synth_archive.clone() },
+                    100,
+                ) {
+                    s.missing_bookmarks.insert(offline_id);
+                }
+                let loc = Location::Local(synth_projects);
+                actions::record_recent_entry(s, &loc, &file_entry("notes.txt", Some("text/plain")));
+                actions::record_recent_entry(s, &loc, &file_entry("release.zip", Some("application/zip")));
+                actions::record_recent_entry(s, &loc, &file_entry("budget.xlsx", None));
+                actions::record_recent_entry(s, &loc, &file_entry("Report Q4.pdf", Some("application/pdf")));
+                let missing_rec = s.bookmarks.record_recent(
+                    "missing-draft.docx".into(),
+                    tree_bookmarks::BookmarkLocation::Local { path: synth_archive.join("missing-draft.docx") },
+                    None,
+                    Some(1024),
+                    200,
+                );
+                s.missing_bookmarks.insert(missing_rec);
+                s.bookmarks.set_pinned_collapsed(false);
+                s.bookmarks.set_recent_collapsed(false);
+                s.panes[0].go(loc);
+                s.panes[0].set_entries(Ok(vec![
+                    dir_entry("Photos"),
+                    dir_entry("Docs"),
+                    file_entry("Report Q4.pdf", Some("application/pdf")),
+                    file_entry("budget.xlsx", None),
+                    file_entry("notes.txt", Some("text/plain")),
+                    file_entry("release.zip", Some("application/zip")),
+                ]));
+                s.panes[1].go(Location::drive("voce@gmail.com", Space::MyDrive));
+                s.panes[1].set_entries(Ok(vec![dir_entry("Shared Assets")]));
+                s.tree.version += 1;
+            }),
+            ("new-file-dialog", |s| {
+                s.accounts.clear();
+                s.servers.list.clear();
+                s.bookmarks = Default::default();
+                s.missing_bookmarks.clear();
+                let root = std::env::temp_dir().join("openexplorer-scene-new-file");
+                let _ = std::fs::remove_dir_all(&root);
+                std::fs::create_dir_all(root.join("Desktop")).unwrap();
+                std::fs::create_dir_all(root.join("Workspace")).unwrap();
+                std::fs::write(root.join("Workspace/notes.txt"), b"hello").unwrap();
+                s.places = places::Places {
+                    desktop: Some((root.join("Desktop"), "Desktop".into())),
+                    desktop_also: Vec::new(),
+                    documents: None,
+                    pictures: None,
+                    user: Vec::new(),
+                    wsl: Vec::new(),
+                };
+                s.local_drives = vec![(root.clone(), model::DriveKind::Fixed)];
+                let loc = Location::Local(root.join("Workspace"));
+                s.panes[0].go(loc.clone());
+                s.panes[0].set_entries(Ok(vec![Entry {
+                    id: "notes.txt".into(),
+                    name: "notes.txt".into(),
+                    is_dir: false,
+                    size: Some(5),
+                    modified: None,
+                    target: None,
+                    mime: Some("text/plain".into()),
+                    md5: None,
+                    starred: false,
+                    drive_origin: None,
+                }]));
+                s.panes[1].go(loc);
+                s.panes[1].set_entries(Ok(Vec::new()));
+                actions::ask_new_file(s, 0, &mut Tx::default());
+                s.name_edit = rune::TextEdit::new("readme.md");
+                s.tree.version += 1;
+            }),
+            ("context-archive", |s| {
+                s.accounts.clear();
+                s.servers.list.clear();
+                s.bookmarks = Default::default();
+                s.missing_bookmarks.clear();
+                let root = std::env::temp_dir().join("openexplorer-scene-context-archive");
+                let _ = std::fs::remove_dir_all(&root);
+                std::fs::create_dir_all(root.join("Desktop")).unwrap();
+                let work = root.join("Workspace");
+                std::fs::create_dir_all(work.join("Assets")).unwrap();
+                std::fs::write(work.join("release-bundle.zip"), b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0").unwrap();
+                std::fs::write(work.join("notes.txt"), b"hello").unwrap();
+                s.places = places::Places {
+                    desktop: Some((root.join("Desktop"), "Desktop".into())),
+                    desktop_also: Vec::new(),
+                    documents: None,
+                    pictures: None,
+                    user: Vec::new(),
+                    wsl: Vec::new(),
+                };
+                s.local_drives = vec![(root, model::DriveKind::Fixed)];
+                let loc = Location::Local(work);
+                s.panes[0].go(loc.clone());
+                s.panes[0].set_entries(Ok(vec![
+                    Entry { id: "Assets".into(), name: "Assets".into(), is_dir: true, size: None, modified: None, target: None, mime: None, md5: None, starred: false, drive_origin: None },
+                    Entry { id: "notes.txt".into(), name: "notes.txt".into(), is_dir: false, size: Some(5), modified: None, target: None, mime: Some("text/plain".into()), md5: None, starred: false, drive_origin: None },
+                    Entry { id: "release-bundle.zip".into(), name: "release-bundle.zip".into(), is_dir: false, size: Some(22), modified: None, target: None, mime: Some("application/zip".into()), md5: None, starred: false, drive_origin: None },
+                ]));
+                s.panes[0].selected = ["release-bundle.zip".to_string()].into();
+                s.panes[0].cursor = Some("release-bundle.zip".to_string());
+                s.panes[1].go(loc);
+                s.panes[1].set_entries(Ok(Vec::new()));
+                s.active = 0;
+                actions::open_context_menu(s, 0, rune::PointerPress { x: 320.0, y: 150.0 });
+                s.menu_extract_disabled_reason = None;
+                s.tree.version += 1;
+            }),
+            ("context-empty", |s| {
+                s.accounts.clear();
+                s.servers.list.clear();
+                s.bookmarks = Default::default();
+                s.missing_bookmarks.clear();
+                let root = std::env::temp_dir().join("openexplorer-scene-context-empty");
+                let _ = std::fs::remove_dir_all(&root);
+                std::fs::create_dir_all(root.join("Desktop")).unwrap();
+                let work = root.join("Workspace");
+                std::fs::create_dir_all(work.join("Docs")).unwrap();
+                std::fs::write(work.join("notes.txt"), b"hello").unwrap();
+                s.places = places::Places {
+                    desktop: Some((root.join("Desktop"), "Desktop".into())),
+                    desktop_also: Vec::new(),
+                    documents: None,
+                    pictures: None,
+                    user: Vec::new(),
+                    wsl: Vec::new(),
+                };
+                s.local_drives = vec![(root, model::DriveKind::Fixed)];
+                let loc = Location::Local(work);
+                s.panes[0].go(loc.clone());
+                s.panes[0].set_entries(Ok(vec![
+                    Entry { id: "Docs".into(), name: "Docs".into(), is_dir: true, size: None, modified: None, target: None, mime: None, md5: None, starred: false, drive_origin: None },
+                    Entry { id: "notes.txt".into(), name: "notes.txt".into(), is_dir: false, size: Some(5), modified: None, target: None, mime: Some("text/plain".into()), md5: None, starred: false, drive_origin: None },
+                ]));
+                s.panes[0].selected.clear();
+                s.panes[1].go(loc);
+                s.panes[1].set_entries(Ok(Vec::new()));
+                s.active = 0;
+                s.menu = Some((0, rune::PointerPress { x: 320.0, y: 170.0 }));
+                s.tree.version += 1;
+            }),
         ],
         ..AppSpec::new("Open Explorer", (1280.0, 760.0), init, ui::view)
     };
@@ -10317,8 +10636,11 @@ mod tests {
         let menus = |rt: &mut rune::Runtime<State>| -> Vec<(bool, [f32; 4], f32)> {
             rt.elements().into_iter().filter(|e| e.role == "menu" && e.key.as_deref().is_some_and(|k| k.starts_with("menu-"))).map(|e| (e.exiting, e.rect, e.opacity)).collect()
         };
-        // Opened at `p`: its corner there, or its bottom where it turns up for want of room.
-        let opened_at = |r: [f32; 4], p: [f32; 2]| (r[0] - p[0]).abs() < 0.5 && ((r[1] - p[1]).abs() < 0.5 || (r[1] + r[3] - p[1]).abs() < 0.5);
+        // Opened at `p`: its corner there, or its opposite edge where it turns up/left for want of room.
+        let opened_at = |r: [f32; 4], p: [f32; 2]| {
+            ((r[0] - p[0]).abs() < 0.5 || (r[0] + r[2] - p[0]).abs() < 0.5)
+                && ((r[1] - p[1]).abs() < 0.5 || (r[1] + r[3] - p[1]).abs() < 0.5)
+        };
         // A press held for a tenth of a second, as a hand does. Where a press outside a menu only
         // closes it (not Windows), a second one opens the next.
         let click = |rt: &mut rune::Runtime<State>, [x, y]: [f32; 2]| {
@@ -10334,7 +10656,7 @@ mod tests {
             }
         };
         // Near the bottom, the menu turns up: its point is outside it, to right-click again.
-        let (a, b, c) = ([rect[0] + 300.0, rect[1] + 400.0], [rect[0] + 100.0, rect[1] + 100.0], [rect[0] + 200.0, rect[1] + rect[3] - 60.0]);
+        let (a, b, c) = ([rect[0] + 250.0, rect[1] + 250.0], [rect[0] + 100.0, rect[1] + 100.0], [rect[0] + 200.0, rect[1] + rect[3] - 60.0]);
         click(&mut rt, a);
         frames(&mut rt, 6);
         assert!(matches!(menus(&mut rt)[..], [(false, r, 1.0)] if opened_at(r, a)));
@@ -14280,5 +14602,220 @@ mod tests {
         }
         assert!(tree_visited_fwd.contains(&ui::tree_key(0)), "tree key missing on Tab: {tree_visited_fwd:?}");
         assert_eq!(tree_visited_fwd.last().map(String::as_str), Some("pane-0"));
+    }
+
+    #[test]
+    fn shortcuts_dispatch_copy_path_new_file_and_duplicate() {
+        let root = std::env::temp_dir().join("openexplorer-main-shortcuts");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("draft.txt");
+        std::fs::write(&file, b"abc").unwrap();
+
+        let mut s = init();
+        s.panes[0].go(Location::Local(root.clone()));
+        s.panes[0].set_entries(Ok(vec![Entry {
+            id: "draft.txt".into(),
+            name: "draft.txt".into(),
+            is_dir: false,
+            size: Some(3),
+            modified: None,
+            target: None,
+            mime: Some("text/plain".into()),
+            md5: None,
+            starred: false,
+            drive_origin: None,
+        }]));
+        s.panes[0].selected = ["draft.txt".to_string()].into();
+        s.panes[0].cursor = Some("draft.txt".to_string());
+
+        let mut tx = Tx::default();
+        let cmd_shift = Mods { ctrl: true, cmd: true, shift: true, ..Mods::default() };
+        assert!(key(&mut s, 0, &KeyEvent { key: Key::Command('c'), mods: cmd_shift }, &mut tx));
+        assert!(s.clip.is_none(), "Ctrl+Shift+C must copy path, not pick up files for Ctrl+C");
+        assert_eq!(s.status, openexplorer_i18n::tn!("actions.copied_paths", 1));
+
+        let cmd_plain = Mods { ctrl: true, cmd: true, ..Mods::default() };
+        assert!(key(&mut s, 0, &KeyEvent { key: Key::Command('c'), mods: cmd_plain }, &mut tx));
+        assert!(s.clip.is_some(), "Ctrl+C must still pick up selected files");
+
+        assert!(key(&mut s, 0, &KeyEvent { key: Key::Command('d'), mods: cmd_shift }, &mut tx));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut entries = Vec::new();
+        while std::time::Instant::now() < deadline {
+            poll(&mut s, 0.1, &mut tx);
+            entries = std::fs::read_dir(&root)
+                .unwrap()
+                .filter_map(|e| e.ok().map(|de| de.file_name().to_string_lossy().into_owned()))
+                .collect();
+            if entries.len() == 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(entries.len(), 2, "Ctrl+Shift+D must duplicate the selected file");
+
+        let cmd_alt = Mods { ctrl: true, cmd: true, alt: true, ..Mods::default() };
+        assert!(key(&mut s, 0, &KeyEvent { key: Key::Command('n'), mods: cmd_alt }, &mut tx));
+        assert!(matches!(s.dialog, Some(actions::Dialog::NewFile { pane: 0, .. })), "Ctrl+Alt+N must open NewFile dialog");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn opening_or_previewing_file_records_recent_entry() {
+        let root = std::env::temp_dir().join("openexplorer-main-recent-record");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("notes.txt");
+        std::fs::write(&file, b"hello").unwrap();
+
+        let mut s = init();
+        s.panes[0].go(Location::Local(root.clone()));
+        s.panes[0].set_entries(Ok(vec![Entry {
+            id: "notes.txt".into(),
+            name: "notes.txt".into(),
+            is_dir: false,
+            size: Some(5),
+            modified: None,
+            target: None,
+            mime: Some("text/plain".into()),
+            md5: None,
+            starred: false,
+            drive_origin: None,
+        }]));
+        s.panes[0].cursor = Some("notes.txt".to_string());
+        s.panes[0].selected = ["notes.txt".to_string()].into();
+
+        assert!(preview::open(&mut s, 0));
+        assert_eq!(s.bookmarks.recent.len(), 1);
+        assert_eq!(s.bookmarks.recent[0].name, "notes.txt");
+
+        s.bookmarks.recent.clear();
+        preview::close(&mut s, &mut Tx::default());
+
+        let folder_only = root.join("Sub");
+        std::fs::create_dir_all(&folder_only).unwrap();
+        s.panes[0].set_entries(Ok(vec![
+            Entry { id: "Sub".into(), name: "Sub".into(), is_dir: true, size: None, modified: None, target: None, mime: None, md5: None, starred: false, drive_origin: None },
+            Entry { id: "notes.txt".into(), name: "notes.txt".into(), is_dir: false, size: Some(5), modified: None, target: None, mime: Some("text/plain".into()), md5: None, starred: false, drive_origin: None },
+        ]));
+        open(&mut s, 0, "Sub");
+        assert!(s.bookmarks.recent.is_empty(), "opening a directory must not record a recent file");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn msg_bookmark_status_new_file_done_and_silent_tree_drop_map() {
+        let root = std::env::temp_dir().join("openexplorer-main-msg-repair");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Box")).unwrap();
+
+        let mut s = init();
+        let mut tx = Tx::default();
+        let loc = Location::Local(root.join("Box"));
+        s.panes[0].go(loc.clone());
+        s.panes[0].loading = false;
+
+        // BookmarkMissing / BookmarkOk update missing_bookmarks & status.
+        s.outbox.send(Msg::BookmarkMissing { id: "pin-1".into(), message: "Missing!".into() }).unwrap();
+        poll(&mut s, 0.1, &mut tx);
+        assert!(s.missing_bookmarks.contains("pin-1"));
+        assert_eq!(s.status, "Missing!");
+
+        s.outbox.send(Msg::BookmarkOk { id: "pin-1".into() }).unwrap();
+        poll(&mut s, 0.1, &mut tx);
+        assert!(!s.missing_bookmarks.contains("pin-1"));
+
+        // NewFileDone on an async Drive pane sets reveal AFTER starting reload (`loading == true`),
+        // and on Local reloads synchronously so `hello.txt` appears in entries ready to reveal.
+        s.accounts.push(StoredAccount { email: "ana@gmail.com".into(), name: "Ana".into(), client_id: String::new() });
+        let drive_loc = Location::drive("ana@gmail.com", Space::MyDrive);
+        s.panes[0].go(drive_loc.clone());
+        s.panes[0].loading = false;
+        s.outbox
+            .send(Msg::NewFileDone {
+                pane: 0,
+                loc: drive_loc,
+                entry_id: "f-new".into(),
+                name: "hello.txt".into(),
+                res: Ok(()),
+            })
+            .unwrap();
+        poll(&mut s, 0.1, &mut tx);
+        assert!(s.panes[0].loading, "NewFileDone must start reload so bring_into_view does not drop reveal");
+        assert_eq!(s.panes[0].reveal, Some(("f-new".into(), "hello.txt".into())));
+
+        s.panes[0].go(loc.clone());
+        s.panes[0].loading = false;
+        std::fs::write(root.join("Box/hello.txt"), b"").unwrap();
+        s.outbox
+            .send(Msg::NewFileDone {
+                pane: 0,
+                loc: loc.clone(),
+                entry_id: String::new(),
+                name: "hello.txt".into(),
+                res: Ok(()),
+            })
+            .unwrap();
+        poll(&mut s, 0.1, &mut tx);
+        assert!(s.panes[0].entries.iter().any(|e| e.name == "hello.txt"));
+        assert_eq!(s.panes[0].cursor.as_deref(), Some("hello.txt"));
+        assert!(s.panes[0].selected.contains("hello.txt"));
+        assert_eq!(s.panes[0].reveal, None);
+
+        s.outbox
+            .send(Msg::NewFileDone {
+                pane: 0,
+                loc: loc.clone(),
+                entry_id: String::new(),
+                name: "bad.txt".into(),
+                res: Err("create failed".into()),
+            })
+            .unwrap();
+        poll(&mut s, 0.1, &mut tx);
+        assert_eq!(s.status, "create failed");
+
+        // drop_map must silently refuse PinnedGroup, RecentGroup, Recent, and non-editable Pinned.
+        s.show_tree[0] = true;
+        s.panes[1].go(Location::Local(root.clone()));
+        s.panes[1].set_entries(Ok(vec![Entry {
+            id: "Box".into(),
+            name: "Box".into(),
+            is_dir: true,
+            size: None,
+            modified: None,
+            target: None,
+            mime: None,
+            md5: None,
+            starred: false,
+            drive_origin: None,
+        }]));
+        s.bookmarks.pin(
+            "MockPin".into(),
+            tree_bookmarks::BookmarkLocation::Mock { path: vec!["Docs".into()] },
+            100,
+        );
+        s.bookmarks.record_recent(
+            "recent.txt".into(),
+            tree_bookmarks::BookmarkLocation::Local { path: root.join("Box/recent.txt") },
+            None,
+            Some(0),
+            100,
+        );
+        let map = drop_map(&s, 1, &["Box".into()]);
+        let tree_lines = tree::lines(&s, 0);
+        let (_, spots) = &map.panes[0].tree.as_ref().unwrap();
+        for (line, (_, spot)) in tree_lines.iter().zip(spots.iter()) {
+            if let tree::Line::Node { node, .. } = line
+                && matches!(
+                    node.id,
+                    tree::NodeId::PinnedGroup | tree::NodeId::RecentGroup | tree::NodeId::Recent(_) | tree::NodeId::Pinned(_)
+                )
+            {
+                assert!(matches!(spot, Spot::Refused(None)), "expected silent Refused(None) for {:?}", node.id);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

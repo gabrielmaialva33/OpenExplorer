@@ -1,0 +1,1393 @@
+//! External and OS-native archive extraction (local files) and OS-native `.zip` creation.
+//!
+//! No built-in decompression crates are bundled: extraction delegates to user-installed tools
+//! (HatchZip, 7-Zip, NanaZip, WinRAR, PeaZip, Bandizip), a configured custom executable, or the
+//! operating system's built-in `tar` / `unzip`.
+
+#![allow(dead_code)]
+
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use openexplorer_i18n::{t, tr};
+
+use crate::settings::{ArchiveExtractor, Settings};
+
+const COMPOUND_SUFFIXES: &[&str] = &[
+    ".tar.gz",
+    ".tar.bz2",
+    ".tar.xz",
+    ".tar.zst",
+    ".tar.lz",
+    ".tar.lzma",
+    ".tar.lz4",
+];
+
+const SINGLE_SUFFIXES: &[&str] = &[
+    ".zip", ".7z", ".rar", ".tar", ".tgz", ".tbz", ".tbz2", ".txz", ".tzst", ".gz", ".bz2",
+    ".xz", ".zst", ".iso", ".cab", ".lzma", ".001", ".z01",
+];
+
+/// Detected external or OS-native archive extractor available on the machine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetectedExtractor {
+    pub kind: ArchiveExtractor,
+    pub gui_path: Option<PathBuf>,
+    pub cli_path: Option<PathBuf>,
+}
+
+/// Prepared external command for archive extraction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolCommand {
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+    pub current_dir: Option<PathBuf>,
+    pub is_gui: bool,
+    pub is_system: bool,
+    /// True when the tool itself creates the target folder (e.g. `hatchzip-gui --extract-to`).
+    pub creates_target_dir: bool,
+    pub dest_dir: PathBuf,
+    pub tool_name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExtractConfigError {
+    NoExtractorFound,
+    ToolNotFound(String),
+    CustomMissing,
+}
+
+impl ExtractConfigError {
+    pub fn to_message(&self) -> String {
+        match self {
+            ExtractConfigError::NoExtractorFound => t!("archive.no_extractor_found").into(),
+            ExtractConfigError::ToolNotFound(tool) => {
+                tr!("archive.extractor_not_found", tool = tool)
+            }
+            ExtractConfigError::CustomMissing => t!("archive.custom_extractor_missing").into(),
+        }
+    }
+}
+
+/// Returns `true` when `name` has a recognized archive extension (case-insensitive).
+pub fn is_archive(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    COMPOUND_SUFFIXES
+        .iter()
+        .chain(SINGLE_SUFFIXES.iter())
+        .any(|suf| lower.len() > suf.len() && lower.ends_with(suf))
+}
+
+/// Returns `true` when `name` ends with `.zip` (case-insensitive) and has a non-empty stem.
+pub fn is_zip(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.len() > 4 && lower.ends_with(".zip")
+}
+
+/// Folder name stem derived from an archive filename (e.g. `foo.tar.gz` -> `foo`, `game.7z.001` -> `game`).
+pub fn folder_stem(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    for suf in COMPOUND_SUFFIXES {
+        if lower.len() > suf.len() && lower.ends_with(suf) {
+            return clean_stem(&name[..name.len() - suf.len()]);
+        }
+    }
+    for suf in SINGLE_SUFFIXES {
+        if lower.len() > suf.len() && lower.ends_with(suf) {
+            let mut stripped = &name[..name.len() - suf.len()];
+            // Handle split archives like `game.7z.001` or `game.zip.001`.
+            if matches!(*suf, ".001" | ".z01") {
+                let s_lower = stripped.to_ascii_lowercase();
+                for inner in [".7z", ".zip", ".rar", ".tar"] {
+                    if s_lower.len() > inner.len() && s_lower.ends_with(inner) {
+                        stripped = &stripped[..stripped.len() - inner.len()];
+                        break;
+                    }
+                }
+            }
+            return clean_stem(stripped);
+        }
+    }
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
+    clean_stem(stem)
+}
+
+fn clean_stem(raw: &str) -> String {
+    let trimmed = raw.trim_end_matches(['.', ' ']);
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || SINGLE_SUFFIXES.iter().any(|s| s.eq_ignore_ascii_case(trimmed))
+        || COMPOUND_SUFFIXES.iter().any(|s| s.eq_ignore_ascii_case(trimmed))
+    {
+        "extracted".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn find_in_path(names: &[&str]) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        for name in names {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+            #[cfg(windows)]
+            if !name.contains('.') {
+                let exe = dir.join(format!("{name}.exe"));
+                if exe.is_file() {
+                    return Some(exe);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn first_existing(candidates: &[PathBuf]) -> Option<PathBuf> {
+    candidates.iter().find(|p| p.is_file()).cloned()
+}
+
+/// Discovers installed archive extractors on the current OS using filesystem/PATH lookups only.
+pub fn detect_extractors() -> Vec<DetectedExtractor> {
+    let mut out = Vec::new();
+    for kind in [
+        ArchiveExtractor::HatchZip,
+        ArchiveExtractor::SevenZip,
+        ArchiveExtractor::NanaZip,
+        ArchiveExtractor::WinRar,
+        ArchiveExtractor::PeaZip,
+        ArchiveExtractor::Bandizip,
+        ArchiveExtractor::System,
+    ] {
+        if let Some(d) = detect_one(kind) {
+            out.push(d);
+        }
+    }
+    out
+}
+
+fn detect_one(kind: ArchiveExtractor) -> Option<DetectedExtractor> {
+    match kind {
+        ArchiveExtractor::HatchZip => {
+            #[cfg(windows)]
+            {
+                let mut gui_cands = Vec::new();
+                let mut cli_cands = Vec::new();
+                for base in env_dirs(&["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"]) {
+                    let dir = if base.ends_with("AppData\\Local") || base.to_string_lossy().to_ascii_lowercase().ends_with("local") {
+                        base.join("Programs").join("HatchZip")
+                    } else {
+                        base.join("HatchZip")
+                    };
+                    gui_cands.push(dir.join("hatchzip-gui.exe"));
+                    cli_cands.push(dir.join("hatchzip.exe"));
+                    cli_cands.push(dir.join("hz.exe"));
+                }
+                let gui = first_existing(&gui_cands).or_else(|| find_in_path(&["hatchzip-gui.exe"]));
+                let cli = first_existing(&cli_cands).or_else(|| find_in_path(&["hatchzip.exe", "hz.exe"]));
+                (gui.is_some() || cli.is_some()).then_some(DetectedExtractor {
+                    kind,
+                    gui_path: gui,
+                    cli_path: cli,
+                })
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let gui = first_existing(&[
+                    PathBuf::from("/Applications/HatchZip.app/Contents/MacOS/hatchzip-gui"),
+                ])
+                .or_else(|| find_in_path(&["hatchzip-gui"]));
+                let cli = first_existing(&[
+                    PathBuf::from("/Applications/HatchZip.app/Contents/MacOS/hatchzip"),
+                ])
+                .or_else(|| find_in_path(&["hatchzip", "hz"]));
+                (gui.is_some() || cli.is_some()).then_some(DetectedExtractor {
+                    kind,
+                    gui_path: gui,
+                    cli_path: cli,
+                })
+            }
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                let gui = find_in_path(&["hatchzip-gui"]);
+                let cli = find_in_path(&["hatchzip", "hz"]);
+                (gui.is_some() || cli.is_some()).then_some(DetectedExtractor {
+                    kind,
+                    gui_path: gui,
+                    cli_path: cli,
+                })
+            }
+        }
+        ArchiveExtractor::SevenZip => {
+            #[cfg(windows)]
+            {
+                let mut gui_cands = Vec::new();
+                let mut cli_cands = Vec::new();
+                for base in env_dirs(&["ProgramFiles", "ProgramFiles(x86)"]) {
+                    let dir = base.join("7-Zip");
+                    gui_cands.push(dir.join("7zG.exe"));
+                    cli_cands.push(dir.join("7z.exe"));
+                }
+                let gui = first_existing(&gui_cands).or_else(|| find_in_path(&["7zG.exe"]));
+                let cli = first_existing(&cli_cands).or_else(|| find_in_path(&["7z.exe"]));
+                (gui.is_some() || cli.is_some()).then_some(DetectedExtractor {
+                    kind,
+                    gui_path: gui,
+                    cli_path: cli,
+                })
+            }
+            #[cfg(not(windows))]
+            {
+                let cli = find_in_path(&["7z", "7zz", "7za"]);
+                cli.map(|p| DetectedExtractor {
+                    kind,
+                    gui_path: None,
+                    cli_path: Some(p),
+                })
+            }
+        }
+        ArchiveExtractor::NanaZip => {
+            #[cfg(windows)]
+            {
+                let mut gui_cands = Vec::new();
+                let mut cli_cands = Vec::new();
+                for base in env_dirs(&["LOCALAPPDATA"]) {
+                    let apps = base.join("Microsoft").join("WindowsApps");
+                    gui_cands.push(apps.join("NanaZipG.exe"));
+                    cli_cands.push(apps.join("NanaZipC.exe"));
+                }
+                let gui = first_existing(&gui_cands).or_else(|| find_in_path(&["NanaZipG.exe"]));
+                let cli = first_existing(&cli_cands).or_else(|| find_in_path(&["NanaZipC.exe"]));
+                (gui.is_some() || cli.is_some()).then_some(DetectedExtractor {
+                    kind,
+                    gui_path: gui,
+                    cli_path: cli,
+                })
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
+        }
+        ArchiveExtractor::WinRar => {
+            #[cfg(windows)]
+            {
+                let mut gui_cands = Vec::new();
+                let mut cli_cands = Vec::new();
+                for base in env_dirs(&["ProgramFiles", "ProgramFiles(x86)"]) {
+                    let dir = base.join("WinRAR");
+                    gui_cands.push(dir.join("WinRAR.exe"));
+                    cli_cands.push(dir.join("UnRAR.exe"));
+                    cli_cands.push(dir.join("Rar.exe"));
+                }
+                let gui = first_existing(&gui_cands).or_else(|| find_in_path(&["WinRAR.exe"]));
+                let cli = first_existing(&cli_cands).or_else(|| find_in_path(&["UnRAR.exe", "Rar.exe"]));
+                (gui.is_some() || cli.is_some()).then_some(DetectedExtractor {
+                    kind,
+                    gui_path: gui,
+                    cli_path: cli,
+                })
+            }
+            #[cfg(not(windows))]
+            {
+                let cli = find_in_path(&["unrar", "rar"]);
+                cli.map(|p| DetectedExtractor {
+                    kind,
+                    gui_path: None,
+                    cli_path: Some(p),
+                })
+            }
+        }
+        ArchiveExtractor::PeaZip => {
+            #[cfg(windows)]
+            {
+                let mut gui_cands = Vec::new();
+                for base in env_dirs(&["ProgramFiles", "ProgramFiles(x86)"]) {
+                    gui_cands.push(base.join("PeaZip").join("peazip.exe"));
+                }
+                let gui = first_existing(&gui_cands).or_else(|| find_in_path(&["peazip.exe"]));
+                gui.map(|p| DetectedExtractor {
+                    kind,
+                    gui_path: Some(p),
+                    cli_path: None,
+                })
+            }
+            #[cfg(not(windows))]
+            {
+                find_in_path(&["peazip"]).map(|p| DetectedExtractor {
+                    kind,
+                    gui_path: Some(p),
+                    cli_path: None,
+                })
+            }
+        }
+        ArchiveExtractor::Bandizip => {
+            #[cfg(windows)]
+            {
+                let mut gui_cands = Vec::new();
+                let mut cli_cands = Vec::new();
+                for base in env_dirs(&["ProgramFiles", "ProgramFiles(x86)"]) {
+                    let dir = base.join("Bandizip");
+                    gui_cands.push(dir.join("Bandizip.exe"));
+                    cli_cands.push(dir.join("bz.exe"));
+                }
+                let gui = first_existing(&gui_cands).or_else(|| find_in_path(&["Bandizip.exe"]));
+                let cli = first_existing(&cli_cands).or_else(|| find_in_path(&["bz.exe"]));
+                (gui.is_some() || cli.is_some()).then_some(DetectedExtractor {
+                    kind,
+                    gui_path: gui,
+                    cli_path: cli,
+                })
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
+        }
+        ArchiveExtractor::System => {
+            #[cfg(windows)]
+            {
+                let mut cands = Vec::new();
+                for root in env_dirs(&["SystemRoot"]) {
+                    cands.push(root.join("System32").join("tar.exe"));
+                }
+                let cli = first_existing(&cands).or_else(|| find_in_path(&["tar.exe"]));
+                cli.map(|p| DetectedExtractor {
+                    kind,
+                    gui_path: None,
+                    cli_path: Some(p),
+                })
+            }
+            #[cfg(not(windows))]
+            {
+                let cli = find_in_path(&["tar", "bsdtar", "unzip"]);
+                cli.map(|p| DetectedExtractor {
+                    kind,
+                    gui_path: None,
+                    cli_path: Some(p),
+                })
+            }
+        }
+        ArchiveExtractor::Auto | ArchiveExtractor::Custom => None,
+    }
+}
+
+fn env_dirs(vars: &[&str]) -> Vec<PathBuf> {
+    vars.iter()
+        .filter_map(|v| std::env::var_os(v).filter(|s| !s.is_empty()).map(PathBuf::from))
+        .collect()
+}
+
+/// Returns the highest-priority detected extractor kind for `ArchiveExtractor::Auto`.
+pub fn auto_detected_kind(detected: &[DetectedExtractor]) -> ArchiveExtractor {
+    for kind in [
+        ArchiveExtractor::HatchZip,
+        ArchiveExtractor::SevenZip,
+        ArchiveExtractor::NanaZip,
+        ArchiveExtractor::WinRar,
+        ArchiveExtractor::PeaZip,
+        ArchiveExtractor::Bandizip,
+        ArchiveExtractor::System,
+    ] {
+        if detected.iter().any(|d| d.kind == kind) {
+            return kind;
+        }
+    }
+    ArchiveExtractor::System
+}
+
+/// Returns a short UI label for what `Auto` resolves to (e.g. `"HatchZip"` or `"System"`).
+pub fn auto_detected_label(detected: &[DetectedExtractor]) -> &'static str {
+    auto_detected_kind(detected).display_name()
+}
+
+/// Checks whether extraction can run right now with `settings` and `detected` tools.
+pub fn check_extract_available(
+    settings: &Settings,
+    detected: &[DetectedExtractor],
+) -> Result<(), ExtractConfigError> {
+    match settings.archive_extractor {
+        ArchiveExtractor::Auto => {
+            if detected.is_empty() {
+                Err(ExtractConfigError::NoExtractorFound)
+            } else {
+                Ok(())
+            }
+        }
+        ArchiveExtractor::Custom => {
+            resolve_custom_program(&settings.custom_extractor_path)
+                .map(|_| ())
+                .ok_or(ExtractConfigError::CustomMissing)
+        }
+        kind => {
+            if detected.iter().any(|d| d.kind == kind) {
+                Ok(())
+            } else {
+                Err(ExtractConfigError::ToolNotFound(
+                    kind.display_name().to_string(),
+                ))
+            }
+        }
+    }
+}
+
+fn resolve_custom_program(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    if path.components().count() > 1 || path.is_absolute() {
+        path.is_file().then_some(path)
+    } else {
+        find_in_path(&[trimmed])
+    }
+}
+
+/// Splits a custom argument template honoring single and double quotes, without invoking a shell.
+pub fn split_arg_template(template: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+
+    for ch in template.chars() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+            }
+            Some(_) => {
+                cur.push(ch);
+                in_token = true;
+            }
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                in_token = true;
+            }
+            None if ch.is_whitespace() => {
+                if in_token {
+                    args.push(std::mem::take(&mut cur));
+                    in_token = false;
+                }
+            }
+            None => {
+                cur.push(ch);
+                in_token = true;
+            }
+        }
+    }
+    if in_token {
+        args.push(cur);
+    }
+    args
+}
+
+/// Builds the command for GUI "Extract here" or "Extract to folder".
+pub fn build_gui_extract_command(
+    settings: &Settings,
+    detected: &[DetectedExtractor],
+    archive: &Path,
+    parent_dir: &Path,
+    to_folder: bool,
+) -> Result<ToolCommand, ExtractConfigError> {
+    let archive_name = archive
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("archive");
+    let stem = folder_stem(archive_name);
+    let dest_dir = if to_folder {
+        crate::ops::unique_in(parent_dir, &stem)
+    } else {
+        parent_dir.to_path_buf()
+    };
+
+    if settings.archive_extractor == ArchiveExtractor::Custom {
+        let program = resolve_custom_program(&settings.custom_extractor_path)
+            .ok_or(ExtractConfigError::CustomMissing)?;
+        let template = if to_folder && !settings.custom_extractor_folder_args.trim().is_empty() {
+            settings.custom_extractor_folder_args.as_str()
+        } else {
+            settings.custom_extractor_here_args.as_str()
+        };
+        let raw_tokens = split_arg_template(template);
+        let has_archive = raw_tokens.iter().any(|tok| tok.contains("{archive}"));
+        let has_dest = raw_tokens.iter().any(|tok| tok.contains("{dest}"));
+        let archive_str = archive.to_string_lossy();
+        let dest_str = dest_dir.to_string_lossy();
+        let mut args: Vec<OsString> = raw_tokens
+            .into_iter()
+            .map(|tok| {
+                let replaced = tok
+                    .replace("{archive}", &archive_str)
+                    .replace("{dest}", &dest_str);
+                OsString::from(replaced)
+            })
+            .collect();
+        if !has_archive {
+            args.push(archive.as_os_str().to_os_string());
+        }
+        return Ok(ToolCommand {
+            program,
+            args,
+            current_dir: Some(if has_dest {
+                parent_dir.to_path_buf()
+            } else {
+                dest_dir.clone()
+            }),
+            is_gui: true,
+            is_system: false,
+            creates_target_dir: to_folder && !has_dest,
+            dest_dir,
+            tool_name: t!("settings.extractor_custom").into(),
+        });
+    }
+
+    let chosen_kind = match settings.archive_extractor {
+        ArchiveExtractor::Auto => {
+            if detected.is_empty() {
+                return Err(ExtractConfigError::NoExtractorFound);
+            }
+            auto_detected_kind(detected)
+        }
+        other => other,
+    };
+
+    let entry = detected
+        .iter()
+        .find(|d| d.kind == chosen_kind)
+        .ok_or_else(|| ExtractConfigError::ToolNotFound(chosen_kind.display_name().to_string()))?;
+
+    build_preset_command(entry, archive, parent_dir, &dest_dir, to_folder, false)
+}
+
+fn build_preset_command(
+    entry: &DetectedExtractor,
+    archive: &Path,
+    parent_dir: &Path,
+    dest_dir: &Path,
+    to_folder: bool,
+    force_cli: bool,
+) -> Result<ToolCommand, ExtractConfigError> {
+    let tool_name = entry.kind.display_name().to_string();
+    match entry.kind {
+        ArchiveExtractor::HatchZip => {
+            if !force_cli && let Some(gui) = &entry.gui_path {
+                let flag = if to_folder {
+                    "--extract-to"
+                } else {
+                    "--extract-here"
+                };
+                return Ok(ToolCommand {
+                    program: gui.clone(),
+                    args: vec![OsString::from(flag), archive.as_os_str().to_os_string()],
+                    current_dir: Some(parent_dir.to_path_buf()),
+                    is_gui: true,
+                    is_system: false,
+                    creates_target_dir: to_folder,
+                    dest_dir: parent_dir.to_path_buf(),
+                    tool_name,
+                });
+            }
+            let cli = entry
+                .cli_path
+                .clone()
+                .ok_or_else(|| ExtractConfigError::ToolNotFound(tool_name.clone()))?;
+            Ok(ToolCommand {
+                program: cli,
+                args: vec![
+                    OsString::from("extract"),
+                    archive.as_os_str().to_os_string(),
+                    OsString::from("-o"),
+                    dest_dir.as_os_str().to_os_string(),
+                    OsString::from("--keep-archive"),
+                    OsString::from("-q"),
+                ],
+                current_dir: Some(parent_dir.to_path_buf()),
+                is_gui: false,
+                is_system: false,
+                creates_target_dir: false,
+                dest_dir: dest_dir.to_path_buf(),
+                tool_name,
+            })
+        }
+        ArchiveExtractor::SevenZip | ArchiveExtractor::NanaZip => {
+            let mut out_arg = OsString::from("-o");
+            out_arg.push(dest_dir.as_os_str());
+            if !force_cli && let Some(gui) = &entry.gui_path {
+                return Ok(ToolCommand {
+                    program: gui.clone(),
+                    args: vec![
+                        OsString::from("x"),
+                        archive.as_os_str().to_os_string(),
+                        out_arg,
+                    ],
+                    current_dir: Some(parent_dir.to_path_buf()),
+                    is_gui: true,
+                    is_system: false,
+                    creates_target_dir: false,
+                    dest_dir: dest_dir.to_path_buf(),
+                    tool_name,
+                });
+            }
+            let cli = entry
+                .cli_path
+                .clone()
+                .ok_or_else(|| ExtractConfigError::ToolNotFound(tool_name.clone()))?;
+            Ok(ToolCommand {
+                program: cli,
+                args: vec![
+                    OsString::from("x"),
+                    archive.as_os_str().to_os_string(),
+                    out_arg,
+                    OsString::from("-aos"),
+                ],
+                current_dir: Some(parent_dir.to_path_buf()),
+                is_gui: false,
+                is_system: false,
+                creates_target_dir: false,
+                dest_dir: dest_dir.to_path_buf(),
+                tool_name,
+            })
+        }
+        ArchiveExtractor::WinRar => {
+            if !force_cli && let Some(gui) = &entry.gui_path {
+                let mut dest_with_sep = dest_dir.as_os_str().to_os_string();
+                let sep = std::path::MAIN_SEPARATOR;
+                if !dest_dir.to_string_lossy().ends_with(['\\', '/']) {
+                    dest_with_sep.push(sep.to_string());
+                }
+                return Ok(ToolCommand {
+                    program: gui.clone(),
+                    args: vec![
+                        OsString::from("x"),
+                        archive.as_os_str().to_os_string(),
+                        dest_with_sep,
+                    ],
+                    current_dir: Some(parent_dir.to_path_buf()),
+                    is_gui: true,
+                    is_system: false,
+                    creates_target_dir: false,
+                    dest_dir: dest_dir.to_path_buf(),
+                    tool_name,
+                });
+            }
+            let cli = entry
+                .cli_path
+                .clone()
+                .ok_or_else(|| ExtractConfigError::ToolNotFound(tool_name.clone()))?;
+            let mut dest_with_sep = dest_dir.as_os_str().to_os_string();
+            if !dest_dir.to_string_lossy().ends_with(['\\', '/']) {
+                dest_with_sep.push(std::path::MAIN_SEPARATOR.to_string());
+            }
+            Ok(ToolCommand {
+                program: cli,
+                args: vec![
+                    OsString::from("x"),
+                    OsString::from("-o-"),
+                    archive.as_os_str().to_os_string(),
+                    dest_with_sep,
+                ],
+                current_dir: Some(parent_dir.to_path_buf()),
+                is_gui: false,
+                is_system: false,
+                creates_target_dir: false,
+                dest_dir: dest_dir.to_path_buf(),
+                tool_name,
+            })
+        }
+        ArchiveExtractor::PeaZip => {
+            if force_cli {
+                return Err(ExtractConfigError::ToolNotFound(tool_name));
+            }
+            let gui = entry
+                .gui_path
+                .clone()
+                .ok_or_else(|| ExtractConfigError::ToolNotFound(tool_name.clone()))?;
+            let flag = if to_folder {
+                "-ext2folder"
+            } else {
+                "-ext2here"
+            };
+            Ok(ToolCommand {
+                program: gui,
+                args: vec![OsString::from(flag), archive.as_os_str().to_os_string()],
+                current_dir: Some(parent_dir.to_path_buf()),
+                is_gui: true,
+                is_system: false,
+                creates_target_dir: to_folder,
+                dest_dir: parent_dir.to_path_buf(),
+                tool_name,
+            })
+        }
+        ArchiveExtractor::Bandizip => {
+            let mut out_arg = OsString::from("-o:");
+            out_arg.push(dest_dir.as_os_str());
+            if !force_cli && let Some(gui) = &entry.gui_path {
+                return Ok(ToolCommand {
+                    program: gui.clone(),
+                    args: vec![
+                        OsString::from("x"),
+                        out_arg,
+                        archive.as_os_str().to_os_string(),
+                    ],
+                    current_dir: Some(parent_dir.to_path_buf()),
+                    is_gui: true,
+                    is_system: false,
+                    creates_target_dir: false,
+                    dest_dir: dest_dir.to_path_buf(),
+                    tool_name,
+                });
+            }
+            let cli = entry
+                .cli_path
+                .clone()
+                .ok_or_else(|| ExtractConfigError::ToolNotFound(tool_name.clone()))?;
+            Ok(ToolCommand {
+                program: cli,
+                args: vec![
+                    OsString::from("x"),
+                    OsString::from("-aos"),
+                    out_arg,
+                    archive.as_os_str().to_os_string(),
+                ],
+                current_dir: Some(parent_dir.to_path_buf()),
+                is_gui: false,
+                is_system: false,
+                creates_target_dir: false,
+                dest_dir: dest_dir.to_path_buf(),
+                tool_name,
+            })
+        }
+        ArchiveExtractor::System => build_system_extract_command(entry, archive, parent_dir, dest_dir),
+        ArchiveExtractor::Auto | ArchiveExtractor::Custom => {
+            Err(ExtractConfigError::ToolNotFound(tool_name))
+        }
+    }
+}
+
+fn build_system_extract_command(
+    entry: &DetectedExtractor,
+    archive: &Path,
+    parent_dir: &Path,
+    dest_dir: &Path,
+) -> Result<ToolCommand, ExtractConfigError> {
+    let tool_name = t!("settings.extractor_system").to_string();
+    #[cfg(windows)]
+    {
+        let tar = entry
+            .cli_path
+            .clone()
+            .ok_or(ExtractConfigError::NoExtractorFound)?;
+        Ok(ToolCommand {
+            program: tar,
+            args: vec![
+                OsString::from("-xkf"),
+                archive.as_os_str().to_os_string(),
+                OsString::from("-C"),
+                dest_dir.as_os_str().to_os_string(),
+            ],
+            current_dir: Some(parent_dir.to_path_buf()),
+            is_gui: false,
+            is_system: true,
+            creates_target_dir: false,
+            dest_dir: dest_dir.to_path_buf(),
+            tool_name,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let lower = archive
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if lower.ends_with(".zip")
+            && let Some(unzip) = find_in_path(&["unzip"])
+        {
+            return Ok(ToolCommand {
+                program: unzip,
+                args: vec![
+                    OsString::from("-n"),
+                    OsString::from("-q"),
+                    archive.as_os_str().to_os_string(),
+                    OsString::from("-d"),
+                    dest_dir.as_os_str().to_os_string(),
+                ],
+                current_dir: Some(parent_dir.to_path_buf()),
+                is_gui: false,
+                is_system: true,
+                creates_target_dir: false,
+                dest_dir: dest_dir.to_path_buf(),
+                tool_name,
+            });
+        }
+        let tar = find_in_path(&["tar", "bsdtar"])
+            .or_else(|| entry.cli_path.clone())
+            .ok_or(ExtractConfigError::NoExtractorFound)?;
+        Ok(ToolCommand {
+            program: tar,
+            args: vec![
+                OsString::from("-xkf"),
+                archive.as_os_str().to_os_string(),
+                OsString::from("-C"),
+                dest_dir.as_os_str().to_os_string(),
+            ],
+            current_dir: Some(parent_dir.to_path_buf()),
+            is_gui: false,
+            is_system: true,
+            creates_target_dir: false,
+            dest_dir: dest_dir.to_path_buf(),
+            tool_name,
+        })
+    }
+}
+
+/// Applies `CREATE_NO_WINDOW` on Windows for headless console tool calls.
+pub(crate) fn apply_no_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
+/// Runs a [`ToolCommand`] synchronously (called on a background worker thread).
+pub fn run_tool_command(tc: &ToolCommand) -> Result<(), String> {
+    let created_dir = if !tc.creates_target_dir && !tc.dest_dir.exists() {
+        std::fs::create_dir_all(&tc.dest_dir).map_err(|e| {
+            tr!(
+                "common.couldnt_create_dir_error",
+                dir = tc.dest_dir.display(),
+                error = e
+            )
+        })?;
+        true
+    } else {
+        false
+    };
+
+    let mut cmd = Command::new(&tc.program);
+    cmd.args(&tc.args);
+    if let Some(cwd) = &tc.current_dir {
+        cmd.current_dir(cwd);
+    }
+    if tc.is_gui {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| tr!("archive.tool_failed_detail", tool = &tc.tool_name, error = e))?;
+        let status = child
+            .wait()
+            .map_err(|e| tr!("archive.tool_failed_detail", tool = &tc.tool_name, error = e))?;
+        if !status.success() {
+            cleanup_empty_dir(created_dir, &tc.dest_dir);
+            let code = status
+                .code()
+                .map_or_else(|| "?".to_string(), |c| c.to_string());
+            return Err(tr!(
+                "archive.extractor_failed",
+                tool = &tc.tool_name,
+                code = code
+            ));
+        }
+        return Ok(());
+    }
+
+    apply_no_window(&mut cmd);
+    let output = cmd
+        .output()
+        .map_err(|e| tr!("archive.tool_failed_detail", tool = &tc.tool_name, error = e))?;
+    if !output.status.success() {
+        cleanup_empty_dir(created_dir, &tc.dest_dir);
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        if !detail.is_empty() {
+            return Err(tr!(
+                "archive.tool_failed_detail",
+                tool = &tc.tool_name,
+                error = detail
+            ));
+        }
+        let code = output
+            .status
+            .code()
+            .map_or_else(|| "?".to_string(), |c| c.to_string());
+        return Err(tr!(
+            "archive.extractor_failed",
+            tool = &tc.tool_name,
+            code = code
+        ));
+    }
+    Ok(())
+}
+
+fn cleanup_empty_dir(created: bool, dir: &Path) {
+    if created && std::fs::read_dir(dir).is_ok_and(|mut rd| rd.next().is_none()) {
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
+/// Validates archive entry paths and ensures `--here` never overwrites or leaves partial files
+/// when running system `tar` / `unzip` tools (which skip silently instead of failing atomically).
+pub fn preflight_system_extract(
+    tc: &ToolCommand,
+    archive: &Path,
+    dest_dir: &Path,
+    check_collisions: bool,
+) -> Result<(), String> {
+    let prog_name = tc
+        .program
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_unzip = prog_name == "unzip" || prog_name == "unzip.exe";
+    let mut list_cmd = Command::new(&tc.program);
+    apply_no_window(&mut list_cmd);
+    if is_unzip {
+        list_cmd.args(["-Z1"]).arg(archive);
+    } else {
+        list_cmd.args(["-tf"]).arg(archive);
+    }
+    let out = list_cmd
+        .output()
+        .map_err(|e| tr!("archive.tool_failed_detail", tool = &tc.tool_name, error = e))?;
+    if !out.status.success() {
+        let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if !detail.is_empty() {
+            return Err(tr!(
+                "archive.tool_failed_detail",
+                tool = &tc.tool_name,
+                error = detail
+            ));
+        }
+        let code = out
+            .status
+            .code()
+            .map_or_else(|| "?".to_string(), |c| c.to_string());
+        return Err(tr!(
+            "archive.extractor_failed",
+            tool = &tc.tool_name,
+            code = code
+        ));
+    }
+    let listing = String::from_utf8_lossy(&out.stdout);
+    for raw_line in listing.lines() {
+        let entry = raw_line.trim_end_matches('\r');
+        if entry.is_empty() {
+            continue;
+        }
+        let rel = validate_archive_entry_path(entry)?;
+        if check_collisions && let Some(first_comp) = rel.components().next() {
+            let candidate = dest_dir.join(rel.as_path());
+            let top = dest_dir.join(first_comp.as_os_str());
+            if candidate.exists() || (top.is_file() && rel.components().count() > 1) {
+                let shown = first_comp.as_os_str().to_string_lossy();
+                return Err(tr!("archive.would_overwrite", name = shown));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Rejects absolute paths, drive prefixes, and `..` traversal segments in archive listings.
+pub fn validate_archive_entry_path(entry: &str) -> Result<PathBuf, String> {
+    if entry.starts_with('/') || entry.starts_with('\\') {
+        return Err(tr!("archive.invalid_entry_path", path = entry));
+    }
+    let normalized = entry.replace('\\', "/");
+    if normalized.as_bytes().get(1) == Some(&b':') {
+        return Err(tr!("archive.invalid_entry_path", path = entry));
+    }
+    let mut rel = PathBuf::new();
+    for seg in normalized.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(tr!("archive.invalid_entry_path", path = entry));
+        }
+        for comp in Path::new(seg).components() {
+            match comp {
+                Component::Normal(part) => rel.push(part),
+                Component::CurDir => {}
+                _ => return Err(tr!("archive.invalid_entry_path", path = entry)),
+            }
+        }
+    }
+    Ok(rel)
+}
+
+/// Non-interactive CLI extraction (`openexplorer extract`). Never launches a GUI window.
+pub fn extract_cli(
+    archive: &Path,
+    dest_dir: &Path,
+    to_folder: Option<&str>,
+    settings: &Settings,
+) -> Result<(), String> {
+    let parent_dir = archive.parent().unwrap_or(dest_dir);
+    let target_dir = match to_folder {
+        Some(stem) => crate::ops::unique_in(dest_dir, stem),
+        None => dest_dir.to_path_buf(),
+    };
+
+    if settings.archive_extractor == ArchiveExtractor::Custom {
+        let tc = build_gui_extract_command(settings, &[], archive, dest_dir, to_folder.is_some())
+            .map_err(|e| e.to_message())?;
+        return run_tool_command(&ToolCommand {
+            dest_dir: target_dir,
+            ..tc
+        });
+    }
+
+    let detected = detect_extractors();
+    let preferred = match settings.archive_extractor {
+        ArchiveExtractor::Auto => auto_detected_kind(&detected),
+        other => other,
+    };
+
+    let selected_cli = detected
+        .iter()
+        .find(|d| d.kind == preferred && d.cli_path.is_some())
+        .or_else(|| {
+            // Fall back to any headless CLI extractor (HatchZip CLI, 7-Zip, System) rather than launching a GUI.
+            [
+                ArchiveExtractor::HatchZip,
+                ArchiveExtractor::SevenZip,
+                ArchiveExtractor::NanaZip,
+                ArchiveExtractor::Bandizip,
+                ArchiveExtractor::System,
+            ]
+            .into_iter()
+            .find_map(|k| detected.iter().find(|d| d.kind == k && d.cli_path.is_some()))
+        })
+        .ok_or_else(|| ExtractConfigError::NoExtractorFound.to_message())?;
+
+    let tc = build_preset_command(
+        selected_cli,
+        archive,
+        parent_dir,
+        &target_dir,
+        to_folder.is_some(),
+        true,
+    )
+    .map_err(|e| e.to_message())?;
+
+    if selected_cli.kind == ArchiveExtractor::System {
+        preflight_system_extract(&tc, archive, &target_dir, to_folder.is_none())?;
+    }
+
+    run_tool_command(&tc)
+}
+
+/// Creates a `.zip` archive from local `sources` using the OS native ZIP tool (`tar.exe` on Windows,
+/// `zip` / `bsdtar` / `7z` on Linux and macOS). Refuses to overwrite an existing `dest_zip`.
+pub fn compress_to_zip_local(sources: &[PathBuf], dest_zip: &Path) -> Result<(), String> {
+    if sources.is_empty() {
+        return Err(t!("archive.select_items_to_compress").into());
+    }
+    if dest_zip.exists() {
+        let name = dest_zip
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("archive.zip");
+        return Err(tr!("archive.would_overwrite", name = name));
+    }
+    for src in sources {
+        if !src.exists() {
+            return Err(tr!(
+                "common.couldnt_read_local_error",
+                local = src.display(),
+                error = std::io::Error::from(std::io::ErrorKind::NotFound)
+            ));
+        }
+        if src.parent().is_none() || src.file_name().is_none() {
+            return Err(tr!(
+                "cli.invalid_archive_source",
+                path = src.display()
+            ));
+        }
+    }
+
+    if let Some(parent) = dest_zip.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            tr!(
+                "common.couldnt_create_dir_error",
+                dir = parent.display(),
+                error = e
+            )
+        })?;
+    }
+
+    #[cfg(windows)]
+    {
+        compress_with_windows_tar(sources, dest_zip)
+    }
+    #[cfg(not(windows))]
+    {
+        compress_with_unix_tools(sources, dest_zip)
+    }
+}
+
+#[cfg(windows)]
+fn compress_with_windows_tar(sources: &[PathBuf], dest_zip: &Path) -> Result<(), String> {
+    let tar = detect_one(ArchiveExtractor::System)
+        .and_then(|d| d.cli_path)
+        .ok_or_else(|| t!("archive.no_zip_tool_found").to_string())?;
+    let mut cmd = Command::new(&tar);
+    apply_no_window(&mut cmd);
+    cmd.args(["-a", "-cf"]).arg(dest_zip);
+    for src in sources {
+        let parent = src.parent().expect("checked");
+        let leaf = src.file_name().expect("checked");
+        cmd.arg("-C").arg(parent).arg(leaf);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| tr!("archive.tool_failed_detail", tool = "tar.exe", error = e))?;
+    if !out.status.success() {
+        let _ = std::fs::remove_file(dest_zip);
+        let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if detail.is_empty() {
+            tr!(
+                "archive.extractor_failed",
+                tool = "tar.exe",
+                code = out.status.code().unwrap_or(1)
+            )
+        } else {
+            tr!("archive.tool_failed_detail", tool = "tar.exe", error = detail)
+        });
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn compress_with_unix_tools(sources: &[PathBuf], dest_zip: &Path) -> Result<(), String> {
+    let abs_dest = if dest_zip.is_absolute() {
+        dest_zip.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| e.to_string())?
+            .join(dest_zip)
+    };
+    if let Some(zip_bin) = find_in_path(&["zip"]) {
+        for src in sources {
+            let parent = src.parent().expect("checked");
+            let leaf = src.file_name().expect("checked");
+            let mut cmd = Command::new(&zip_bin);
+            cmd.current_dir(parent)
+                .args(["-r", "-q"])
+                .arg(&abs_dest)
+                .arg(leaf);
+            let out = cmd
+                .output()
+                .map_err(|e| tr!("archive.tool_failed_detail", tool = "zip", error = e))?;
+            if !out.status.success() {
+                let _ = std::fs::remove_file(&abs_dest);
+                let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(if detail.is_empty() {
+                    tr!(
+                        "archive.extractor_failed",
+                        tool = "zip",
+                        code = out.status.code().unwrap_or(1)
+                    )
+                } else {
+                    tr!("archive.tool_failed_detail", tool = "zip", error = detail)
+                });
+            }
+        }
+        return Ok(());
+    }
+    if let Some(bsdtar) = find_in_path(&["bsdtar"]) {
+        let mut cmd = Command::new(&bsdtar);
+        cmd.args(["-a", "-cf"]).arg(&abs_dest);
+        for src in sources {
+            let parent = src.parent().expect("checked");
+            let leaf = src.file_name().expect("checked");
+            cmd.arg("-C").arg(parent).arg(leaf);
+        }
+        let out = cmd
+            .output()
+            .map_err(|e| tr!("archive.tool_failed_detail", tool = "bsdtar", error = e))?;
+        if !out.status.success() {
+            let _ = std::fs::remove_file(&abs_dest);
+            let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(tr!("archive.tool_failed_detail", tool = "bsdtar", error = detail));
+        }
+        return Ok(());
+    }
+    if let Some(sz) = find_in_path(&["7z", "7zz", "7za"]) {
+        for src in sources {
+            let parent = src.parent().expect("checked");
+            let leaf = src.file_name().expect("checked");
+            let out = Command::new(&sz)
+                .current_dir(parent)
+                .args(["a", "-tzip", "-bd"])
+                .arg(&abs_dest)
+                .arg(leaf)
+                .output()
+                .map_err(|e| tr!("archive.tool_failed_detail", tool = "7z", error = e))?;
+            if !out.status.success() {
+                let _ = std::fs::remove_file(&abs_dest);
+                let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(tr!("archive.tool_failed_detail", tool = "7z", error = detail));
+            }
+        }
+        return Ok(());
+    }
+    Err(t!("archive.no_zip_tool_found").into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classification_and_folder_stem_handle_archives_and_compound_suffixes() {
+        for ok in [
+            "pack.zip",
+            "PACK.ZIP",
+            "game.7z",
+            "backup.rar",
+            "src.tar.gz",
+            "src.tgz",
+            "logs.tar.xz",
+            "disk.img.zst",
+            "part.7z.001",
+            "split.z01",
+        ] {
+            assert!(is_archive(ok), "expected archive: {ok}");
+        }
+        for no in ["readme.txt", "notes", ".zip", ".gitignore", "folder.tar.bak"] {
+            assert!(!is_archive(no), "expected non-archive: {no}");
+        }
+        assert!(is_zip("bundle.zip"));
+        assert!(is_zip("BUNDLE.ZIP"));
+        assert!(!is_zip("bundle.7z"));
+        assert!(!is_zip(".zip"));
+
+        assert_eq!(folder_stem("bundle.zip"), "bundle");
+        assert_eq!(folder_stem("sample.tar.gz"), "sample");
+        assert_eq!(folder_stem("sample.tgz"), "sample");
+        assert_eq!(folder_stem("game.7z.001"), "game");
+        assert_eq!(folder_stem("archive.rar"), "archive");
+        assert_eq!(folder_stem(".zip"), "extracted");
+    }
+
+    #[test]
+    fn command_builders_format_hatchzip_7zip_winrar_system_and_custom_without_spawning() {
+        let dir = std::env::temp_dir().join("oe-archive-builder-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("my game.zip");
+
+        let hatch = DetectedExtractor {
+            kind: ArchiveExtractor::HatchZip,
+            gui_path: Some(PathBuf::from(r"C:\Apps\HatchZip\hatchzip-gui.exe")),
+            cli_path: Some(PathBuf::from(r"C:\Apps\HatchZip\hatchzip.exe")),
+        };
+        let sz = DetectedExtractor {
+            kind: ArchiveExtractor::SevenZip,
+            gui_path: Some(PathBuf::from(r"C:\Program Files\7-Zip\7zG.exe")),
+            cli_path: Some(PathBuf::from(r"C:\Program Files\7-Zip\7z.exe")),
+        };
+        let rar = DetectedExtractor {
+            kind: ArchiveExtractor::WinRar,
+            gui_path: Some(PathBuf::from(r"C:\Program Files\WinRAR\WinRAR.exe")),
+            cli_path: None,
+        };
+        let detected = vec![hatch.clone(), sz.clone(), rar.clone()];
+
+        // Auto prefers HatchZip GUI when installed.
+        let s_auto = Settings::default();
+        let cmd_here = build_gui_extract_command(&s_auto, &detected, &archive, &dir, false).unwrap();
+        assert_eq!(cmd_here.program, PathBuf::from(r"C:\Apps\HatchZip\hatchzip-gui.exe"));
+        assert_eq!(cmd_here.args, vec![OsString::from("--extract-here"), archive.as_os_str().to_os_string()]);
+        assert!(!cmd_here.creates_target_dir);
+
+        let cmd_to = build_gui_extract_command(&s_auto, &detected, &archive, &dir, true).unwrap();
+        assert_eq!(cmd_to.args, vec![OsString::from("--extract-to"), archive.as_os_str().to_os_string()]);
+        assert!(cmd_to.creates_target_dir);
+
+        // 7-Zip formats `-o<dest>` with no space.
+        let s_sz = Settings {
+            archive_extractor: ArchiveExtractor::SevenZip,
+            ..Settings::default()
+        };
+        let cmd_sz = build_gui_extract_command(&s_sz, &detected, &archive, &dir, true).unwrap();
+        assert_eq!(cmd_sz.program, PathBuf::from(r"C:\Program Files\7-Zip\7zG.exe"));
+        assert!(!cmd_sz.creates_target_dir);
+        assert_eq!(cmd_sz.args[0], OsString::from("x"));
+        assert!(cmd_sz.args[2].to_string_lossy().starts_with("-o"));
+
+        // WinRAR appends trailing separator to destination folder.
+        let s_rar = Settings {
+            archive_extractor: ArchiveExtractor::WinRar,
+            ..Settings::default()
+        };
+        let cmd_rar = build_gui_extract_command(&s_rar, &detected, &archive, &dir, true).unwrap();
+        assert!(cmd_rar.args[2].to_string_lossy().ends_with(std::path::MAIN_SEPARATOR));
+
+        // Custom executable parses quoted template tokens safely.
+        let fake_exe = dir.join("custom-tool.exe");
+        std::fs::write(&fake_exe, b"").unwrap();
+        let s_custom = Settings {
+            archive_extractor: ArchiveExtractor::Custom,
+            custom_extractor_path: fake_exe.display().to_string(),
+            custom_extractor_here_args: r#"x "{archive}" -o "{dest}""#.into(),
+            custom_extractor_folder_args: r#"xf "{archive}" -o "{dest}""#.into(),
+            ..Settings::default()
+        };
+        let cmd_custom = build_gui_extract_command(&s_custom, &detected, &archive, &dir, true).unwrap();
+        assert_eq!(cmd_custom.program, fake_exe);
+        assert_eq!(
+            cmd_custom.args,
+            vec![
+                OsString::from("xf"),
+                archive.as_os_str().to_os_string(),
+                OsString::from("-o"),
+                dir.join("my game").as_os_str().to_os_string(),
+            ]
+        );
+        assert!(!cmd_custom.creates_target_dir);
+
+        // Missing custom path fails cleanly.
+        let bad_custom = Settings {
+            archive_extractor: ArchiveExtractor::Custom,
+            custom_extractor_path: dir.join("nope.exe").display().to_string(),
+            ..Settings::default()
+        };
+        assert_eq!(
+            build_gui_extract_command(&bad_custom, &detected, &archive, &dir, false).unwrap_err(),
+            ExtractConfigError::CustomMissing
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_archive_entry_path_rejects_traversal_and_absolute_paths() {
+        assert!(validate_archive_entry_path("folder/file.txt").is_ok());
+        assert!(validate_archive_entry_path("./a/b.txt").is_ok());
+        assert!(validate_archive_entry_path("../escape.txt").is_err());
+        assert!(validate_archive_entry_path(r"sub\..\..\escape.txt").is_err());
+        assert!(validate_archive_entry_path("/etc/passwd").is_err());
+        assert!(validate_archive_entry_path(r"C:\Windows\win.ini").is_err());
+    }
+}
