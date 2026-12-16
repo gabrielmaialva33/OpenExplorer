@@ -57,7 +57,7 @@ pwsh tools/snap.ps1 -Theme Light [--window add-account|batch-rename|rule-editor]
   e-mails show in the picture. The script gives each run an empty settings folder. A local
   pane still lists the user's real Desktop: crop it or use a scene with mock content before a
   picture goes into a pull request.
-- Scenes are listed in `main.rs` (`scenes: &[...]`); add one for every new screen or state
+- Scenes live in `crates/app/src/scenes.rs` and `crates/app/src/scenes/` (registered in `main.rs` and `windows.rs`); add one for every new screen or state
   you change, so it can be captured again later.
 - `cargo test` doesn't rebuild the exe: run `cargo build -p openexplorer` before snapshots.
 - The Procurar pasta window (`sync-picker`) can't be captured headless (it comes out black).

@@ -6,7 +6,7 @@ description: Playbook for Open Explorer's rclone-style command line (`crates/app
 # Adding or changing a command
 
 `openexplorer <command>` runs rclone's commands on the accounts and servers added in the app,
-without a window. It all lives in `crates/app/src/cli.rs`; the Windows launcher
+without a window. It all lives in `crates/app/src/cli.rs` and `crates/app/src/cli/`; the Windows launcher
 (`crates/cli-launcher`) forwards every argument and needs nothing for a new command. Engine
 changes reach the commands by themselves; a new action reaches them only when someone decides.
 
@@ -121,7 +121,7 @@ its plan whether the command line gets it (`AGENTS.md`, *Command line*):
 
 ## Proving it
 
-- The tests sit in `cli.rs` and run parser and command together with
+- The tests sit in `crates/app/src/cli/tests.rs` and run parser and command together with
   `run_on(&mut s, &[...])`, on `clean_state()` (no saved accounts or servers) and `TempDir`
   folders. Clouds through the fakes: Dropbox (`DropboxFake::start()`,
   `openexplorer_dropbox::account::adopt`, `Server::dropbox`) and Telegram (`TelegramFake`,

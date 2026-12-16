@@ -286,7 +286,7 @@ pub(crate) fn tree_meter(s: &State, id: &crate::tree::NodeId) -> Option<(Option<
         }),
         NodeId::Account(email) => quota_meter(drive_quota(s, email)),
         NodeId::Server(id, path) if path.is_empty() => {
-            let sv = s.servers.list.iter().find(|sv| &sv.id == id && !is_encrypted(sv))?;
+            let sv = s.servers.list.iter().find(|sv| &sv.id == id && !crate::servers::is_encrypted(sv))?;
             quota_meter(server_quota(s, sv))
         }
         _ => None,

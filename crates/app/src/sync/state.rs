@@ -998,7 +998,7 @@ pub fn browse_starts(s: &State) -> Vec<(String, Option<crate::sysicons::IconKey>
         out.push((named(name, "Google Drive"), None, &crate::icons::PROVIDER_GDRIVE, Location::drive(&a.email, Space::MyDrive)));
     }
     // Not the encrypted folders, which are found in the folders that hold them.
-    for sv in s.servers.list.iter().filter(|sv| !crate::ui::is_encrypted(sv)) {
+    for sv in s.servers.list.iter().filter(|sv| !crate::servers::is_encrypted(sv)) {
         let provider = servers::Provider::of_server(sv);
         out.push((named(&sv.name, provider.label()), None, provider.icon(), servers::folder(sv, Vec::new())));
     }

@@ -677,7 +677,7 @@ impl SyncLocation {
     /// reads the same files.
     pub(super) fn overlaps_in(&self, other: &SyncLocation, list: &[Server]) -> bool {
         let kept = |side: &SyncLocation| match side {
-            SyncLocation::Server { server_id, server_name, path } => match list.iter().find(|f| f.id == *server_id && crate::ui::is_encrypted(f)) {
+            SyncLocation::Server { server_id, server_name, path } => match list.iter().find(|f| f.id == *server_id && crate::servers::is_encrypted(f)) {
                 Some(f) => SyncLocation::Server { server_id: f.base_id.clone(), server_name: server_name.clone(), path: f.base_path.iter().chain(path).cloned().collect() },
                 None => side.clone(),
             },

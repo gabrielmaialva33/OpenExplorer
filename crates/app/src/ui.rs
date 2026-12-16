@@ -40,7 +40,6 @@ pub use account_window::{account_window_view, account_window_title};
 pub use chrome::quota_label;
 pub use primitives::thousands;
 
-pub(crate) use account_window::is_encrypted;
 pub(crate) use accounts_hub::{HubQuota, HubCard, drive_quota, server_quota, hub_cards};
 pub(crate) use chrome::resize;
 pub(crate) use dialogs::{small_dialog, dialog};

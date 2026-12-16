@@ -41,6 +41,11 @@ pub(crate) use transfers::{create_empty_file_on_conn, free_name, measure};
 #[cfg(test)]
 use transfers::{child_place, delete_each, duplicate_on_conn, fetch, send, worker};
 
+/// Whether `sv` is an encrypted folder (see `crate::encrypted`), listed with the accounts.
+pub(crate) fn is_encrypted(sv: &Server) -> bool {
+    sv.protocol == Protocol::Crypt
+}
+
 /// The servers added (and the MEGA accounts, which open like one), and their idle connections.
 pub struct Servers {
     pub list: Vec<Server>,

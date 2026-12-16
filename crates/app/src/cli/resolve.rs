@@ -84,7 +84,7 @@ pub(super) fn collect_remotes(s: &State) -> Vec<Remote> {
     }
     // Not the encrypted folders, as on the Accounts page: they're reached through the folders
     // that hold them (see `server_place`).
-    for sv in s.servers.list.iter().filter(|sv| !crate::ui::is_encrypted(sv)) {
+    for sv in s.servers.list.iter().filter(|sv| !crate::servers::is_encrypted(sv)) {
         out.push(Remote {
             name: server_remote_name(sv),
             service: server_service(sv),
@@ -150,7 +150,7 @@ fn opened_typed(s: &State, loc: Location, raw_spec: &str) -> Result<Location, St
     let Location::Server { server, path, .. } = &loc else { return Ok(to) };
     let lower = |steps: &[String]| steps.iter().map(|step| step.to_lowercase()).collect::<Vec<_>>();
     let typed = lower(path);
-    match s.servers.list.iter().find(|f| crate::ui::is_encrypted(f) && f.base_id == server.id && typed.starts_with(&lower(&f.base_path))) {
+    match s.servers.list.iter().find(|f| crate::servers::is_encrypted(f) && f.base_id == server.id && typed.starts_with(&lower(&f.base_path))) {
         Some(f) => Err(tr!("cli.encrypted_folder_spelled_differently", path = raw_spec, kept = server_spec(f, &[]))),
         None => Ok(to),
     }
@@ -167,7 +167,7 @@ fn split_place(loc: Location, raw_spec: &str) -> Result<(Location, Server, Vec<S
 /// The server and steps where a server location's files are stored: an encrypted folder's are
 /// on the account that holds it, below its folder there.
 fn stored_place(server: &Server, path: &[String]) -> (String, Vec<String>) {
-    match server.base.as_deref().filter(|_| crate::ui::is_encrypted(server)) {
+    match server.base.as_deref().filter(|_| crate::servers::is_encrypted(server)) {
         Some(base) => (base.id.clone(), server.base_path.iter().chain(path).cloned().collect()),
         None => (server.id.clone(), path.to_vec()),
     }
@@ -360,7 +360,7 @@ pub(super) fn display_location(loc: &Location) -> String {
 /// `remote:path` for `path` of `server`: an encrypted folder's as the place it's kept, which
 /// typed back leads in again (as its address does, see `servers::address_text`).
 fn server_spec(server: &Server, path: &[String]) -> String {
-    match server.base.as_deref().filter(|_| crate::ui::is_encrypted(server)) {
+    match server.base.as_deref().filter(|_| crate::servers::is_encrypted(server)) {
         Some(base) => server_spec(base, &server.base_path.iter().chain(path).cloned().collect::<Vec<_>>()),
         None => format!("{}:{}", server_remote_name(server), path.join("/")),
     }
@@ -732,7 +732,7 @@ fn ensure_server_folder(s: &mut State, server: &Server, rel_path: &str, raw: &st
     // An encrypted folder is read before anything is written in it, as a pane reads it: a
     // password missing here, or one that no longer opens it, is said now, never as an
     // interrupted transfer or files written with a password its others don't share.
-    if crate::ui::is_encrypted(server) {
+    if crate::servers::is_encrypted(server) {
         servers::with(&s.servers.pool, server, |c| c.list(&server.path(&[])).map(drop))?;
     }
     if segs.is_empty() {
@@ -754,17 +754,6 @@ fn ensure_server_folder(s: &mut State, server: &Server, rel_path: &str, raw: &st
         Ok(())
     })?;
     Ok(loc)
-}
-
-/// Joins a `/`-separated relative path onto a local root directory.
-pub(super) fn local_child(root: &std::path::Path, rel: &str) -> PathBuf {
-    let mut out = root.to_path_buf();
-    for seg in rel.split('/') {
-        if !seg.is_empty() {
-            out.push(seg);
-        }
-    }
-    out
 }
 
 /// Whether `path` is a symlink or, on Windows, a junction (std reports both as symlinks). Other

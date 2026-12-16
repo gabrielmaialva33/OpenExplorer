@@ -517,3 +517,68 @@ pub fn open_recent(s: &mut State, _p: usize, id: &str, _tx: &mut Tx) {
         }
     }
 }
+
+pub fn open_recent_containing_folder(s: &mut State, p: usize, id: &str) {
+    let Some(rec) = s.bookmarks.recent_by_id(id).cloned() else { return };
+    match rec.target {
+        crate::tree_bookmarks::BookmarkLocation::Local { path } => {
+            let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return };
+            let name = name.to_string_lossy().into_owned();
+            arrive(
+                s,
+                p,
+                crate::address::Reached {
+                    loc: Location::Local(dir.to_path_buf()),
+                    reveal: Some((name.clone(), name)),
+                },
+            );
+        }
+        crate::tree_bookmarks::BookmarkLocation::Drive { email, item_id, .. } => {
+            if !s.accounts.iter().any(|a| a.email == email) {
+                s.status = tr!("actions.bookmark_account_missing", account = &email);
+                return;
+            }
+            let moves = s.panes[p].moves;
+            let label = rec.name;
+            let account = email.clone();
+            crate::drive_task(
+                s,
+                &email,
+                t!("actions.find_the_folder"),
+                move |d| {
+                    d.place(&item_id).map(|place| crate::address::Reached {
+                        loc: crate::address::place_location(account, place),
+                        reveal: Some((item_id, label)),
+                    })
+                },
+                move |result| crate::Msg::Reached { pane: p, moves, result },
+            );
+        }
+        crate::tree_bookmarks::BookmarkLocation::Server { server_id, mut path, server_label } => {
+            let Some(sv) = s.servers.list.iter().find(|sv| sv.id == server_id).cloned() else {
+                s.status = tr!("actions.bookmark_server_missing", server = &server_label);
+                return;
+            };
+            let name = path.pop().unwrap_or_default();
+            arrive(
+                s,
+                p,
+                crate::address::Reached {
+                    loc: crate::servers::folder(&sv, path),
+                    reveal: if name.is_empty() { None } else { Some((name.clone(), name)) },
+                },
+            );
+        }
+        crate::tree_bookmarks::BookmarkLocation::Mock { mut path } => {
+            let name = path.pop().unwrap_or_default();
+            arrive(
+                s,
+                p,
+                crate::address::Reached {
+                    loc: Location::Mock(path),
+                    reveal: if name.is_empty() { None } else { Some((name.clone(), name)) },
+                },
+            );
+        }
+    }
+}

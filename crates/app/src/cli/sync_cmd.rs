@@ -12,7 +12,7 @@ use crate::sync::{self, FolderPair, RowStatus, SyncAction, SyncFilter, SyncLocat
 use crate::{State, servers};
 
 use super::list::{ListingTarget, resolve_listing_target};
-use super::resolve::{check_dest_relation, drive_for, ensure_folder, existing_folder_loc, local_child, validate_dest};
+use super::resolve::{check_dest_relation, drive_for, ensure_folder, existing_folder_loc, validate_dest};
 use super::transfer::{bytes_per_second, format_elapsed, format_speed};
 use super::{INTERRUPTED, STOPPABLE};
 
@@ -210,17 +210,6 @@ struct CaseTwins {
     newer_kept: usize,
 }
 
-/// What the engine decides for a file both sides have, from its dates and sizes, as
-/// `sync::decide_by_time` does (the same [`sync::TIME_TOLERANCE`]).
-fn twin_file_action(l: &sync::SideMeta, r: &sync::SideMeta, rules: &sync::SyncRules) -> SyncAction {
-    match (l.modified, r.modified) {
-        (Some(lm), Some(rm)) if lm > rm + sync::TIME_TOLERANCE => rules.left_newer.to_sync_action(),
-        (Some(lm), Some(rm)) if rm > lm + sync::TIME_TOLERANCE => rules.right_newer.to_sync_action(),
-        _ if l.size != r.size => rules.left_newer.to_sync_action(),
-        _ => SyncAction::None,
-    }
-}
-
 /// Pairs what the engine took for two items where the destination ignores letter case, as it
 /// pairs one name spelled alike on both sides:
 /// - a destination item and a source path only the source has: one item. Its deletion is
@@ -240,7 +229,7 @@ fn case_twins(dest: &Location, rows: &[sync::CompareRow], rules: &sync::SyncRule
         Location::Server { .. } => None,
         _ => return twins,
     };
-    let same_item = |src_spelling: &str| local_root.is_none_or(|root| std::fs::symlink_metadata(local_child(root, src_spelling)).is_ok());
+    let same_item = |src_spelling: &str| local_root.is_none_or(|root| std::fs::symlink_metadata(sync::local_join_rel(root, src_spelling)).is_ok());
     // A link is a filtered row with no filtered row above it (under it is what the other side
     // holds there).
     let filtered: HashSet<&str> = rows.iter().filter(|r| r.status == RowStatus::Filtered).map(|r| r.rel_path.as_str()).collect();
@@ -295,7 +284,7 @@ fn case_twins(dest: &Location, rows: &[sync::CompareRow], rules: &sync::SyncRule
                 let (Some(l), Some(dm)) = (&twin.left, &r.right) else { continue };
                 if twin.is_dir {
                     twins.off.push(twin_id);
-                } else if twin_file_action(l, dm, rules) == SyncAction::CopyRight {
+                } else if sync::decide_by_time(l, dm, rules) == SyncAction::CopyRight {
                     twins.replaces.insert(twin_id);
                 } else {
                     twins.off.push(twin_id);

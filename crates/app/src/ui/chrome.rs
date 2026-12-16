@@ -468,7 +468,7 @@ fn more_button(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         button = button.child(el().pin(None, Some(5.0), Some(5.0), None).size(6.0, 6.0).radius(3.0).fill(k.c.text_accent));
     }
     if open {
-        let total_accounts = s.accounts.len() + s.servers.list.iter().filter(|sv| !is_encrypted(sv)).count();
+        let total_accounts = s.accounts.len() + s.servers.list.iter().filter(|sv| !crate::servers::is_encrypted(sv)).count();
         let item = |key: &str, glyph: &'static Icon, name: &str, hint: Option<String>, tab: MainTab| {
             crate::rules_ui::rename_menu_row(k, key.to_string(), Some(icon(glyph, 15.0).color(k.c.icon_muted)), name.to_string(), hint, false, move |s: &mut State| {
                 crate::set_main_tab(s, tab)
@@ -502,7 +502,7 @@ fn more_button(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
 pub(super) fn toolbar(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let sep = || el().w(1.0).h(20.0).mx(6.0).fill(k.c.border_weak);
     let waiting_oauth = s.login.is_some() || s.servers.onedrive.login.is_some() || s.servers.dropbox_login.is_some();
-    let total_accounts = s.accounts.len() + s.servers.list.iter().filter(|sv| !is_encrypted(sv)).count();
+    let total_accounts = s.accounts.len() + s.servers.list.iter().filter(|sv| !crate::servers::is_encrypted(sv)).count();
 
     // `running`: words in a blue pill after the label, as Agendar's while a task runs.
     let nav_tab = |key: &'static str, tab: MainTab, glyph: &'static Icon, label: &str, badge: Option<usize>, busy_dot: bool, running: Option<String>| -> El {

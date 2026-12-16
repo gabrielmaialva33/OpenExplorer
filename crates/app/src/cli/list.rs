@@ -16,7 +16,7 @@ use crate::{State, servers};
 use super::args::Filter;
 use super::resolve::{
     PathSpec, RemoteKind, collect_remotes, drive_for, drive_way, entry_from_local_file, find_remote, is_local_link,
-    list_pane, local_child, parse_local_path, parse_spec, resolve_source, server_entry_from_stat, server_place,
+    list_pane, parse_local_path, parse_spec, resolve_source, server_entry_from_stat, server_place,
 };
 
 pub(super) fn cmd_listremotes(s: &State, long: bool, out: &mut dyn Write) {
@@ -191,7 +191,7 @@ fn list_entries(s: &mut State, raw: &str, recursive: bool, max_depth: Option<usi
 
             let mut items = Vec::with_capacity(ordered.len());
             for (rel_path, item) in ordered {
-                let is_link = item.link || local_root.as_ref().is_some_and(|root| is_local_link(&local_child(root, &rel_path)));
+                let is_link = item.link || local_root.as_ref().is_some_and(|root| is_local_link(&sync::local_join_rel(root, &rel_path)));
                 if is_link {
                     let _ = writeln!(err, "{}", tr!("cli.notice_skipped_link", path = rel_path));
                     continue;

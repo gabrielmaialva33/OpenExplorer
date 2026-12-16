@@ -1,16 +1,11 @@
 use super::*;
 
-/// Whether `sv` is an encrypted folder (see `crate::encrypted`), listed with the accounts.
-pub(crate) fn is_encrypted(sv: &openexplorer_remote::Server) -> bool {
-    sv.protocol == openexplorer_remote::Protocol::Crypt
-}
-
 /// How many accounts or servers of `provider` are already connected.
 fn connected_count(s: &State, provider: crate::servers::Provider) -> usize {
     use crate::servers::Provider;
     match provider {
         Provider::GoogleDrive => s.accounts.len(),
-        other => s.servers.list.iter().filter(|sv| !is_encrypted(sv) && Provider::of_server(sv) == other).count(),
+        other => s.servers.list.iter().filter(|sv| !crate::servers::is_encrypted(sv) && Provider::of_server(sv) == other).count(),
     }
 }
 

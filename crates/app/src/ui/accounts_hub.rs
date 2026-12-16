@@ -156,7 +156,7 @@ pub(crate) fn hub_cards(s: &State) -> Vec<HubCard> {
 
     // 2. Cloud accounts & remote servers in `s.servers.list`
     // Encrypted folders show inside the folder that holds each, not as accounts.
-    for sv in s.servers.list.iter().filter(|sv| !is_encrypted(sv)) {
+    for sv in s.servers.list.iter().filter(|sv| !crate::servers::is_encrypted(sv)) {
         let provider = Provider::of_server(sv);
         let in_pane = |p: usize| matches!(&s.panes[p].loc, Location::Server { server, .. } if server.id == sv.id);
 

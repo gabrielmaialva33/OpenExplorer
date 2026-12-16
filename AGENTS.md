@@ -22,9 +22,9 @@ is allowed. Details and how reviews apply it: [.claude/shared/keep-it-simple.md]
 
 ## Layout
 
-- `crates/app` — the app: UI (`ui.rs`, `main.rs`), panes, transfers, sync, settings, updater,
-  and the rclone-style command line (`cli.rs`). `crates/cli-launcher` — `openexplorer-cli.exe`,
-  the Windows console launcher that waits for that command line.
+- `crates/app` — the app: UI (`ui.rs`, `ui/`, `main.rs`), panes, transfers, sync, settings,
+  updater, and the rclone-style command line (`cli.rs`, `cli/`). `crates/cli-launcher` —
+  `openexplorer-cli.exe`, the Windows console launcher that waits for that command line.
 - `crates/cloud`, `gdrive`, `onedrive`, `dropbox`, `mega`, `b2`, `telegram` — one crate per
   cloud API; `crates/remote` — FTP/FTPS, SFTP, WebDAV and the WebDAV presets.
 - `crates/i18n` — the UI's languages (see *UI text*); `crates/index` — the search index.
@@ -163,8 +163,8 @@ sense on screen (with the reason). How to add or change a command:
   (the Desktop's file names): a picture meant for a pull request shows a scene with mock
   content there, or is cropped. Rune's `--script steps.json` replays
   input (keys, typing, marks) and `--at mark:NAME` picks the moment to capture; both, like
-  `--scene` and `--snap`, exist in debug builds only. Scenes are listed in `main.rs`
-  (`scenes: &[...]`); add one for each new screen or state. `cargo test` doesn't rebuild the
+  `--scene` and `--snap`, exist in debug builds only. Scenes live in `scenes.rs` and `scenes/`
+  (registered in `main.rs` and `windows.rs`); add one for each new screen or state. `cargo test` doesn't rebuild the
   exe: build `-p openexplorer` before snapshots. What the system draws (native menus and
   dialogs) never shows in a snapshot.
 - What only shows on screen goes to the maintainer as clear steps to try. Each step states the
@@ -256,7 +256,7 @@ before each release.
   warnings` pass on main, on Windows and in WSL, and tests don't read the machine's saved
   accounts, servers or settings. A failure is the branch's until main shows the same one.
   Known to fail now and then on main too, by timing: `openexplorer-gdrive`'s two
-  download-segment tests (everywhere), and in WSL `tests::a_drive_move_shows_as_google_answers_each_item`
+  download-segment tests (everywhere), and in WSL `tests::listing_transfers::a_drive_move_shows_as_google_answers_each_item`
   and `batch_rename::tests::a_server_batch_rename_shows_each_name_as_the_server_answers` (seen
   failing on main there now and then). Rerun one alone before blaming a change.
 - **Tell a broken test from a real bug** before touching code. The test's own setup is wrong →
