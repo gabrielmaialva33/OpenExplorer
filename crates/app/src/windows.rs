@@ -15,14 +15,14 @@ use crate::model::{Location, MockDrive, Pane};
 use crate::{
     AUTOSTARTED, MainTab, Msg, STARTUP_UPDATE_NOTICE, State, actions, adapt_shown, background,
     batch_rename, bring_into_view, cache, compare, fail, history, in_scene, lasso, layout, layouts,
-    model, mounts, notice, open_panes_on, places, preview, preview_office, refresh_with_scroll,
+    model, mounts, notice, open_panes_on, places, preview, refresh_with_scroll,
     rule_editor, rules_meta, scenes, servers, settings, shell_new, switch, sync,
     sync_plugin_roots, sync_ui, sysicons, tabs, tasks_os, tasks_ui, telegram, tips, tray_memory,
     tree, tree_bookmarks, ui, updater, work,
 };
 use crate::pane::ensure_all_quotas;
 #[cfg(windows)]
-use crate::win_preview;
+use crate::{preview_office, win_preview};
 
 /// Shared lifecycle and font/wheel sync state for each independent secondary window
 /// (`add-account`, `batch-rename`, `rule-editor`, `sync-picker`).

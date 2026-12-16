@@ -14,9 +14,11 @@ use super::compare::{
     join_rel, same_content, scan_both_inner, scan_server_dir_limited, walk_limited,
 };
 use super::execute::{
-    BIN_AT_ONCE, BIN_REQUESTS, DISK_AT_ONCE, Known, Run, Way, drive_side, run_plan_moving,
+    BIN_AT_ONCE, DISK_AT_ONCE, Known, Run, Way, drive_side, run_plan_moving,
     write_local,
 };
+#[cfg(any(windows, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+use super::execute::BIN_REQUESTS;
 use super::model::{glob, glob_match, pattern_matches_dir, pattern_matches_file};
 use super::*;
 use crate::State;

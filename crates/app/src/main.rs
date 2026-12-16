@@ -27,8 +27,8 @@ mod dropbox;
 mod encrypted;
 #[cfg(windows)]
 mod dragout;
-#[cfg(windows)]
 mod dnd;
+#[cfg(windows)]
 mod dragwheel;
 mod finder;
 mod history;

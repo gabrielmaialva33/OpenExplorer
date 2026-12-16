@@ -10,7 +10,7 @@ use crate::layout::{MAX_PANES, PICKER_PANE};
 use crate::model::{Location, Space};
 use crate::windows::{MICA_ASKED, MICA_FADE, MICA_OFF_AT, PENDING_MAIN_FOCUS, PENDING_POWER};
 use crate::{
-    MainTab, Msg, Part, ROW_H, STARTED_WITH_MICA, State, accounts, actions, adapt, anim, ask_quota,
+    MainTab, Msg, Part, STARTED_WITH_MICA, State, accounts, actions, adapt, anim, ask_quota,
     autoscroll, b2, cache, caches, changed_here, compare, drag_scrolled, dragged_away,
     drop_stale_rename, dropbox, encrypted, finder, handle_plugin_action, in_scene, is_sync_listing,
     keep_drive, lasso, load, local_changed, media_rename, mega, name_shared_drives, navigate,
@@ -20,7 +20,7 @@ use crate::{
     tray_memory, tree, ui, undo, updater, watch, window_place,
 };
 #[cfg(windows)]
-use crate::{drive_drag_at, drive_drag_ended};
+use crate::{ROW_H, drive_drag_at, drive_drag_ended};
 
 /// Runs `f`, turning a panic into an error that names it (and logging it), so background work
 /// that hits a bug still ends with a message instead of never answering. `doing` says what it

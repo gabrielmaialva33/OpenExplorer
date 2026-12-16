@@ -1,20 +1,23 @@
 //! Drag and drop planning, hit-testing, hover feedback, and drop execution.
 
 use std::path::PathBuf;
+#[cfg(windows)]
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use openexplorer_i18n::{t, tr};
 use rune::{DragItem, Mods, Tx};
 
-use crate::layout::{MAX_PANES, PICKER_PANE};
+use crate::layout::MAX_PANES;
+#[cfg(windows)]
+use crate::layout::PICKER_PANE;
 use crate::model::{Entry, Location, Pane, Space};
 use crate::{
-    Msg, State, actions, autoscroll, encrypted, folder_in, lasso, load, model, network, ops, relay,
+    State, actions, autoscroll, encrypted, folder_in, lasso, load, model, network,
     servers, transfers, tree,
 };
 #[cfg(windows)]
-use crate::{dragout, dragwheel};
+use crate::{Msg, dragout, dragwheel, ops, relay};
 
 
 /// The ids a drag that started on `id` carries: the selection if `id` is in it, else `id`.

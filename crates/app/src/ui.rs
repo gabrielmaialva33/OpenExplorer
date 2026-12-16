@@ -43,7 +43,7 @@ pub use primitives::thousands;
 pub(crate) use accounts_hub::{HubQuota, HubCard, drive_quota, server_quota, hub_cards};
 pub(crate) use chrome::resize;
 pub(crate) use dialogs::{small_dialog, dialog};
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(crate) use dialogs::name_limit;
 pub(crate) use list::{grip, bar_style, list_key, HEADER_H};
 pub(crate) use menus::{menu_at, spaced, menu_kit, address_context, tab_context, address_field_context, tree_context, context};
