@@ -26,8 +26,8 @@ macro_rules! icon32 {
 /// (`fill="#…"`, `stroke="#…"`, `stop-color="#…"`): only an embedded PNG (`<image href="data:…">`),
 /// or colours inside `style`. Rune draws such a body as a one-colour mask in the text colour,
 /// which can't draw images: the app icon came out blank. The group's fill only marks the body as
-/// a colour icon (drawn by resvg, raster images included); it paints nothing, since an image has
-/// no fill and each shape here names its own.
+/// a colour icon (drawn by Rune's `rune-svg`, raster images included); it paints nothing, since
+/// an image has no fill and each shape here names its own.
 macro_rules! brand_icon32 {
     ($id:ident, $name:literal, $($body:tt)+) => {
         pub static $id: Icon =
@@ -411,16 +411,16 @@ icon24!(FILM, "film", r##"<rect width="18" height="18" x="3" y="3" rx="2" fill="
 
 #[cfg(test)]
 mod tests {
-    /// Each brand logo draws, through the resvg Rune uses (an embedded PNG included): enough of
-    /// its 32 x 32 pixels come out coloured.
+    /// Each brand logo draws through Rune's `rune-svg` (an embedded PNG included): enough of its
+    /// 32 x 32 pixels come out coloured.
     #[test]
     fn brand_logos_draw() {
+        let opts = rune::SvgRasterOptions::new(32);
         for icon in [&super::APP_ICON, &super::PROVIDER_B2, &super::PROVIDER_KOOFR, &super::PROVIDER_MAILRU, &super::PROVIDER_YANDEX, &super::PROVIDER_ONLIME] {
             let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">{}</svg>"#, icon.body);
-            let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).unwrap();
-            let mut pixmap = resvg::tiny_skia::Pixmap::new(32, 32).unwrap();
-            resvg::render(&tree, resvg::tiny_skia::Transform::default(), &mut pixmap.as_mut());
-            let drawn = pixmap.pixels().iter().filter(|p| p.alpha() > 128).count();
+            let (w, h, rgba) = rune::svg_rgba_with_options(svg.as_bytes(), &opts).unwrap();
+            assert_eq!((w, h), (32, 32), "{}", icon.name);
+            let drawn = rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 128).count();
             assert!(drawn > 100, "{}: {drawn} pixels drawn", icon.name);
         }
     }

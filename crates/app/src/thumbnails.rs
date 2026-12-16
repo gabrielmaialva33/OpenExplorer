@@ -498,6 +498,9 @@ fn is_heif_unavailable(err: &str) -> bool {
 }
 
 fn start_image(images: &ImageCache, key: &ThumbKey) -> Image {
+    if crate::preview::is_tiff_path(&key.path) {
+        return crate::preview::load_tiff_file(images, key.path.clone(), key.len, key.modified_secs, 16_384, 64 << 20, Some(key.scaled_px), image_limits());
+    }
     images.file_scaled_with_limits(&key.path, key.scaled_px as f32, 1.0, image_limits())
 }
 
