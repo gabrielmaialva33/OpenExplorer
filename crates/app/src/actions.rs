@@ -115,6 +115,9 @@ acts! {
         SelectAll,
         InvertSelection,
         Refresh,
+        #[allow(dead_code)]
+        NewFromTemplate,
+        CustomizeMenu,
     }
 }
 
@@ -166,6 +169,8 @@ impl Act {
             Act::SelectAll => t!("ui.select_all"),
             Act::InvertSelection => t!("actions.invert_selection"),
             Act::Refresh => t!("actions.refresh"),
+            Act::NewFromTemplate => t!("ui.new"),
+            Act::CustomizeMenu => t!("ui.customize_menu"),
         }
     }
 }
@@ -2650,7 +2655,117 @@ pub fn ask_new_folder(s: &mut State, p: usize, _: &mut Tx) {
         return not_here(s, p);
     }
     let loc = s.panes[p].loc.clone();
+    // Folder picker ("Procurar pasta") keeps its compact modal dialog; regular local panes
+    // create the folder immediately with a collision-free name and enter inline rename.
+    if p != crate::layout::PICKER_PANE
+        && let Location::Local(dir) = &loc
+    {
+        let base = t!("common.new_folder");
+        let candidate = ops::unique_in(dir, base);
+        let Some(name) = candidate.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            return;
+        };
+        match ops::new_folder(dir, &name) {
+            Ok(path) => {
+                let what = tr!("common.create_the_folder_name", name);
+                s.undo.push(undo::Record {
+                    what,
+                    steps: vec![Step::RemoveDir { path }],
+                    reload: vec![loc.clone()],
+                });
+                s.status = tr!("common.folder_name_created", name);
+                crate::refresh(s, p);
+                if p < s.panes.len() && s.panes[p].loc == loc {
+                    s.panes[p].reveal = Some((name.clone(), name));
+                    s.panes[p].rename_after_reveal = true;
+                }
+                for q in 0..s.panes.len() {
+                    if q != p && s.panes[q].loc == loc {
+                        crate::refresh(s, q);
+                    }
+                }
+            }
+            Err(why) => crate::fail(s, why),
+        }
+        return;
+    }
     new_folder_dialog(s, p, loc);
+}
+
+/// Computes a collision-free name against the pane's currently listed remote entries (`foo.txt`,
+/// `foo (2).txt`, `foo (3).txt`, …).
+pub(crate) fn unique_entry_name(entries: &[Entry], base: &str) -> String {
+    let taken = |cand: &str| entries.iter().any(|e| e.name.eq_ignore_ascii_case(cand));
+    if !taken(base) {
+        return base.to_string();
+    }
+    let (stem, ext) = match base.rfind('.') {
+        Some(i) if i > 0 => (&base[..i], &base[i..]),
+        _ => (base, ""),
+    };
+    for n in 2..=10_000 {
+        let cand = format!("{stem} ({n}){ext}");
+        if !taken(&cand) {
+            return cand;
+        }
+    }
+    format!("{stem} (copy){ext}")
+}
+
+/// Creates a new file from an OS-registered template (local panes) or creates a unique empty
+/// `.txt` file (cloud/server panes), then selects it and starts inline rename when appropriate.
+pub fn create_from_template(s: &mut State, p: usize, tpl: crate::shell_new::NewTemplate) {
+    let loc = s.panes[p].loc.clone();
+    if !can_new_file(&loc) {
+        s.status = if in_any_trash(&loc) {
+            t!("actions.in_trash_read_only").into()
+        } else {
+            why_not_or(&loc, t!("actions.new_file_not_supported"))
+        };
+        return;
+    }
+    let prefix = t!("shell_new.new_prefix").to_string();
+    match loc.clone() {
+        Location::Local(dir) => {
+            let loc_clone = loc.clone();
+            crate::background(s, move |emit| {
+                let result = crate::shell_new::create_in_local_dir(&dir, &tpl, &prefix);
+                emit(crate::Msg::TemplateCreated { pane: p, loc: loc_clone, result });
+            });
+        }
+        Location::Drive { .. } | Location::Server { .. } if tpl.ext.eq_ignore_ascii_case("txt") => {
+            let stem = if prefix.is_empty() || tpl.label.to_lowercase().starts_with(&prefix.to_lowercase()) {
+                tpl.label.clone()
+            } else {
+                format!("{prefix} {}", tpl.label)
+            };
+            let base = format!("{stem}.txt");
+            let name = unique_entry_name(&s.panes[p].entries, &base);
+            if p < s.panes.len() && s.panes[p].loc == loc {
+                s.panes[p].rename_after_reveal = !tpl.dont_rename;
+            }
+            create_remote_new_file(s, p, loc, name, false);
+        }
+        _ => {
+            s.status = t!("actions.new_file_not_supported").into();
+        }
+    }
+}
+
+/// Opens the Options dialog directly on `tab`.
+pub fn open_options_tab(s: &mut State, tab: crate::settings::OptionsTab) {
+    s.dialog = Some(Dialog::Options(Box::new(crate::settings::OptionsView::open(tab, &s.settings))));
+}
+
+/// Truncates `text` to at most `max_chars` Unicode scalar values, appending `…` when shortened.
+pub fn truncate_label(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
 }
 
 fn new_folder_dialog(s: &mut State, p: usize, loc: Location) {
@@ -2801,6 +2916,9 @@ pub fn submit_new_file(s: &mut State) {
         s.dialog = Some(Dialog::NewFile { pane, loc, error: Some(why) });
         return;
     }
+    if pane < s.panes.len() {
+        s.panes[pane].rename_after_reveal = false;
+    }
     match loc.clone() {
         Location::Local(dir) => match crate::ops::new_file(&dir, &raw) {
             Ok(_) => {
@@ -2815,27 +2933,46 @@ pub fn submit_new_file(s: &mut State) {
                 s.dialog = Some(Dialog::NewFile { pane, loc, error: Some(why) });
             }
         },
+        Location::Drive { .. } | Location::Server { .. } => {
+            create_remote_new_file(s, pane, loc, raw, true);
+        }
+        _ => {
+            s.dialog = Some(Dialog::NewFile {
+                pane,
+                loc,
+                error: Some(t!("actions.new_file_not_supported").into()),
+            });
+        }
+    }
+}
+
+fn create_remote_new_file(s: &mut State, pane: usize, loc: Location, raw: String, from_dialog: bool) {
+    match loc.clone() {
         Location::Drive { email, .. } => {
             let typed_name = typed(&raw);
             let shown_name = shown(&typed_name);
             let Some((_, parent_id)) = drive_folder(&loc) else {
-                s.dialog = Some(Dialog::NewFile {
-                    pane,
-                    loc,
-                    error: Some(t!("actions.new_file_not_supported").into()),
-                });
+                let msg: String = t!("actions.new_file_not_supported").into();
+                if from_dialog {
+                    s.dialog = Some(Dialog::NewFile { pane, loc, error: Some(msg) });
+                } else {
+                    crate::fail(s, msg);
+                }
                 return;
             };
             let shared_drive = drive_shared_id(&loc);
             if !s.accounts.iter().any(|a| a.email == email) {
-                s.dialog = Some(Dialog::NewFile {
-                    pane,
-                    loc,
-                    error: Some(tr!("actions.bookmark_account_missing", account = &email)),
-                });
+                let msg = tr!("actions.bookmark_account_missing", account = &email);
+                if from_dialog {
+                    s.dialog = Some(Dialog::NewFile { pane, loc, error: Some(msg) });
+                } else {
+                    crate::fail(s, msg);
+                }
                 return;
             }
-            s.dialog = None;
+            if from_dialog {
+                s.dialog = None;
+            }
             s.status = tr!("actions.creating_file_shown_name", shown_name = &shown_name);
             let aref = crate::AccountRef::of(s, &email);
             let loc_clone = loc.clone();
@@ -2870,16 +3007,12 @@ pub fn submit_new_file(s: &mut State) {
             });
         }
         Location::Server { .. } => {
-            s.dialog = None;
+            if from_dialog {
+                s.dialog = None;
+            }
             crate::servers::new_file(s, pane, &loc, raw);
         }
-        _ => {
-            s.dialog = Some(Dialog::NewFile {
-                pane,
-                loc,
-                error: Some(t!("actions.new_file_not_supported").into()),
-            });
-        }
+        _ => {}
     }
 }
 
@@ -3444,6 +3577,9 @@ pub fn open_recent(s: &mut State, _p: usize, id: &str, _tx: &mut Tx) {
 
 pub fn open_context_menu(s: &mut State, p: usize, at: rune::PointerPress) {
     s.menu = Some((p, at));
+    s.menu_sub = None;
+    s.pane_new_menu = None;
+    s.pane_sort_menu = None;
     s.menu_extract_disabled_reason = None;
 
     let loc = &s.panes[p].loc;
@@ -3462,6 +3598,7 @@ pub fn open_context_menu(s: &mut State, p: usize, at: rune::PointerPress) {
 
 pub fn close_context_menu(s: &mut State) {
     s.menu = None;
+    s.menu_sub = None;
     s.menu_extract_disabled_reason = None;
 }
 

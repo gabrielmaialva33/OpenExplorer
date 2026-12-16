@@ -367,6 +367,85 @@ impl ArchiveExtractor {
     }
 }
 
+/// Visual layout of file and folder context menus.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContextMenuStyle {
+    /// Classic text rows with right-aligned shortcuts and grouped submenus.
+    Classic,
+    /// Top quick-action icon bar for Cut/Copy/Paste/Rename/Delete plus grouped submenus.
+    /// Last so unknown values from newer versions fall back cleanly to `Compact`.
+    #[default]
+    #[serde(other)]
+    Compact,
+}
+
+impl ContextMenuStyle {
+    pub const ALL: [ContextMenuStyle; 2] = [ContextMenuStyle::Compact, ContextMenuStyle::Classic];
+}
+
+/// Modular visibility and layout configuration for right-click context menus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContextMenuConfig {
+    pub style: ContextMenuStyle,
+    /// Show the `New ›` submenu in empty-space context menus.
+    pub show_new: bool,
+    /// Also show `New ›` when right-clicking an item (off by default to keep item menus focused).
+    pub show_new_on_items: bool,
+    /// Show `Open in new tab` on folders.
+    pub show_open_in_new_tab: bool,
+    /// Show `Pin / Unpin to Quick Access`.
+    pub show_pin: bool,
+    /// Show `Duplicate`.
+    pub show_duplicate: bool,
+    /// Show `Copy path`.
+    pub show_copy_path: bool,
+    /// Show `Compare` (only when a valid comparison pair exists).
+    pub show_compare: bool,
+    /// Show `Extract ›` / `Compress to ZIP` on local items.
+    pub show_archives: bool,
+    /// Show `Open in Terminal` on local folders.
+    pub show_terminal: bool,
+    /// Show `Show in system file manager` on local items.
+    pub show_reveal: bool,
+    /// Show `Select all` / `Invert selection` in empty space.
+    pub show_selection_tools: bool,
+    /// Show `Refresh` in empty space.
+    pub show_refresh: bool,
+    /// Show `Sort by ›` in empty space.
+    pub show_sort: bool,
+    /// Show `Properties`.
+    pub show_properties: bool,
+}
+
+impl Default for ContextMenuConfig {
+    fn default() -> Self {
+        Self {
+            style: ContextMenuStyle::Compact,
+            show_new: true,
+            show_new_on_items: false,
+            show_open_in_new_tab: true,
+            show_pin: true,
+            show_duplicate: true,
+            show_copy_path: true,
+            show_compare: true,
+            show_archives: true,
+            show_terminal: true,
+            show_reveal: true,
+            show_selection_tools: true,
+            show_refresh: true,
+            show_sort: true,
+            show_properties: true,
+        }
+    }
+}
+
+impl ContextMenuConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -461,6 +540,8 @@ pub struct Settings {
     pub custom_extractor_here_args: String,
     /// Custom archive extractor arguments for "Extract to folder" (`{archive}`, `{dest}`).
     pub custom_extractor_folder_args: String,
+    /// Modular layout and visible items for right-click context menus.
+    pub context_menu: ContextMenuConfig,
 }
 
 impl Settings {
@@ -520,6 +601,7 @@ impl Default for Settings {
             custom_extractor_path: String::new(),
             custom_extractor_here_args: String::new(),
             custom_extractor_folder_args: String::new(),
+            context_menu: ContextMenuConfig::default(),
         }
     }
 }
@@ -635,6 +717,7 @@ impl Settings {
 pub enum OptionsTab {
     #[default]
     General,
+    ContextMenu,
     Animations,
     Transfers,
     Cache,
@@ -644,8 +727,9 @@ pub enum OptionsTab {
 }
 
 impl OptionsTab {
-    pub const ALL: [OptionsTab; 7] = [
+    pub const ALL: [OptionsTab; 8] = [
         OptionsTab::General,
+        OptionsTab::ContextMenu,
         OptionsTab::Animations,
         OptionsTab::Transfers,
         OptionsTab::Cache,
@@ -657,6 +741,7 @@ impl OptionsTab {
     pub fn label(self) -> &'static str {
         match self {
             OptionsTab::General => t!("common.general"),
+            OptionsTab::ContextMenu => t!("settings.context_menu"),
             OptionsTab::Animations => t!("common.animations"),
             OptionsTab::Transfers => t!("common.transfers"),
             OptionsTab::Cache => "Cache",
@@ -669,6 +754,7 @@ impl OptionsTab {
     pub fn icon(self) -> &'static Icon {
         match self {
             OptionsTab::General => &crate::icons::SETTINGS,
+            OptionsTab::ContextMenu => &crate::icons::M_SLIDERS,
             OptionsTab::Animations => &crate::icons::OPT_ANIMATIONS,
             OptionsTab::Transfers => &crate::icons::OPT_TRANSFERS,
             OptionsTab::Cache => &crate::icons::OPT_CACHE,
@@ -906,5 +992,51 @@ mod tests {
         assert_eq!(decoded.custom_extractor_path, r"C:\Tools\myzip.exe");
         assert_eq!(decoded.custom_extractor_here_args, "x {archive} -o {dest}");
         assert_eq!(decoded.custom_extractor_folder_args, "xf {archive} -o {dest}");
+    }
+
+    #[test]
+    fn context_menu_config_round_trip_and_unknown_style_fallback() {
+        let defaults: Settings = serde_json::from_str("{}").unwrap();
+        let cm = defaults.context_menu;
+        assert_eq!(cm.style, ContextMenuStyle::Compact);
+        assert!(cm.is_default());
+        assert!(cm.show_new);
+        assert!(!cm.show_new_on_items);
+        assert!(cm.show_open_in_new_tab);
+        assert!(cm.show_pin);
+        assert!(cm.show_duplicate);
+        assert!(cm.show_copy_path);
+        assert!(cm.show_compare);
+        assert!(cm.show_archives);
+        assert!(cm.show_terminal);
+        assert!(cm.show_reveal);
+        assert!(cm.show_selection_tools);
+        assert!(cm.show_refresh);
+        assert!(cm.show_sort);
+        assert!(cm.show_properties);
+
+        let unknown: Settings = serde_json::from_str(r#"{"context_menu":{"style":"Future","show_pin":false}}"#).unwrap();
+        assert_eq!(unknown.context_menu.style, ContextMenuStyle::Compact);
+        assert!(!unknown.context_menu.show_pin);
+        assert!(!unknown.context_menu.show_new_on_items);
+        assert!(unknown.context_menu.show_new);
+        assert!(!unknown.context_menu.is_default());
+
+        let custom = Settings {
+            context_menu: ContextMenuConfig {
+                style: ContextMenuStyle::Classic,
+                show_new: false,
+                show_new_on_items: true,
+                show_duplicate: false,
+                show_terminal: false,
+                show_properties: false,
+                ..ContextMenuConfig::default()
+            },
+            ..Settings::default()
+        };
+        assert!(!custom.context_menu.is_default());
+        let encoded = serde_json::to_string(&custom).unwrap();
+        let decoded: Settings = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.context_menu, custom.context_menu);
     }
 }

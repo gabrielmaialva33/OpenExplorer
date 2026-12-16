@@ -5006,6 +5006,8 @@ mod tests {
             Act::RevealInOs => GuiOnly("opens the OS file manager to highlight a local item"),
             Act::SelectAll | Act::InvertSelection => GuiOnly("changes selection in the active file pane"),
             Act::Refresh => GuiOnly("reloads the active pane on screen"),
+            Act::NewFromTemplate => GuiOnly("creates a file from an OS-registered desktop template with inline rename; the CLI creates files with `touch` or `copy`"),
+            Act::CustomizeMenu => GuiOnly("opens the Options dialog to customize the right-click context menu"),
         }
     }
 

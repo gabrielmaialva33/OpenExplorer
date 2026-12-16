@@ -72,6 +72,7 @@ mod scrollbars;
 mod seafile;
 mod servers;
 mod services;
+mod shell_new;
 mod sync;
 mod sync_ui;
 mod sysicons;
@@ -253,6 +254,20 @@ enum Msg {
     WebpSaved { seq: u64, path: PathBuf, result: Result<(), String> },
     /// Background WebP (+ optional PNG fallback) encoding completed for clipboard copy.
     WebpReadyForCopy { seq: u64, result: Result<(Vec<u8>, Option<Vec<u8>>), String> },
+    /// OS-registered "New" file templates discovered off the UI thread at startup.
+    ShellNewLoaded(Vec<shell_new::NewTemplate>),
+    /// Background creation of a local file from an OS-registered template finished.
+    TemplateCreated { pane: usize, loc: Location, result: Result<shell_new::CreatedTemplate, String> },
+}
+
+/// Which submenu inside the pane right-click context menu is currently open, if any.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContextSub {
+    New,
+    Sort,
+    Extract,
+    More,
+    MoreNew,
 }
 
 /// Which part of a listing a [`Msg::Listed`] is.
@@ -285,6 +300,10 @@ struct State {
     more_menu_open: bool,
     /// Which pane's view-mode dropdown menu is currently open, if any.
     view_mode_menu: Option<usize>,
+    /// Which pane's `+ New` toolbar dropdown menu is currently open, if any.
+    pane_new_menu: Option<usize>,
+    /// Which pane's `Sort` toolbar dropdown menu is currently open, if any.
+    pane_sort_menu: Option<usize>,
     /// Which pane's Drive search scope dropdown is currently open, if any.
     search_scope_menu: Option<usize>,
     /// Selected Drive search scope per pane.
@@ -314,8 +333,12 @@ struct State {
     show_tree: [bool; MAX_PANES],
     /// The context menu: the pane it was opened in and where.
     menu: Option<(usize, rune::PointerPress)>,
+    /// Which submenu inside `menu` is currently open, if any.
+    menu_sub: Option<ContextSub>,
     /// Cached disabled reason for archive extraction when `menu` opened on a local archive.
     menu_extract_disabled_reason: Option<String>,
+    /// OS-registered "New" file templates (seeded with a `.txt` fallback, refreshed off-thread).
+    shell_new_templates: Vec<shell_new::NewTemplate>,
     /// The tree's right-click menu: pane, node, whether it's open, whether it's empty, and where.
     tree_menu: Option<(usize, tree::Node, bool, bool, rune::PointerPress)>,
     /// Folders being renamed that a pane or a tab is in: the folder they're in, the folder and
@@ -865,6 +888,8 @@ impl State {
             view_menu_open: false,
             more_menu_open: false,
             view_mode_menu: None,
+            pane_new_menu: None,
+            pane_sort_menu: None,
             search_scope_menu: None,
             search_scope: [model::DriveSearchScope::Here; MAX_PANES],
             drive_search_warnings: Default::default(),
@@ -881,7 +906,9 @@ impl State {
             tabs: std::array::from_fn(|_| tabs::PaneTabs::initial()),
             show_tree: [true; MAX_PANES],
             menu: None,
+            menu_sub: None,
             menu_extract_disabled_reason: None,
+            shell_new_templates: Vec::new(),
             tree_menu: None,
             renamed: Vec::new(),
             lasso: None,
@@ -1294,6 +1321,12 @@ impl State {
         if self.view_mode_menu == Some(p) {
             self.view_mode_menu = None;
         }
+        if self.pane_new_menu == Some(p) {
+            self.pane_new_menu = None;
+        }
+        if self.pane_sort_menu == Some(p) {
+            self.pane_sort_menu = None;
+        }
         if self.search_scope_menu == Some(p) {
             self.search_scope_menu = None;
         }
@@ -1448,6 +1481,8 @@ fn init() -> State {
         view_menu_open: false,
         more_menu_open: false,
         view_mode_menu: None,
+        pane_new_menu: None,
+        pane_sort_menu: None,
         search_scope_menu: None,
         search_scope: [model::DriveSearchScope::Here; MAX_PANES],
         drive_search_warnings: Default::default(),
@@ -1469,7 +1504,9 @@ fn init() -> State {
         tabs: std::array::from_fn(|_| tabs::PaneTabs::initial()),
         show_tree: [true; MAX_PANES],
         menu: None,
+        menu_sub: None,
         menu_extract_disabled_reason: None,
+        shell_new_templates: vec![shell_new::fallback_text_template(t!("shell_new.text_document"))],
         tree_menu: None,
         renamed: Vec::new(),
         lasso: None,
@@ -1648,10 +1685,17 @@ fn init() -> State {
     state
 }
 
+fn shell_new_icon_keys(templates: &[shell_new::NewTemplate]) -> impl Iterator<Item = sysicons::IconKey> + '_ {
+    templates.iter().filter(|t| !t.ext.is_empty()).map(|t| sysicons::IconKey::Ext(t.ext.clone()))
+}
+
 fn setup(s: &mut State, waker: Waker) {
     #[cfg(windows)]
     preview_office::register_windows_backend(win_preview::attach_office_host);
-    let fixed = tree::fixed_icons(&s.places, &s.local_drives).into_iter().chain(sysicons::home_key());
+    let fixed = tree::fixed_icons(&s.places, &s.local_drives)
+        .into_iter()
+        .chain(sysicons::home_key())
+        .chain(shell_new_icon_keys(&s.shell_new_templates));
     s.icons.start(rune::ImageCache::new(waker.clone()), s.outbox.clone(), waker.clone(), fixed);
     s.previews.start(rune::ImageCache::new(waker.clone()));
     s.thumbs.start(rune::ImageCache::new(waker.clone()), waker.clone());
@@ -1700,6 +1744,13 @@ fn setup(s: &mut State, waker: Waker) {
     }
     // Disks mounted or removed while the app runs show in Este Computador at once.
     if !rune::is_headless() {
+        if !cfg!(test) && !in_scene() {
+            let default_text_label = t!("shell_new.text_document").to_string();
+            background(s, move |emit| {
+                let templates = shell_new::discover_templates(&default_text_label);
+                emit(Msg::ShellNewLoaded(templates));
+            });
+        }
         tree::read_drive_names(s);
         tree::read_space(s);
         // The bars of the cloud accounts in the tree.
@@ -2146,7 +2197,12 @@ fn main_memory_warning(s: &mut State, _: &mut Tx) -> bool {
     if s.is_placeholder {
         return false;
     }
-    let keep = s.panes.iter().flat_map(|p| sysicons::keys_of(&p.entries, &p.loc)).collect();
+    let keep = s
+        .panes
+        .iter()
+        .flat_map(|p| sysicons::keys_of(&p.entries, &p.loc))
+        .chain(shell_new_icon_keys(&s.shell_new_templates))
+        .collect();
     s.icons.trim_memory(keep);
     let keep_thumbs = s.thumbs.active_keys();
     s.thumbs.trim(&keep_thumbs);
@@ -2528,6 +2584,44 @@ fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed: &mut bool
                     }
                 }
             }
+            Err(e) => {
+                if pane < MAX_PANES {
+                    s.panes[pane].rename_after_reveal = false;
+                }
+                fail(s, e);
+            }
+        },
+        Msg::ShellNewLoaded(templates) => {
+            s.shell_new_templates = templates;
+            let fixed = tree::fixed_icons(&s.places, &s.local_drives)
+                .into_iter()
+                .chain(sysicons::home_key())
+                .chain(shell_new_icon_keys(&s.shell_new_templates));
+            s.icons.refix(fixed, []);
+        }
+        Msg::TemplateCreated { pane, loc, result } => match result {
+            Ok(created) => {
+                changed_here(s, std::slice::from_ref(&loc));
+                if let Some(name) = created.name {
+                    s.status = tr!("actions.file_shown_name_created", shown_name = &name);
+                    if pane < MAX_PANES && s.panes[pane].loc == loc {
+                        refresh(s, pane);
+                        s.panes[pane].reveal = Some((name.clone(), name));
+                        s.panes[pane].rename_after_reveal = created.should_rename;
+                    }
+                    for q in 0..MAX_PANES {
+                        if q != pane && s.panes[q].loc == loc {
+                            refresh(s, q);
+                        }
+                    }
+                } else {
+                    for q in 0..MAX_PANES {
+                        if s.panes[q].loc == loc {
+                            refresh(s, q);
+                        }
+                    }
+                }
+            }
             Err(e) => fail(s, e),
         },
         Msg::Update(ans) => match ans {
@@ -2852,14 +2946,21 @@ fn bring_into_view(s: &mut State, p: usize, tx: &mut Tx) -> bool {
     let pane = &mut s.panes[p];
     if let Some((id, name)) = pane.reveal.clone() {
         if let Some(i) = pane.index_of(&id) {
+            let start_rename = std::mem::take(&mut pane.rename_after_reveal);
+            let entry_for_rename = start_rename.then(|| pane.entries[i].clone());
             pane.reveal = None;
             pane.selected = [id.clone()].into();
             pane.cursor = Some(id.clone());
             pane.anchor = Some(id.clone());
             reveal(s, p, i, &id, tx);
+            if let Some(entry) = entry_for_rename {
+                s.name_edit = actions::name_field(&entry);
+                s.renaming = Some((p, entry));
+            }
             changed = true;
         } else if !pane.loading {
             pane.reveal = None;
+            pane.rename_after_reveal = false;
             if pane.error.is_none() {
                 s.status = tr!("main.name_is_no_longer_in", name);
                 changed = true;
@@ -2927,8 +3028,10 @@ fn picker_window_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         // A menu of the view mode or of the search's scope closes first.
-        Key::Escape if s.view_mode_menu.is_some() || s.search_scope_menu.is_some() => {
+        Key::Escape if s.view_mode_menu.is_some() || s.pane_new_menu.is_some() || s.pane_sort_menu.is_some() || s.search_scope_menu.is_some() => {
             s.view_mode_menu = None;
+            s.pane_new_menu = None;
+            s.pane_sort_menu = None;
             s.search_scope_menu = None;
             true
         }
@@ -3202,6 +3305,8 @@ pub(crate) fn set_main_tab(s: &mut State, tab: MainTab) {
     s.view_menu_open = false;
     s.more_menu_open = false;
     s.view_mode_menu = None;
+    s.pane_new_menu = None;
+    s.pane_sort_menu = None;
     s.search_scope_menu = None;
     if tab == MainTab::Accounts {
         ensure_all_quotas(s);
@@ -3215,6 +3320,8 @@ pub(crate) fn set_pane_layout(s: &mut State, layout: settings::PaneLayout) {
     s.settings.save();
     s.view_menu_open = false;
     s.view_mode_menu = None;
+    s.pane_new_menu = None;
+    s.pane_sort_menu = None;
     s.search_scope_menu = None;
     s.menu = None;
     s.tree_menu = None;
@@ -4959,6 +5066,11 @@ fn menu_from_keys(s: &mut State, p: usize, tx: &mut Tx) {
 }
 
 fn set_sort(s: &mut State, p: usize, col: SortCol) {
+    let next = if s.panes[p].sort.0 == col { (col, !s.panes[p].sort.1) } else { (col, true) };
+    set_sort_exact(s, p, next.0, next.1);
+}
+
+pub(crate) fn set_sort_exact(s: &mut State, p: usize, col: SortCol, asc: bool) {
     s.kbd_sel[p].stop();
     let animate = s.settings.selection_animated() && !s.panes[p].entries.is_empty();
     let (old_indices, vis_start, vis_end) = if animate {
@@ -4978,7 +5090,7 @@ fn set_sort(s: &mut State, p: usize, col: SortCol) {
         (HashMap::new(), 0, 0)
     };
     let pane = &mut s.panes[p];
-    pane.sort = if pane.sort.0 == col { (col, !pane.sort.1) } else { (col, true) };
+    pane.sort = (col, asc);
     pane.sort_entries();
     if animate && !old_indices.is_empty() {
         let end = vis_end.min(pane.entries.len());
@@ -7306,6 +7418,32 @@ fn main() {
                 view.at_end = true;
                 s.dialog = Some(actions::Dialog::Options(Box::new(view)));
             }),
+            ("options-context-menu", |s| {
+                let view = settings::OptionsView::open(settings::OptionsTab::ContextMenu, &s.settings);
+                s.dialog = Some(actions::Dialog::Options(Box::new(view)));
+            }),
+            // Geral scrolled to its end with the extractor found by itself: its row in full.
+            ("options-extractor-auto", |s| {
+                s.settings.archive_extractor = settings::ArchiveExtractor::Auto;
+                let mut view = settings::OptionsView::open(settings::OptionsTab::General, &s.settings);
+                view.at_end = true;
+                s.dialog = Some(actions::Dialog::Options(Box::new(view)));
+            }),
+            // Scrolled to its switches, two of them off.
+            ("options-context-menu-toggles", |s| {
+                s.settings.context_menu.show_compare = false;
+                s.settings.context_menu.show_terminal = false;
+                let mut view = settings::OptionsView::open(settings::OptionsTab::ContextMenu, &s.settings);
+                view.at_end = true;
+                s.dialog = Some(actions::Dialog::Options(Box::new(view)));
+            }),
+            ("options-context-menu-classic", |s| {
+                s.settings.context_menu.style = settings::ContextMenuStyle::Classic;
+                s.settings.context_menu.show_duplicate = false;
+                s.settings.context_menu.show_sort = false;
+                let view = settings::OptionsView::open(settings::OptionsTab::ContextMenu, &s.settings);
+                s.dialog = Some(actions::Dialog::Options(Box::new(view)));
+            }),
             ("options-experimental", |s| s.dialog = Some(actions::Dialog::Options(Box::new(settings::OptionsView::open(settings::OptionsTab::Experimental, &s.settings))))),
             // Opções › Geral at its end, where Sobre holds Licenças de terceiros.
             ("options-about", |s| about_scene(s, false, false)),
@@ -8009,11 +8147,66 @@ fn main() {
                 s.menu_extract_disabled_reason = None;
                 s.tree.version += 1;
             }),
+            ("context-archive-classic", |s| {
+                s.accounts.clear();
+                s.servers.list.clear();
+                s.bookmarks = Default::default();
+                s.missing_bookmarks.clear();
+                s.settings.context_menu.style = settings::ContextMenuStyle::Classic;
+                let root = std::env::temp_dir().join("openexplorer-scene-context-archive-classic");
+                let _ = std::fs::remove_dir_all(&root);
+                std::fs::create_dir_all(root.join("Desktop")).unwrap();
+                let work = root.join("Workspace");
+                std::fs::create_dir_all(work.join("Assets")).unwrap();
+                std::fs::write(work.join("release-bundle.zip"), b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0").unwrap();
+                std::fs::write(work.join("notes.txt"), b"hello").unwrap();
+                s.places = places::Places {
+                    desktop: Some((root.join("Desktop"), "Desktop".into())),
+                    desktop_also: Vec::new(),
+                    documents: None,
+                    pictures: None,
+                    user: Vec::new(),
+                    wsl: Vec::new(),
+                };
+                s.local_drives = vec![(root, model::DriveKind::Fixed)];
+                let loc = Location::Local(work);
+                s.panes[0].go(loc.clone());
+                s.panes[0].set_entries(Ok(vec![
+                    Entry { id: "Assets".into(), name: "Assets".into(), is_dir: true, size: None, modified: None, target: None, mime: None, md5: None, starred: false, drive_origin: None },
+                    Entry { id: "notes.txt".into(), name: "notes.txt".into(), is_dir: false, size: Some(5), modified: None, target: None, mime: Some("text/plain".into()), md5: None, starred: false, drive_origin: None },
+                    Entry { id: "release-bundle.zip".into(), name: "release-bundle.zip".into(), is_dir: false, size: Some(22), modified: None, target: None, mime: Some("application/zip".into()), md5: None, starred: false, drive_origin: None },
+                ]));
+                s.panes[0].selected = ["release-bundle.zip".to_string()].into();
+                s.panes[0].cursor = Some("release-bundle.zip".to_string());
+                s.panes[1].go(loc);
+                s.panes[1].set_entries(Ok(Vec::new()));
+                s.active = 0;
+                actions::open_context_menu(s, 0, rune::PointerPress { x: 320.0, y: 150.0 });
+                s.menu_extract_disabled_reason = None;
+                s.tree.version += 1;
+            }),
             ("context-empty", |s| {
                 s.accounts.clear();
                 s.servers.list.clear();
                 s.bookmarks = Default::default();
                 s.missing_bookmarks.clear();
+                s.shell_new_templates = vec![
+                    shell_new::fallback_text_template(t!("shell_new.text_document")),
+                    shell_new::NewTemplate {
+                        id: "mock:bmp".into(),
+                        label: "Bitmap Image".into(),
+                        ext: "bmp".into(),
+                        kind: shell_new::TemplateKind::NullFile,
+                        dont_rename: false,
+                    },
+                    shell_new::NewTemplate {
+                        id: "mock:zip".into(),
+                        label: "Compressed (zipped) Folder".into(),
+                        ext: "zip".into(),
+                        kind: shell_new::TemplateKind::Data(b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".to_vec()),
+                        dont_rename: false,
+                    },
+                ];
                 let root = std::env::temp_dir().join("openexplorer-scene-context-empty");
                 let _ = std::fs::remove_dir_all(&root);
                 std::fs::create_dir_all(root.join("Desktop")).unwrap();
@@ -8039,7 +8232,60 @@ fn main() {
                 s.panes[1].go(loc);
                 s.panes[1].set_entries(Ok(Vec::new()));
                 s.active = 0;
-                s.menu = Some((0, rune::PointerPress { x: 320.0, y: 170.0 }));
+                s.menu = Some((0, rune::PointerPress { x: 240.0, y: 170.0 }));
+                s.menu_sub = Some(ContextSub::New);
+                s.tree.version += 1;
+            }),
+            ("pane-command-bar", |s| {
+                s.accounts.clear();
+                s.servers.list.clear();
+                s.bookmarks = Default::default();
+                s.missing_bookmarks.clear();
+                s.shell_new_templates = vec![
+                    shell_new::fallback_text_template(t!("shell_new.text_document")),
+                    shell_new::NewTemplate {
+                        id: "mock:bmp".into(),
+                        label: "Bitmap Image".into(),
+                        ext: "bmp".into(),
+                        kind: shell_new::TemplateKind::NullFile,
+                        dont_rename: false,
+                    },
+                    shell_new::NewTemplate {
+                        id: "mock:zip".into(),
+                        label: "Compressed (zipped) Folder".into(),
+                        ext: "zip".into(),
+                        kind: shell_new::TemplateKind::Data(b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".to_vec()),
+                        dont_rename: false,
+                    },
+                ];
+                let root = std::env::temp_dir().join("openexplorer-scene-pane-command-bar");
+                let _ = std::fs::remove_dir_all(&root);
+                std::fs::create_dir_all(root.join("Desktop")).unwrap();
+                let work = root.join("Workspace");
+                std::fs::create_dir_all(work.join("Projects")).unwrap();
+                std::fs::write(work.join("notes.txt"), b"hello").unwrap();
+                std::fs::write(work.join("report.pdf"), b"%PDF-1.4").unwrap();
+                s.places = places::Places {
+                    desktop: Some((root.join("Desktop"), "Desktop".into())),
+                    desktop_also: Vec::new(),
+                    documents: None,
+                    pictures: None,
+                    user: Vec::new(),
+                    wsl: Vec::new(),
+                };
+                s.local_drives = vec![(root, model::DriveKind::Fixed)];
+                let loc = Location::Local(work);
+                s.panes[0].go(loc.clone());
+                s.panes[0].set_entries(Ok(vec![
+                    Entry { id: "Projects".into(), name: "Projects".into(), is_dir: true, size: None, modified: None, target: None, mime: None, md5: None, starred: false, drive_origin: None },
+                    Entry { id: "notes.txt".into(), name: "notes.txt".into(), is_dir: false, size: Some(5), modified: None, target: None, mime: Some("text/plain".into()), md5: None, starred: false, drive_origin: None },
+                    Entry { id: "report.pdf".into(), name: "report.pdf".into(), is_dir: false, size: Some(8), modified: None, target: None, mime: Some("application/pdf".into()), md5: None, starred: false, drive_origin: None },
+                ]));
+                s.panes[0].selected = ["notes.txt".to_string()].into();
+                s.panes[0].cursor = Some("notes.txt".to_string());
+                s.panes[1].go(loc);
+                s.panes[1].set_entries(Ok(Vec::new()));
+                s.active = 0;
                 s.tree.version += 1;
             }),
         ],
@@ -14159,15 +14405,14 @@ mod tests {
         let enabled_item = find_compare(&rt.elements()).expect("Compare item in context menu");
         assert!(!enabled_item.disabled, "Compare must be enabled for two comparable files");
 
-        // Switch selection to a folder -> Compare remains listed but disabled.
+        // Switch selection to a folder -> Compare is omitted when no valid pair exists.
         rt.update(|s, _| {
             s.panes[0].selected = ["Pasta".to_string()].into();
         });
         for _ in 0..3 {
             rt.frame(1.0 / 60.0);
         }
-        let disabled_item = find_compare(&rt.elements()).expect("Compare item remains in menu");
-        assert!(disabled_item.disabled, "Compare must be disabled for a folder selection");
+        assert!(find_compare(&rt.elements()).is_none(), "Compare must be omitted for a folder selection");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -14367,6 +14612,81 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join("openexplorer-preview-scene"));
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join("openexplorer-text-preview-scene"));
+    }
+
+    /// Opções › Menu de contexto: a press on a style's card picks that style, and the live
+    /// preview draws the menus over a file and over empty space again as the style and the
+    /// switches change.
+    #[test]
+    fn context_menu_style_cards_pick_the_style_and_the_preview_follows() {
+        let mut s = init();
+        s.dialog = Some(actions::Dialog::Options(Box::new(settings::OptionsView::open(settings::OptionsTab::ContextMenu, &s.settings))));
+        let mut rt = rune::Runtime::new(s, ui::view, (1280.0, 2600.0), rune::Env::new(false, 1.0));
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+        let menu = |rt: &mut rune::Runtime<State>| {
+            let mut out = None;
+            rt.update(|s, _| out = Some(s.settings.context_menu));
+            out.unwrap()
+        };
+        let shown = |rt: &rune::Runtime<State>, key: &str| rt.presented(key).is_some();
+        // A press, then frames enough for a line going out of the preview to be gone.
+        let press = |rt: &mut rune::Runtime<State>, key: &str| {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} missing"));
+            press_at(rt, x, y);
+            for _ in 0..60 {
+                rt.frame(1.0 / 60.0);
+            }
+        };
+        assert_eq!(menu(&mut rt).style, settings::ContextMenuStyle::Compact);
+        assert!(shown(&rt, "ctx-pv-file-bar"), "the Compact preview leads with its icon bar");
+        assert!(!shown(&rt, "ctx-pv-file-cut"), "Compact has no Cut row");
+
+        press(&mut rt, "opt-ctx-style-Classic");
+        assert_eq!(menu(&mut rt).style, settings::ContextMenuStyle::Classic);
+        assert!(!shown(&rt, "ctx-pv-file-bar"), "Classic has no icon bar");
+        assert!(shown(&rt, "ctx-pv-file-cut") && shown(&rt, "ctx-pv-file-delete"), "Classic lists Cut … Delete");
+
+        // A switch takes its line out of the preview, and puts it back.
+        for (switch, line) in [("sw-opt-ctx-duplicate", "ctx-pv-file-duplicate"), ("sw-opt-ctx-sort", "ctx-pv-empty-sort"), ("sw-opt-ctx-properties", "ctx-pv-empty-properties")] {
+            assert!(shown(&rt, line), "{line} shows while {switch} is on");
+            press(&mut rt, switch);
+            assert!(!shown(&rt, line), "{line} goes with {switch} off");
+            press(&mut rt, switch);
+            assert!(shown(&rt, line), "{line} comes back with {switch} on");
+        }
+        let cm = menu(&mut rt);
+        assert!(cm.show_duplicate && cm.show_sort && cm.show_properties, "each switch flipped twice: {cm:?}");
+
+        press(&mut rt, "opt-ctx-style-Compact");
+        assert_eq!(menu(&mut rt).style, settings::ContextMenuStyle::Compact);
+        assert!(shown(&rt, "ctx-pv-file-bar") && !shown(&rt, "ctx-pv-file-cut"));
+    }
+
+    /// The preview over a file: Mais ações holds what goes under it only when more than one
+    /// such line is on, the one alone showing in the menu itself; lines between groups never
+    /// double or end the menu.
+    #[test]
+    fn context_menu_preview_folds_more_actions_as_the_real_menu() {
+        let keys = |cm: &settings::ContextMenuConfig, empty: bool| {
+            let rows = if empty { ui::ctx_preview_empty(cm) } else { ui::ctx_preview_file(cm) };
+            ui::mini_rows_normalized(rows)
+        };
+        let mut cm = settings::ContextMenuConfig::default();
+        assert!(keys(&cm, false).contains(&"more"));
+        cm.show_selection_tools = false;
+        cm.show_reveal = false;
+        assert_eq!(keys(&cm, false).iter().filter(|k| ["more", "refresh"].contains(k)).copied().collect::<Vec<_>>(), ["refresh"], "Refresh alone shows flat");
+        cm.show_refresh = false;
+        cm.show_duplicate = false;
+        cm.show_copy_path = false;
+        cm.show_compare = false;
+        cm.show_archives = false;
+        cm.show_properties = false;
+        assert_eq!(keys(&cm, false), ["bar", "|", "open"], "nothing but the bar and Open");
+        let none = settings::ContextMenuConfig { show_new: false, show_sort: false, show_refresh: false, show_pin: false, show_copy_path: false, show_selection_tools: false, show_terminal: false, show_reveal: false, show_properties: false, ..Default::default() };
+        assert_eq!(keys(&none, true), ["paste"], "Paste alone, no stray lines");
     }
 
     #[test]
@@ -14816,6 +15136,97 @@ mod tests {
                 assert!(matches!(spot, Spot::Refused(None)), "expected silent Refused(None) for {:?}", node.id);
             }
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn instant_new_folder_creates_unique_and_enters_inline_rename() {
+        let root = std::env::temp_dir().join("openexplorer-main-instant-new-folder");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut s = init();
+        let mut tx = Tx::default();
+        s.panes[0].go(Location::Local(root.clone()));
+        s.panes[0].load_now(&s.mock, false);
+
+        actions::ask_new_folder(&mut s, 0, &mut tx);
+        assert!(s.dialog.is_none(), "local pane should create folder inline without modal dialog");
+        let first_name = t!("common.new_folder").to_string();
+        assert!(root.join(&first_name).is_dir());
+        assert!(s.panes[0].rename_after_reveal);
+
+        assert!(bring_into_view(&mut s, 0, &mut tx));
+        assert!(!s.panes[0].rename_after_reveal);
+        assert_eq!(s.panes[0].cursor.as_deref(), Some(first_name.as_str()));
+        assert!(matches!(&s.renaming, Some((0, e)) if e.name == first_name && e.is_dir));
+        assert_eq!(s.name_edit.text, first_name);
+        s.renaming = None;
+
+        // Second call avoids collision using `ops::unique_in` without overwriting the first folder.
+        let expected_second = ops::unique_in(&root, &first_name)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_ne!(expected_second, first_name);
+        actions::ask_new_folder(&mut s, 0, &mut tx);
+        assert!(root.join(&expected_second).is_dir());
+        assert!(bring_into_view(&mut s, 0, &mut tx));
+        assert!(matches!(&s.renaming, Some((0, e)) if e.name == expected_second));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn template_created_message_reveals_and_honors_should_rename() {
+        let root = std::env::temp_dir().join("openexplorer-main-template-created");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut s = init();
+        let mut tx = Tx::default();
+        let loc = Location::Local(root.clone());
+        s.panes[0].go(loc.clone());
+        s.panes[0].load_now(&s.mock, false);
+
+        let f1 = root.join("New Text Document.txt");
+        std::fs::write(&f1, b"").unwrap();
+        s.outbox
+            .send(Msg::TemplateCreated {
+                pane: 0,
+                loc: loc.clone(),
+                result: Ok(shell_new::CreatedTemplate {
+                    path: Some(f1),
+                    name: Some("New Text Document.txt".into()),
+                    should_rename: true,
+                }),
+            })
+            .unwrap();
+        poll(&mut s, 0.1, &mut tx);
+        assert!(matches!(&s.renaming, Some((0, e)) if e.name == "New Text Document.txt"));
+        assert_eq!(s.name_edit.text, "New Text Document.txt");
+        // Only the stem before `.txt` is selected.
+        assert_eq!(s.name_edit.selected(), "New Text Document");
+        s.renaming = None;
+
+        let f2 = root.join("KeepName.zip");
+        std::fs::write(&f2, b"").unwrap();
+        s.outbox
+            .send(Msg::TemplateCreated {
+                pane: 0,
+                loc,
+                result: Ok(shell_new::CreatedTemplate {
+                    path: Some(f2),
+                    name: Some("KeepName.zip".into()),
+                    should_rename: false,
+                }),
+            })
+            .unwrap();
+        poll(&mut s, 0.1, &mut tx);
+        assert!(s.renaming.is_none(), "dont_rename template should select without inline rename");
+        assert_eq!(s.panes[0].cursor.as_deref(), Some("KeepName.zip"));
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }
