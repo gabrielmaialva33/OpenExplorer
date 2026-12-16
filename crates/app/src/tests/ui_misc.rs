@@ -1,0 +1,910 @@
+use super::*;
+
+/// A close the app asked for, whose `on_close` comes after Adicionar conta opened a new
+/// form, keeps that form; the window's own close button drops it.
+#[test]
+fn account_close_keeps_a_form_opened_since() {
+    let mut s = init();
+    s.account_aux.closes = 1;
+    s.account_form = Some(Box::new(servers::Form::new()));
+    s.account_window_closed();
+    assert!(s.account_form.is_some() && s.account_aux.closes == 0);
+    s.account_window_closed();
+    assert!(s.account_form.is_none());
+}
+
+/// Closing the window asks only while a transfer runs, over the dialog open, which stays;
+/// a second close goes through and stops the transfers, and the question goes away by
+/// itself once they end.
+#[test]
+fn closing_asks_only_while_transfers_run() {
+    let _one_at_a_time = restart_tests();
+    let mut s = init();
+    assert_eq!(actions::close_requested(&mut s), rune::CloseResponse::Close);
+    let end = || transfers::End::local(std::path::Path::new(r"C:\x"));
+    let batch = transfers::queue(&mut s.transfers, None, transfers::Op::Copy, [(end(), end())]);
+    s.dialog = Some(actions::Dialog::EmptyTrash { email: "ana@gmail.com".into() });
+    assert_eq!(actions::close_requested(&mut s), rune::CloseResponse::Defer);
+    assert!(s.quit_asked && matches!(s.dialog, Some(actions::Dialog::EmptyTrash { .. })));
+    assert!(!actions::quit_question_done(&mut s) && s.quit_asked);
+    actions::keep_running(&mut s);
+    assert!(!s.quit_asked && matches!(s.dialog, Some(actions::Dialog::EmptyTrash { .. })));
+
+    assert_eq!(actions::close_requested(&mut s), rune::CloseResponse::Defer);
+    assert_eq!(actions::close_requested(&mut s), rune::CloseResponse::Close);
+    assert!(!s.quit_asked && !actions::transfers_running(&s));
+    drop(batch);
+
+    let other = transfers::queue(&mut s.transfers, None, transfers::Op::Copy, [(end(), end())]);
+    assert_eq!(actions::close_requested(&mut s), rune::CloseResponse::Defer);
+    drop(other);
+    assert!(actions::quit_question_done(&mut s) && !s.quit_asked);
+    assert_eq!(actions::close_requested(&mut s), rune::CloseResponse::Close);
+
+    // Reiniciar put off by a transfer asks the same question; once the transfer ends by itself
+    // and the question goes, a later plain close doesn't open the app again.
+    let last = transfers::queue(&mut s.transfers, None, transfers::Op::Copy, [(end(), end())]);
+    actions::restart(&mut s, &mut Tx::default());
+    assert!(s.quit_asked && actions::restarting());
+    drop(last);
+    assert!(actions::quit_question_done(&mut s) && !actions::restarting());
+}
+
+#[test]
+fn quitting_the_app_asks_like_closing() {
+    let _one_at_a_time = restart_tests();
+    let mut s = init();
+    let mut tx = Tx::default();
+    assert_eq!(actions::quit_requested(&mut s, &mut tx), rune::QuitResponse::Quit);
+    let end = || transfers::End::local(std::path::Path::new(r"C:\x"));
+    let batch = transfers::queue(&mut s.transfers, None, transfers::Op::Copy, [(end(), end())]);
+    assert_eq!(actions::quit_requested(&mut s, &mut tx), rune::QuitResponse::Defer);
+    assert!(s.quit_asked && s.quit_app);
+    actions::keep_running(&mut s);
+    assert!(!s.quit_asked && !s.quit_app);
+
+    // Asked by a quit, answered with Fechar mesmo assim: the transfers stop.
+    assert_eq!(actions::quit_requested(&mut s, &mut tx), rune::QuitResponse::Defer);
+    actions::quit_anyway(&mut s, &mut tx);
+    assert!(!s.quit_asked && !s.quit_app && !actions::transfers_running(&s));
+    drop(batch);
+
+    // A quit asked again while the question shows quits; a window's close asking after a
+    // quit did is a close again.
+    let other = transfers::queue(&mut s.transfers, None, transfers::Op::Copy, [(end(), end())]);
+    assert_eq!(actions::quit_requested(&mut s, &mut tx), rune::QuitResponse::Defer);
+    assert_eq!(actions::close_requested(&mut s), rune::CloseResponse::Close);
+    assert!(!s.quit_app);
+    drop(other);
+    let last = transfers::queue(&mut s.transfers, None, transfers::Op::Copy, [(end(), end())]);
+    assert_eq!(actions::quit_requested(&mut s, &mut tx), rune::QuitResponse::Defer);
+    assert_eq!(actions::quit_requested(&mut s, &mut tx), rune::QuitResponse::Quit);
+    assert!(!s.quit_asked && !s.quit_app && !actions::transfers_running(&s));
+    drop(last);
+
+    // ⌘Q while Reiniciar asks quits, and the app doesn't open again.
+    let again = transfers::queue(&mut s.transfers, None, transfers::Op::Copy, [(end(), end())]);
+    actions::restart(&mut s, &mut tx);
+    assert!(s.quit_asked && actions::restarting());
+    assert_eq!(actions::quit_requested(&mut s, &mut tx), rune::QuitResponse::Quit);
+    assert!(!s.quit_asked && !actions::restarting());
+    drop(again);
+}
+
+#[test]
+fn runes_words_in_portuguese() {
+    // Tests run in Portuguese (`openexplorer_i18n`); English keeps Rune's own words.
+    assert_eq!(rune_labels(rune::Label::Cut).as_deref(), Some("Recortar"));
+    assert_eq!(rune_labels_on(rune::Label::SelectAll, false).as_deref(), Some("Selecionar tudo"));
+    // macOS writes its menu items in title case.
+    assert_eq!(rune_labels_on(rune::Label::SelectAll, true).as_deref(), Some("Selecionar Tudo"));
+    assert_eq!(rune_labels_on(rune::Label::HideOthers, true).as_deref(), Some("Ocultar Outros"));
+    assert_eq!(rune_labels(rune::Label::Quit("Open Explorer")).as_deref(), Some("Encerrar Open Explorer"));
+    assert_eq!(rune_labels(rune::Label::MoreNestedLines(3)).as_deref(), Some("mais 3 linhas aninhadas"));
+    assert_eq!(rune_labels(rune::Label::Language("pt-BR")), None);
+    assert_eq!(rune_labels(rune::Label::Clear).as_deref(), Some("Limpar"));
+    assert_eq!(rune_labels(rune::Label::Search(Some("Downloads"))).as_deref(), Some("Pesquisar em Downloads"));
+    assert_eq!(rune_labels(rune::Label::Key("Space")).as_deref(), Some("Espaço"));
+    // Words printed on the keys themselves stay.
+    assert_eq!(rune_labels(rune::Label::Key("Ctrl")), None);
+    assert_eq!(rune_labels(rune::Label::Key("Page Up")), None);
+}
+
+/// New folder on this computer's disks stops a name at Windows' 255 characters; a Google
+/// Drive folder keeps what's typed, for Drive to judge.
+#[test]
+fn a_new_folders_name_stops_at_windows_limit_on_disk() {
+    let typed = |loc: Location| {
+        let mut s = init();
+        s.name_edit = rune::TextEdit::new("");
+        s.dialog = Some(actions::Dialog::NewFolder { pane: 0, loc, error: None });
+        let mut rt = rune::Runtime::new(s, ui::view, (1400.0, 900.0), rune::Env::new(false, 1.0));
+        rt.window_focus(true);
+        for _ in 0..4 {
+            rt.frame(0.016);
+        }
+        rt.key(rune::KeyEvent::from(Key::Text("a".repeat(300))));
+        rt.frame(0.016);
+        let mut n = 0;
+        rt.update(|s, _| n = s.name_edit.text.chars().count());
+        n
+    };
+    let disk = typed(Location::Local(PathBuf::from(r"C:\")));
+    assert_eq!(disk, if cfg!(windows) { 255 } else { 300 });
+    assert_eq!(typed(Location::Drive { email: "a@example.com".into(), space: Space::MyDrive, path: Vec::new() }), 300);
+}
+
+/// Tab to Cancel in Delete and Enter cancels: Enter presses the focused button, as on
+/// Windows, and not the dialog's default one (Delete).
+#[test]
+fn enter_on_cancel_in_delete_cancels() {
+    let mut s = init();
+    let loc = Location::Local(PathBuf::from(r"C:\no-such-folder-of-open-explorer-tests"));
+    let item = Entry { id: "a.txt".into(), name: "a.txt".into(), is_dir: false, size: Some(1), modified: None, target: None, mime: None, md5: None, starred: false, drive_origin: None };
+    s.panes[0].loc = loc.clone();
+    s.panes[0].entries = vec![item.clone()];
+    s.dialog = Some(actions::Dialog::Delete { pane: 0, loc, items: vec![item] });
+    let mut rt = rune::Runtime::new(s, ui::view, (1400.0, 900.0), rune::Env::new(false, 1.0));
+    rt.window_focus(true);
+    for _ in 0..4 {
+        rt.frame(0.016);
+    }
+    let cancel = t!("common.cancel");
+    let focused = |rt: &rune::Runtime<State>| rt.elements().iter().find(|e| e.focused && !e.exiting).and_then(|e| e.label.clone());
+    for _ in 0..8 {
+        if focused(&rt).as_deref() == Some(cancel) {
+            break;
+        }
+        rt.key(rune::KeyEvent::from(Key::Tab));
+        rt.frame(0.016);
+    }
+    assert_eq!(focused(&rt).as_deref(), Some(cancel));
+    let mut before = String::new();
+    rt.update(|s, _| before = s.status.clone());
+    rt.key(rune::KeyEvent::from(Key::Enter));
+    for _ in 0..4 {
+        rt.frame(0.016);
+    }
+    let (mut open, mut after) = (true, String::new());
+    rt.update(|s, _| {
+        open = s.dialog.is_some();
+        after = s.status.clone();
+    });
+    assert!(!open, "Cancel closes the dialog");
+    // Delete would say the items are going to the Recycle Bin.
+    assert_eq!(after, before, "nothing was deleted");
+}
+
+/// Opções lists the languages in a drop-down that opens over the dialog: Automático, then
+/// each language in its own words, the current one checked. (Choosing one saves settings.json,
+/// so it isn't pressed here.)
+#[test]
+fn options_list_the_languages() {
+    let mut s = init();
+    let view = settings::OptionsView::open(settings::OptionsTab::General, &s.settings);
+    s.dialog = Some(actions::Dialog::Options(Box::new(view)));
+    let mut rt = rune::Runtime::new(s, ui::view, (1400.0, 900.0), rune::Env::new(false, 1.0));
+    rt.frame(0.016);
+    let place = |rt: &rune::Runtime<State>, key: &str| rt.elements().iter().position(|e| !e.exiting && e.key.as_deref() == Some(key));
+    assert!(place(&rt, "language-menu").is_none());
+    let r = rt.elements()[place(&rt, "language-trigger").expect("the language field")].rect;
+    let (x, y) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    for _ in 0..4 {
+        rt.frame(0.016);
+    }
+    let all = rt.elements();
+    let menu = place(&rt, "language-menu").expect("the open list");
+    let offers: Vec<&str> = all.iter().filter(|e| e.parent.and_then(|option| all[option].parent) == Some(menu)).filter_map(|e| e.text.as_deref()).collect();
+    assert_eq!(offers, ["Automático", "English", "Português"]);
+    // Each option is found by its label, so no two languages may share one.
+    let labels: Vec<&str> = settings::Language::all().map(settings::Language::label).collect();
+    assert!(labels.iter().enumerate().all(|(i, l)| !labels[..i].contains(l)), "{labels:?}");
+}
+
+/// The address field's right-click menu is the app's own while it is edited, not the
+/// system's: Recortar and Copiar only with a selection, Selecionar tudo; the field keeps
+/// what was typed while it shows, and gets the keyboard back once it closes, by a pick or
+/// by Esc.
+#[test]
+fn the_address_fields_menu_is_the_apps() {
+    let mut s = init();
+    actions::edit_address(&mut s, 1);
+    let mut edit = rune::TextEdit::new(r"C:\Windows\Fonts");
+    edit.focused = true;
+    s.address[1] = Some(edit);
+    let mut rt = rune::Runtime::new(s, ui::view, (1600.0, 1000.0), rune::Env::new(false, 1.0));
+    let frames = |rt: &mut rune::Runtime<State>| {
+        for _ in 0..4 {
+            rt.frame(0.016);
+        }
+    };
+    frames(&mut rt);
+    let open = |rt: &mut rune::Runtime<State>| {
+        let (x, y) = rt.find(&ui::address_key(1)).expect("the address field");
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        frames(rt);
+    };
+    // What the field and its menu are: the menu open, the field still there after the
+    // check that closes it once the keyboard leaves, its text, what is selected, and
+    // whether it has the keyboard.
+    let state = |rt: &mut rune::Runtime<State>| {
+        let mut out = (false, None);
+        rt.update(|s, tx| {
+            super::bring_into_view(s, 1, tx);
+            out = (s.address_field_menu.is_some(), s.address[1].as_ref().map(|e| (e.text.clone(), e.selected().to_string(), e.focused)));
+        });
+        out
+    };
+    let row = |rt: &rune::Runtime<State>, label: &str| -> Option<(f32, f32)> {
+        let r = rt.elements().into_iter().find(|e| !e.exiting && e.text.as_deref() == Some(label))?.rect;
+        Some((r[0] + r[2] / 2.0, r[1] + r[3] / 2.0))
+    };
+    let path = r"C:\Windows\Fonts".to_string();
+
+    // Nothing selected: the menu is the app's, its rows drawn in the window.
+    rt.update(|s, _| s.address[1].as_mut().unwrap().set_selection(0, 0));
+    open(&mut rt);
+    assert_eq!(state(&mut rt), (true, Some((path.clone(), String::new(), false))));
+    for label in [t!("ui.cut"), t!("common.copy"), t!("ui.paste"), t!("ui.paste_and_go"), t!("ui.select_all")] {
+        assert!(row(&rt, label).is_some(), "{label}");
+    }
+
+    // Selecionar tudo selects the address and hands the keyboard back.
+    let (x, y) = row(&rt, t!("ui.select_all")).unwrap();
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    frames(&mut rt);
+    assert_eq!(state(&mut rt), (false, Some((path.clone(), path.clone(), true))));
+
+    // Esc closes the menu and leaves the field as it was, with the keyboard.
+    open(&mut rt);
+    assert!(state(&mut rt).0);
+    rt.key(rune::KeyEvent::from(Key::Escape));
+    frames(&mut rt);
+    assert_eq!(state(&mut rt), (false, Some((path.clone(), path, true))));
+}
+
+/// The menus Windows draws (a text field's Recortar, Copiar, Colar) take the app's
+/// theme, not Windows' app mode: Rune draws them as dark as the window's root fill, the
+/// colour it also clears the window with. Without one, the light theme on a dark Windows
+/// got dark menus.
+#[test]
+fn the_systems_menus_take_the_apps_theme() {
+    let luma = |c: [f32; 4]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    for (theme, windows_dark) in [(settings::Theme::Light, true), (settings::Theme::Dark, false)] {
+        let mut s = init();
+        s.settings.theme = theme;
+        let mut rt = rune::Runtime::new(s, ui::view, (1400.0, 900.0), rune::Env::new(windows_dark, 1.0));
+        rt.frame(0.016);
+        rt.frame(0.016);
+        let fill = rt.clear_color();
+        let windows = if windows_dark { "dark" } else { "light" };
+        // An unfilled root clears to black, which Rune doesn't read as the app's theme.
+        assert_ne!(fill, [0.0, 0.0, 0.0, 1.0], "{theme:?} on a {windows} Windows: the root has no fill");
+        assert_eq!(luma(fill) < 0.25, theme == settings::Theme::Dark, "{theme:?} on a {windows} Windows: {fill:?}");
+    }
+}
+
+#[test]
+fn accounts_hub_lists_filters_opens_panes_and_removes() {
+    let mut s = init();
+    s.accounts = vec![StoredAccount { email: "ana@gmail.com".into(), name: "Ana Souza".into(), client_id: String::new() }];
+    s.quotas.insert(
+        "ana@gmail.com".into(),
+        Some(Quota { limit: Some(15_000_000_000), usage: 5_000_000_000, in_drive: 4_000_000_000, in_trash: 0 }),
+    );
+    let sftp = openexplorer_remote::Server {
+        id: "s1".into(),
+        name: "NAS Escritório".into(),
+        protocol: openexplorer_remote::Protocol::Sftp,
+        brand: None,
+        host: "10.0.0.5".into(),
+        port: 22,
+        user: "ana".into(),
+        root: "/dados".into(),
+        key: None,
+        host_key: None,
+        cert: None,
+        connections: 4,
+        implicit: false,
+        base_id: String::new(), base_path: Vec::new(), base: None,
+    };
+    s.servers.list = vec![sftp];
+    set_main_tab(&mut s, MainTab::Accounts);
+
+    let cards = ui::hub_cards(&s);
+    assert_eq!(cards.len(), 2);
+    assert_eq!(cards[0].drive_name, "GoogleDrive");
+    assert_eq!(cards[0].user_name.as_deref(), Some("Ana Souza"));
+    assert_eq!(cards[0].email_or_addr, "ana@gmail.com");
+    assert!(matches!(cards[0].quota, ui::HubQuota::Known { total: 15_000_000_000, free: 10_000_000_000, .. }));
+    assert!(cards[0].matches_search("souza"));
+    assert!(!cards[0].matches_search("10.0.0.5"));
+
+    assert_eq!(cards[1].drive_name, "SFTP");
+    assert_eq!(cards[1].user_name.as_deref(), Some("NAS Escritório"));
+    assert_eq!(cards[1].email_or_addr, "ana@10.0.0.5");
+    assert!(cards[1].edit_id.is_some());
+
+    // Opening in left pane switches back to Explorar and navigates pane 0.
+    open_account_in_pane(&mut s, 0, cards[0].open_loc.clone());
+    assert_eq!(s.main_tab, MainTab::Explore);
+    assert_eq!(s.active, 0);
+    assert_eq!(s.panes[0].loc, Location::drive("ana@gmail.com", Space::MyDrive));
+}
+
+/// F2, then a click on another row: the rename ends (the name kept as it was) and the click
+/// selects, so the keys aren't left with a field no one is typing in. Before, the rename
+/// stayed open and both panes' arrows went to it.
+#[test]
+fn a_click_on_another_row_ends_a_rename() {
+    let mut s = init();
+    s.panes[0].go(Location::Mock(Vec::new()));
+    s.panes[0].set_entries(Ok(MockDrive::new().list(&[])));
+    let ids: Vec<String> = s.panes[0].entries.iter().map(|e| e.id.clone()).collect();
+    let (a, b) = (&ids[0], &ids[1]);
+    let item = s.panes[0].entry(a).cloned().unwrap();
+    s.name_edit = actions::name_field(&item);
+    s.renaming = Some((0, item));
+    click(&mut s, 0, b, Mods::default());
+    assert!(s.renaming.is_none());
+    assert_eq!(s.panes[0].selected.iter().collect::<Vec<_>>(), [b]);
+    // A name that can't be taken keeps the field, and the click waits.
+    let item = s.panes[0].entry(a).cloned().unwrap();
+    s.name_edit = rune::TextEdit::new("");
+    s.renaming = Some((0, item));
+    click(&mut s, 0, a, Mods::default());
+    assert!(s.renaming.is_some());
+    assert_eq!(s.panes[0].selected.iter().collect::<Vec<_>>(), [b]);
+    assert!(rename_focused("rename-input") && !rename_focused("pane-0"));
+}
+
+/// A name on Windows' own disks holds 255 UTF-16 units, as Windows counts: a pasted name of
+/// emoji is cut to fit at a whole emoji, and typing past it adds nothing.
+#[cfg(windows)]
+#[test]
+fn a_name_here_holds_what_windows_takes() {
+    struct Field {
+        edit: rune::TextEdit,
+    }
+    fn view(s: &Field, _: &mut rune::Cx<Field>) -> rune::El {
+        let field = rune::text_input(&s.edit, rune_kit::Kit::neutral(false).ty.ui_compact);
+        ui::name_limit(field, &Location::Local(PathBuf::from("C:\\"))).single_line().key("name").on_edit(|s: &mut Field| &mut s.edit).autofocus()
+    }
+    let mut edit = rune::TextEdit::new("");
+    edit.focused = true;
+    let mut rt = rune::Runtime::new(Field { edit }, view, (400.0, 60.0), rune::Env::new(false, 1.0));
+    rt.frame(0.0);
+    rt.paste("\u{1F600}".repeat(130));
+    rt.frame(0.0);
+    let name = rt.state.edit.text.clone();
+    assert_eq!(name.encode_utf16().count(), 254, "127 whole emoji, the 128th doesn't fit: {} chars", name.chars().count());
+    assert!(name.chars().all(|c| c == '\u{1F600}'));
+    rt.key(KeyEvent::from(Key::Text("a".into())));
+    rt.frame(0.0);
+    assert_eq!(rt.state.edit.text.encode_utf16().count(), 255, "one unit is still free");
+    rt.key(KeyEvent::from(Key::Text("b".into())));
+    rt.frame(0.0);
+    assert!(rt.state.edit.text.ends_with('a') && rt.state.edit.text.encode_utf16().count() == 255);
+}
+
+/// Rune gets the command line as given (so --snap and --script still work), and on Windows
+/// always-shown scroll bars unless the command line picks its own.
+#[test]
+fn rune_gets_the_command_line_and_shown_scroll_bars() {
+    let args = |given: &[&str]| rune_args(given.iter().map(|a| a.to_string()));
+    let shown: &[&str] = if cfg!(windows) { &["--scroll-bars", "always"] } else { &[] };
+    assert_eq!(args(&["--snap", "a.png"]), [&["--snap", "a.png"][..], shown].concat());
+    assert_eq!(args(&["--scroll-bars", "when-scrolling"]), ["--scroll-bars", "when-scrolling"]);
+}
+
+/// A right-click elsewhere while the context menu is open, or still fading, opens a menu
+/// right at that spot, while the old one fades where it was: never the same menu brought back
+/// and slid across, nor, on the same spot, faded out and back in.
+#[test]
+fn a_menu_opened_elsewhere_starts_there() {
+    let mut s = init();
+    s.cache = cache::Cache::memory_only();
+    s.panes[1].set_entries(Ok(entries(0, 60)));
+    let mut rt = rune::Runtime::new(s, ui::view, (1600.0, 1000.0), rune::Env::new(false, 1.0));
+    let frames = |rt: &mut rune::Runtime<State>, n: usize| {
+        for _ in 0..n {
+            rt.frame(1.0 / 60.0);
+        }
+    };
+    frames(&mut rt, 4);
+    let mut rect = [0.0; 4];
+    rt.update(|s, _| rect = s.views[1].rect);
+    // Each menu: whether it's fading out, its rect, and how much it shows.
+    let menus = |rt: &mut rune::Runtime<State>| -> Vec<(bool, [f32; 4], f32)> {
+        rt.elements().into_iter().filter(|e| e.role == "menu" && e.key.as_deref().is_some_and(|k| k.starts_with("menu-"))).map(|e| (e.exiting, e.rect, e.opacity)).collect()
+    };
+    // Opened at `p`: its corner there, or its opposite edge where it turns up/left for want of room.
+    let opened_at = |r: [f32; 4], p: [f32; 2]| {
+        ((r[0] - p[0]).abs() < 0.5 || (r[0] + r[2] - p[0]).abs() < 0.5)
+            && ((r[1] - p[1]).abs() < 0.5 || (r[1] + r[3] - p[1]).abs() < 0.5)
+    };
+    // A press held for a tenth of a second, as a hand does. Where a press outside a menu only
+    // closes it (not Windows), a second one opens the next.
+    let click = |rt: &mut rune::Runtime<State>, [x, y]: [f32; 2]| {
+        for _ in 0..2 {
+            rt.pointer_move(x, y);
+            rt.secondary_down(x, y);
+            frames(rt, 6);
+            rt.secondary_up(x, y);
+            frames(rt, 1);
+            if menus(rt).iter().any(|m| !m.0) {
+                break;
+            }
+        }
+    };
+    // Near the bottom, the menu turns up: its point is outside it, to right-click again.
+    let (a, b, c) = ([rect[0] + 250.0, rect[1] + 250.0], [rect[0] + 100.0, rect[1] + 100.0], [rect[0] + 200.0, rect[1] + rect[3] - 60.0]);
+    click(&mut rt, a);
+    frames(&mut rt, 6);
+    assert!(matches!(menus(&mut rt)[..], [(false, r, 1.0)] if opened_at(r, a)));
+    for (old, new) in [(a, b), (b, c), (c, c)] {
+        click(&mut rt, new);
+        for f in 0..12 {
+            let shown = menus(&mut rt);
+            assert_eq!(shown.iter().filter(|m| !m.0).count(), 1, "{new:?}, frame {f}: {shown:?}");
+            for (exiting, at, opacity) in shown {
+                let want = if exiting { old } else { new };
+                assert!(opened_at(at, want), "{new:?}, frame {f}: a menu at {at:?}, exiting {exiting}, belongs at {want:?}");
+                assert!(exiting || opacity > 0.99, "{new:?}, frame {f}: the new menu shows {opacity}");
+            }
+            frames(&mut rt, 1);
+        }
+    }
+    // Once the old one is gone, Esc closes the new one, the focus back on the pane.
+    frames(&mut rt, 30);
+    let focus = |rt: &mut rune::Runtime<State>| {
+        let (mut open, mut on) = (false, None);
+        rt.update(|s, tx| (open, on) = (s.menu.is_some(), tx.focused().map(str::to_string)));
+        (open, on)
+    };
+    assert!(focus(&mut rt).0);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    frames(&mut rt, 2);
+    assert_eq!(focus(&mut rt), (false, Some(pane_key(1))));
+    assert!(menus(&mut rt).iter().all(|m| m.0));
+}
+
+/// The list's thumb dragged: a nudge after a rest moves the list exactly as far as a pixel of
+/// thumb is worth; in a running drag every step reads as a quarter of a row the way the thumb
+/// went, and the list stays within half a row of where the thumb puts it.
+#[test]
+fn a_thumb_drag_steps_the_way_the_thumb_goes() {
+    let mut s = init();
+    s.panes[0].set_entries(Ok(entries(0, 2272)));
+    s.panes[0].view_mode = model::ViewMode::Grid(4);
+    let scroll = s.views[0].scroll.clone();
+    let mut rt = rune::Runtime::new(s, ui::view, (1600.0, 1000.0), rune::Env::new(false, 1.0));
+    for _ in 0..6 {
+        rt.frame(1.0 / 60.0);
+    }
+    let thumb = rt.elements().into_iter().find(|e| e.path.contains("bars-viewport-0") && e.path.contains("/scroll-bar/") && e.key.as_deref() == Some("thumb")).expect("the list's thumb").rect;
+    let (x, mut y) = (thumb[0] + thumb[2] / 2.0, thumb[1] + thumb[3] / 2.0);
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 240.0);
+    rt.pointer_down(x, y);
+    rt.frame(1.0 / 240.0);
+    let pitch = 268.0 + 8.0;
+    let mut step = |rt: &mut rune::Runtime<State>, rest: f64| {
+        rt.frame(rest);
+        let before = scroll.get().y;
+        y += 1.0;
+        rt.pointer_move(x, y);
+        rt.frame(1.0 / 240.0);
+        scroll.get().y - before
+    };
+    // A nudge: what a pixel of thumb is worth here, past half a row so the drag steers.
+    let pixel = step(&mut rt, 0.3);
+    assert!(pixel > pitch / 2.0, "{pixel}");
+    let start = scroll.get().y;
+    for n in 1..=20 {
+        let moved = step(&mut rt, 1.0 / 240.0);
+        let reads = (moved / pitch).rem_euclid(1.0);
+        assert!((reads - 0.25).abs() < 0.01, "step {n}: {moved} reads {reads}");
+        let off = scroll.get().y - (start + n as f32 * pixel);
+        assert!(off.abs() <= pitch / 2.0 + 0.5, "step {n}: {off} from the thumb");
+    }
+    let nudged = step(&mut rt, 0.3);
+    assert!((nudged - pixel).abs() < 0.01, "a nudge after the drag moved {nudged}, a pixel is {pixel}");
+    rt.pointer_up(x, y);
+}
+
+/// A click on Details' track below the thumb pages by the rows in view, not counting the
+/// column header's height as rows (rune#3202): the next page starts right where it should.
+#[test]
+fn a_track_click_pages_by_the_rows_under_the_header() {
+    let mut s = init();
+    s.panes[0].set_entries(Ok(entries(0, 2272)));
+    s.panes[0].view_mode = model::ViewMode::Details;
+    let pitch = s.zoom[0].row_height();
+    let scroll = s.views[0].scroll.clone();
+    let mut rt = rune::Runtime::new(s, ui::view, (1600.0, 1000.0), rune::Env::new(false, 1.0));
+    for _ in 0..6 {
+        rt.frame(1.0 / 60.0);
+    }
+    let all = rt.elements();
+    let in_bars = |key: &str| all.iter().find(|e| !e.exiting && e.path.contains("bars-viewport-0") && e.key.as_deref() == Some(key)).map(|e| e.rect);
+    let thumb = all.iter().find(|e| !e.exiting && e.path.contains("bars-viewport-0") && e.path.contains("/scroll-bar/") && e.key.as_deref() == Some("thumb")).expect("the vertical thumb").rect;
+    let (head, viewport) = (in_bars("v-head").expect("the header's gutter"), in_bars("viewport-0").expect("the viewport"));
+    let visible = viewport[3] - head[3];
+    // The kit's page over evenly spaced rows: 90% of what's in view, in whole rows plus a quarter.
+    let page = |seen: f32| ((seen * 0.9 / pitch - 0.25).round() + 0.25) * pitch;
+    assert!(head[3] > 0.0 && page(visible) != page(viewport[3]), "the header must change the page: {head:?} {viewport:?}");
+    let (x, y) = (thumb[0] + thumb[2] / 2.0, thumb[1] + thumb[3] + 40.0);
+    let before = scroll.get().y;
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 240.0);
+    rt.pointer_down(x, y);
+    rt.frame(1.0 / 240.0);
+    rt.pointer_up(x, y);
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    let moved = scroll.get().y - before;
+    assert!((moved - page(visible)).abs() < 0.5, "paged {moved}, the rows in view make {} (with the header {})", page(visible), page(viewport[3]));
+}
+
+/// Pesquisar opções keeps the sections that hold what is typed, in their name or a setting's,
+/// whatever the case and accents; nothing typed keeps them all.
+#[test]
+fn options_search_finds_the_sections_that_hold_it() {
+    use settings::OptionsTab::*;
+    assert_eq!(ui::found_tabs(""), settings::OptionsTab::ALL.to_vec());
+    assert_eq!(ui::found_tabs("  ZEBRA "), vec![Animations]);
+    assert_eq!(ui::found_tabs("mega"), vec![Cache]);
+    assert_eq!(ui::found_tabs(&t!("ui.third_party_licenses").to_uppercase()), vec![General], "Sobre's Licenças de terceiros");
+    assert_eq!(ui::found_tabs("Ctrl+C"), vec![Animations]);
+    assert!(ui::found_tabs("xyzzy").is_empty());
+    assert_eq!(ui::fold("Ação Rápida Ç"), "acao rapida c");
+}
+
+/// Opções grows with the window, 62 % of its width and 80 % of its height, never under the
+/// old 840 × 608 points, and stays whole inside a window too small for that.
+#[test]
+fn options_grow_with_the_window() {
+    for (w, h, want_w, want_h) in [
+        (2560.0_f32, 1440.0_f32, 2560.0 * 0.62, 1440.0_f32 * 0.8),
+        (1920.0, 1080.0, 1920.0 * 0.62, 1080.0 * 0.8),
+        (1280.0, 800.0, 840.0, 800.0 * 0.8),
+        (1000.0, 700.0, 840.0, 608.0),
+        (900.0, 600.0, 840.0, 600.0 - 32.0),
+        (860.0, 600.0, 860.0 - 32.0, 600.0 - 32.0),
+    ] {
+        let mut s = init();
+        s.dialog = Some(actions::Dialog::Options(Box::new(settings::OptionsView::open(settings::OptionsTab::General, &s.settings))));
+        let mut rt = rune::Runtime::new(s, ui::view, (w, h), rune::Env::new(false, 1.0));
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+        }
+        let d = rt.presented("options-dialog").expect("Opções").0;
+        // The dialog's edge pads its body by a point on each side; the layer around it pads 16.
+        let want_h = (want_h + 2.0).min(h - 32.0);
+        assert!((d[2] - want_w).abs() < 1.0, "{w}×{h}: Opções {d:?} is {want_w} wide");
+        assert!((d[3] - want_h).abs() < 1.0, "{w}×{h}: Opções {d:?} is {want_h} tall");
+        assert!(d[0] >= 0.0 && d[1] >= 0.0 && d[0] + d[2] <= w && d[1] + d[3] <= h, "{w}×{h}: Opções {d:?} inside the window");
+        // Concluído's footer whole, inside the dialog's edge.
+        let f = rt.presented("opt-footer").expect("the footer").0;
+        assert!(f[1] + f[3] <= d[1] + d[3] - 1.0 + 0.01, "{w}×{h}: the footer {f:?} inside Opções {d:?}");
+    }
+}
+
+/// Opções' choices among a few open in a menu under their field: choosing one takes it and
+/// closes the menu, and Esc or a press outside closes the menu alone, leaving Opções open.
+/// With the field focused, ↑ and ↓ choose too.
+#[test]
+fn options_choices_open_in_a_menu() {
+    let mut s = init();
+    s.settings = settings::Settings::default();
+    s.dialog = Some(actions::Dialog::Options(Box::new(settings::OptionsView::open(settings::OptionsTab::General, &s.settings))));
+    let mut rt = rune::Runtime::new(s, ui::view, (1600.0, 1000.0), rune::Env::new(false, 1.0));
+    rt.frame(1.0 / 60.0);
+    let click = |rt: &mut rune::Runtime<State>, key: &str| {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+    };
+    let shown = |rt: &mut rune::Runtime<State>| {
+        let mut out = (None, settings::TextFont::System, settings::OptionsTab::Logs);
+        rt.update(|s, _| {
+            let Some(actions::Dialog::Options(opt)) = &s.dialog else { panic!("Opções closed") };
+            out = (opt.menu, s.settings.font, opt.tab);
+        });
+        out
+    };
+    use settings::{OptionsTab::General, TextFont::*};
+    assert!(rt.find("font-Inter").is_none());
+
+    // Opened, then Inter chosen.
+    click(&mut rt, "font-trigger");
+    assert_eq!(shown(&mut rt), (Some("font"), System, General));
+    click(&mut rt, "font-Inter");
+    assert_eq!(shown(&mut rt), (None, Inter, General));
+    assert!(rt.find("font-Inter").is_none());
+
+    // Esc closes the menu, not Opções.
+    click(&mut rt, "font-trigger");
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(shown(&mut rt), (None, Inter, General));
+
+    // So does a press outside it, on another section, which stays as it was.
+    click(&mut rt, "font-trigger");
+    click(&mut rt, "opt-tab-Animations");
+    assert_eq!(shown(&mut rt), (None, Inter, General));
+
+    // With the field focused, ↑ and ↓ choose, without opening the menu; Esc, closing the
+    // menu, leaves the focus on the field.
+    click(&mut rt, "font-trigger");
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    for (key, font) in [(Key::Up, System), (Key::Up, System), (Key::Down, Inter)] {
+        rt.key(KeyEvent { key, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(shown(&mut rt), (None, font, General));
+    }
+}
+
+#[test]
+fn context_menu_includes_compare_enabled_only_when_pair_is_valid() {
+    let dir = std::env::temp_dir().join(format!("oe-ctx-compare-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Pasta")).unwrap();
+    std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+    std::fs::write(dir.join("b.txt"), "two\n").unwrap();
+
+    let mk_entry = |name: &str, is_dir: bool| Entry {
+        id: name.into(),
+        name: name.into(),
+        is_dir,
+        size: (!is_dir).then_some(4),
+        modified: None,
+        target: None,
+        mime: None,
+        md5: None,
+        starred: false,
+        drive_origin: None,
+    };
+
+    let mut s = init();
+    s.panes[0].go(Location::Local(dir.clone()));
+    s.panes[0].set_entries(Ok(vec![
+        mk_entry("Pasta", true),
+        mk_entry("a.txt", false),
+        mk_entry("b.txt", false),
+    ]));
+    s.panes[0].selected = ["a.txt".to_string(), "b.txt".to_string()].into();
+    s.menu = Some((0, rune::PointerPress { x: 140.0, y: 180.0 }));
+
+    let mut rt = rune::Runtime::new(s, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    let compare_label = actions::Act::Compare.label();
+    let find_compare = |els: &[rune::ElementInfo]| {
+        els.iter()
+            .find(|e| {
+                !e.exiting
+                    && (e.text.as_deref() == Some(compare_label) || e.label.as_deref() == Some(compare_label))
+            })
+            .cloned()
+    };
+    let enabled_item = find_compare(&rt.elements()).expect("Compare item in context menu");
+    assert!(!enabled_item.disabled, "Compare must be enabled for two comparable files");
+
+    // Switch selection to a folder -> Compare is omitted when no valid pair exists.
+    rt.update(|s, _| {
+        s.panes[0].selected = ["Pasta".to_string()].into();
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(find_compare(&rt.elements()).is_none(), "Compare must be omitted for a folder selection");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn conflict_compare_opens_above_conflict_and_esc_keeps_conflict_open() {
+    for (w, h) in [(1280.0_f32, 800.0_f32), (900.0, 700.0)] {
+        let mut s = init();
+        clash_compare_scene(&mut s);
+        let mut rt = rune::Runtime::new(s, ui::view, (w, h), rune::Env::new(false, 1.0));
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        for key in ["conflict-compare", "conflict-cancel", "conflict-replace", "sw-conflict-all"] {
+            let el = rt
+                .elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key} at {w}x{h}"));
+            assert!(el.rect[2] > 0.0 && el.rect[3] > 0.0, "{key} empty at {w}x{h}: {:?}", el.rect);
+            assert!(
+                el.rect[0] >= 0.0 && el.rect[1] >= 0.0 && el.rect[0] + el.rect[2] <= w + 0.5 && el.rect[1] + el.rect[3] <= h + 0.5,
+                "{key} clipped at {w}x{h}: {:?}",
+                el.rect
+            );
+        }
+
+        // Opening Compare from conflict keeps Dialog::Conflict open underneath, and Esc closes only Compare.
+        rt.update(|s, _| {
+            compare::open_from_conflict(s);
+            assert!(s.compare.is_some());
+            assert!(matches!(s.dialog, Some(actions::Dialog::Conflict(_))));
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.presented("compare-dialog").is_some(), "compare-dialog shown above conflict");
+
+        rt.update(|s, tx| {
+            assert!(main_key_capture(
+                s,
+                &KeyEvent { key: Key::Escape, mods: Mods::default() },
+                tx,
+            ));
+            assert!(s.compare.is_none(), "Esc closes only compare modal");
+            assert!(matches!(s.dialog, Some(actions::Dialog::Conflict(_))), "Conflict dialog stays open");
+        });
+    }
+
+    // A conflict without comparable refs (folders) hides conflict-compare.
+    let mut s = init();
+    clash_scene(&mut s, false);
+    let mut rt = rune::Runtime::new(s, ui::view, (900.0, 700.0), rune::Env::new(false, 1.0));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.presented("conflict-compare").is_none(), "folder conflict must not show Compare button");
+    let _ = std::fs::remove_dir_all(std::env::temp_dir().join("openexplorer-clash-compare-scene"));
+}
+
+#[test]
+fn compare_modal_images_and_text_lay_out_at_desktop_and_narrow_sizes() {
+    for (w, h) in [(1280.0_f32, 800.0_f32), (900.0, 700.0)] {
+        for dark in [false, true] {
+            let mut s = init();
+            s.settings.theme = if dark { settings::Theme::Dark } else { settings::Theme::Light };
+            compare_images_scene(&mut s, false);
+            let cache = rune::ImageCache::new(Arc::new(|| {}));
+            if let Some(cmp) = &mut s.compare
+                && let compare::CompareRef::Mock { bytes: l } = cmp.left.target.clone()
+                && let compare::CompareRef::Mock { bytes: r } = cmp.right.target.clone()
+            {
+                cmp.apply_images(&cache, l, r);
+                let _ = cmp.left.image.as_ref().unwrap().wait();
+                let _ = cmp.right.image.as_ref().unwrap().wait();
+                cmp.tick();
+            }
+
+            let mut rt = rune::Runtime::new(s, ui::view, (w, h), rune::Env::new(dark, 1.0));
+            for _ in 0..3 {
+                rt.frame(1.0 / 60.0);
+            }
+            for key in ["compare-dialog", "compare-image-mode", "compare-side-before", "compare-side-after", "dialog-close"] {
+                let (rect, _) = rt.presented(key).unwrap_or_else(|| panic!("missing {key} ({w}x{h}, dark={dark})"));
+                assert!(rect[2] > 0.0 && rect[3] > 0.0, "{key} empty: {rect:?}");
+                assert!(rect[0] >= 0.0 && rect[1] >= 0.0 && rect[0] + rect[2] <= w + 0.5 && rect[1] + rect[3] <= h + 0.5, "{key} clipped at {w}x{h}: {rect:?}");
+            }
+
+            // Switch to Swipe mode and verify divider/handle/pills & split step width change.
+            rt.update(|s, _| {
+                s.compare.as_mut().unwrap().set_image_mode(compare::ImageCompareMode::Swipe);
+            });
+            for _ in 0..3 {
+                rt.frame(1.0 / 60.0);
+            }
+            for key in [
+                "compare-swipe-stage",
+                "compare-swipe-before-clip",
+                "compare-swipe-divider",
+                "compare-swipe-handle",
+                "compare-swipe-before-pill",
+                "compare-swipe-after-pill",
+            ] {
+                let (rect, _) = rt.presented(key).unwrap_or_else(|| panic!("missing {key} in swipe ({w}x{h}, dark={dark})"));
+                assert!(rect[2] > 0.0 && rect[3] > 0.0, "{key} empty: {rect:?}");
+            }
+            let before_w = rt.presented("compare-swipe-before-clip").unwrap().0[2];
+            rt.update(|s, _| s.compare.as_mut().unwrap().step_swipe(0.15));
+            rt.frame(1.0 / 60.0);
+            let after_w = rt.presented("compare-swipe-before-clip").unwrap().0[2];
+            assert!(after_w > before_w + 20.0, "step_swipe widened clip: {before_w} -> {after_w}");
+        }
+    }
+
+    // Text diff (changed + identical) at narrow 900x700 and desktop 1280x800.
+    for (w, h) in [(1280.0_f32, 800.0_f32), (900.0, 700.0)] {
+        let mut s = init();
+        compare_text_scene(&mut s);
+        let mut rt = rune::Runtime::new(s, ui::view, (w, h), rune::Env::new(false, 1.0));
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        for key in ["compare-dialog", "compare-text-bar", "compare-text-mode", "compare-added-pill", "compare-removed-pill", "compare-diff-frame"] {
+            let (rect, _) = rt.presented(key).unwrap_or_else(|| panic!("missing {key} ({w}x{h})"));
+            assert!(rect[2] > 0.0 && rect[3] > 0.0 && rect[0] + rect[2] <= w + 0.5 && rect[1] + rect[3] <= h + 0.5, "{key} out of bounds at {w}x{h}: {rect:?}");
+        }
+
+        // Identical files show the blue identical pill instead of +/- chips.
+        rt.update(|s, _| {
+            let left = compare::CompareSide::new("same.txt".into(), String::new(), Some(4), compare::CompareRef::Mock { bytes: Arc::from(b"same".as_slice()) });
+            let right = compare::CompareSide::new("same.txt".into(), String::new(), Some(4), compare::CompareRef::Mock { bytes: Arc::from(b"same".as_slice()) });
+            let diff = rune_kit::diff::FileDiff::between_with(Some("same.txt".into()), Some("same.txt".into()), "same", "same", rune_kit::diff::DiffOptions::new());
+            let mut modal = compare::CompareModal::new(9, compare::ComparePair { kind: compare::CompareKind::Text, left, right });
+            modal.apply_text_diff(diff, 4, 4);
+            s.compare = Some(modal);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.presented("compare-identical-pill").is_some());
+        assert!(
+            !rt.elements().iter().any(|e| !e.exiting && e.key.as_deref() == Some("compare-added-pill")),
+            "active tree must not show +N pill when files are identical"
+        );
+    }
+}
+
+#[test]
+fn options_transfers_shows_desktop_notifications_toggle_and_searches_it() {
+    for (w, h) in [(1280.0_f32, 800.0_f32), (900.0, 700.0)] {
+        let mut s = init();
+        let mut view = settings::OptionsView::open(settings::OptionsTab::Transfers, &s.settings);
+        view.search = rune::TextEdit::new("notific");
+        view.at_end = true;
+        s.dialog = Some(actions::Dialog::Options(Box::new(view)));
+        let mut rt = rune::Runtime::new(s, ui::view, (w, h), rune::Env::new(false, 1.0));
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (sw_rect, _) = rt
+            .presented("opt-system-notifications")
+            .unwrap_or_else(|| panic!("opt-system-notifications missing at {w}x{h}"));
+        assert!(sw_rect[2] > 0.0 && sw_rect[3] > 0.0, "empty switch rect: {sw_rect:?}");
+        assert!(
+            sw_rect[0] >= 0.0 && sw_rect[1] >= 0.0 && sw_rect[0] + sw_rect[2] <= w + 0.5 && sw_rect[1] + sw_rect[3] <= h + 0.5,
+            "opt-system-notifications clipped at {w}x{h}: {sw_rect:?}"
+        );
+        assert!(
+            rt.presented("opt-tab-Transfers").is_some(),
+            "Transfers tab must match 'notific' search query at {w}x{h}"
+        );
+    }
+}
+
+#[test]
+fn account_window_is_non_resizable_and_titlebar_double_click_does_not_maximize() {
+    let opts = account_window_options();
+    assert!(!opts.resizable);
+    let mut s = init();
+    servers::ask_add(&mut s);
+    let mut rt = rune::Runtime::new(s, ui::account_window_view, (980.0, 640.0), rune::Env::new(false, 1.0));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    let (win_before, _) = rt.presented("account-window").expect("account-window");
+    assert!(
+        (win_before[2] - 980.0).abs() < 0.5 && (win_before[3] - 640.0).abs() < 0.5,
+        "initial window bounds are (980, 640): {win_before:?}"
+    );
+    let (bar, _) = rt.presented("account-titlebar").expect("account-titlebar");
+    let cx = bar[0] + bar[2] * 0.5;
+    let cy = bar[1] + bar[3] * 0.5;
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.take_titlebar_action(), Some(rune::TitlebarAction::DoubleClick));
+    let (win_after, _) = rt.presented("account-window").expect("account-window after double-click");
+    assert_eq!(win_after, win_before, "window bounds stayed (980, 640) after titlebar double-click");
+}
