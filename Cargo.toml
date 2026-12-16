@@ -21,14 +21,6 @@ rune-notify = { git = "https://github.com/anomalyco/rune", branch = "dev" }
 # Self-updating and native Windows per-user setup (`win-install`).
 rune-update = { git = "https://github.com/anomalyco/rune", branch = "dev" }
 
-# Rune builds against patched wgpu, wgpu-hal and naga. A dependency's [patch] doesn't reach us,
-# so an app repeats Rune's table from the same branch (Rune README, "Depending on Rune"). When
-# Rune adds an entry to its root Cargo.toml's [patch.crates-io], add it here.
-[patch.crates-io]
-wgpu = { git = "https://github.com/anomalyco/rune", branch = "dev" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", branch = "dev" }
-naga = { git = "https://github.com/anomalyco/rune", branch = "dev" }
-
 [profile.dev]
 # File and line numbers in backtraces and panics, without full variable debug info: the
 # full info was most of target/'s size.
@@ -65,14 +57,6 @@ codegen-units = 8
 codegen-units = 8
 [profile.release.package.rune-window]
 codegen-units = 8
-[profile.release.package.wgpu]
-codegen-units = 8
-[profile.release.package.naga]
-codegen-units = 8
-[profile.release.package.wgpu-core]
-codegen-units = 8
-[profile.release.package.wgpu-hal]
-codegen-units = 8
 [profile.release.package.rune-present]
 codegen-units = 4
 [profile.release.package.harfrust]
@@ -87,9 +71,7 @@ codegen-units = 4
 opt-level = 3
 [profile.release.package.rune-paint]
 opt-level = 3
-[profile.release.package.rune-taffy]
+[profile.release.package.rune-layout]
 opt-level = 3
 [profile.release.package.rune-svg]
-opt-level = 3
-[profile.release.package.zeno]
 opt-level = 3
