@@ -23,7 +23,7 @@ Details and review rules: [.agents/shared/keep-it-simple.md](.agents/shared/keep
 - [crates/app/AGENTS.md](crates/app/AGENTS.md) — module map of `crates/app/src/` (keep new code out of the oversized files).
 - `bench/` — Air Explorer comparison (`compare.ps1`, `local-copy.ps1`, `linux-copy.ps1`); `installer/` — Windows installer; `.github/workflows/release.yml` — builds and publishes the 3 platforms from a `v*` tag.
 - `tools/` — `snap.ps1` (headless snapshots), `wsl-test.ps1` (Linux), `mac-check.ps1` (macOS), `bundle-linux.sh` (Linux AppImage/tarball packaging), `download-pr.ps1`, `third_party_notices.py` (app licences).
-- `crates/app/src/cli.rs` reaches every place the panes do; changes to paths, places, or refusals go through it too, with tests.
+- `crates/app/src/cli.rs` (`cli/`) reaches every place the panes do; changes to paths, places, or refusals go through it too, with tests.
 
 ## Building & editing
 
@@ -74,7 +74,7 @@ Details and review rules: [.agents/shared/keep-it-simple.md](.agents/shared/keep
 
 ## Command line
 
-`crates/app/src/cli.rs` gives the app's actions rclone's commands through the app's own code. Any
+`crates/app/src/cli.rs` (`cli/`) gives the app's actions rclone's commands through the app's own code. Any
 plan adding or changing a user file/folder/account action must state whether the CLI gets it (same
 PR, named follow-up, or screen-only with reason). Guide: [.agents/skills/command-line/SKILL.md](.agents/skills/command-line/SKILL.md).
 
@@ -93,7 +93,7 @@ PR, named follow-up, or screen-only with reason). Guide: [.agents/skills/command
 - **Main is green** (`mbx test --workspace` and `mbx clippy --workspace --all-targets -- -D warnings`);
   tests must not touch saved user accounts/settings. Known timing flakes on main:
   `openexplorer-gdrive`'s 2 download-segment tests, and in WSL
-  `tests::a_drive_move_shows_as_google_answers_each_item` and
+  `tests::listing_transfers::a_drive_move_shows_as_google_answers_each_item` and
   `batch_rename::tests::a_server_batch_rename_shows_each_name_as_the_server_answers`. Rerun
   alone before blaming a branch; never edit a test just to make it pass.
 - **Ignored tests by full module path only** (`cargo test -- --ignored --list <filter>` first;
@@ -101,7 +101,7 @@ PR, named follow-up, or screen-only with reason). Guide: [.agents/skills/command
   files per round.
 - **Never drive the app on the maintainer's screen.** Capture UI headless via
   `pwsh tools/snap.ps1 -Theme Light [--window add-account|batch-rename|rule-editor] --scene NAME --snap out.png --size 1280x800 --scale 1 --settle`
-  (build `-p openexplorer` first; add scenes in `main.rs`; mock/crop local panes for PR shots).
+  (build `-p openexplorer` first; add scenes in `scenes.rs` / `scenes/`, registered in `main.rs` and `windows.rs`; mock/crop local panes for PR shots).
   Report screen-only steps with code-backed expectations, and state exact unverified scope
   (`"built and tested in WSL, never run on a desktop"`, `"type-checked only"`).
 - Benchmarks vs Air Explorer & alternating-pair protocol: [.agents/shared/benchmarks.md](.agents/shared/benchmarks.md).

@@ -292,7 +292,7 @@ impl DrivesShown {
 pub fn account_key(s: &State, id: &NodeId) -> Option<String> {
     match id {
         NodeId::Account(email) => Some(format!("gdrive:{email}")),
-        NodeId::Server(id, path) if path.is_empty() && s.servers.list.iter().any(|sv| &sv.id == id && !crate::ui::is_encrypted(sv)) => Some(format!("srv:{id}")),
+        NodeId::Server(id, path) if path.is_empty() && s.servers.list.iter().any(|sv| &sv.id == id && !crate::servers::is_encrypted(sv)) => Some(format!("srv:{id}")),
         _ => None,
     }
 }
@@ -411,7 +411,7 @@ fn remote_node(server: &openexplorer_remote::Server, path: Vec<String>) -> Node 
         Some(name) if crate::onedrive::bin_node(server, &path) => (name.clone(), None, &icons::TRASH),
         Some(name) => (name.clone(), Some(IconKey::Folder), &icons::FOLDER),
         // An encrypted folder's top, where the folder that holds it would be.
-        None if crate::ui::is_encrypted(server) => (server.name.clone(), None, &icons::FOLDER_LOCK),
+        None if crate::servers::is_encrypted(server) => (server.name.clone(), None, &icons::FOLDER_LOCK),
         None => (server.name.clone(), None, crate::servers::Provider::of_server(server).icon()),
     };
     let to = crate::servers::folder(server, path.clone());
@@ -1116,7 +1116,7 @@ fn chain(s: &State, loc: &Location) -> Vec<Node> {
         Location::DriveSearch(_) => Vec::new(),
         // An encrypted folder hangs where it's kept: the folders down to it, then its own.
         Location::Server { server, path, .. } => {
-            let base = server.base.as_deref().filter(|_| crate::ui::is_encrypted(server));
+            let base = server.base.as_deref().filter(|_| crate::servers::is_encrypted(server));
             let above: Vec<Node> = base.map(|b| (0..server.base_path.len()).map(|i| remote_node(b, server.base_path[..i].to_vec())).collect()).unwrap_or_default();
             above.into_iter().chain((0..=path.len()).map(|i| remote_node(server, path[..i].to_vec()))).collect()
         }
@@ -1244,7 +1244,7 @@ pub fn lines(s: &State, p: usize) -> Vec<Line> {
         w.node(recent_group_node(), 0);
     }
     // Encrypted folders show inside the folder that holds each, not as accounts.
-    let accounts = || s.servers.list.iter().filter(|sv| !crate::ui::is_encrypted(sv));
+    let accounts = || s.servers.list.iter().filter(|sv| !crate::servers::is_encrypted(sv));
     if !s.accounts.is_empty() || accounts().next().is_some() {
         w.out.push(Line::Heading(t!("common.accounts")));
     }

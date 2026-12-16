@@ -43,7 +43,7 @@ worktree your brief names, and read `AGENTS.md` at its root too.
 
 ## How you work
 
-1. Find the code and the scenes for the screen (`scenes: &[...]` in `main.rs`); add a scene
+1. Find the code and the scenes for the screen (`crates/app/src/scenes.rs` and `scenes/`, registered in `main.rs` and `windows.rs`); add a scene
    for every state you change.
 2. Snapshot it before you edit (build first, `mbx build -p openexplorer` in a worktree, or the
    plain cargo AGENTS.md's *Building* gives when mbx doesn't apply; then

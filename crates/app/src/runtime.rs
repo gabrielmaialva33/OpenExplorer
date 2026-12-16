@@ -1,0 +1,912 @@
+//! Main event loop, message dispatch (`handle_msg`), polling, notices, and power/memory hooks.
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use openexplorer_i18n::tr;
+use rune::{LiveRegion, Tx};
+
+use crate::layout::{MAX_PANES, PICKER_PANE};
+use crate::model::{Location, Space};
+use crate::windows::{MICA_ASKED, MICA_FADE, MICA_OFF_AT, PENDING_MAIN_FOCUS, PENDING_POWER};
+use crate::{
+    MainTab, Msg, Part, STARTED_WITH_MICA, State, accounts, actions, adapt, anim, ask_quota,
+    autoscroll, b2, cache, caches, changed_here, compare, drag_scrolled, dragged_away,
+    drop_stale_rename, dropbox, encrypted, finder, handle_plugin_action, in_scene, is_sync_listing,
+    keep_drive, lasso, load, local_changed, media_rename, mega, name_shared_drives, navigate,
+    notify_badge, onedrive, ops, placed, plugin_catalog, power, preview, refresh,
+    refresh_drive_map, reveal, scroll_anchor, scrollbars, seafile, servers, sharing,
+    shell_new_icon_keys, sync, sync_plugin_roots, sysicons, tabs, tasks, telegram, tips, transfers,
+    tray_memory, tree, ui, undo, updater, watch, window_place,
+};
+#[cfg(windows)]
+use crate::{ROW_H, drive_drag_at, drive_drag_ended};
+
+/// Runs `f`, turning a panic into an error that names it (and logging it), so background work
+/// that hits a bug still ends with a message instead of never answering. `doing` says what it
+/// was ("listar", "conectar").
+pub(crate) fn catch_panic<T>(doing: &str, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|p| {
+        let what = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
+        openexplorer_gdrive::log(&format!("pânico ao {doing}: {what}"));
+        Err(tr!("main.internal_error_trying_to_doing", doing, what))
+    })
+}
+
+/// Runs `work` on a new thread. Each message it emits reaches `poll` at once.
+pub(crate) fn background(s: &State, work: impl FnOnce(&dyn Fn(Msg)) + Send + 'static) {
+    let (out, wake) = (s.outbox.clone(), s.waker.clone());
+    std::thread::spawn(move || {
+        work(&|msg| {
+            let _ = out.send(msg);
+            if let Some(w) = &wake {
+                w();
+            }
+        })
+    });
+}
+
+/// Starts the notice for a new message, and takes it away when its time is up; a wake is
+/// set for then, as nothing else may draw a frame. The same message said again later shows
+/// again, as the expired one is cleared.
+///
+/// Each message the notice starts for is handed to `say` once, for a screen reader: at once
+/// (assertive) when it's the error [`State::status_alert`] names, else when the reader is idle.
+/// The notice itself isn't a live region (see `ui::view`), so nothing says it twice.
+pub(crate) fn notice(s: &mut State, now: f64, say: &mut dyn FnMut(String, LiveRegion)) -> bool {
+    s.now = now;
+    if s.status != s.status_seen {
+        s.status_seen = s.status.clone();
+        s.status_until = now + NOTICE_SECS;
+        if !s.status.is_empty() {
+            let alert = s.status == s.status_alert;
+            say(s.status.clone(), if alert { LiveRegion::Assertive } else { LiveRegion::Polite });
+        }
+        s.status_alert.clear();
+        if let Some(wake) = s.waker.clone() {
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs_f64(NOTICE_SECS + 0.1));
+                wake();
+            });
+        }
+        return true;
+    }
+    if !s.status.is_empty() && now >= s.status_until {
+        s.status.clear();
+        s.status_seen.clear();
+        return true;
+    }
+    false
+}
+
+/// Shows `msg` in the notice as an error (see [`State::status_alert`]).
+pub(crate) fn fail(s: &mut State, msg: String) {
+    s.status_alert = msg.clone();
+    s.status = msg;
+}
+
+/// Seconds a message stays on screen.
+pub(crate) const NOTICE_SECS: f64 = 5.0;
+
+/// How long the keys must pause before what's typed is searched, in seconds.
+pub(crate) const TYPING_PAUSE: f64 = 0.12;
+/// How often a search is asked again while a disk is still being read, in seconds.
+pub(crate) const FOUND_AGAIN: f64 = 1.5;
+
+/// The main window got or lost the focus.
+pub(crate) fn main_focus(s: &mut State, focused: bool, tx: &mut Tx) {
+    accounts::window_focus(s, focused, tx);
+    // Back from Procurar pasta: the toolbar and F5 act on the main window's pane again.
+    if focused && s.active == PICKER_PANE {
+        s.active = s.main_active;
+    }
+    // A mount the system doesn't tell about (`subst`) shows once the user is back.
+    if focused {
+        s.main_dirty |= tree::read_drives(s);
+        tree::read_space(s);
+    }
+}
+
+/// The system slept, woke, locked or unlocked the screen, or switched user (`App::on_power`). Before the
+/// window's state is made, it waits for the first frame.
+pub(crate) fn main_power(s: &mut State, event: rune::PowerEvent, tx: &mut Tx) {
+    if s.is_placeholder {
+        PENDING_POWER.with(|c| c.borrow_mut().push(event));
+    } else {
+        power::event(s, event, tx);
+    }
+}
+
+/// The system is tight on memory (`App::on_memory_warning`): drop icons of folders no longer
+/// shown and downloaded batch-rename posters when that window is closed.
+pub(crate) fn main_memory_warning(s: &mut State, _: &mut Tx) -> bool {
+    if s.is_placeholder {
+        return false;
+    }
+    let keep = s
+        .panes
+        .iter()
+        .flat_map(|p| sysicons::keys_of(&p.entries, &p.loc))
+        .chain(shell_new_icon_keys(&s.shell_new_templates))
+        .collect();
+    s.icons.trim_memory(keep);
+    let keep_thumbs = s.thumbs.active_keys();
+    s.thumbs.trim(&keep_thumbs);
+    if !s.batch_rename_shown && s.batch_rename.is_none() {
+        s.posters.clear();
+    }
+    false
+}
+
+/// Process-wide GPU texture residency budget for [`rune::ImageCache`].
+///
+/// Kept `None` (Rune's default draw-only texture lifetime): with a finite `GpuBudget`, Rune's
+/// off-UI-thread uploader registers standalone heads with `atlas_id: None`, so on non-purgeable
+/// backends (Windows D3D12/Vulkan, Linux Vulkan — and on macOS past `volatile`) any image whose
+/// mipmapped head exceeds `resident` (e.g. a 7 MP 2316×3088 photo at ~36.4 MiB vs 32 MiB) is
+/// evicted and destroyed right before or after draw submission, causing an infinite upload-evict-
+/// redraw flicker loop (or a wgpu validation panic on a destroyed standalone texture). Draw-only
+/// lifetime frees closed previews on the next frame, bounds off-screen shelves to Rune's 40 MiB
+/// default, and evicts unshown slots at rest.
+pub(crate) fn main_image_gpu_budget() -> Option<rune::GpuBudget> {
+    None
+}
+
+/// Headless CLI poll: blocks on `s.inbox` for up to `wait` so transfer completion and conflict
+/// dialogs wake immediately without paying 10–15 ms timer sleep ticks.
+pub(crate) fn poll_wait(s: &mut State, now: f64, tx: &mut Tx, wait: std::time::Duration) -> bool {
+    let mut changed = false;
+    let mut for_picker = false;
+    if let Ok(msg) = s.inbox.try_recv() {
+        handle_msg(s, msg, now, tx, &mut changed, &mut for_picker);
+        while let Ok(msg) = s.inbox.try_recv() {
+            handle_msg(s, msg, now, tx, &mut changed, &mut for_picker);
+        }
+    } else if let Ok(msg) = s.inbox.recv_timeout(wait) {
+        handle_msg(s, msg, now, tx, &mut changed, &mut for_picker);
+        while let Ok(msg) = s.inbox.try_recv() {
+            handle_msg(s, msg, now, tx, &mut changed, &mut for_picker);
+        }
+    }
+    dismiss_and_advance_dialogs(s, &mut changed);
+    changed
+}
+
+pub(crate) fn dismiss_and_advance_dialogs(s: &mut State, changed: &mut bool) {
+    // Dismiss a conflict or plugin move dialog if its worker/script was cancelled externally.
+    if matches!(&s.dialog, Some(actions::Dialog::Conflict(p)) if p.is_stale())
+        || matches!(&s.dialog, Some(actions::Dialog::PluginMove(p)) if p.is_stale())
+    {
+        s.dialog = None;
+        *changed = true;
+    }
+    // A transfer conflict or plugin move prompt waiting for another dialog to close.
+    if s.dialog.is_none() && !s.conflict_waiting.is_empty() {
+        actions::next_conflict(s);
+        *changed = true;
+    }
+    if s.dialog.is_none() && !s.plugin_move_waiting.is_empty() {
+        actions::next_plugin_move(s);
+        *changed = true;
+    }
+}
+
+pub(crate) fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed: &mut bool, for_picker: &mut bool) {
+    *changed = true;
+    *for_picker = true;
+    match msg {
+        Msg::Opened { email, drive } => keep_drive(s, email, drive),
+        Msg::TreeKids { id, hidden, result } => tree::arrived(s, id, hidden, result),
+        Msg::Servers { found, done } => tree::servers_found(s, found, done),
+        Msg::DrivesMoved => *changed |= tree::read_drives(s),
+        Msg::DriveNames(names) => {
+            tree::drive_names(s, names);
+            *changed = true;
+        }
+        Msg::DiskSpace(disk, space) => *changed |= tree::space_read(s, disk, space),
+        Msg::ServerChecked { attempt, result, secret } => servers::checked(s, attempt, result, secret),
+        Msg::Encrypted(answer) => encrypted::arrived(s, answer),
+        Msg::Listed { pane, request, part, result, at } => {
+            if s.live[pane].load(Ordering::Relaxed) != request {
+                return;
+            }
+            let is_cached = part == Part::Cached;
+            let (first, more) = match part {
+                Part::Cached => (true, true),
+                Part::Page { first, more } => (first, more),
+            };
+            let ok = result.is_ok();
+            let locked = match &result {
+                Err(e) if first => Some(e.clone()),
+                _ => None,
+            };
+            let p = &mut s.panes[pane];
+            // The selection (the folder just left, say) may be on a page still to come, and
+            // so may the cursor's item.
+            let held = (p.selected.clone(), p.cursor.clone(), p.anchor.clone());
+            match result {
+                r if first => p.set_entries(r),
+                Ok(page) => p.append_entries(page),
+                // A later page, or the refresh of a cached listing, failed: keep what the pane
+                // shows and say so.
+                Err(e) => fail(s, tr!("main.couldnt_finish_the_listing_showing", error = e)),
+            }
+            let p = &mut s.panes[pane];
+            p.loading = ok && more;
+            if p.loading {
+                (p.selected, p.cursor, p.anchor) = held;
+            } else {
+                p.prune_selection();
+            }
+            drop_stale_rename(s, pane);
+            if first && ok {
+                adapt(s, pane);
+            }
+            // An encrypted folder whose password isn't here asks for it.
+            if let Some(e) = locked {
+                encrypted::listing_failed(s, pane, &e);
+            }
+            // A complete fresh listing replaces the cached one.
+            if ok
+                && !more
+                && !is_cached
+                && let Some(k) = cache::key(&s.panes[pane].loc)
+            {
+                let entries = Arc::new(s.panes[pane].entries.clone());
+                s.cache.put(k, entries, at);
+            }
+            if ok {
+                scroll_anchor::restore_on_listing(s, pane, is_cached, more, tx);
+            }
+        }
+        Msg::Unchanged { pane, request, listing } => {
+            if s.live[pane].load(Ordering::Relaxed) != request {
+                return;
+            }
+            // The pane already shows the cached listing: it only stops loading.
+            let p = &mut s.panes[pane];
+            p.loading = false;
+            p.prune_selection();
+            drop_stale_rename(s, pane);
+            adapt(s, pane);
+            if let Some(k) = cache::key(&s.panes[pane].loc) {
+                s.cache.keep(k, listing);
+            }
+            scroll_anchor::restore_on_listing(s, pane, false, false, tx);
+        }
+        Msg::Placed(what) => placed(s, *what),
+        Msg::Settled(folders) => s.settled.extend(folders),
+        Msg::Done { reload, result } => {
+            changed_here(s, &reload);
+            let ok = result.is_ok();
+            match &result {
+                Ok(msg) => openexplorer_gdrive::log(&format!("operação: {msg}")),
+                Err(msg) => openexplorer_gdrive::log(&format!("erro: {msg}")),
+            }
+            if let Some(actions::Dialog::Options(opt)) = &mut s.dialog {
+                opt.refresh_logs();
+            }
+            match result {
+                Ok(msg) => s.status = msg,
+                Err(msg) => fail(s, msg),
+            }
+            if s.headless {
+                s.renamed.clear();
+                s.settled.retain(|l| !reload.contains(l));
+                s.relist.clear();
+                return;
+            }
+            for (parent, from, to) in std::mem::take(&mut s.renamed) {
+                if !reload.contains(&parent) {
+                    s.renamed.push((parent, from, to));
+                } else if ok {
+                    tabs::repoint(s, &from, Some(&to));
+                }
+            }
+            for p in 0..MAX_PANES {
+                // A folder whose panes took every change as Google answered it isn't read
+                // again, unless a listing of it was still coming in (it may predate them).
+                let loc = s.panes[p].loc.clone();
+                if reload.contains(&loc) && (s.panes[p].loading || !s.settled.contains(&loc)) || s.relist.contains(&loc) {
+                    let sync_listing = is_sync_listing(s, &loc);
+                    scroll_anchor::capture_for_refresh_with_sync(s, p, sync_listing, tx);
+                    load(s, p);
+                }
+            }
+            s.settled.retain(|l| !reload.contains(l));
+            s.relist.clear();
+            tabs::changed(s, &reload);
+            // A folder no pane shows (one changed from the tree's menu) is read again for
+            // the tree; a pane's listing tells the tree itself.
+            for l in &reload {
+                if !s.panes.iter().any(|p| &p.loc == l) {
+                    tree::reread(s, l);
+                }
+            }
+            // An upload, a copy or a delete there changes what the account uses.
+            let mut touched: Vec<&String> = reload.iter().filter_map(|l| if let Location::Drive { email, .. } = l { Some(email) } else { None }).collect();
+            touched.dedup();
+            for email in touched {
+                ask_quota(s, email);
+            }
+            // So does one in a cloud account: each asked once.
+            let mut seen = std::collections::HashSet::new();
+            let clouds: Vec<openexplorer_remote::Server> = reload
+                .iter()
+                .filter_map(|l| match l {
+                    Location::Server { server, .. } if accounts::Account::of(server).is_some() && seen.insert(server.id.clone()) => Some((**server).clone()),
+                    _ => None,
+                })
+                .collect();
+            for sv in clouds {
+                accounts::ask_quota(s, &sv);
+            }
+            // And one on a disk changes its free space.
+            if reload.iter().any(Location::is_local) {
+                tree::read_space(s);
+            }
+        }
+        Msg::Undo(answer) => undo::arrived(s, answer),
+        #[cfg(windows)]
+        Msg::DragWheel { delta } => {
+            if autoscroll::wheel(&s.autoscroll, &s.edges, |p| (ui::list_key(p), ui::tree_key(p)), delta, ROW_H, tx) {
+                drag_scrolled(s);
+            }
+        }
+        Msg::Mega(answer) => mega::arrived(s, answer, tx, now),
+        Msg::Dropbox(answer) => dropbox::arrived(s, answer, tx, now),
+        Msg::B2(answer) => b2::arrived(s, answer),
+        Msg::OneDrive(answer) => onedrive::arrived(s, answer, tx, now),
+        Msg::Telegram(answer) => telegram::arrived(s, answer),
+        Msg::Seafile(answer) => seafile::arrived(s, answer),
+        Msg::Caches(answer) => caches::arrived(s, answer),
+        Msg::Sync(answer) => {
+            *changed |= sync::arrived(s, answer);
+        }
+        Msg::Media(answer) => media_rename::arrived(s, answer),
+        Msg::LoginItem { status, error } => {
+            if let Some(e) = &error {
+                openexplorer_gdrive::log(&format!("erro: abrir com o sistema: {e}"));
+            }
+            s.login_item = Some(status);
+            s.login_item_error = error.is_some();
+            *changed = true;
+        }
+        Msg::RunTask { id } => tasks::run_now(s, &id),
+        Msg::StopTask { id } => tasks::stop(s, &id),
+        Msg::Task(answer) => *changed |= tasks::arrived(s, answer),
+        Msg::Changes { email, result } => watch::arrived(s, email, result, now),
+        Msg::Quota { email, result } => {
+            if s.accounts.iter().any(|a| a.email == email) {
+                match result {
+                    Ok(q) => {
+                        s.quotas.insert(email, Some(q));
+                        // Its bar under Contas in the tree.
+                        s.tree.version += 1;
+                    }
+                    // Only the status bar misses it: logged, not shown.
+                    Err(e) => openexplorer_gdrive::log(&format!("cota de {email}: {e}")),
+                }
+            }
+        }
+        Msg::Share { item, update } => sharing::update(s, &item, update),
+        Msg::Link(answer) => sharing::link_answer(s, answer, tx),
+        #[cfg(windows)]
+        Msg::DragEnded { from, ids, ended } => drive_drag_ended(s, from, ids, ended),
+        #[cfg(windows)]
+        Msg::DriveDragAt { at } => drive_drag_at(s, at, tx),
+        Msg::SharedDrives { email, names, roles } => {
+            if s.accounts.iter().any(|a| a.email == email) {
+                s.shared_drive_names.insert(email.clone(), names);
+                s.shared_drive_roles.insert(email.clone(), roles);
+                name_shared_drives(s, &email);
+            }
+        }
+        Msg::DriveSearchWarnings { pane, request, warnings } => {
+            if s.live[pane].load(Ordering::Relaxed) == request {
+                s.drive_search_warnings[pane] = warnings;
+            }
+        }
+        Msg::Preview { seq, result } => preview::arrived(s, seq, result),
+        Msg::PreviewDoc { seq, result } => preview::arrived_doc(s, seq, result),
+        Msg::PreviewPdf { seq, got } => preview::arrived_pdf(s, seq, got),
+        Msg::PreviewMedia { seq, result } => preview::arrived_media(s, seq, result),
+        Msg::PreviewStream { seq, result } => preview::arrived_stream(s, seq, result),
+        Msg::PreviewOffice { seq, result } => preview::arrived_office(s, seq, result),
+        Msg::CompareLoaded { seq, result } => compare::arrived(s, seq, result),
+        Msg::WebpSaved { seq, path, result } => preview::webp_saved(s, seq, path, result),
+        Msg::WebpReadyForCopy { seq, result } => preview::webp_ready_for_copy(s, seq, result, tx),
+        Msg::Found { pane, request, result, info } => {
+            if s.live[pane].load(Ordering::Relaxed) != request {
+                return;
+            }
+            s.panes[pane].set_entries(result);
+            // Partial: asked again until every disk is read.
+            if !info.indexing.is_empty() || info.service == finder::Service::Starting {
+                s.found_again[pane] = now + FOUND_AGAIN;
+                tx.wake_at(s.found_again[pane]);
+            }
+            s.found[pane] = Some(info);
+            drop_stale_rename(s, pane);
+        }
+        Msg::Installed { reload, result } => {
+            s.installing_finder = false;
+            match result {
+                Ok(m) => s.status = m,
+                Err(m) => fail(s, m),
+            }
+            for p in 0..MAX_PANES {
+                if reload.contains(&s.panes[p].loc) {
+                    load(s, p);
+                }
+            }
+        }
+        Msg::Prop { id, update } => actions::props_update(s, id, update),
+        Msg::Icon { key, rgba } => s.icons.arrived(key, rgba),
+        Msg::Conflict(prompt) => actions::enqueue_conflict(s, *prompt),
+        Msg::PluginMove(prompt) => actions::enqueue_plugin_move(s, *prompt),
+        Msg::PluginCatalog(answer) => plugin_catalog::arrived(s, answer),
+        Msg::PluginAction(action) => handle_plugin_action(s, *action),
+        Msg::LoggedIn { pane, attempt, result } => {
+            let current = s.login == Some(attempt);
+            if current {
+                s.login = None;
+                s.notify_account();
+            } else if result.is_err() {
+                return;
+            }
+            match result {
+                Ok((account, drive)) => {
+                    openexplorer_gdrive::log(&format!("conta Google conectada: {}", account.email));
+                    s.status = tr!("main.account_connected_email", email = account.email);
+                    s.drives.insert(account.email.clone(), drive);
+                    s.tree.account_added(&account.email);
+                    let email = account.email.clone();
+                    match s.accounts.iter_mut().find(|a| a.email == account.email) {
+                        Some(a) => *a = account,
+                        None => s.accounts.push(account),
+                    }
+                    navigate(s, pane, Location::drive(email, Space::MyDrive));
+                }
+                Err(e) => {
+                    openexplorer_gdrive::log(&format!("erro login Google: {e}"));
+                    fail(s, e);
+                }
+            }
+        }
+        Msg::Reached { pane, moves, result } => {
+            // The pane moved on while the place was looked for.
+            if s.panes[pane].moves != moves {
+                return;
+            }
+            s.history.reached(pane, moves, result.is_ok());
+            match result {
+                Ok(to) => {
+                    s.status.clear();
+                    actions::arrive(s, pane, to);
+                }
+                Err(e) => fail(s, e),
+            }
+        }
+        Msg::BookmarkMissing { id, message } => {
+            actions::mark_bookmark_missing(s, &id);
+            s.status = message;
+        }
+        Msg::BookmarkOk { id } => {
+            actions::clear_bookmark_missing(s, &id);
+        }
+        Msg::NewFileDone { pane, loc, entry_id, name, res } => match res {
+            Ok(()) => {
+                let reveal_id = if entry_id.is_empty() { name.clone() } else { entry_id };
+                finish_created_item(s, pane, &loc, Some((reveal_id, name)), None);
+            }
+            Err(e) => {
+                if pane < MAX_PANES {
+                    s.panes[pane].rename_after_reveal = false;
+                }
+                fail(s, e);
+            }
+        },
+        Msg::ShellNewLoaded(templates) => {
+            s.shell_new_templates = templates;
+            let fixed = tree::fixed_icons(&s.places, &s.local_drives)
+                .into_iter()
+                .chain(sysicons::home_key())
+                .chain(shell_new_icon_keys(&s.shell_new_templates));
+            s.icons.refix(fixed, []);
+        }
+        Msg::TemplateCreated { pane, loc, result } => match result {
+            Ok(created) => {
+                let reveal = created.name.map(|name| (name.clone(), name));
+                finish_created_item(s, pane, &loc, reveal, Some(created.should_rename));
+            }
+            Err(e) => fail(s, e),
+        },
+        Msg::Update(ans) => match ans {
+            updater::Answer::Checked { manual, result } => {
+                s.updater.checking = false;
+                s.updater.checked_once = true;
+                let now_unix = updater::now_unix();
+                s.updater.last_checked = Some(now_unix);
+                updater::record_check(now_unix);
+                match result {
+                    Ok(Some(rel)) => {
+                        openexplorer_gdrive::log(&format!("atualização disponível: v{}", rel.version));
+                        let already_staged_same = matches!(
+                            &s.updater.download,
+                            updater::DownloadState::Ready(st) if st.version == rel.version
+                        );
+                        // A download or install under way stays: a second one would write
+                        // the same file.
+                        let busy = matches!(s.updater.download, updater::DownloadState::Downloading { .. } | updater::DownloadState::Installing);
+                        s.updater.release = Some(rel);
+                        if !already_staged_same && !busy {
+                            s.updater.download = updater::DownloadState::Idle;
+                            if s.updater.support.is_ok()
+                                && s.updater.offer(s.settings.auto_update) == Some(updater::Offer::Automatic)
+                            {
+                                actions::download_update(s);
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        s.updater.check_error = None;
+                        if manual {
+                            s.status = tr!("main.youre_already_on_the_latest", version = updater::VERSION);
+                        }
+                    }
+                    Err(e) => {
+                        openexplorer_gdrive::log(&format!("erro verificar atualizações: {e}"));
+                        s.updater.check_error = Some(e.clone());
+                        if manual {
+                            fail(s, e);
+                        }
+                    }
+                }
+            }
+            updater::Answer::Progress { received, total } => {
+                s.updater.download = updater::DownloadState::Downloading { received, total };
+            }
+            updater::Answer::Downloaded(result) => match result {
+                Ok(staged) => {
+                    openexplorer_gdrive::log(&format!("atualização baixada e verificada: v{}", staged.version));
+                    s.updater.download = updater::DownloadState::Ready(staged);
+                }
+                Err(e) => {
+                    openexplorer_gdrive::log(&format!("erro baixar atualização: {e}"));
+                    s.updater.download = updater::DownloadState::Failed(e);
+                }
+            },
+        },
+    }
+}
+
+pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    if s.is_placeholder {
+        return false;
+    }
+    if s.headless {
+        let mut changed = false;
+        let mut for_picker = false;
+        while let Ok(msg) = s.inbox.try_recv() {
+            handle_msg(s, msg, now, tx, &mut changed, &mut for_picker);
+        }
+        dismiss_and_advance_dialogs(s, &mut changed);
+        return changed;
+    }
+    if let Some(focused) = PENDING_MAIN_FOCUS.with(|c| c.take()) {
+        main_focus(s, focused, tx);
+    }
+    for event in PENDING_POWER.with(|c| std::mem::take(&mut *c.borrow_mut())) {
+        power::event(s, event, tx);
+    }
+    window_place::write_when_rested(s, tx);
+    // Mica follows Opções while the window lives; turned on again, it comes back only in a window
+    // made for it (only its creation makes a window transparent). Turned off, the view paints the
+    // window's own background at once and fades it in over Mica, and Mica goes once that's done:
+    // taking it away first left a frame with nothing behind the window, a flash.
+    // Another material takes the old one's place at once: the view stays transparent meanwhile.
+    let want = (s.settings.mica && STARTED_WITH_MICA.load(Ordering::Relaxed)).then_some(s.settings.material);
+    let asked = MICA_ASKED.with(std::cell::Cell::get);
+    if let Some(material) = want {
+        MICA_OFF_AT.with(|t| t.set(None));
+        if asked != Some(material) {
+            MICA_ASKED.with(|a| a.set(Some(material)));
+            tx.set_window_backdrop(material.backdrop());
+        }
+    } else if asked.is_some() {
+        let at = MICA_OFF_AT.with(|t| {
+            let at = t.get().unwrap_or(now + MICA_FADE);
+            t.set(Some(at));
+            at
+        });
+        if now >= at {
+            MICA_OFF_AT.with(|t| t.set(None));
+            MICA_ASKED.with(|a| a.set(None));
+            tx.set_window_backdrop(rune::WindowBackdrop::None);
+        } else {
+            tx.wake_at(at);
+        }
+    }
+    // Each listing's file types get their icons asked for once.
+    let versions = s.panes.each_ref().map(|p| p.version);
+    if s.icons_for != versions {
+        let relisted: Vec<usize> = (0..MAX_PANES).filter(|&p| s.icons_for[p] != versions[p]).collect();
+        s.icons_for = versions;
+        let keys = s.panes.iter().flat_map(|p| sysicons::keys_of(&p.entries, &p.loc)).collect();
+        s.icons.show(keys);
+        // The trees take in the folders a new listing shows.
+        for p in relisted {
+            tree::learn(s, p);
+        }
+    }
+    // The 256 px icons only while a pane in view draws its icons past the 48 pt of the large
+    // ones: Grid past its smallest size, Cards' two largest, or a smaller one zoomed by the
+    // system's text size.
+    let picker = s.picker_shown.then(|| &s.panes[PICKER_PANE]);
+    let big = s.panes[..s.settings.pane_layout.count()].iter().chain(picker).any(|p| sysicons::wants_jumbo(p.shown_mode().tile_metrics().2, ui::text_zoom()));
+    s.icons.set_big(big);
+    let icons_came = s.icons.settle();
+    let mut changed = std::mem::take(&mut s.main_dirty) | icons_came;
+    sync_plugin_roots(s);
+    changed |= s.plugins.poll(now, tx);
+    if let Some(err) = s.plugins.take_error() {
+        fail(s, err);
+        changed = true;
+    }
+    // What came for Procurar pasta's window (its pane's listing, its tree's folders, icons) is
+    // taken in here: it's woken to draw it.
+    let mut for_picker = icons_came;
+    // List scrolled sideways to columns its view didn't build.
+    for view in &s.views {
+        changed |= view.columns_stale.replace(false);
+    }
+    // A viewport's content became wider or narrower than it: its bottom scroll bar comes or goes.
+    changed |= scrollbars::take_stale();
+    changed |= notice(s, now, &mut |text, how| tx.announce(text, how));
+    // The task editor's tip opens and closes on its own time.
+    if s.tasks.editor.is_some() {
+        changed |= tips::poll(&mut s.tasks.tip, now, tx);
+    }
+    // Smooth Ctrl+wheel / pinch zoom, keyboard selection glide, and sort row reorder animations.
+    let mut anim_wake = false;
+    for p in 0..MAX_PANES {
+        if s.zoom[p].tick(now) {
+            changed = true;
+            if s.zoom[p].is_animating() {
+                anim_wake = true;
+            }
+        }
+        if s.kbd_sel[p].tick(now) {
+            changed = true;
+            if s.kbd_sel[p].is_active() {
+                anim_wake = true;
+            }
+        }
+        if s.row_reorder[p].tick(now) {
+            changed = true;
+            if s.row_reorder[p].is_active() {
+                anim_wake = true;
+            }
+        }
+    }
+    if let Some(fade) = s.lasso_fade {
+        changed = true;
+        if fade.done(now) {
+            s.lasso_fade = None;
+        } else {
+            anim_wake = true;
+        }
+    }
+    // Clipboard Copy/Cut icon wiggle: it runs for a moment after the pick-up, and wakes only
+    // while copied/cut items are visible in an open pane. A copy stays picked up after Colar,
+    // so a wiggle without an end would redraw the window for as long as it shows them.
+    if s.main_tab == MainTab::Explore
+        && s.settings.clipboard_animated()
+        && let Some(clip) = &s.clip
+        && !clip.items.is_empty()
+        && now - clip.picked_at < anim::WIGGLE_TOTAL
+        && {
+            let ids: std::collections::HashSet<&str> = clip.items.iter().map(|c| c.id.as_str()).collect();
+            (0..s.settings.pane_layout.count()).any(|p| !s.tabs[p].is_picker() && s.panes[p].loc == clip.from && s.panes[p].entries.iter().any(|e| ids.contains(e.id.as_str())))
+        }
+    {
+        changed = true;
+        anim_wake = true;
+    }
+    if anim_wake {
+        tx.wake_at(now + 1.0 / 60.0);
+    }
+    // A rectangle selection held past the list's edge scrolls it.
+    if s.lasso.as_ref().is_some_and(|l| l.pane != PICKER_PANE) {
+        changed |= lasso::step(s, now, tx);
+    }
+    // A local pane searches the computer as its field is typed in, once the keys pause.
+    for p in 0..MAX_PANES {
+        if s.search[p].text != s.typed[p].0 {
+            s.typed[p] = (s.search[p].text.clone(), now + TYPING_PAUSE);
+            tx.wake_at(now + TYPING_PAUSE);
+        } else if s.typed[p].1 > 0.0 && now >= s.typed[p].1 {
+            s.typed[p].1 = 0.0;
+            if s.search[p].text != s.searched[p] {
+                if s.panes[p].loc.is_local() || s.panes[p].loc == Location::Computer {
+                    actions::search_computer(s, p);
+                    changed = true;
+                } else if let Location::Server { .. } = s.panes[p].loc {
+                    actions::search_server(s, p);
+                    changed = true;
+                }
+            }
+        }
+        if s.found_again[p] > 0.0 && now >= s.found_again[p] {
+            s.found_again[p] = 0.0;
+            if matches!(s.panes[p].loc, Location::Found(_)) && !s.panes[p].loading {
+                load(s, p);
+            }
+        }
+    }
+    // Rows done leave the queue when Opções says so (the status line says how the job went);
+    // cancelled and failed ones stay to be seen. While any runs, its thread wakes the window a few times a second.
+    // A redraw is due while any row moves, and once more when the last one stops.
+    let rows = s.transfers.len();
+    if s.settings.clear_completed {
+        s.transfers.retain(|t| !matches!(t.progress.stage(), ops::Stage::Done | ops::Stage::Skipped));
+    }
+    // The queue's menu goes with its row, and with the queue when that empties and hides.
+    let gone = match &s.transfer_menu {
+        Some((Some(row), _)) => !s.transfers.iter().any(|t| Arc::ptr_eq(&t.progress, row)),
+        Some((None, _)) => s.transfers.is_empty(),
+        None => false,
+    };
+    if gone {
+        s.transfer_menu = None;
+    }
+    // Rows moving on change only their live values; the queue is built again when a row comes,
+    // goes or changes stage.
+    let live = s.transfers.iter().filter(|t| !t.progress.over()).count();
+    let looks = transfers::looks(&s.transfers);
+    transfers::refresh(&s.transfers, &s.queue_totals, transfers::bar_width(s.layout.queue_cols[5]));
+    changed |= looks != s.queue_looks || live != s.transfers_live || s.transfers.len() != rows;
+    s.queue_looks = looks;
+    s.transfers_live = live;
+    changed |= actions::quit_question_done(s);
+    while let Ok(msg) = s.inbox.try_recv() {
+        handle_msg(s, msg, now, tx, &mut changed, &mut for_picker);
+    }
+    // Accounts on screen are asked what changed elsewhere, every few seconds; after the
+    // messages, so a listing that just ended is read again here if changes came during it.
+    if let Some(at) = power::poll(s, now) {
+        tx.wake_at(at);
+    }
+    changed |= watch::tick(s, now);
+    // Scheduled tasks whose time came start, after the messages: a run that just ended frees
+    // the way for the next.
+    changed |= tasks::tick(s, tx, now);
+    accounts::tick(s, now);
+    if let Some(at) = accounts::next_ask(s) {
+        tx.wake_at(at);
+    }
+    changed |= local_changed(s, now, tx);
+    // Procurar pasta's pane scrolls in its own window (see `poll_picker_window`).
+    for p in (0..MAX_PANES).filter(|&p| p != PICKER_PANE) {
+        changed |= bring_into_view(s, p, tx);
+    }
+    changed |= dragged_away(s, now, tx);
+    changed |= preview::tick(s, now, tx);
+    s.thumbs.sync_panes(&s.panes, s.previews.heif_unavailable);
+    let thumbs_came = s.thumbs.tick();
+    changed |= thumbs_came;
+    for_picker |= thumbs_came;
+    if s.thumbs.heif_unavailable() {
+        s.previews.heif_unavailable = true;
+    }
+    changed |= compare::tick(s, now, tx);
+    if !s.is_placeholder && !in_scene() {
+        if s.tray_memory.take_icon_resync() {
+            s.icons_for = [u64::MAX; MAX_PANES];
+            changed = true;
+        }
+        let now_inst = std::time::Instant::now();
+        if s.tray_memory.should_trim(now_inst) {
+            tray_memory::trim_caches(s);
+            s.tray_memory.mark_trimmed();
+        } else if let Some(delay) = s.tray_memory.next_poll_delay(now_inst) {
+            tx.wake_after(delay);
+        }
+    }
+    refresh_drive_map(s);
+    // A drag of files held near the edge of a list or tree scrolls it.
+    if autoscroll::tick(&mut s.autoscroll, &s.edges, |p| (ui::list_key(p), ui::tree_key(p)), ui::HEADER_H, now, tx) {
+        changed |= drag_scrolled(s);
+    }
+    dismiss_and_advance_dialogs(s, &mut changed);
+    notify_badge::poll(s);
+    if for_picker && s.picker_shown {
+        s.notify_picker();
+    }
+    changed
+}
+
+/// What pane `p` brings into view once it shows it, in the window `tx` draws (the main
+/// window's, or Procurar pasta's for its pane): the item of Mostrar na pasta once its folder
+/// lists it, and the tree's node of the folder shown. Also closes the address field the
+/// keyboard left. Whether anything changed.
+pub(crate) fn bring_into_view(s: &mut State, p: usize, tx: &mut Tx) -> bool {
+    let mut changed = false;
+    // The address field closes when the keyboard leaves it (a click elsewhere), not for its own
+    // right-click menu, which holds the keyboard while it shows.
+    let its_menu = s.address_field_menu.is_some_and(|(mp, _)| mp == p);
+    if !its_menu && s.address[p].as_ref().is_some_and(|a| !a.focused) {
+        s.address[p] = None;
+        changed = true;
+    }
+    // Mostrar na pasta: the item is selected and brought into view once its folder lists it.
+    let pane = &mut s.panes[p];
+    if let Some((id, name)) = pane.reveal.clone() {
+        if let Some(i) = pane.index_of(&id) {
+            let start_rename = std::mem::take(&mut pane.rename_after_reveal);
+            let entry_for_rename = start_rename.then(|| pane.entries[i].clone());
+            pane.reveal = None;
+            pane.selected = [id.clone()].into();
+            pane.cursor = Some(id.clone());
+            pane.anchor = Some(id.clone());
+            reveal(s, p, i, &id, tx);
+            if let Some(entry) = entry_for_rename {
+                s.name_edit = actions::name_field(&entry);
+                s.renaming = Some((p, entry));
+            }
+            changed = true;
+        } else if !pane.loading {
+            pane.reveal = None;
+            pane.rename_after_reveal = false;
+            if pane.error.is_none() {
+                s.status = tr!("main.name_is_no_longer_in", name);
+                changed = true;
+            }
+        }
+    }
+    // The tree brings the folder its pane shows into view, once that's in the tree.
+    if tree::following(s, p) {
+        let lines = tree::lines(s, p);
+        if let Some(key) = tree::to_reveal(s, p, &lines) {
+            tx.scroll_into_view_in(ui::tree_key(p), format!("t:{key}"));
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Sincronizar's Procurar pasta window: placed and sized as it opens, its pane's views kept in
+/// Invalidates the cache for `loc`, refreshes all panes showing it, and optionally sets status,
+/// reveal target, and `rename_after_reveal` on `pane`.
+fn finish_created_item(
+    s: &mut State,
+    pane: usize,
+    loc: &Location,
+    reveal: Option<(String, String)>,
+    rename_after_reveal: Option<bool>,
+) {
+    changed_here(s, std::slice::from_ref(loc));
+    if let Some((reveal_id, name)) = reveal {
+        s.status = tr!("actions.file_shown_name_created", shown_name = &name);
+        if pane < MAX_PANES && s.panes[pane].loc == *loc {
+            refresh(s, pane);
+            s.panes[pane].reveal = Some((reveal_id, name));
+            if let Some(should_rename) = rename_after_reveal {
+                s.panes[pane].rename_after_reveal = should_rename;
+            }
+        }
+        for q in 0..MAX_PANES {
+            if q != pane && s.panes[q].loc == *loc {
+                refresh(s, q);
+            }
+        }
+    } else {
+        for q in 0..MAX_PANES {
+            if s.panes[q].loc == *loc {
+                refresh(s, q);
+            }
+        }
+    }
+}
+

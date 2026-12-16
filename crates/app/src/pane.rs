@@ -1,0 +1,1527 @@
+//! Pane navigation, directory listing, Drive account bridge, view modes, and sort state.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::Sender;
+use std::time::SystemTime;
+
+use openexplorer_gdrive::store::{self, StoredAccount};
+use openexplorer_gdrive::{ClientConfig, Drive, DriveFile, oauth};
+use openexplorer_i18n::{t, tr};
+use rune::{Key, Mods, Tx, Waker};
+
+use crate::layout::{MAX_PANES, PICKER_PANE};
+use crate::model::{Entry, Location, SortCol, Space};
+use crate::{
+    MainTab, Msg, Part, State, accounts, actions, anim, background, cache, catch_panic, dropbox,
+    encrypted, fail, finder, layout, layouts, model, mounts, network, onedrive, plugins,
+    scroll_anchor, servers, settings, tabs, tree, ui, watch,
+};
+
+pub(crate) fn entry_of(f: DriveFile) -> Entry {
+    Entry { id: f.id, name: f.name, is_dir: f.is_dir, size: f.size, modified: f.modified, target: f.target, mime: Some(f.mime), md5: f.md5, starred: f.starred, drive_origin: None }
+}
+
+/// Builds the column-4 origin metadata for a Google Drive search hit.
+pub(crate) fn make_drive_origin(email: &str, f: &DriveFile, sd_names: &HashMap<String, String>, include_account: bool) -> model::DriveOrigin {
+    let (shared_drive, place) = if let Some(sd_id) = &f.drive_id {
+        let raw_name = sd_names.get(sd_id).cloned().unwrap_or_else(|| t!("main.shared_drive").into());
+        let shown_name = model::shown(&raw_name);
+        (Some((sd_id.clone(), raw_name)), shown_name)
+    } else if f.owned_by_me == Some(true) {
+        (None, t!("common.my_drive").into())
+    } else {
+        (None, t!("common.shared_with_me").into())
+    };
+    let label = if include_account { format!("{email} · {place}") } else { place };
+    model::DriveOrigin {
+        email: email.to_string(),
+        shared_drive,
+        owned_by_me: f.owned_by_me.unwrap_or(false),
+        label,
+    }
+}
+
+/// Lists `email`'s shared drives on a thread of their own and sends their names
+/// ([`Msg::SharedDrives`]), so a search's results don't wait for them: they show "Drive
+/// compartilhado" until the names come, then take them ([`name_shared_drives`]).
+pub(crate) fn learn_shared_drives(drive: &Arc<Drive>, email: &str, out: &Sender<Msg>, wake: &Option<Waker>) {
+    let (drive, email, out, wake) = (drive.clone(), email.to_string(), out.clone(), wake.clone());
+    std::thread::spawn(move || {
+        if let Ok(list) = drive.shared_drives() {
+            let roles = list.iter().map(|d| (d.id.clone(), d.capabilities.clone())).collect();
+            let names = list.into_iter().map(|d| (d.id, d.name)).collect();
+            let _ = out.send(Msg::SharedDrives { email, names, roles });
+            if let Some(w) = wake {
+                w();
+            }
+        }
+    });
+}
+
+/// The results of Drive searches on screen take `email`'s shared drives' names, now known.
+pub(crate) fn name_shared_drives(s: &mut State, email: &str) {
+    let Some(names) = s.shared_drive_names.get(email) else { return };
+    for pane in &mut s.panes {
+        if !pane.loc.is_drive_search() {
+            continue;
+        }
+        let every_account = matches!(pane.loc, Location::DriveSearch(_));
+        let mut renamed = false;
+        for e in &mut pane.entries {
+            let Some(o) = e.drive_origin.as_deref_mut() else { continue };
+            let Some((id, name)) = o.shared_drive.as_mut() else { continue };
+            let Some(real) = names.get(id.as_str()) else { continue };
+            if o.email != email || name == real {
+                continue;
+            }
+            name.clone_from(real);
+            let place = model::shown(real);
+            o.label = if every_account { format!("{email} · {place}") } else { place };
+            renamed = true;
+        }
+        if renamed {
+            pane.sort_entries();
+            pane.version += 1;
+        }
+    }
+}
+
+pub(crate) fn entry_of_search(email: &str, f: DriveFile, sd_names: &HashMap<String, String>, include_account: bool) -> Entry {
+    let origin = make_drive_origin(email, &f, sd_names, include_account);
+    Entry { drive_origin: Some(Box::new(origin)), ..entry_of(f) }
+}
+
+pub(crate) fn pane_key(p: usize) -> String {
+    format!("pane-{p}")
+}
+
+/// Whether the focused element (its key, as [`rune::Tx::focused`] names it) is the name field
+/// of a rename in place (see `ui::rename_field`).
+pub(crate) fn rename_focused(focused: &str) -> bool {
+    focused == "rename-input" || focused.ends_with("/rename-input")
+}
+
+pub(crate) fn row_key(id: &str) -> String {
+    format!("r:{id}")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Accounts
+
+/// Opens a stored account: reads the client file and the credential store, so it runs off the
+/// UI thread.
+pub(crate) fn open_drive(email: &str) -> Result<Arc<Drive>, String> {
+    // The client it signed in with: its refresh token is that client's.
+    let cfg = ClientConfig::for_account(&store::client_of(email))?;
+    let token = store::refresh_token(email)?;
+    Ok(Arc::new(Drive::new(cfg, token)))
+}
+
+/// An account as a background job reaches it: by e-mail, with the [`Drive`] the app already
+/// keeps for it, if any. Taken on the UI thread, opened on the job's.
+pub(crate) struct AccountRef {
+    pub(crate) email: String,
+    pub(crate) kept: Option<Arc<Drive>>,
+}
+
+impl AccountRef {
+    pub(crate) fn of(s: &State, email: &str) -> AccountRef {
+        AccountRef { email: email.to_string(), kept: s.drives.get(email).cloned() }
+    }
+
+    /// The account's Drive: the one kept, or one opened now and handed to `poll` through
+    /// `emit` to keep, so the next job finds it.
+    pub(crate) fn open(self, emit: &dyn Fn(Msg)) -> Result<Arc<Drive>, String> {
+        if let Some(drive) = self.kept {
+            return Ok(drive);
+        }
+        let drive = open_drive(&self.email)?;
+        emit(Msg::Opened { email: self.email, drive: drive.clone() });
+        Ok(drive)
+    }
+}
+
+/// Keeps an account a background job had to open, if it's still connected.
+pub(crate) fn keep_drive(s: &mut State, email: String, drive: Arc<Drive>) {
+    if s.accounts.iter().any(|a| a.email == email) {
+        s.drives.entry(email).or_insert(drive);
+    }
+}
+
+/// [`drive_task`] with two accounts' Drives: `work` gets `a`'s, then `b`'s.
+pub(crate) fn drive_task_two<T>(
+    s: &State,
+    a: &str,
+    b: &str,
+    doing: &'static str,
+    work: impl FnOnce(&Drive, &Drive) -> Result<T, String> + Send + 'static,
+    done: impl FnOnce(Result<T, String>) -> Msg + Send + 'static,
+) {
+    let (first, second) = (AccountRef::of(s, a), AccountRef::of(s, b));
+    background(s, move |emit| {
+        let result = first.open(emit).and_then(|da| second.open(emit).and_then(|db| catch_panic(doing, || work(&da, &db))));
+        emit(done(result));
+    });
+}
+
+/// Runs `work` with `email`'s Drive on a background thread, then emits the message `done`
+/// makes of what it gave. `doing` names the work in the error a panic in it ends with ("ler a
+/// cota").
+pub(crate) fn drive_task<T>(
+    s: &State,
+    email: &str,
+    doing: &'static str,
+    work: impl FnOnce(&Drive) -> Result<T, String> + Send + 'static,
+    done: impl FnOnce(Result<T, String>) -> Msg + Send + 'static,
+) {
+    let account = AccountRef::of(s, email);
+    background(s, move |emit| {
+        let result = account.open(emit).and_then(|drive| catch_panic(doing, || work(&drive)));
+        emit(done(result));
+    });
+}
+
+pub(crate) fn connect_with(s: &mut State, p: usize, cfg: ClientConfig, tx: &mut Tx) -> Result<(), String> {
+    let pending = oauth::begin(&cfg)?;
+    tx.open_url(&pending.url).map_err(|e| tr!("common.couldnt_open_the_browser_error", error = format!("{:?}", e)))?;
+    s.logins += 1;
+    let attempt = s.logins;
+    s.login = Some(attempt);
+    s.status = t!("main.sign_in_in_the_browser").into();
+    background(s, move |emit| {
+        let result = catch_panic(t!("main.connect"), || {
+            let tokens = pending.finish(&cfg)?;
+            let client_id = cfg.client_id.clone();
+            let drive = Drive::from_login(cfg, &tokens)?;
+            let who = drive.about()?;
+            let account = StoredAccount { email: who.email, name: who.name, client_id };
+            store::save(account.clone(), drive.refresh_token())?;
+            Ok((account, Arc::new(drive)))
+        });
+        emit(Msg::LoggedIn { pane: p, attempt, result });
+    });
+    Ok(())
+}
+
+pub(crate) fn disconnect(s: &mut State, email: &str) {
+    if let Err(e) = store::remove(email) {
+        fail(s, e);
+        return;
+    }
+    s.drives.remove(email);
+    s.shared_drive_names.remove(email);
+    s.shared_drive_roles.remove(email);
+    s.quotas.remove(email);
+    s.cache.forget(email);
+    s.tree.forget(email);
+    s.watch.remove(email);
+    s.accounts.retain(|a| a.email != email);
+    for p in 0..MAX_PANES {
+        let gone = |l: &Location| matches!(l, Location::Drive { email: e, .. } if e == email);
+        s.panes[p].back.retain(|l| !gone(l));
+        s.panes[p].forward.retain(|l| !gone(l));
+        if !s.tabs[p].is_picker() {
+            if matches!(&s.panes[p].loc, Location::Drive { email: e, .. } if e == email) {
+                switch(s, p, Location::Mock(Vec::new()));
+            } else if matches!(&s.panes[p].loc, Location::DriveSearch(_)) {
+                if s.accounts.is_empty() {
+                    switch(s, p, Location::Mock(Vec::new()));
+                } else {
+                    load(s, p);
+                }
+            }
+        }
+    }
+    tabs::purge_locations(s, |l| matches!(l, Location::Drive { email: e, .. } if e == email), &Location::Mock(Vec::new()));
+    if s.accounts.is_empty() {
+        tabs::purge_locations(s, |l| matches!(l, Location::DriveSearch(_)), &Location::Mock(Vec::new()));
+    }
+    s.status = tr!("main.account_disconnected_email", email);
+}
+
+/// Asks Drive how much of `email`'s storage is used, on a background thread; the status bar
+/// keeps showing the last answer meanwhile.
+pub(crate) fn ask_quota(s: &mut State, email: &str) {
+    if !s.accounts.iter().any(|a| a.email == email) {
+        return;
+    }
+    s.quotas.entry(email.to_string()).or_insert(None);
+    let who = email.to_string();
+    drive_task(s, email, t!("common.read_the_storage_quota"), |d| d.quota(), move |result| Msg::Quota { email: who, result });
+}
+
+/// Ensures every connected cloud account has requested its storage quota at least once.
+pub(crate) fn ensure_all_quotas(s: &mut State) {
+    let emails: Vec<String> = s.accounts.iter().filter(|a| !s.quotas.contains_key(&a.email)).map(|a| a.email.clone()).collect();
+    for email in emails {
+        ask_quota(s, &email);
+    }
+    let pending: Vec<openexplorer_remote::Server> = s.servers.list.iter().filter(|sv| accounts::quota_unasked(s, sv)).cloned().collect();
+    for sv in pending {
+        accounts::ask_quota(s, &sv);
+    }
+}
+
+/// Refreshes storage quotas for all connected cloud accounts.
+pub(crate) fn refresh_all_quotas(s: &mut State) {
+    let emails: Vec<String> = s.accounts.iter().map(|a| a.email.clone()).collect();
+    for email in emails {
+        ask_quota(s, &email);
+    }
+    let clouds: Vec<openexplorer_remote::Server> = s.servers.list.iter().filter(|sv| accounts::Account::of(sv).is_some()).cloned().collect();
+    for sv in clouds {
+        accounts::ask_quota(s, &sv);
+    }
+}
+
+pub(crate) fn set_main_tab(s: &mut State, tab: MainTab) {
+    s.main_tab = tab;
+    s.view_menu_open = false;
+    s.more_menu_open = false;
+    s.view_mode_menu = None;
+    s.pane_new_menu = None;
+    s.pane_sort_menu = None;
+    s.search_scope_menu = None;
+    if tab == MainTab::Accounts {
+        ensure_all_quotas(s);
+    }
+}
+
+/// Switches between 1, 2, and 4 visible panes in `Explorar`, persisting the choice.
+pub(crate) fn set_pane_layout(s: &mut State, layout: settings::PaneLayout) {
+    let before = s.settings.pane_layout.count();
+    s.settings.pane_layout = layout;
+    s.settings.save();
+    s.view_menu_open = false;
+    s.view_mode_menu = None;
+    s.pane_new_menu = None;
+    s.pane_sort_menu = None;
+    s.search_scope_menu = None;
+    s.menu = None;
+    s.tree_menu = None;
+    s.address_menu = None;
+    s.tab_menu = None;
+    s.address_field_menu = None;
+    let count = layout.count();
+    if s.active >= count {
+        s.active = 0;
+    }
+    // A pane shown again is read again: while hidden it wasn't watched (B2's polling skips it).
+    for p in before..count {
+        if !s.tabs[p].is_picker() {
+            load(s, p);
+        }
+    }
+    if s.renaming.as_ref().is_some_and(|(p, _)| *p >= count) {
+        s.renaming = None;
+    }
+    if s.lasso.as_ref().is_some_and(|l| l.pane >= count) {
+        s.lasso = None;
+    }
+    s.main_tab = MainTab::Explore;
+    sync_plugin_roots(s);
+}
+
+/// Keeps plugin filesystem confinement aligned with the local folders whose plugin views are
+/// currently visible on screen.
+pub(crate) fn sync_plugin_roots(s: &State) {
+    let (view_roots, open_local_roots) = if s.main_tab == MainTab::Explore {
+        let count = s.settings.pane_layout.count();
+        let mut views = Vec::new();
+        let mut locals = Vec::new();
+        for p in 0..count {
+            if !s.tabs[p].is_picker()
+                && let Location::Local(dir) = &s.panes[p].loc
+            {
+                locals.push(dir.clone());
+                if s.panes[p].has_active_plugin_view() {
+                    views.push(dir.clone());
+                }
+            }
+        }
+        (views, locals)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    s.plugins.sync_roots(view_roots, &open_local_roots);
+}
+
+/// Sets how pane `p` shows its items (Details, List, or Cards or Grid at a size), picked by hand:
+/// with Adaptive layout on, its folder keeps it. The view popover stays open: its slider and
+/// switches are used on the layout just picked.
+pub(crate) fn set_view_mode(s: &mut State, p: usize, mode: model::ViewMode) {
+    s.active = p;
+    // Este Computador always shows tiles: its folders keep the mode the user picked.
+    if s.panes[p].loc == Location::Computer {
+        return;
+    }
+    apply_view_mode(s, p, mode);
+    remember_layout(s, p);
+    let had_plugin_view = s.panes[p].plugin_view.take().is_some();
+    if had_plugin_view
+        && p != layout::PICKER_PANE
+        && let Location::Local(dir) = s.panes[p].loc.clone()
+    {
+        s.plugins.remember_folder_view(&dir, None);
+        s.plugins.sync_folder_view(&dir, &mut s.panes, &mut s.tabs);
+    }
+    sync_plugin_roots(s);
+}
+
+/// Pane `p` shows its items as `mode`.
+pub(crate) fn apply_view_mode(s: &mut State, p: usize, mode: model::ViewMode) {
+    s.panes[p].view_mode = mode;
+    // Page Up and Page Down move by the new layout's page at once, not the old one's until the
+    // window is resized (a laid-out viewport only reports a change of its own size).
+    let [_, _, w, h] = s.views[p].rect;
+    if w > 0.0 && h > 0.0 {
+        ui::fit_view(s, p);
+    }
+    if s.lasso.as_ref().is_some_and(|l| l.pane == p) {
+        s.lasso = None;
+    }
+}
+
+/// Sets pane `p` to stop `stop` of the view popover's Size slider: Grid's or Cards' tile size, or
+/// Details' row height (its zoom, gliding there when zoom animations are on). List has no sizes.
+/// `done`: the slider let go (or a key's step), when Adaptive layout keeps Cards' or Grid's size.
+pub(crate) fn set_view_size(s: &mut State, p: usize, stop: usize, done: bool, tx: &mut Tx) {
+    if s.panes[p].loc == Location::Computer {
+        return;
+    }
+    let stop = stop.min(model::ViewMode::GRID_STOPS - 1);
+    let mode = s.panes[p].view_mode;
+    // The layout before this gesture: where its drag began, or for a key's step, the one shown.
+    let began = match s.size_from.take() {
+        Some((from, before)) if from == p => before,
+        _ => mode,
+    };
+    if !done {
+        s.size_from = Some((p, began));
+    }
+    if done && mode.stop().is_some() {
+        let picked = mode.at_stop(stop as u8);
+        apply_view_mode(s, p, picked);
+        // Kept only when the hand changed it: a release where the drag began keeps nothing (the
+        // folder may show a guess).
+        if picked != began {
+            remember_layout(s, p);
+        }
+        return;
+    }
+    match mode {
+        model::ViewMode::Grid(now) | model::ViewMode::Cards(now) if usize::from(now) != stop => apply_view_mode(s, p, mode.at_stop(stop as u8)),
+        model::ViewMode::Details => {
+            let moved = s.zoom[p].set_row_height(anim::DETAILS_STOPS[stop], s.now, s.settings.zoom_animated());
+            if moved && s.zoom[p].is_animating() {
+                tx.wake_at(s.now + 1.0 / 60.0);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// With Adaptive layout on, pane `p`'s folder keeps the layout it was just given by hand, and
+/// this visit's layout is settled: its listing coming in doesn't change it.
+pub(crate) fn remember_layout(s: &mut State, p: usize) {
+    if !s.settings.adaptive_layout || p == PICKER_PANE {
+        return;
+    }
+    let pane = &mut s.panes[p];
+    pane.adapted = Some(pane.moves);
+    if let Some(key) = layouts::folder_key(&pane.loc) {
+        s.layouts.remember(&key, pane.view_mode);
+    }
+}
+
+/// Adaptive layout, as pane `p`'s folder's items come in: once a visit, the layout the folder was
+/// last given by hand, or for one never given any, Grid when it holds mostly pictures and videos
+/// and Details otherwise (`layouts::guess`). Nothing is remembered: only a hand's pick is. Not in
+/// Select folder's pane, nor for a search's results or This PC.
+pub(crate) fn adapt(s: &mut State, p: usize) {
+    let pane = &s.panes[p];
+    if !s.settings.adaptive_layout || p == PICKER_PANE || pane.adapted == Some(pane.moves) {
+        return;
+    }
+    let Some(key) = layouts::folder_key(&pane.loc) else { return };
+    let mode = s.layouts.get(&key).unwrap_or_else(|| layouts::guess(&pane.entries));
+    s.panes[p].adapted = Some(s.panes[p].moves);
+    if s.panes[p].view_mode != mode {
+        apply_view_mode(s, p, mode);
+    }
+}
+
+/// Adaptive layout turned on: the folders in view take their layouts now; one still being read
+/// takes its own when its items come in.
+pub(crate) fn adapt_shown(s: &mut State) {
+    for strip in &mut s.tabs {
+        for slot in &mut strip.items {
+            if let Some(pane) = &mut slot.pane {
+                pane.adapted = None;
+            }
+        }
+    }
+    for p in 0..MAX_PANES {
+        if p != PICKER_PANE {
+            s.panes[p].adapted = None;
+        }
+    }
+    for p in 0..s.settings.pane_layout.count() {
+        if !s.panes[p].loading {
+            adapt(s, p);
+        }
+    }
+}
+
+/// Opens `loc` in pane `p` (0 = left, 1 = right) and switches to `Explorar`.
+pub(crate) fn open_account_in_pane(s: &mut State, p: usize, loc: Location) {
+    s.main_tab = MainTab::Explore;
+    if s.tabs[p].is_picker() {
+        tabs::open_new_tab(s, p, loc);
+    } else {
+        navigate(s, p, loc);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Navigation
+
+/// Lists the pane's current folder again, whole: Atualizar, and every reload after a change.
+pub(crate) fn load(s: &mut State, p: usize) {
+    list(s, p, true);
+}
+
+/// Once a second, lists again each local folder shown whose modified time moved since its
+/// listing was read: another program added, renamed or deleted something in it. Only the time
+/// is asked, never a watch kept open on the folder: an open watch on `a\b` makes renaming `a`
+/// fail with "Access denied" and keeps a USB disk from being ejected. A folder a server answers
+/// for has no time recorded when it's listed (see [`mounts::on_local_disk`]) and keeps Atualizar
+/// only, since asking a computer that's off would hold the window. Whether a pane's listing was
+/// read again.
+pub(crate) fn local_changed(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let shown = 0..s.settings.pane_layout.count();
+    if !shown.clone().any(|p| s.panes[p].folder_time.is_some()) {
+        return false;
+    }
+    if now < s.local_check_at {
+        tx.wake_at(s.local_check_at);
+        return false;
+    }
+    s.local_check_at = now + 1.0;
+    tx.wake_at(s.local_check_at);
+    let mut changed = false;
+    for p in shown {
+        let pane = &s.panes[p];
+        let (Location::Local(dir), Some((read, time))) = (&pane.loc, &pane.folder_time) else { continue };
+        if read != dir || pane.loading || s.tabs[p].is_picker() {
+            continue;
+        }
+        // Different, not newer: a folder put back from a copy can carry an older time. A folder
+        // gone reads as no time, listed once (showing the error) and then left alone.
+        if model::folder_time(dir) == *time {
+            continue;
+        }
+        scroll_anchor::capture_for_refresh(s, p, tx);
+        load(s, p);
+        changed = true;
+    }
+    changed
+}
+
+/// The disks or their names changed: the panes showing Este Computador list them again.
+pub(crate) fn computer_changed(s: &mut State) {
+    for p in 0..MAX_PANES {
+        if s.panes[p].loc == Location::Computer {
+            load(s, p);
+        }
+    }
+}
+
+/// Este Computador's rows: the disks the app keeps, by the names the system gave.
+pub(crate) fn computer_entries(s: &State) -> Vec<Entry> {
+    s.local_drives
+        .iter()
+        .map(|(root, kind)| {
+            let id = mounts::disk_id(root);
+            Entry { id, name: tree::disk_name(s, root, *kind), is_dir: true, size: None, modified: None, target: None, mime: None, md5: None, starred: false, drive_origin: None }
+        })
+        .collect()
+}
+
+/// Atualizar: [`load`], with a Dropbox or OneDrive folder read whole rather than from its kept
+/// listing.
+pub(crate) fn refresh(s: &mut State, p: usize) {
+    // Este Computador: the disks read again, a `subst` the system didn't tell about too.
+    if s.panes[p].loc == Location::Computer {
+        tree::read_drives(s);
+        tree::read_drive_names(s);
+        tree::read_space(s);
+    }
+    dropbox::forget_shown(s, p);
+    onedrive::forget_shown(s, p);
+    load(s, p);
+}
+/// Starts shared-drive name discovery alongside a Drive search when not cached yet.
+fn init_shared_drives_discovery(
+    cached_sd: Option<HashMap<String, String>>,
+    drive: &Arc<Drive>,
+    email: &str,
+    out: &Sender<Msg>,
+    wake: &Option<Waker>,
+) -> (bool, HashMap<String, String>) {
+    let asked = cached_sd.is_none();
+    if asked {
+        learn_shared_drives(drive, email, out, wake);
+    }
+    (asked, cached_sd.unwrap_or_default())
+}
+
+/// Triggers shared-drive discovery once a search page mentions a shared drive id not cached yet.
+fn maybe_learn_shared_drives(
+    asked: &mut bool,
+    files: &[DriveFile],
+    sd_names: &HashMap<String, String>,
+    drive: &Arc<Drive>,
+    email: &str,
+    out: &Sender<Msg>,
+    wake: &Option<Waker>,
+) {
+    if !*asked && files.iter().any(|f| f.drive_id.as_ref().is_some_and(|id| !sd_names.contains_key(id))) {
+        *asked = true;
+        learn_shared_drives(drive, email, out, wake);
+    }
+}
+
+
+pub(crate) fn is_sync_listing(s: &State, loc: &Location) -> bool {
+    match loc {
+        Location::Computer | Location::Mock(_) => true,
+        Location::Local(dir) => !network::is_remote(dir),
+        Location::DriveSearch(_) => s.accounts.is_empty(),
+        _ => false,
+    }
+}
+
+/// Captures multi-anchor scroll position before refreshing pane `p`.
+pub(crate) fn refresh_with_scroll(s: &mut State, p: usize, tx: &mut Tx) {
+    let sync_listing = is_sync_listing(s, &s.panes[p].loc);
+    scroll_anchor::capture_for_refresh_with_sync(s, p, sync_listing, tx);
+    refresh(s, p);
+}
+
+/// Closes tab `idx` on pane `p` and restores any saved scroll anchors for the incoming tab.
+pub(crate) fn close_tab_with_scroll(s: &mut State, p: usize, idx: usize, tx: &mut Tx) {
+    tabs::close_tab(s, p, idx);
+    scroll_anchor::restore_if_pending(s, p, tx);
+}
+
+/// Closes the active tab on pane `p` and restores any saved scroll anchors for the incoming tab.
+pub(crate) fn close_active_tab_with_scroll(s: &mut State, p: usize, tx: &mut Tx) {
+    tabs::close_active_tab(s, p);
+    scroll_anchor::restore_if_pending(s, p, tx);
+}
+
+/// Cancels the `"+"` new-tab picker and restores any saved scroll anchors for the returning tab.
+pub(crate) fn cancel_picker_with_scroll(s: &mut State, p: usize, tx: &mut Tx) {
+    tabs::cancel_picker(s, p);
+    scroll_anchor::restore_if_pending(s, p, tx);
+}
+
+/// Captures the destination pane's outgoing scroll anchor, moves tab `idx` from `from` to `to`
+/// at `at`, and restores any pending scroll anchors.
+pub(crate) fn move_tab_to_pane_with_scroll(s: &mut State, from: usize, idx: usize, to: usize, at: usize, tx: &mut Tx) {
+    if from != to
+        && let Some(out_id) = tabs::active_tab_id(s, to)
+    {
+        scroll_anchor::capture_for_tab_switch(s, to, out_id, tx);
+    }
+    tabs::move_tab_to_pane(s, from, idx, to, at);
+    scroll_anchor::restore_if_pending(s, from, tx);
+    if to != from {
+        scroll_anchor::restore_if_pending(s, to, tx);
+    }
+}
+
+/// Drops a dragged tab and restores any pending scroll anchors on affected panes.
+pub(crate) fn drop_tab_with_scroll(s: &mut State, drag: tabs::TabDrag, copy: bool, tx: &mut Tx) {
+    let from = drag.from;
+    let to = drag.to.map_or(from, |(q, _)| q);
+    if to != from
+        && let Some(out_id) = tabs::active_tab_id(s, to)
+    {
+        scroll_anchor::capture_for_tab_switch(s, to, out_id, tx);
+    }
+    tabs::drop_tab(s, drag, copy);
+    scroll_anchor::restore_if_pending(s, from, tx);
+    if to != from {
+        scroll_anchor::restore_if_pending(s, to, tx);
+    }
+}
+
+/// Captures outgoing tab scroll anchors before switching to `index` and restores any saved
+/// anchors for the incoming tab.
+pub(crate) fn select_tab_with_scroll(s: &mut State, p: usize, index: usize, tx: &mut Tx) {
+    if let Some(id) = tabs::active_tab_id(s, p) {
+        scroll_anchor::capture_for_tab_switch(s, p, id, tx);
+    }
+    tabs::select_tab(s, p, index);
+    scroll_anchor::restore_if_pending(s, p, tx);
+}
+
+/// Captures outgoing tab scroll anchors before stepping tabs by `by` and restores any saved
+/// anchors for the incoming tab.
+pub(crate) fn step_tab_with_scroll(s: &mut State, p: usize, by: isize, tx: &mut Tx) {
+    if let Some(id) = tabs::active_tab_id(s, p) {
+        scroll_anchor::capture_for_tab_switch(s, p, id, tx);
+    }
+    tabs::step_tab(s, p, by);
+    scroll_anchor::restore_if_pending(s, p, tx);
+}
+
+/// Captures outgoing tab scroll anchors before opening the `"+"` new-tab picker.
+pub(crate) fn open_picker_with_scroll(s: &mut State, p: usize, tx: &mut Tx) {
+    if let Some(id) = tabs::active_tab_id(s, p) {
+        scroll_anchor::capture_for_tab_switch(s, p, id, tx);
+    }
+    tabs::open_picker(s, p);
+}
+
+/// The app changed the folders at `reload` itself, and Drive's change log may not show it yet:
+/// their cached listings aren't trusted on the log's word until read again.
+pub(crate) fn changed_here(s: &mut State, reload: &[Location]) {
+    for k in reload.iter().filter_map(cache::key) {
+        s.cache.unverify(&k);
+    }
+}
+
+/// [`Msg::Placed`]: an item leaves the folder it was moved out of, or replaced in, and arrives
+/// where Google put it, in the panes showing those folders and in the listings kept of them, as
+/// soon as Google or the server answered, without reading the folders again. A renamed item's
+/// new row takes the place of its old one: on Drive under the same id, on a server under its
+/// new name, still selected and focused if the old one was. A folder moving also changes
+/// the tree's folders there. A pane still reading that folder may get an answer from before
+/// the change: it's read again at the job's end (see [`State::relist`]).
+pub(crate) fn placed(s: &mut State, what: actions::Placed) {
+    let mut folders = Vec::new();
+    // The panes where what left was selected, or had the keyboard: a renamed server item
+    // arrives under another id in the same pane, and keeps both.
+    let mut held: Vec<(usize, bool, bool)> = Vec::new();
+    if let Some((loc, id)) = what.left {
+        let mut was_dir = false;
+        let at = places_showing(s, &loc);
+        for &p in &at {
+            let pane = &mut s.panes[p];
+            held.push((p, pane.selected.contains(&id), pane.cursor.as_deref() == Some(id.as_str())));
+            was_dir |= pane.entry(&id).is_some_and(|e| e.is_dir);
+            pane.entries.retain(|e| e.id != id);
+            pane.version += 1;
+            pane.prune_selection();
+        }
+        keep_placed(s, &loc, &at, |entries| entries.retain(|e| e.id != id));
+        if was_dir {
+            folders.push(loc);
+        }
+    }
+    if let Some((loc, entry)) = what.arrived {
+        let at = places_showing(s, &loc);
+        for &p in &at {
+            let pane = &mut s.panes[p];
+            pane.entries.retain(|e| e.id != entry.id);
+            pane.append_entries(vec![entry.clone()]);
+            if let Some(&(_, selected, cursor)) = held.iter().find(|h| h.0 == p) {
+                if selected {
+                    pane.selected.insert(entry.id.clone());
+                }
+                if cursor {
+                    pane.cursor = Some(entry.id.clone());
+                }
+            }
+        }
+        keep_placed(s, &loc, &at, |entries| {
+            entries.retain(|e| e.id != entry.id);
+            entries.push(entry.clone());
+        });
+        if entry.is_dir {
+            folders.push(loc);
+        }
+    }
+    for loc in folders {
+        tree::reread(s, &loc);
+    }
+}
+
+/// The panes showing the folder `loc` names: that place, or for Drive, the same folder of the
+/// same account reached another way (as Drive names a moved item's folder, by its id alone).
+/// Those still reading it are noted, to be read again (see [`State::relist`]).
+pub(crate) fn places_showing(s: &mut State, loc: &Location) -> Vec<usize> {
+    let folder = actions::drive_folder(loc);
+    let at: Vec<usize> = (0..MAX_PANES).filter(|&p| s.panes[p].loc == *loc || (folder.is_some() && actions::drive_folder(&s.panes[p].loc) == folder)).collect();
+    for &p in &at {
+        if s.panes[p].loading && !s.relist.contains(&s.panes[p].loc) {
+            s.relist.push(s.panes[p].loc.clone());
+        }
+    }
+    at
+}
+
+/// The listings kept of `loc` and of the panes `at` showing its folder, if any, changed by
+/// `change`; known valid at no point in the change log, so they're read again on opening.
+pub(crate) fn keep_placed(s: &mut State, loc: &Location, at: &[usize], change: impl Fn(&mut Vec<Entry>)) {
+    let mut keys: Vec<cache::Key> = std::iter::once(loc).chain(at.iter().map(|&p| &s.panes[p].loc)).filter_map(cache::key).collect();
+    keys.dedup();
+    for k in keys {
+        let Some(listing) = s.cache.get(&k) else { continue };
+        let mut entries = (*listing.entries).clone();
+        change(&mut entries);
+        s.cache.put(k, Arc::new(entries), None);
+    }
+}
+
+/// For a Drive folder at `loc`: whether its cached listing may be kept on the change log's word
+/// (only on opening it, not `fresh`), and whether a fresh listing of it records where in the
+/// log it's valid (any [`watch::Provable`] folder).
+pub(crate) fn checks(s: &State, loc: &Location, fresh: bool) -> (Option<watch::Provable>, Option<watch::Provable>) {
+    let provable = watch::provable(&s.cache, loc);
+    (provable.clone().filter(|_| !fresh), provable)
+}
+
+/// Seconds since 1970 by the system clock.
+pub(crate) fn now_secs() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Lists the pane's current folder: in place for local and simulated folders, in the
+/// background for Drive. Unless `fresh`, a Drive folder whose cached listing the change log
+/// proves unchanged keeps it instead of being read again.
+pub(crate) fn list(s: &mut State, p: usize, fresh: bool) {
+    // Every load gets a new number, so a Drive answer for a folder left since is dropped,
+    // whatever the pane shows now.
+    let request = s.live[p].fetch_add(1, Ordering::Relaxed) + 1;
+    s.drive_search_warnings[p].clear();
+    if s.panes[p].loc == Location::Computer {
+        let entries = computer_entries(s);
+        let pane = &mut s.panes[p];
+        pane.free = None;
+        pane.set_entries(Ok(entries));
+        return;
+    }
+    // Multi-account Google Drive search across every connected account.
+    if let Location::DriveSearch(q) = &s.panes[p].loc {
+        let text = q.text.clone();
+        if s.accounts.is_empty() {
+            let pane = &mut s.panes[p];
+            pane.loading = false;
+            pane.error = Some(t!("main.connect_at_least_one_google").into());
+            pane.entries.clear();
+            pane.version += 1;
+            return;
+        }
+        let targets: Vec<(AccountRef, Option<HashMap<String, String>>)> = s
+            .accounts
+            .iter()
+            .map(|a| (AccountRef::of(s, &a.email), s.shared_drive_names.get(&a.email).cloned()))
+            .collect();
+        let pane = &mut s.panes[p];
+        pane.loading = true;
+        pane.error = None;
+        pane.free = None;
+        let live = s.live[p].clone();
+        let (out, wake) = (s.outbox.clone(), s.waker.clone());
+        let per_account_workers = 16usize.div_ceil(targets.len().max(1)).clamp(4, 16);
+        std::thread::spawn(move || {
+            let send = |out: &Sender<Msg>, wake: &Option<Waker>, msg: Msg| {
+                let _ = out.send(msg);
+                if let Some(w) = wake {
+                    w();
+                }
+            };
+            let seen = std::sync::Mutex::new(std::collections::HashSet::<String>::new());
+            let sent_first = std::sync::Mutex::new(false);
+            let warnings = std::sync::Mutex::new(Vec::<(String, String)>::new());
+            let succeeded = std::sync::atomic::AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                for (account, cached_sd) in targets {
+                    let email = account.email.clone();
+                    let text = text.as_str();
+                    let (out, wake) = (out.clone(), wake.clone());
+                    let (live, seen, sent_first, warnings, succeeded) = (&live, &seen, &sent_first, &warnings, &succeeded);
+                    scope.spawn(move || {
+                        let emit = |msg: Msg| send(&out, &wake, msg);
+                        let drive = match catch_panic(t!("main.open_account"), || account.open(&emit)) {
+                            Ok(d) => d,
+                            Err(e) => {
+                                warnings.lock().unwrap().push((email, e));
+                                return;
+                            }
+                        };
+                        let (mut asked, sd_names) = init_shared_drives_discovery(cached_sd, &drive, &email, &out, &wake);
+                        let res = catch_panic(t!("common.search_task"), || {
+                            drive.search_with_workers(text, &openexplorer_gdrive::search::Within::Everything, per_account_workers, |files, _more| {
+                                maybe_learn_shared_drives(&mut asked, &files, &sd_names, &drive, &email, &out, &wake);
+                                let entries: Vec<Entry> = {
+                                    let mut guard = seen.lock().unwrap();
+                                    files
+                                        .into_iter()
+                                        .filter(|f| guard.insert(f.id.clone()))
+                                        .map(|f| entry_of_search(&email, f, &sd_names, true))
+                                        .collect()
+                                };
+                                if !entries.is_empty() {
+                                    // Hold `sent_first` across `emit` so the `first: true` page strictly precedes any `first: false` page.
+                                    let mut first_guard = sent_first.lock().unwrap();
+                                    let first = !*first_guard;
+                                    *first_guard = true;
+                                    emit(Msg::Listed { pane: p, request, part: Part::Page { first, more: true }, result: Ok(entries), at: None });
+                                }
+                                live.load(Ordering::Relaxed) == request
+                            })
+                        });
+                        match res {
+                            Ok(()) => {
+                                succeeded.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(e) => warnings.lock().unwrap().push((email, e)),
+                        }
+                    });
+                }
+            });
+            if live.load(Ordering::Relaxed) != request {
+                return;
+            }
+            let warns = warnings.into_inner().unwrap();
+            let ok_count = succeeded.into_inner();
+            let first = !*sent_first.lock().unwrap();
+            if ok_count == 0 && !warns.is_empty() {
+                let combined = warns.iter().map(|(e, msg)| format!("{e}: {msg}")).collect::<Vec<_>>().join(" · ");
+                send(&out, &wake, Msg::Listed { pane: p, request, part: Part::Page { first, more: false }, result: Err(combined), at: None });
+            } else {
+                if !warns.is_empty() {
+                    send(&out, &wake, Msg::DriveSearchWarnings { pane: p, request, warnings: warns });
+                }
+                send(&out, &wake, Msg::Listed { pane: p, request, part: Part::Page { first, more: false }, result: Ok(Vec::new()), at: None });
+            }
+        });
+        return;
+    }
+    // A search of the computer asks the index service, on a thread: milliseconds.
+    if let Location::Found(f) = &s.panes[p].loc {
+        let (f, show_hidden) = ((**f).clone(), s.settings.show_hidden);
+        let pane = &mut s.panes[p];
+        pane.loading = true;
+        pane.error = None;
+        pane.free = None;
+        // In WSL or on the network, where the index has nothing: read there, the results
+        // coming in pages as they're found.
+        if f.within.as_deref().is_some_and(finder::elsewhere) {
+            s.found[p] = None;
+            let live = s.live[p].clone();
+            background(s, move |emit| {
+                let alive = || live.load(Ordering::Relaxed) == request;
+                let mut first = true;
+                let result = catch_panic(t!("common.search_task"), || {
+                    finder::search_elsewhere(&f, show_hidden, &alive, &mut |entries, more| {
+                        emit(Msg::Listed { pane: p, request, part: Part::Page { first, more }, result: Ok(entries), at: None });
+                        first = false;
+                    })
+                });
+                if let Err(e) = result {
+                    emit(Msg::Listed { pane: p, request, part: Part::Page { first, more: false }, result: Err(e), at: None });
+                }
+            });
+            return;
+        }
+        background(s, move |emit| {
+            let (result, info) = finder::search(&f, show_hidden);
+            emit(Msg::Found { pane: p, request, result, info });
+        });
+        return;
+    }
+    // The network's folders on a thread: a computer that's off, or a distribution starting,
+    // would hold the window for seconds.
+    if let Location::Local(dir) = &s.panes[p].loc
+        && network::is_remote(dir)
+    {
+        let (dir, show_hidden) = (dir.clone(), s.settings.show_hidden);
+        let pane = &mut s.panes[p];
+        pane.loading = true;
+        pane.error = None;
+        pane.free = None;
+        background(s, move |emit| {
+            let result = catch_panic(t!("common.list"), || model::read_local(&dir, show_hidden).map_err(|e| format!("{}: {e}", dir.display())));
+            emit(Msg::Listed { pane: p, request, part: Part::WHOLE, result, at: None });
+        });
+        return;
+    }
+    // A cloud account's storage, the first time one of its folders opens.
+    if let Location::Server { server, .. } = &s.panes[p].loc
+        && accounts::quota_unasked(s, server)
+    {
+        let sv = (**server).clone();
+        accounts::ask_quota(s, &sv);
+    }
+    if accounts::load(s, p, request, fresh) {
+        return;
+    }
+    if let Location::Server { .. } = &s.panes[p].loc {
+        return servers::load(s, p, request);
+    }
+    let Location::Drive { email, space, path } = s.panes[p].loc.clone() else {
+        let show_hidden = s.settings.show_hidden;
+        let State { panes, mock, .. } = s;
+        panes[p].load_now(mock, show_hidden);
+        drop_stale_rename(s, p);
+        adapt(s, p);
+        return;
+    };
+    // The account's storage, the first time one of its folders opens.
+    if !s.quotas.contains_key(&email) {
+        ask_quota(s, &email);
+    }
+    let account = AccountRef::of(s, &email);
+    let cached_sd = s.shared_drive_names.get(&email).cloned();
+    let (names_out, names_wake) = (s.outbox.clone(), s.waker.clone());
+    let key = cache::key(&s.panes[p].loc);
+    // A folder seen this session shows at once; the fresh listing then replaces it whole.
+    let in_memory = key.as_ref().and_then(|k| s.cache.get(k)).cloned();
+    // A folder in My Drive can keep its cached listing when the change log proves it unchanged
+    // (see [`watch::verdict`]); such a listing then records where in the log it's valid. Atualizar
+    // and every reload after a change read it whole all the same.
+    let (check, provable) = checks(s, &s.panes[p].loc, fresh);
+    let watched = provable.as_ref().and_then(|_| watch::token(s, &email));
+    let pane = &mut s.panes[p];
+    let mut quiet = in_memory.is_some();
+    if let Some(listing) = &in_memory {
+        pane.set_entries(Ok(listing.entries.to_vec()));
+    }
+    pane.loading = true;
+    pane.error = None;
+    if quiet {
+        adapt(s, p);
+    }
+    let live = s.live[p].clone();
+    let folder = path.last().map(|(id, _)| id.clone());
+    background(s, move |emit| {
+        let listed = |part, result| Msg::Listed { pane: p, request, part, result, at: None };
+        // Else one from an earlier run, read here off the UI thread.
+        let mut cached = in_memory;
+        if !quiet && let Some(listing) = key.as_ref().and_then(cache::load_disk) {
+            emit(listed(Part::Cached, Ok(listing.entries.to_vec())));
+            quiet = true;
+            cached = Some(listing);
+        }
+        let drive = match account.open(emit) {
+            Ok(d) => d,
+            Err(e) => return emit(listed(Part::Page { first: !quiet, more: false }, Err(e))),
+        };
+        let started = now_secs();
+        let mut token = None;
+        if let Some(check) = &check {
+            let verdict = catch_panic(t!("common.read_the_changes_in_drive"), || {
+                Ok(watch::verdict(cached.as_ref(), check, started, |token, pages| drive.changes_within(token, pages), || drive.root_id()))
+            });
+            match (verdict, cached.take()) {
+                (Ok(watch::Verdict::Unchanged(pos)), Some(listing)) => {
+                    openexplorer_gdrive::log(&format!("  sem mudanças: {} itens mantidos do cache", listing.entries.len()));
+                    return emit(Msg::Unchanged { pane: p, request, listing: cache::Listing { pos: Some(pos), ..listing } });
+                }
+                (Ok(watch::Verdict::Fetch(t)), _) => token = t,
+                _ => {}
+            }
+        }
+        drop(cached);
+        // Where the listing about to be read is valid: a point in the log from before its first
+        // page, so whatever changes while it's read is still ahead of it in the log.
+        if provable.is_some() {
+            token = token.or(watched).or_else(|| drive.start_page_token().ok());
+        }
+        let at = token.map(|token| cache::Pos { token, fetched: started });
+        // Without a cached listing each page shows as soon as it lands, so a big folder fills
+        // in instead of staying blank. With one, pages are gathered and replace it in one go,
+        // so the list doesn't shrink to the first page and grow back.
+        let mut first = true;
+        let mut gathered = Vec::new();
+        let mut page = |files: Vec<DriveFile>, more: bool| {
+            let entries = files.into_iter().map(entry_of);
+            if quiet {
+                gathered.extend(entries);
+                if !more {
+                    emit(Msg::Listed { pane: p, request, part: Part::WHOLE, result: Ok(std::mem::take(&mut gathered)), at: at.clone() });
+                }
+            } else {
+                emit(Msg::Listed { pane: p, request, part: Part::Page { first, more }, result: Ok(entries.collect()), at: if more { None } else { at.clone() } });
+                first = false;
+            }
+            live.load(Ordering::Relaxed) == request
+        };
+        // A panic here (a bad value from Drive, say) must not leave the pane loading forever.
+        let result = catch_panic(t!("common.list"), || match (&space, folder.as_deref()) {
+            (Space::MyDrive, f) => drive.list(f.unwrap_or("root"), None, &mut page),
+            (Space::Shared { id, .. }, f) => drive.list(f.unwrap_or(id), Some(id), &mut page),
+            (Space::Trash, Some(f)) => drive.list_trashed(f, &mut page),
+            // A folder opened from Compartilhados comigo, Com estrela or Recentes lists as any
+            // folder, in whichever drive it sits.
+            (Space::SharedWithMe | Space::Starred | Space::Recent | Space::Search(_), Some(f)) => drive.list(f, None, &mut page),
+            (Space::Search(q), None) => {
+                let (mut asked, sd_names) = init_shared_drives_discovery(cached_sd, &drive, &email, &names_out, &names_wake);
+                let mut first_search = true;
+                let mut search_page = |files: Vec<DriveFile>, more: bool| {
+                    maybe_learn_shared_drives(&mut asked, &files, &sd_names, &drive, &email, &names_out, &names_wake);
+                    let entries: Vec<Entry> = files.into_iter().map(|f| entry_of_search(&email, f, &sd_names, false)).collect();
+                    emit(Msg::Listed { pane: p, request, part: Part::Page { first: first_search, more }, result: Ok(entries), at: None });
+                    first_search = false;
+                    live.load(Ordering::Relaxed) == request
+                };
+                drive.search(&q.text, &q.within, &mut search_page)
+            }
+            (Space::SharedWithMe | Space::Starred | Space::Recent | Space::Trash, None) => match space.view() {
+                Some(v) => drive.view(v, &mut page),
+                None => Ok(()),
+            },
+            // The shared drives show as folders.
+            (Space::SharedDrives, _) => drive.shared_drives().map(|list| {
+                let map: HashMap<String, String> = list.iter().map(|d| (d.id.clone(), d.name.clone())).collect();
+                let roles = list.iter().map(|d| (d.id.clone(), d.capabilities.clone())).collect();
+                emit(Msg::SharedDrives { email: email.clone(), names: map, roles });
+                list.into_iter()
+                    .map(|d| Entry {
+                        name: if d.hidden { tr!("main.name_hidden", name = d.name) } else { d.name },
+                        id: d.id,
+                        is_dir: true,
+                        size: None,
+                        modified: None,
+                        target: None,
+                        mime: None,
+                        md5: None,
+                        starred: false,
+                        drive_origin: None,
+                    })
+                    .collect::<Vec<_>>()
+            }).map(|entries| emit(listed(Part::WHOLE, Ok(entries)))),
+        });
+        if let Err(e) = result {
+            // Over a cached or partly shown listing, keep it and only report the error.
+            emit(listed(Part::Page { first: first && !quiet, more: false }, Err(e)));
+        }
+    });
+}
+
+pub(crate) fn switch(s: &mut State, p: usize, loc: Location) {
+    s.active = p;
+    s.search_scope_menu = None;
+    s.search_scope[p] = match &loc {
+        Location::DriveSearch(_) => model::DriveSearchScope::AllAccounts,
+        Location::Drive { space: Space::Search(q), path, .. } if path.is_empty() => {
+            if q.within == openexplorer_gdrive::search::Within::Everything {
+                model::DriveSearchScope::Account
+            } else {
+                model::DriveSearchScope::Here
+            }
+        }
+        _ => model::DriveSearchScope::Here,
+    };
+    if s.renaming.as_ref().is_some_and(|(rp, _)| *rp == p) {
+        s.renaming = None;
+    }
+    // A keyboard glide or a sort's reorder from the folder left doesn't carry into the next one.
+    s.kbd_sel[p].stop();
+    s.row_reorder[p].clear();
+    s.panes[p].go(loc);
+    if p != layout::PICKER_PANE {
+        s.plugins.apply_saved_view(&mut s.panes[p]);
+    }
+    list(s, p, false);
+    sync_plugin_roots(s);
+    tree::follow(s, p);
+}
+
+/// Ends a rename whose item a reload took out of pane `p` (deleted or moved by another
+/// operation): its field is gone, and the pane's keys would otherwise stay with it.
+pub(crate) fn drop_stale_rename(s: &mut State, p: usize) {
+    if let Some((rp, item)) = &s.renaming
+        && *rp == p
+        && s.panes[p].entry(&item.id).is_none()
+        && !s.panes[p].loading
+    {
+        s.renaming = None;
+    }
+}
+
+/// Goes to `loc` as a step the reader can take back with Voltar.
+pub(crate) fn navigate(s: &mut State, p: usize, loc: Location) {
+    // The folder holding an encrypted folder opens it, once its password is known.
+    let loc = encrypted::opened(s, loc);
+    if encrypted::asks(s, p, &loc) {
+        return;
+    }
+    let pane = &mut s.panes[p];
+    if pane.loc == loc {
+        s.active = p;
+        return;
+    }
+    let from = std::mem::replace(&mut pane.loc, loc.clone());
+    pane.back.push(from);
+    pane.forward.clear();
+    switch(s, p, loc);
+}
+
+pub(crate) fn handle_plugin_action(s: &mut State, mut action: plugins::PluginAction) {
+    if !action.is_live() {
+        action.settle_err("cancelled");
+        return;
+    }
+    if s.dialog.is_some() {
+        action.settle_err("a dialog is open");
+        return;
+    }
+    let plugin_id = action.plugin_id().to_string();
+    if !s.plugins.is_plugin_enabled(&plugin_id) {
+        action.settle_err("plugin is disabled");
+        return;
+    }
+    let roots = s.plugins.roots_for_plugin(&plugin_id);
+    match &action {
+        plugins::PluginAction::Navigate { path, .. } => {
+            let clean = match plugins::check_action_confined_path(path, &roots, true) {
+                Ok(p) => p,
+                Err(e) => {
+                    action.settle_err(&e);
+                    return;
+                }
+            };
+            let Ok(canon_target) = std::fs::canonicalize(&clean) else {
+                action.settle_err("folder unavailable");
+                return;
+            };
+            let pane_count = s.settings.pane_layout.count().min(MAX_PANES);
+            let visible = |p: usize| p < pane_count && !s.tabs[p].is_picker();
+            let matches_pane = |p: usize| {
+                if let Location::Local(cur) = &s.panes[p].loc
+                    && let Ok(canon_cur) = std::fs::canonicalize(cur)
+                {
+                    canon_target.starts_with(&canon_cur)
+                } else {
+                    false
+                }
+            };
+            let target_pane = (visible(s.active)
+                && s.panes[s.active].has_active_plugin_view()
+                && matches_pane(s.active))
+            .then_some(s.active)
+            .or_else(|| {
+                (0..pane_count).find(|&p| visible(p) && s.panes[p].has_active_plugin_view() && matches_pane(p))
+            })
+            .or_else(|| (visible(s.active) && matches_pane(s.active)).then_some(s.active));
+            let Some(p) = target_pane else {
+                action.settle_err("target folder is no longer open");
+                return;
+            };
+            let expected = Location::Local(clean.clone());
+            let same_loc = s.panes[p].loc == expected;
+            navigate(s, p, Location::Local(clean));
+            if s.panes[p].loc == expected {
+                if same_loc {
+                    s.panes[p].plugin_view = None;
+                }
+                sync_plugin_roots(s);
+                action.settle_ok();
+            } else {
+                action.settle_err("navigation blocked");
+            }
+        }
+        plugins::PluginAction::Open { path, .. } => {
+            if !s.plugins.plugin_allows_open(&plugin_id) {
+                action.settle_err("permission required: openFiles");
+                return;
+            }
+            let clean = match plugins::check_action_confined_path(path, &roots, false) {
+                Ok(p) => p,
+                Err(e) => {
+                    action.settle_err(&e);
+                    return;
+                }
+            };
+            match crate::ops::open(&clean) {
+                Ok(()) => action.settle_ok(),
+                Err(e) => action.settle_err(&e),
+            }
+        }
+    }
+}
+
+pub(crate) fn go_back(s: &mut State, p: usize) {
+    let pane = &mut s.panes[p];
+    if let Some(loc) = pane.back.pop() {
+        pane.forward.push(pane.loc.clone());
+        switch(s, p, loc);
+    }
+}
+
+pub(crate) fn go_forward(s: &mut State, p: usize) {
+    let pane = &mut s.panes[p];
+    if let Some(loc) = pane.forward.pop() {
+        pane.back.push(pane.loc.clone());
+        switch(s, p, loc);
+    }
+}
+
+/// The mouse's side buttons over pane `p`: Voltar and Avançar, as in Explorer. Other extra
+/// buttons (the wheel's press) are left to the system.
+pub(crate) fn side_button(s: &mut State, p: usize, button: rune::PointerButton) -> bool {
+    let side = matches!(button, rune::PointerButton::Back | rune::PointerButton::Forward);
+    if s.tabs[p].is_picker() {
+        return side;
+    }
+    match button {
+        rune::PointerButton::Back => go_back(s, p),
+        rune::PointerButton::Forward => go_forward(s, p),
+        _ => return false,
+    }
+    true
+}
+
+/// The side buttons anywhere else in the window: the active pane's, while Explorar shows.
+pub(crate) fn side_button_in_window(s: &mut State, button: rune::PointerButton) -> bool {
+    let p = s.active;
+    s.main_tab == MainTab::Explore && side_button(s, p, button)
+}
+
+/// The keyboard's Voltar and Avançar keys with the focus outside the panes (the toolbar, or
+/// nothing focused): like the mouse's side buttons, the active pane's. Not while a new name is
+/// typed in a list: the pane stays where the name goes.
+pub(crate) fn browser_key_in_window(s: &mut State, key: &Key, tx: &Tx) -> bool {
+    if s.renaming.is_some() && tx.focused().is_some_and(rename_focused) {
+        return false;
+    }
+    match key {
+        Key::BrowserBack => side_button_in_window(s, rune::PointerButton::Back),
+        Key::BrowserForward => side_button_in_window(s, rune::PointerButton::Forward),
+        _ => false,
+    }
+}
+
+pub(crate) fn open(s: &mut State, p: usize, id: &str) {
+    actions::remember_search(s, p);
+    let pane = &mut s.panes[p];
+    let Some(e) = pane.entry(id).cloned() else { return };
+    if !e.is_dir {
+        let loc = pane.loc.clone();
+        actions::record_recent_entry(s, &loc, &e);
+        return actions::open_file(s, p, &e);
+    }
+    if actions::found_folder(&pane.loc, &e).is_some() {
+        return actions::open_found_folder(s, p, &e);
+    }
+    let loc = folder_in(&pane.loc, &e);
+    navigate(s, p, loc);
+}
+
+/// A middle click on item `id` of pane `p`: a folder opens in a new tab behind the one in view,
+/// as in Explorer; a file, nothing. Procurar pasta has no tabs.
+pub(crate) fn open_behind(s: &mut State, p: usize, id: &str) {
+    let Some(e) = s.panes[p].entry(id) else { return };
+    if p == PICKER_PANE || !e.is_dir {
+        return;
+    }
+    let loc = encrypted::opened(s, folder_in(&s.panes[p].loc, e));
+    tabs::open_tab_behind(s, p, loc);
+}
+
+/// Where folder `e` of `at` opens.
+pub(crate) fn folder_in(at: &Location, e: &Entry) -> Location {
+    let mut loc = at.clone();
+    match &mut loc {
+        // A folder found opens where it is.
+        Location::Found(_) => loc = Location::Local(PathBuf::from(&e.id)),
+        // A disk opens at its root.
+        Location::Computer => loc = Location::Local(PathBuf::from(&e.id)),
+        Location::Local(dir) => dir.push(&e.name),
+        Location::Mock(segs) => segs.push(e.name.clone()),
+        Location::Drive { space: space @ Space::SharedDrives, .. } => *space = Space::Shared { id: e.id.clone(), name: e.name.clone() },
+        Location::Drive { path, .. } => path.push((e.target.clone().unwrap_or_else(|| e.id.clone()), e.name.clone())),
+        // A folder found in every account opens where it sits (`actions::open_found_folder`).
+        // Here is where it opens when that can't be found: as one found in its own account
+        // does, under that account's search for the same words, so the address says where it
+        // came from and Up goes back to the results.
+        Location::DriveSearch(q) => {
+            if let Some(o) = e.drive_origin.as_deref() {
+                let target_id = e.target.clone().unwrap_or_else(|| e.id.clone());
+                let search = model::Search { text: q.text.clone(), within: openexplorer_gdrive::search::Within::Everything, place: actions::all_of_drive() };
+                loc = Location::Drive { email: o.email.clone(), space: Space::Search(Box::new(search)), path: vec![(target_id, e.name.clone())] };
+            }
+        }
+        // A folder found opens where it is.
+        Location::Server { server, .. } => {
+            let segs = servers::segs_of(at, e);
+            loc = servers::folder(server, segs);
+        }
+    }
+    loc
+}
+
+pub(crate) fn go_up(s: &mut State, p: usize) {
+    let mut loc = s.panes[p].loc.clone();
+    // From a disk's top up to Este Computador, landing on the disk.
+    if let Location::Local(dir) = &loc
+        && mounts::is_disk_root(dir, &s.local_drives)
+    {
+        let id = mounts::disk_id(dir);
+        navigate(s, p, Location::Computer);
+        let pane = &mut s.panes[p];
+        pane.selected = [id.clone()].into();
+        pane.cursor = Some(id.clone());
+        pane.anchor = Some(id);
+        return;
+    }
+    // From the top of an encrypted folder up to the folder it's kept in, landing on it.
+    if let Some((parent, name)) = encrypted::up(&loc) {
+        navigate(s, p, parent);
+        let pane = &mut s.panes[p];
+        pane.selected = [name.clone()].into();
+        pane.cursor = Some(name.clone());
+        pane.anchor = Some(name);
+        return;
+    }
+    // The folder we come out of, to land on it.
+    let from = match &mut loc {
+        Location::Local(dir) => {
+            // From a shared folder up to its computer too, which `PathBuf::pop` doesn't do.
+            let Some(up) = network::parent(dir) else { return };
+            let name = network::name(dir);
+            *dir = up;
+            name
+        }
+        Location::Mock(segs) => segs.pop(),
+        Location::Computer | Location::Found(_) | Location::DriveSearch(_) => None,
+        // From a search's results back to the folder searched.
+        Location::Server { find: find @ Some(_), .. } => {
+            *find = None;
+            return navigate(s, p, loc);
+        }
+        Location::Server { path, .. } => path.pop(),
+        Location::Drive { space, path, .. } => match (path.pop(), &*space) {
+            (Some((id, _)), _) => Some(id),
+            // From the top of a shared drive up to the list of shared drives.
+            (None, Space::Shared { id, .. }) => {
+                let id = id.clone();
+                *space = Space::SharedDrives;
+                Some(id)
+            }
+            (None, _) => None,
+        },
+    };
+    if from.is_none() {
+        return;
+    }
+    navigate(s, p, loc);
+    if let Some(id) = from {
+        let pane = &mut s.panes[p];
+        pane.selected = [id.clone()].into();
+        pane.cursor = Some(id.clone());
+        pane.anchor = Some(id);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Selection and keys
+
+pub(crate) fn click(s: &mut State, p: usize, id: &str, mods: Mods) {
+    // A click on another row ends a rename in place, as leaving the field does in Explorer: the
+    // name typed is kept (a name that can't be taken keeps the field open, and the click waits).
+    if s.renaming.is_some() {
+        actions::commit_rename(s);
+        if s.renaming.is_some() {
+            return;
+        }
+    }
+    s.active = p;
+    s.kbd_sel[p].stop();
+    let pane = &mut s.panes[p];
+    if mods.cmd {
+        if !pane.selected.remove(id) {
+            pane.selected.insert(id.to_string());
+        }
+        pane.anchor = Some(id.to_string());
+    } else if mods.shift && pane.anchor.is_some() {
+        let a = pane.anchor.as_deref().and_then(|a| pane.index_of(a));
+        let b = pane.index_of(id);
+        if let (Some(a), Some(b)) = (a, b) {
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            pane.selected = pane.entries[lo..=hi].iter().map(|e| e.id.clone()).collect();
+        }
+    } else {
+        pane.selected = [id.to_string()].into();
+        pane.anchor = Some(id.to_string());
+    }
+    pane.cursor = Some(id.to_string());
+}
+
+pub(crate) fn new_tab_with_scroll(s: &mut State, p: usize, tx: &mut Tx) {
+    let here = s.panes[p].loc.clone();
+    let search = match &here {
+        Location::Found(_) | Location::DriveSearch(_) | Location::Server { find: Some(_), .. } => true,
+        Location::Drive { space: Space::Search(_), path, .. } => path.is_empty(),
+        _ => false,
+    };
+    let folder = !s.tabs[p].is_picker() && !search;
+    if folder {
+        if let Some(id) = tabs::active_tab_id(s, p) {
+            scroll_anchor::capture_for_tab_switch(s, p, id, tx);
+        }
+        tabs::open_new_tab(s, p, here);
+    } else {
+        open_picker_with_scroll(s, p, tx);
+    }
+}
+
+
+
+pub(crate) fn set_sort(s: &mut State, p: usize, col: SortCol) {
+    let next = if s.panes[p].sort.0 == col { (col, !s.panes[p].sort.1) } else { (col, true) };
+    set_sort_exact(s, p, next.0, next.1);
+}
+
+pub(crate) fn set_sort_exact(s: &mut State, p: usize, col: SortCol, asc: bool) {
+    s.kbd_sel[p].stop();
+    let animate = s.settings.selection_animated() && !s.panes[p].entries.is_empty();
+    let (old_indices, vis_start, vis_end) = if animate {
+        let scroll = s.views[p].scroll.get();
+        let row_h = s.zoom[p].row_height().max(1.0);
+        let first = (scroll.y / row_h).floor().max(0.0) as usize;
+        let vis_count = ((scroll.h / row_h).ceil().max(24.0) as usize).min(120);
+        let len = s.panes[p].entries.len();
+        let win_start = first.saturating_sub(40);
+        let win_end = (first + vis_count + 40).min(len);
+        let mut map = HashMap::with_capacity(win_end.saturating_sub(win_start));
+        for (i, e) in s.panes[p].entries[win_start..win_end].iter().enumerate() {
+            map.insert(e.id.clone(), win_start + i);
+        }
+        (map, win_start, win_end)
+    } else {
+        (HashMap::new(), 0, 0)
+    };
+    let pane = &mut s.panes[p];
+    pane.sort = (col, asc);
+    pane.sort_entries();
+    if animate && !old_indices.is_empty() {
+        let end = vis_end.min(pane.entries.len());
+        let mut deltas = HashMap::new();
+        for (offset, e) in pane.entries[vis_start..end].iter().enumerate() {
+            let new_i = vis_start + offset;
+            if let Some(&old_i) = old_indices.get(&e.id)
+                && old_i != new_i
+            {
+                let d = (old_i as f32 - new_i as f32).clamp(-24.0, 24.0);
+                deltas.insert(e.id.clone(), d);
+            }
+        }
+        s.row_reorder[p].start(deltas, s.now);
+    } else {
+        s.row_reorder[p].clear();
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Drag and drop
