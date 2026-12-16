@@ -2,6 +2,46 @@
 
 [English](CHANGELOG.md)
 
+## 1.0.0-rc.2 - 2026-12-16
+
+O Open Explorer 1.0.0-rc.2 traz suporte nativo ao Seafile, um menu de contexto personalizável com pastas Fixadas, arquivos Recentes e ações de arquivos compactados, rotação e zoom em prévias e comparações de imagem, além de um motor mais rápido e mais leve.
+
+### Seafile
+
+- Conecte-se diretamente a servidores Seafile próprios ou na nuvem com endereço do servidor, e-mail ou usuário, verificação em duas etapas e bibliotecas criptografadas (a senha da biblioteca fica apenas na memória e nunca é salva no disco).
+- Contas do Seafile mostram a cota de armazenamento em Contas, suportam downloads retomáveis, envios em partes e cópia, movimentação e exclusão no próprio servidor, além de funcionarem pela linha de comando (`seafile-<name>`).
+
+### Menu de contexto, Acesso Rápido e arquivos compactados
+
+- Um menu do botão direito modular traz os estilos Compacto (barra de ícones no topo) e Clássico, submenus agrupados de Novo, Extrair, Mais ações e Ordenar por, e uma nova aba Opções › Menu de contexto (também acessível por Personalizar menu…) com pré-visualização ao vivo e chaves individuais.
+- Clique com o botão direito ou use a barra de comandos do painel para criar pastas, arquivos em branco e modelos Novo do sistema (Windows e Linux), Duplicar itens, Copiar caminho, Abrir com…, Abrir no Terminal, Mostrar no gerenciador do sistema, Inverter seleção e usar botões rápidos de Recortar, Copiar, Colar, Renomear, Excluir e Ordenar.
+- Fixe pastas favoritas em Fixados na barra lateral com Fixar no Acesso Rápido e volte rapidamente a arquivos abertos recentemente em Recentes.
+- Extraia arquivos compactados locais com Extrair aqui ou Extrair para pasta, ou compacte itens com Compactar para ZIP, escolhendo entre extrator automático, nativo ou personalizado em Opções (também disponível na linha de comando como `extract`, `compress`, `touch` e `open-with`).
+
+### Prévia rápida e comparação de arquivos
+
+- A prévia de imagens no Espaço agora desenha textos dentro de arquivos SVG usando as fontes do aplicativo, ganha os botões Girar 90° à esquerda / Girar 90° à direita (`R` / `Shift+R`) e Preencher / Caber ao lado da barra de zoom, e oferece a caixa Abrir após salvar ao salvar em WebP.
+- A Comparação de imagens agora permite zoom sincronizado (`Ctrl+Roda` ou pinça) e arrasto nas duas imagens juntas, com botão Ajustar (`Esc`) para redefinir o zoom.
+
+### Renomear em massa, navegação e diálogos
+
+- O editor de Script Pascal em Renomear em massa ganha cores de sintaxe, numeração de linhas e sublinhado vermelho no trecho exato de erros de sintaxe.
+- Escolha várias pastas de uma vez com Adicionar pastas… em Renomear em massa (com caixas Incluir subpastas e Somente leitura, que trava a renomeação quando marcada) e Abrir pastas… na tela de nova aba.
+- Abrir uma nova aba (`+`, `Ctrl+T` ou Nova aba) agora duplica a pasta atual em todos os modos em vez de abrir a tela de escolha de local.
+- Navegue pelos botões do painel, barra de endereço, árvore de pastas e lista de arquivos com `Tab` / `Shift+Tab` (e alterne entre painéis com `F6`), além de abrir pastas locais, revelar arquivos ou iniciar buscas locais por links `openexplorer://`.
+
+### Velocidade, memória e instaladores
+
+- Motores atualizados de gráficos, layout, Markdown e leitura de imagens deixam o aplicativo menor e mais rápido, com rolagem mais ágil na Grade, miniaturas do primeiro quadro em GIF e WebP animados, restauração da posição da rolagem com múltiplos pontos de referência ao trocar de aba ou atualizar, e fila separada com botão Tentar novamente para prévias na nuvem e capas de mídia.
+- Após 30 segundos minimizado ou escondido na bandeja do sistema, a memória da placa de vídeo e as miniaturas em cache são liberadas automaticamente, mantendo suas abas e pastas abertas intactas.
+- Os lançamentos de Linux agora incluem pacotes `.deb` e `.AppImage` junto com o arquivo compactado, e o Windows ganha uma opção de instalador nativo por usuário ao lado do instalador atual e da versão portátil.
+
+### Correções
+
+- Fotos grandes (a partir de 7 MP) abertas na prévia do Espaço podiam piscar e redesenhar sem parar. Agora abrem de forma estável, sem piscar.
+- Dar clique duplo na barra de título da janela Registrar conta maximizava a janela sem querer. Agora ela mantém o tamanho correto.
+- A dica do botão Subir mostrava um atalho desatualizado em vez de `Alt+Cima`. Agora exibe `Alt+Cima`.
+
 ## 1.0.0-rc.1 - 2026-12-14
 
 O Open Explorer 1.0.0-rc.1 traz reprodução de vídeo e áudio na prévia rápida, um novo painel de Layout com Cartões e miniaturas reais, comparação de arquivos, plugins em JavaScript isolados, abas arrastáveis, Modo explorador de arquivos e cópias paralelas em SSDs.

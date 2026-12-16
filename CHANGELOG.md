@@ -2,6 +2,46 @@
 
 [Português](CHANGELOG.pt-BR.md)
 
+## 1.0.0-rc.2 - 2026-12-16
+
+Open Explorer 1.0.0-rc.2 adds native Seafile support, a customizable context menu with Pinned folders, Recent files and archive actions, image rotation and zoom in previews and comparisons, and a faster, smaller engine.
+
+### Seafile
+
+- Connect directly to self-hosted or cloud Seafile servers with your server URL, e-mail or username, two-factor authentication, and encrypted libraries (library passwords stay in memory only and are never saved to disk).
+- Seafile accounts show storage quota in Accounts, support resumable downloads, chunked uploads, and server-side copy, move and delete, and work from the command line (`seafile-<name>`).
+
+### Context menu, Quick Access and archives
+
+- A modular right-click menu offers Compact (top icon bar) and Classic styles, grouped New, Extract, More actions and Sort by submenus, and a new Options › Context menu tab (also reachable from Customize menu…) with live previews and individual switches.
+- Right-click or use the pane command bar to create folders, blank files and system New templates (Windows and Linux), Duplicate items, Copy path, Open with…, Open in Terminal, Reveal in file manager, Invert selection, and use quick Cut, Copy, Paste, Rename, Delete and Sort buttons.
+- Pin favorite folders to Pinned in the sidebar with Pin to Quick Access, and jump back to recently opened files under Recent.
+- Extract local archives with Extract here or Extract to folder, or pack items with Compress to ZIP, choosing between automatic, built-in or custom extractors in Options (also available from the command line as `extract`, `compress`, `touch` and `open-with`).
+
+### Quick preview and file comparison
+
+- Image previews on Space now render text inside SVG files using the app's fonts, add Rotate 90° left / Rotate 90° right (`R` / `Shift+R`) and Fill / Fit buttons next to the zoom bar, and offer an Open after saving checkbox when saving as WebP.
+- Image Compare now supports synchronized zoom (`Ctrl+Wheel` or pinch) and drag panning across both images, with a Fit button (`Esc`) to reset zoom.
+
+### Batch Rename, navigation and dialogs
+
+- Batch Rename's PascalScript editor adds syntax highlighting, line numbers and inline red underlines on syntax errors.
+- Choose multiple folders at once with Add folders… in Batch Rename (with Include subfolders and Read-only checkboxes that lock renaming when checked) and Open folders… in the New tab view.
+- Opening a new tab (`+`, `Ctrl+T` or New tab) now duplicates the current folder in every mode instead of opening the location picker.
+- Navigate pane buttons, the address bar, the folder tree and the file list with `Tab` / `Shift+Tab` (and switch panes with `F6`), and open local folders, reveal files or start local searches through `openexplorer://` links.
+
+### Speed, memory and packages
+
+- Updated graphics, layout, Markdown and image decoding engines make the app smaller and faster, with faster Grid scrolling, first-frame thumbnails for animated GIF and WebP files, multi-anchor scroll restoration across tab switches and refreshes, and a separate download queue with Retry buttons for cloud previews and media covers.
+- After 30 seconds minimized or hidden in the system tray, GPU memory and cached thumbnails are released automatically while keeping your open tabs and folders intact.
+- Linux releases now include `.deb` and `.AppImage` packages alongside the tarball, and Windows adds a native per-user installer option alongside the existing setup and portable packages.
+
+### Fixes
+
+- Large photos (7 MP and above) opened in Space preview could flicker and redraw endlessly. They now display steadily without flickering.
+- Double-clicking the title bar of the Add account window maximized it unexpectedly. The window now stays at its intended size.
+- The Up button tooltip showed an outdated shortcut instead of `Alt+Up`. It now shows `Alt+Up`.
+
 ## 1.0.0-rc.1 - 2026-12-14
 
 Open Explorer 1.0.0-rc.1 adds video and audio playback in the quick preview, a new Layout panel with Cards and real thumbnails, file comparison, sandboxed JavaScript plugins, drag-and-drop tabs, File explorer mode, and parallel SSD copies.
