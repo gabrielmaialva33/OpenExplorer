@@ -36,6 +36,9 @@ impl Saved {
 thread_local! {
     /// The main window, from its creation on, to read where it is when it closes.
     static MAIN: RefCell<Option<rune::WindowHandle>> = const { RefCell::new(None) };
+    /// Latest taskbar progress / badge state applied to the main window, replayed when the native
+    /// window is recreated (for example when promoting to transparent for Windows Mica).
+    static LAST_TASKBAR: RefCell<Option<rune::Taskbar>> = const { RefCell::new(None) };
     /// Whether the main window was maximized the last time it was shown (not minimized).
     static WAS_MAXIMIZED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// When the place the main window moved to is written to the settings file, if it moved
@@ -95,6 +98,7 @@ pub fn resized() {
 
 /// Updates the main window's taskbar / Dock progress and badge overlay, if open.
 pub(crate) fn set_taskbar(state: rune::Taskbar) {
+    LAST_TASKBAR.with(|t| *t.borrow_mut() = Some(state.clone()));
     MAIN.with(|m| {
         if let Some(win) = m.borrow().as_ref() {
             win.set_taskbar(state);
@@ -108,6 +112,9 @@ pub(crate) fn set_taskbar(state: rune::Taskbar) {
 /// drops such a place before the window is made (`options`).
 pub fn created(window: &rune::WindowHandle) {
     MAIN.with(|m| *m.borrow_mut() = Some(window.clone()));
+    if let Some(taskbar) = LAST_TASKBAR.with(|t| t.borrow().clone()) {
+        window.set_taskbar(taskbar);
+    }
     #[cfg(not(windows))]
     if let Some(p) = window.placement()
         && !p.maximized
@@ -223,5 +230,19 @@ mod tests {
         assert!(!reachable((100, 1500), 1200, &two));
         assert!(!reachable((100, -40), 1200, &two));
         assert!(reachable((5000, 5000), 1200, &[]));
+    }
+
+    /// `set_taskbar` caches the latest state so `created` can replay it onto a recreated HWND.
+    #[test]
+    fn set_taskbar_caches_latest_state_for_recreation() {
+        LAST_TASKBAR.with(|t| *t.borrow_mut() = None);
+        let busy = rune::Taskbar::new().progress(rune::TaskbarProgress::Busy).badge(3, "3 transfers");
+        set_taskbar(busy.clone());
+        assert_eq!(LAST_TASKBAR.with(|t| t.borrow().clone()), Some(busy));
+
+        let idle = rune::Taskbar::new().progress(rune::TaskbarProgress::None).badge(0, "");
+        set_taskbar(idle.clone());
+        assert_eq!(LAST_TASKBAR.with(|t| t.borrow().clone()), Some(idle));
+        LAST_TASKBAR.with(|t| *t.borrow_mut() = None);
     }
 }

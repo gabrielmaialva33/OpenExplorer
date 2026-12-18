@@ -10,7 +10,7 @@ use crate::layout::{MAX_PANES, PICKER_PANE};
 use crate::model::{Location, Space};
 use crate::windows::{MICA_ASKED, MICA_FADE, MICA_OFF_AT, PENDING_MAIN_FOCUS, PENDING_POWER};
 use crate::{
-    MainTab, Msg, Part, STARTED_WITH_MICA, State, accounts, actions, adapt, anim, ask_quota,
+    MainTab, Msg, Part, State, accounts, actions, adapt, anim, ask_quota,
     autoscroll, b2, cache, caches, changed_here, compare, drag_scrolled, dragged_away,
     drop_stale_rename, dropbox, encrypted, finder, handle_plugin_action, in_scene, is_sync_listing,
     keep_drive, lasso, load, local_changed, media_rename, mega, name_shared_drives, navigate,
@@ -581,6 +581,52 @@ pub(crate) fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed
     }
 }
 
+/// Action `poll` applies to the main window when Mica settings change.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum MicaSync {
+    /// Set the theme color scheme first, then request the Windows backdrop material.
+    Apply { scheme: rune::ColorScheme, backdrop: rune::WindowBackdrop },
+    /// Fade-out finished: clear the Windows backdrop without reverting transparency.
+    Clear,
+    /// Wake again at the given clock timestamp once the fade-out finishes.
+    WakeAt(f64),
+}
+
+/// Syncs the main window's Mica / Mica Alt / Acrylic backdrop state with `Opções`.
+///
+/// Turned on or switched between materials, the theme's color scheme is returned alongside the
+/// backdrop so `poll` sends it first and a newly promoted transparent HWND gets the right tint.
+/// Turned off, clearing waits `MICA_FADE` so the solid page fill fades in over it without flashing.
+pub(crate) fn sync_mica_backdrop(
+    want_mica: bool,
+    material: crate::settings::Material,
+    theme: crate::settings::Theme,
+    now: f64,
+) -> Option<MicaSync> {
+    let want = want_mica.then_some(material);
+    let asked = MICA_ASKED.with(std::cell::Cell::get);
+    if let Some(material) = want {
+        MICA_OFF_AT.with(|t| t.set(None));
+        if asked != Some(material) {
+            MICA_ASKED.with(|a| a.set(Some(material)));
+            return Some(MicaSync::Apply { scheme: theme.color_scheme(), backdrop: material.backdrop() });
+        }
+    } else if asked.is_some() {
+        let at = MICA_OFF_AT.with(|t| {
+            let at = t.get().unwrap_or(now + MICA_FADE);
+            t.set(Some(at));
+            at
+        });
+        if now >= at {
+            MICA_OFF_AT.with(|t| t.set(None));
+            MICA_ASKED.with(|a| a.set(None));
+            return Some(MicaSync::Clear);
+        }
+        return Some(MicaSync::WakeAt(at));
+    }
+    None
+}
+
 pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.is_placeholder {
         return false;
@@ -601,32 +647,19 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         power::event(s, event, tx);
     }
     window_place::write_when_rested(s, tx);
-    // Mica follows Opções while the window lives; turned on again, it comes back only in a window
-    // made for it (only its creation makes a window transparent). Turned off, the view paints the
-    // window's own background at once and fades it in over Mica, and Mica goes once that's done:
-    // taking it away first left a frame with nothing behind the window, a flash.
-    // Another material takes the old one's place at once: the view stays transparent meanwhile.
-    let want = (s.settings.mica && STARTED_WITH_MICA.load(Ordering::Relaxed)).then_some(s.settings.material);
-    let asked = MICA_ASKED.with(std::cell::Cell::get);
-    if let Some(material) = want {
-        MICA_OFF_AT.with(|t| t.set(None));
-        if asked != Some(material) {
-            MICA_ASKED.with(|a| a.set(Some(material)));
-            tx.set_window_backdrop(material.backdrop());
+    // Mica follows Opções while the window lives; turning it on promotes the window to transparent
+    // on Windows 11. Turned off, the view paints the window's own background at once and fades it
+    // in over Mica, and Mica goes once that's done: taking it away first left a frame with nothing
+    // behind the window, a flash. Another material takes the old one's place at once: the view
+    // stays transparent meanwhile.
+    match sync_mica_backdrop(s.settings.mica && cfg!(windows), s.settings.material, s.settings.theme, now) {
+        Some(MicaSync::Apply { scheme, backdrop }) => {
+            tx.set_color_scheme(scheme);
+            tx.set_window_backdrop(backdrop);
         }
-    } else if asked.is_some() {
-        let at = MICA_OFF_AT.with(|t| {
-            let at = t.get().unwrap_or(now + MICA_FADE);
-            t.set(Some(at));
-            at
-        });
-        if now >= at {
-            MICA_OFF_AT.with(|t| t.set(None));
-            MICA_ASKED.with(|a| a.set(None));
-            tx.set_window_backdrop(rune::WindowBackdrop::None);
-        } else {
-            tx.wake_at(at);
-        }
+        Some(MicaSync::Clear) => tx.set_window_backdrop(rune::WindowBackdrop::None),
+        Some(MicaSync::WakeAt(at)) => tx.wake_at(at),
+        None => {}
     }
     // Each listing's file types get their icons asked for once.
     let versions = s.panes.each_ref().map(|p| p.version);

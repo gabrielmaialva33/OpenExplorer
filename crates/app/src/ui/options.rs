@@ -477,7 +477,7 @@ fn opt_custom_folder_args(s: &mut State) -> &mut rune::TextEdit {
     }
 }
 
-pub(super) fn options_dialog(s: &State, k: &Kit, opt: &crate::settings::OptionsView, window: Option<[f32; 2]>, backdrop: bool, layer: &mut Vec<El>) {
+pub(super) fn options_dialog(s: &State, k: &Kit, opt: &crate::settings::OptionsView, window: Option<[f32; 2]>, backdrop: bool, backdrop_supported: bool, layer: &mut Vec<El>) {
     let window_h = window.map(|w| w[1]);
     let [width, height] = options_size(window);
     use crate::settings::{ArchiveExtractor, OptionsTab, Settings, TextFont, TextRender, Theme, at_once};
@@ -1131,15 +1131,12 @@ pub(super) fn options_dialog(s: &State, k: &Kit, opt: &crate::settings::OptionsV
             };
             // Whether Mica shows now: Windows takes it only on some systems (Windows 11 22H2 or
             // later, a GPU drawing through DirectComposition), and Rune turns it off quietly when
-            // it can't, so the row says so.
-            let started_with_mica = crate::STARTED_WITH_MICA.load(std::sync::atomic::Ordering::Relaxed);
-            // Turned back on, Mica takes a frame or two to come: not a refusal once Windows has
-            // shown it in this window.
+            // it can't, so the row says so. While the window is promoting (reported supported) or
+            // once Windows has shown it in this window, a frame without it is not a refusal.
             let seen = crate::MICA_SEEN.load(std::sync::atomic::Ordering::Relaxed);
-            let (mica_badge, mica_note) = match (st.mica, started_with_mica, backdrop) {
-                (true, _, true) => (Some((t!("ui.on_badge"), rune_kit::BadgeVariant::Accent)), None),
-                (true, false, _) if cfg!(windows) => (Some((t!("ui.restart_to_apply"), rune_kit::BadgeVariant::Neutral)), None),
-                (true, true, false) if !seen => (
+            let (mica_badge, mica_note) = match (st.mica, backdrop, backdrop_supported) {
+                (true, true, _) => (Some((t!("ui.on_badge"), rune_kit::BadgeVariant::Accent)), None),
+                (true, false, false) if cfg!(windows) && !seen => (
                     Some((t!("ui.not_accepted_by_windows"), rune_kit::BadgeVariant::Subtle)),
                     Some(t!("ui.windows_didnt_turn_the_effect")),
                 ),
@@ -1450,13 +1447,6 @@ pub(super) fn options_dialog(s: &State, k: &Kit, opt: &crate::settings::OptionsV
         .center_y()
         .justify_end()
         .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_weak)
-        // Reiniciar, while a setting waits for a new window: Mica turned on in a window made
-        // without it.
-        .child(if s.settings.mica && cfg!(windows) && !crate::STARTED_WITH_MICA.load(std::sync::atomic::Ordering::Relaxed) {
-            Button::new(t!("ui.restart")).variant(ButtonVariant::Neutral).on_press(actions::restart).build(k).cursor(Cursor::Pointer)
-        } else {
-            el()
-        })
         .child(Button::new(t!("common.done")).variant(ButtonVariant::Submit).on_press(close).build(k).cursor(Cursor::Pointer).default_button());
 
     let right_col = col().key("opt-right").grow(1.0).w(0.0).h_full().min_w(0.0).child(main_scroll).child(footer);

@@ -285,16 +285,14 @@ pub fn close_requested(s: &mut State) -> rune::CloseResponse {
 
 /// macOS quitting the whole app (⌘Q, Encerrar in the Dock, logging out or shutting down): with
 /// transfers still running it asks first, as closing the window does, and the quit waits.
-/// Asked again while it asks, it quits as Fechar mesmo assim does, and a Reiniciar that asked
-/// is dropped: the app quits, it doesn't open again. A quit let through runs the window's
-/// `on_close` too; keeping the window's place here as well costs nothing.
+/// Asked again while it asks, it quits as Fechar mesmo assim does. A quit let through runs the
+/// window's `on_close` too; keeping the window's place here as well costs nothing.
 pub fn quit_requested(s: &mut State, _: &mut Tx) -> rune::QuitResponse {
     if s.is_placeholder {
         return rune::QuitResponse::Quit;
     }
     if std::mem::take(&mut s.quit_asked) {
         s.quit_app = false;
-        crate::RESTART.store(false, Ordering::Relaxed);
         cancel_all_transfers(s);
         crate::window_place::remember(s);
         return rune::QuitResponse::Quit;
@@ -320,9 +318,6 @@ pub fn quit_question_done(s: &mut State) -> bool {
         return false;
     }
     s.quit_asked = false;
-    // A Reiniciar put off by the transfers goes with the question: else a later plain close
-    // would open the app again.
-    crate::RESTART.store(false, Ordering::Relaxed);
     update_stays(s);
     s.quit_app = false;
     true
@@ -331,7 +326,6 @@ pub fn quit_question_done(s: &mut State) -> bool {
 /// Continuar transferindo: the window stays, and so does any dialog the question covered.
 pub fn keep_running(s: &mut State) {
     s.quit_asked = false;
-    crate::RESTART.store(false, Ordering::Relaxed);
     s.quit_app = false;
     update_stays(s);
 }
@@ -385,22 +379,6 @@ pub fn install_update(s: &mut State, tx: &mut Tx) {
     crate::updater::schedule_handoff(staged);
     s.updater.download = crate::updater::DownloadState::Installing;
     tx.close_window();
-}
-
-/// Reiniciar (Opções): the app closes as Fechar would, asking first while transfers run, and
-/// opens again once it has ended, so a setting that needs a new window (Mica) takes effect.
-pub fn restart(s: &mut State, tx: &mut Tx) {
-    crate::RESTART.store(true, Ordering::Relaxed);
-    if transfers_running(s) {
-        s.quit_asked = true;
-        return;
-    }
-    tx.close_window();
-}
-
-/// Whether the close under way is Reiniciar's.
-pub fn restarting() -> bool {
-    crate::RESTART.load(Ordering::Relaxed)
 }
 
 /// Fechar mesmo assim: the transfers are told to stop, and the window closes, or the whole app

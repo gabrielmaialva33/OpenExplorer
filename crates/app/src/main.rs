@@ -700,14 +700,9 @@ struct State {
 /// Receipt or error passed via `--update-receipt` / `--update-error` on relaunch after an update.
 static STARTUP_UPDATE_NOTICE: std::sync::Mutex<Option<Result<String, String>>> = std::sync::Mutex::new(None);
 
-/// Whether the main window was created for Mica (Opções, Experimental): only then can Windows
-/// show it, and Opções says whether it did.
-pub(crate) static STARTED_WITH_MICA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Whether Windows has shown Mica behind the main window at least once: then a moment without it
 /// is a request still on its way, not a refusal.
 pub(crate) static MICA_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Reiniciar (Opções): once the app has ended, it opens again (see `relaunch`).
-pub(crate) static RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The argument the system opens the app with at login (Opções › Geral › Abrir com o sistema).
 pub(crate) const AUTOSTART: &str = "--autostart";
@@ -802,19 +797,6 @@ pub(crate) fn open_window_on(s: &mut State, loc: &Location) {
         s.status = tr!("main.couldnt_open_a_new_window", error = e);
     }
 }
-
-/// Opens this same program again, with the same arguments, for Reiniciar. Called as the app ends,
-/// after the caches are saved, so the new copy starts from them. Not as opened at login: the
-/// window shows, and the tasks at login, which ran, don't run again. A window Ctrl+N opened comes
-/// back as one, on its folder (see `NEW_WINDOW_AT`).
-fn relaunch() {
-    let args = std::env::args_os().skip(1).filter(|a| a != AUTOSTART);
-    let started = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(args).spawn());
-    if let Err(e) = started {
-        openexplorer_gdrive::log(&format!("erro: reiniciar o Open Explorer: {e}"));
-    }
-}
-
 
 /// Rune's own labels in the interface's language; English keeps Rune's. macOS writes its menu
 /// items in title case ("Selecionar Tudo", "Ocultar Outros"), Windows and Linux in sentence case
@@ -1080,20 +1062,16 @@ fn main() {
             tasks::quit(s);
             accounts::save_caches();
             // Logging off, restarting or shutting down: nothing new starts while the system ends
-            // the session. A scheduled update stays downloaded for the next start, and Restart
-            // leaves the app closed.
+            // the session. A scheduled update stays downloaded for the next start.
             if rune::session_ending() {
                 return;
             }
-            if !updater::run_pending_handoff() && RESTART.load(Ordering::Relaxed) {
-                rune::release_instance();
-                relaunch();
-            }
+            updater::run_pending_handoff();
         })
         .on_close_request(|s, tx| {
             // Closing leaves the app in the tray, its window hidden, when Opções asks for it.
             // Before the question about transfers: they go on too. A scene closes.
-            let ending = actions::restarting() || s.quit_asked || s.quit_app || matches!(s.updater.download, updater::DownloadState::Installing);
+            let ending = s.quit_asked || s.quit_app || matches!(s.updater.download, updater::DownloadState::Installing);
             if !s.is_placeholder
                 && !in_scene()
                 && tray::close_to_tray(s.settings.close_to_tray, s.tray.is_some(), ending)
@@ -1126,9 +1104,8 @@ fn main() {
         .on_close(|s, _| window_place::remember(s));
     // A window Ctrl+N opened goes where the system puts it, not over the first one.
     let place = if new_window() { None } else { window_place::options(initial.window) };
-    // Experimental: Mica shows through a transparent window, which only its creation sets.
+    // Experimental: Mica shows through a transparent window, so one saved on opens transparent.
     let mica = initial.mica && cfg!(windows);
-    STARTED_WITH_MICA.store(mica, Ordering::Relaxed);
     windows::MICA_ASKED.with(|a| a.set(mica.then_some(initial.material)));
     // Experimental too, off Windows: the system's material behind the page and the folder
     // trees, which also needs a transparent window.

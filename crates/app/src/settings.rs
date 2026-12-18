@@ -487,8 +487,8 @@ pub struct Settings {
     /// Last logical size `(width, height)` of the independent Rule Editor window (always centered on open).
     #[serde(default)]
     pub rule_editor_size: Option<(u32, u32)>,
-    /// Experimental: a Windows 11 material (`material`) behind the window. Turned on, it takes
-    /// effect from the next start; turned off or changed, at once.
+    /// Experimental: a Windows 11 material (`material`) behind the window. Turning it on, off,
+    /// or changing the material takes effect at once.
     pub mica: bool,
     pub material: Material,
     /// Experimental: a search's matches in names marked as with a highlighter, rather than

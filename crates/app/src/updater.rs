@@ -323,8 +323,7 @@ pub fn cancel_handoff() -> Option<Staged> {
     PENDING_HANDOFF.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
-/// Runs any scheduled handoff during `on_quit`. Returns `true` if a handoff was launched
-/// (so plain `relaunch()` should be skipped).
+/// Runs any scheduled handoff during `on_quit`. Returns `true` if a handoff was launched.
 pub fn run_pending_handoff() -> bool {
     let Some(staged) = PENDING_HANDOFF.lock().unwrap_or_else(|e| e.into_inner()).take() else {
         return false;

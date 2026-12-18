@@ -1492,7 +1492,7 @@ pub fn picker_window_view(s: &State, cx: &mut rune::Cx<State>) -> El {
     let address_field_menu = ui::address_field_context(s, &k, true, &mut layer);
     if s.dialog_in_picker {
         let window = cx.layout_with("picker-window", |r| [r[2], r[3]]);
-        ui::dialog(s, &k, window, false, &mut layer);
+        ui::dialog(s, &k, window, false, false, &mut layer);
     }
     let pane = ui::pane(s, &k, crate::layout::PICKER_PANE, false, &mut layer);
     ui::notice_toast(s, &k, &mut layer);
