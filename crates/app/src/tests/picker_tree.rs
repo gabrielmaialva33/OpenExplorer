@@ -100,23 +100,21 @@ fn drives_show_free_space_in_the_tree_and_este_computador() {
     s.disk_space = [(disk("C"), mounts::DiskSpace { total: 100 * gib, free: 5 * gib }), (disk("D"), mounts::DiskSpace { total: 100 * gib, free: 60 * gib })].into();
     s.tree.version += 1;
 
-    // The group and its disks, one row each, which go to the disk but don't open.
+    // Storage section header and its disks, one row each, which go to the disk but don't open.
     let lines = tree::lines(&s, 0);
-    let at = lines.iter().position(|l| matches!(l, tree::Line::Node { node, .. } if node.id == tree::NodeId::Drives)).expect("Unidades");
-    let tree::Line::Node { node: group, open: true, depth: 0, .. } = &lines[at] else { panic!("Unidades is an open node at the top") };
-    assert_eq!(group.to, Some(Location::Computer));
-    let disks: Vec<&tree::Node> = lines[at + 1..at + 4].iter().map(|l| match l { tree::Line::Node { node, depth: 1, .. } => &**node, _ => panic!("a disk under Unidades") }).collect();
+    let at = lines.iter().position(|l| matches!(l, tree::Line::Section { section: sidebar::SidebarSection::Storage, .. })).expect("Storage");
+    let disks: Vec<&tree::Node> = lines[at + 1..at + 4].iter().map(|l| match l { tree::Line::Node { node, depth: 0, .. } => &**node, _ => panic!("a disk under Storage") }).collect();
     assert_eq!(disks.iter().map(|n| n.id.clone()).collect::<Vec<_>>(), ["C", "D", "E"].map(|l| tree::NodeId::Disk(disk(l))));
-    assert!(disks.iter().all(|n| !n.opens), "a disk under Unidades doesn't open");
+    assert!(disks.iter().all(|n| !n.opens), "a disk under Storage doesn't open");
     // A row with a bar is taller, and a point down the tree finds its row past them.
-    assert!(lines[at + 1..at + 4].iter().all(|l| l.height() == tree::METER_ROW_H) && lines[at].height() == ROW_H);
+    assert!(lines[at + 1..at + 4].iter().all(|l| l.height() == tree::METER_ROW_H));
     let top: f32 = lines[..at + 2].iter().map(tree::Line::height).sum();
     assert_eq!(tree::line_at(&lines, top - 1.0).map(tree::Line::key), Some(tree::NodeId::Disk(disk("C")).key()));
     assert_eq!(tree::line_at(&lines, top).map(tree::Line::key), Some(tree::NodeId::Disk(disk("D")).key()));
     assert!(tree::line_at(&lines, lines.iter().map(tree::Line::height).sum()).is_none());
     assert_eq!(model::format_size(1 << 50), openexplorer_i18n::decimal("1.0 PB".to_string()));
     assert_eq!(disks[1].to, Some(Location::Local(disk("D"))));
-    assert!(matches!(&lines[at + 4], tree::Line::Heading(h) if *h == t!("common.accounts")), "Contas follows");
+    assert!(matches!(&lines[at + 4], tree::Line::Node { node, .. } if node.id == tree::NodeId::CloudsGroup), "CloudsGroup follows");
     // Their bars: the share used, red past nine tenths; empty while a disk's space is unknown.
     assert_eq!(ui::tree_meter(&s, &tree::NodeId::Disk(disk("C"))).map(|m| m.0), Some(Some(0.95)));
     assert_eq!(ui::tree_meter(&s, &tree::NodeId::Disk(disk("E"))), Some((None, String::new())));
@@ -127,9 +125,8 @@ fn drives_show_free_space_in_the_tree_and_este_computador() {
     let od = s.servers.list.iter().find(|sv| sv.protocol == openexplorer_remote::Protocol::OneDrive).unwrap().id.clone();
     assert!(ui::tree_meter(&s, &tree::NodeId::Server(od, Vec::new())).is_some_and(|m| m.0.is_some()));
     assert_eq!(ui::tree_meter(&s, &tree::NodeId::Server("nas-home".into(), Vec::new())), None);
-    // Pressing a disk under Unidades lights its row there, which keeps the cursor, and opens
-    // nothing on the way to the same disk under Este Computador.
-    // Este Computador at the top and open, as without a desktop: each disk shows twice.
+    // Pressing a disk under Storage lights its row there, keeps the cursor, and leaves
+    // Este Computador collapsed.
     s.places = Default::default();
     let opened = |s: &State| tree::lines(s, 0).iter().filter_map(|l| match l { tree::Line::Node { node, open: true, .. } => Some(node.id.key()), _ => None }).collect::<Vec<_>>();
     let open = opened(&s);
@@ -139,20 +136,20 @@ fn drives_show_free_space_in_the_tree_and_este_computador() {
     assert_eq!(opened(&s), open);
     let lines = tree::lines(&s, 0);
     assert!(lines.iter().any(|l| matches!(l, tree::Line::Node { node, on: true, .. } if node.id == tree::NodeId::Disk(disk("D")))));
-    assert_eq!(lines.iter().filter(|l| matches!(l, tree::Line::Node { on: true, .. })).count(), 2, "D: under Este Computador and under Unidades");
+    assert_eq!(lines.iter().filter(|l| matches!(l, tree::Line::Node { on: true, .. })).count(), 1, "D: under Storage only while This PC stays collapsed");
     assert_eq!(tree::to_reveal(&mut s, 0, &lines), Some(d_row.clone()));
     assert_eq!(tree::cursor(&s, 0), Some(d_row.as_str()));
-    // Pressing Unidades lights it and keeps the cursor there too.
-    tree::set_cursor(&mut s, 0, tree::NodeId::Drives.key());
+    // Pressing Este Computador lights it without expanding it.
+    tree::set_cursor(&mut s, 0, tree::NodeId::Computer.key());
     navigate(&mut s, 0, Location::Computer);
     assert_eq!(opened(&s), open);
     let lines = tree::lines(&s, 0);
-    assert_eq!(tree::to_reveal(&mut s, 0, &lines), Some(tree::NodeId::Drives.key()));
+    assert_eq!(tree::to_reveal(&mut s, 0, &lines), Some(tree::NodeId::Computer.key()));
     navigate(&mut s, 0, Location::Local(disk("D")));
-    // Unidades closes and opens like any node.
-    tree::toggle(&mut s, 0, group);
+    // Storage section collapses and expands like any section.
+    s.settings.sidebar.toggle_collapsed(sidebar::SidebarSection::Storage);
     assert!(!tree::lines(&s, 0).iter().any(|l| matches!(l, tree::Line::Node { node, .. } if matches!(node.id, tree::NodeId::Disk(_)))));
-    tree::toggle(&mut s, 0, group);
+    s.settings.sidebar.toggle_collapsed(sidebar::SidebarSection::Storage);
 
     // Este Computador: tiles whatever the pane's mode, the disks then the clouds.
     navigate(&mut s, 0, Location::Computer);
@@ -356,8 +353,7 @@ fn a_shown_local_folder_wakes_the_window_each_second() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Going to a disk, or to Este Computador, with Unidades open in the tree lights the row there
-/// and leaves Área de Trabalho as it was: the path to it through the desktop isn't opened.
+/// Going to a disk under Storage, or to Este Computador, leaves Este Computador collapsed.
 #[test]
 fn following_a_disk_under_drives_leaves_the_desktop_closed() {
     let mut s = init();
@@ -367,14 +363,14 @@ fn following_a_disk_under_drives_leaves_the_desktop_closed() {
     s.places = places::Places { desktop: Some((desk, "Desk".into())), desktop_also: Vec::new(), documents: None, pictures: None, user: Vec::new(), wsl: Vec::new() };
     let disk = PathBuf::from(if cfg!(windows) { "Q:\\" } else { "/mnt/q" });
     s.local_drives = vec![(disk.clone(), model::DriveKind::Fixed)];
-    let desk_open = |s: &State| tree::lines(s, 0).iter().any(|l| matches!(l, tree::Line::Node { node, open: true, .. } if node.id == tree::NodeId::Desktop));
-    assert!(!desk_open(&s));
+    let comp_open = |s: &State| tree::lines(s, 0).iter().any(|l| matches!(l, tree::Line::Node { node, open: true, .. } if node.id == tree::NodeId::Computer));
+    assert!(!comp_open(&s));
     navigate(&mut s, 0, Location::Local(disk));
-    let by_disk = desk_open(&s);
+    let by_disk = comp_open(&s);
     navigate(&mut s, 0, Location::Computer);
-    let by_computer = desk_open(&s);
+    let by_computer = comp_open(&s);
     let _ = std::fs::remove_dir_all(&tmp);
-    assert!(!by_disk && !by_computer, "desktop opened by the disk: {by_disk}, by Este Computador: {by_computer}");
+    assert!(!by_disk && !by_computer, "This PC opened by the disk: {by_disk}, by Este Computador: {by_computer}");
 }
 
 /// A disk the system didn't tell about shows once the window gets the focus back.
@@ -449,14 +445,14 @@ fn tree_folders_are_counted_among_their_siblings() {
     let mut lines = Vec::new();
     rt.update(|s, _| lines = tree::lines(s, 0));
     let json = rt.accessibility_json();
-    let tests = lines.iter().rposition(|l| matches!(l, tree::Line::Heading(_))).expect("the Tests heading");
+    let tests = lines.iter().rposition(|l| matches!(l, tree::Line::Section { section: sidebar::SidebarSection::Tests, .. })).expect("the Tests section");
     assert!(tests > 1, "rows come before the last section: {}", lines.len());
     let mock = find(&json, &format!("t:{}", lines[tests + 1].key())).expect("the simulated drive's row");
     assert_eq!((&mock["position"], &mock["setSize"]), (&serde_json::json!(1), &serde_json::json!(1)), "{mock}");
     for line in &lines {
         let Some(row) = find(&json, &format!("t:{}", line.key())) else { continue };
         match line {
-            tree::Line::Heading(_) => assert!(row["position"].is_null(), "a heading counted: {row}"),
+            tree::Line::Section { .. } | tree::Line::Divider { .. } => assert!(row["position"].is_null(), "a section/divider counted: {row}"),
             tree::Line::Node { .. } => {
                 let (at, of) = (row["position"].as_u64(), row["setSize"].as_u64());
                 assert!(at.is_some_and(|at| at >= 1 && of.is_some_and(|of| at <= of)), "a folder without its place: {row}");
@@ -810,7 +806,7 @@ fn a_disks_bar_shrinks_with_a_narrow_tree() {
 #[test]
 fn procurar_pasta_tree_leaves_out_the_simulated_drive() {
     let s = init();
-    let tests = |p: usize| tree::lines(&s, p).iter().any(|l| matches!(l, tree::Line::Heading(h) if *h == t!("tree.tests")));
+    let tests = |p: usize| tree::lines(&s, p).iter().any(|l| matches!(l, tree::Line::Section { section: sidebar::SidebarSection::Tests, .. }));
     assert!(tests(0) && !tests(PICKER_PANE));
 }
 
@@ -984,8 +980,9 @@ fn msg_bookmark_status_new_file_done_and_silent_tree_drop_map() {
     poll(&mut s, 0.1, &mut tx);
     assert_eq!(s.status, "create failed");
 
-    // drop_map must silently refuse PinnedGroup, RecentGroup, Recent, and non-editable Pinned.
+    // drop_map must silently refuse CloudsGroup, RecentGroup, Recent, and non-editable Pinned.
     s.show_tree[0] = true;
+    s.accounts.push(StoredAccount { email: "ana@gmail.com".into(), name: "Ana".into(), client_id: String::new() });
     s.panes[1].go(Location::Local(root.clone()));
     s.panes[1].set_entries(Ok(vec![Entry {
         id: "Box".into(),
@@ -1011,19 +1008,348 @@ fn msg_bookmark_status_new_file_done_and_silent_tree_drop_map() {
         Some(0),
         100,
     );
+    s.bookmarks.recent_collapsed = false;
     let map = drop_map(&s, 1, &["Box".into()]);
     let tree_lines = tree::lines(&s, 0);
     let (_, spots) = &map.panes[0].tree.as_ref().unwrap();
+    let mut seen_recent = 0;
     for (line, (_, spot)) in tree_lines.iter().zip(spots.iter()) {
         if let tree::Line::Node { node, .. } = line
             && matches!(
                 node.id,
-                tree::NodeId::PinnedGroup | tree::NodeId::RecentGroup | tree::NodeId::Recent(_) | tree::NodeId::Pinned(_)
+                tree::NodeId::CloudsGroup | tree::NodeId::RecentGroup | tree::NodeId::Recent(_) | tree::NodeId::Pinned(_)
             )
         {
+            if matches!(node.id, tree::NodeId::Recent(_)) {
+                seen_recent += 1;
+            }
             assert!(matches!(spot, Spot::Refused(None)), "expected silent Refused(None) for {:?}", node.id);
         }
     }
+    assert_eq!(seen_recent, 1);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn customize_sidebar_popover_toggles_space_bars_and_closes_on_escape() {
+    let mut s = init();
+    s.places = places::Places::default();
+    s.accounts = vec![StoredAccount { email: "ana@gmail.com".into(), name: "Ana".into(), client_id: String::new() }];
+    s.servers.list.clear();
+    let disk = PathBuf::from(if cfg!(windows) { r"C:\" } else { "/" });
+    s.local_drives = vec![(disk.clone(), model::DriveKind::Fixed)];
+    s.disk_space = [(disk, mounts::DiskSpace { total: 100, free: 40 })].into();
+    s.quotas.insert(
+        "ana@gmail.com".into(),
+        Some(Quota { limit: Some(100), usage: 25, in_drive: 25, in_trash: 0 }),
+    );
+    s.tree.open[0].insert(tree::NodeId::CloudsGroup);
+    let mut rt = rune::Runtime::new(s, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+    let frames = |rt: &mut rune::Runtime<State>| {
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+    };
+    frames(&mut rt);
+
+    // Both local and cloud space bars start ON -> 2 meter elements in pane 0 tree.
+    let meter_count = |rt: &rune::Runtime<State>| {
+        rt.elements()
+            .into_iter()
+            .filter(|e| !e.exiting && e.key.as_deref() == Some("meter") && e.rect[0] < 600.0)
+            .count()
+    };
+    assert_eq!(meter_count(&rt), 2);
+
+    // Click the Customize sidebar button on pane 0.
+    assert!(rt.presented("sidebar-customize-btn-0").is_some(), "customize button");
+    rt.click("sidebar-customize-btn-0");
+    frames(&mut rt);
+    assert!(rt.presented("sidebar-customize-popover-0").is_some(), "popover opens");
+
+    // Toggle Cloud account space bars OFF -> only local drive meter remains.
+    assert!(rt.presented("sw-sb-opt-cloud-bars-0").is_some(), "cloud switch");
+    rt.click("sw-sb-opt-cloud-bars-0");
+    frames(&mut rt);
+    assert!(!rt.state.settings.sidebar.cloud_account_bars);
+    assert!(rt.state.settings.sidebar.local_drive_bars);
+    assert_eq!(meter_count(&rt), 1);
+
+    // Escape closes the floating customize panel.
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    frames(&mut rt);
+    assert!(rt.state.sidebar_customize.is_none());
+    assert!(!rt.elements().into_iter().any(|e| !e.exiting && e.key.as_deref() == Some("sidebar-customize-popover-0")));
+}
+
+#[test]
+fn sidebar_customize_panel_is_floating_draggable_modeless_and_live_reorders() {
+    let mut s = init();
+    let root = std::env::temp_dir().join("openexplorer-customize-floating");
+    let _ = std::fs::remove_dir_all(&root);
+    let desk = root.join("Desktop");
+    let dl = root.join("Downloads");
+    let docs = root.join("Documents");
+    let pics = root.join("Pictures");
+    for p in [&desk, &dl, &docs, &pics] {
+        std::fs::create_dir_all(p).unwrap();
+    }
+    s.places = places::Places {
+        desktop: Some((desk, "Desktop".into())),
+        desktop_also: Vec::new(),
+        documents: Some((docs, "Documents".into())),
+        pictures: Some((pics, "Pictures".into())),
+        user: vec![(dl, "Downloads".into()), (root.join("Documents"), "Documents".into()), (root.join("Pictures"), "Pictures".into())],
+        wsl: Vec::new(),
+    };
+    s.accounts = vec![StoredAccount { email: "ana@gmail.com".into(), name: "Ana".into(), client_id: String::new() }];
+    s.servers.list.clear();
+    let disk = PathBuf::from(if cfg!(windows) { r"C:\" } else { "/" });
+    s.local_drives = vec![(disk.clone(), model::DriveKind::Fixed)];
+    s.disk_space = [(disk, mounts::DiskSpace { total: 100 * 1024, free: 40 * 1024 })].into();
+    s.tree.open[1].insert(tree::NodeId::CloudsGroup);
+    set_pane_layout(&mut s, settings::PaneLayout::Two);
+    s.show_tree = [true, true, false, false, false];
+    s.tree.version += 1;
+
+    let mut rt = rune::Runtime::new(s, ui::view, (1440.0, 900.0), rune::Env::new(false, 1.0));
+    let frames = |rt: &mut rune::Runtime<State>| {
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+    };
+    let click_rect = |rt: &mut rune::Runtime<State>, r: [f32; 4]| {
+        let (x, y) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+        rt.pointer_move(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_down(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(x, y);
+        frames(rt);
+    };
+    let right_click_rect = |rt: &mut rune::Runtime<State>, r: [f32; 4]| {
+        let (x, y) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+        rt.pointer_move(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        frames(rt);
+    };
+    frames(&mut rt);
+
+    // Make pane 1's sidebar tall enough to scroll while Customize is open.
+    rt.update(|s, _| {
+        for i in 0..38 {
+            let d = root.join(format!("Pin{i:02}"));
+            std::fs::create_dir_all(&d).unwrap();
+            s.bookmarks.pin(format!("Pin {i:02}"), tree_bookmarks::BookmarkLocation::Local { path: d }, i as i64);
+        }
+        s.tree.version += 1;
+    });
+    frames(&mut rt);
+
+    // Right-clicking pane 1's Places section and choosing Customize opens floating panel on pane 1 side.
+    let hdr = rt.elements().into_iter().find(|e| !e.exiting && e.key.as_deref() == Some("sb-sec-hdr-1-places")).expect("pane 1 places header").rect;
+    right_click_rect(&mut rt, hdr);
+    let cust_r = rt.elements().into_iter().find(|e| !e.exiting && e.text.as_deref() == Some(actions::Act::CustomizeSidebar.label())).expect("Customize item").rect;
+    click_rect(&mut rt, cust_r);
+    let pop_before = rt.presented("sidebar-customize-popover-1").expect("pane 1 floating panel").0;
+
+    // Toggling Places OFF and ON NEVER moves the floating panel!
+    rt.click("sw-sb-sec-1-places");
+    frames(&mut rt);
+    let pop_after_off = rt.presented("sidebar-customize-popover-1").expect("stays visible without Places").0;
+    assert!((pop_after_off[0] - pop_before[0]).abs() < 0.5 && (pop_after_off[1] - pop_before[1]).abs() < 0.5, "panel must stay fixed: before={pop_before:?} off={pop_after_off:?}");
+    rt.click("sw-sb-sec-1-places");
+    frames(&mut rt);
+    let pop_after_on = rt.presented("sidebar-customize-popover-1").expect("stays visible with Places back").0;
+    assert!((pop_after_on[0] - pop_before[0]).abs() < 0.5 && (pop_after_on[1] - pop_before[1]).abs() < 0.5);
+
+    // Dragging the panel's title bar moves it freely.
+    let title_r = rt.presented("sidebar-customize-drag-1").expect("panel drag title").0;
+    let (tx, ty) = (title_r[0] + title_r[2] * 0.5, title_r[1] + title_r[3] * 0.5);
+    rt.pointer_move(tx, ty);
+    rt.pointer_down(tx, ty);
+    rt.pointer_move(tx + 40.0, ty + 45.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(tx + 40.0, ty + 45.0);
+    frames(&mut rt);
+    let pop_moved = rt.presented("sidebar-customize-popover-1").expect("moved panel").0;
+    assert!((pop_moved[0] - (pop_before[0] + 40.0)).abs() < 1.5 && (pop_moved[1] - (pop_before[1] + 45.0)).abs() < 1.5, "expected moved panel: before={pop_before:?} moved={pop_moved:?}");
+
+    // Modeless: mouse wheel over pane 1's sidebar scrolls the tree while Customize stays open!
+    let tree1 = rt.presented(&ui::tree_key(1)).expect("pane 1 tree").0;
+    let hdr_before = rt.elements().into_iter().find(|e| !e.exiting && e.key.as_deref() == Some("sb-sec-hdr-1-places")).expect("places hdr").rect[1];
+    let wheel_dy = if hdr_before < tree1[1] - 10.0 { 160.0 } else { -160.0 };
+    rt.wheel_event(rune::WheelEvent::new(0.0, wheel_dy).at(tree1[0] + 40.0, tree1[1] + 80.0).notch(true));
+    for _ in 0..8 {
+        rt.frame(1.0 / 60.0);
+    }
+    let hdr_after = rt.elements().into_iter().find(|e| !e.exiting && e.key.as_deref() == Some("sb-sec-hdr-1-places")).map(|e| e.rect[1]);
+    assert!(rt.state.settings.sidebar.is_visible(crate::sidebar::SidebarSection::Places) && !rt.state.settings.sidebar.is_collapsed(crate::sidebar::SidebarSection::Places));
+    assert_ne!(hdr_after, Some(hdr_before), "Places header must move out of its pre-wheel position");
+    assert!(hdr_after.is_none_or(|y| (y - hdr_before).abs() > 10.0), "sidebar must scroll while Customize is open: before={hdr_before} after={hdr_after:?}");
+    assert!(rt.presented("sidebar-customize-popover-1").is_some(), "Customize stays open while scrolling sidebar");
+
+    // Live sliding drag inside Customize reorders Storage up 1 slot; ghost mounts mid-drag; release commits.
+    let drag_r = rt.presented("sb-sec-drag-1-storage").expect("Storage drag handle").0;
+    let (dx, dy) = (drag_r[0] + drag_r[2] * 0.5, drag_r[1] + drag_r[3] * 0.5);
+    rt.pointer_move(dx, dy);
+    rt.pointer_down(dx, dy);
+    rt.pointer_move(dx, dy - 31.0);
+    frames(&mut rt);
+    assert!(rt.presented("sb-sec-ghost-1").is_some(), "browser-style floating ghost shows while dragging");
+    rt.pointer_up(dx, dy - 31.0);
+    frames(&mut rt);
+    assert_eq!(rt.state.settings.sidebar.order[1], crate::sidebar::SidebarSection::Storage);
+
+    // Close button X closes panel cleanly.
+    rt.click("sidebar-customize-close-1");
+    frames(&mut rt);
+    assert!(rt.state.sidebar_customize.is_none());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn sidebar_direct_drag_reorders_places_and_sections_and_escape_cancels() {
+    let root = std::env::temp_dir().join("openexplorer-direct-drag-ui");
+    let _ = std::fs::remove_dir_all(&root);
+    let a = root.join("Alpha");
+    let b = root.join("Beta");
+    let desk = root.join("Desktop");
+    let dl = root.join("Downloads");
+    for p in [&a, &b, &desk, &dl] {
+        std::fs::create_dir_all(p).unwrap();
+    }
+
+    let mut s = init();
+    s.places = places::Places {
+        desktop: Some((desk.clone(), "Desktop".into())),
+        desktop_also: Vec::new(),
+        documents: None,
+        pictures: None,
+        user: vec![(dl.clone(), "Downloads".into())],
+        wsl: Vec::new(),
+    };
+    s.bookmarks.pin("Alpha".into(), tree_bookmarks::BookmarkLocation::Local { path: a }, 10);
+    s.bookmarks.pin("Beta".into(), tree_bookmarks::BookmarkLocation::Local { path: b }, 20);
+    let disk = PathBuf::from(if cfg!(windows) { r"C:\" } else { "/" });
+    s.local_drives = vec![(disk, model::DriveKind::Fixed)];
+    s.tree.version += 1;
+
+    let mut rt = rune::Runtime::new(s, ui::view, (1200.0, 800.0), rune::Env::new(false, 1.0));
+    let frames = |rt: &mut rune::Runtime<State>| {
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+    };
+    frames(&mut rt);
+
+    // 1) Directly drag an OS Place folder (`Downloads`) above pinned `Alpha` in Places!
+    let dl_key = format!("t:{}", tree::NodeId::Place(dl.clone()).key());
+    let dl_r = rt.elements().into_iter().find(|e| !e.exiting && e.key.as_deref() == Some(&dl_key) && e.rect[0] < 600.0).expect("Downloads row").rect;
+    let (x, y) = (dl_r[0] + 40.0, dl_r[1] + dl_r[3] * 0.5);
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_move(x, y - 3.0 * ROW_H);
+    frames(&mut rt);
+    assert!(rt.presented("sidebar-place-ghost").is_some(), "floating place ghost visible while dragging");
+    rt.pointer_up(x, y - 3.0 * ROW_H);
+    frames(&mut rt);
+    let ordered_labels: Vec<String> = tree::ordered_place_nodes(&rt.state).into_iter().map(|(_, n)| n.label).collect();
+    assert_eq!(ordered_labels[0], "Downloads", "Downloads dragged to top of Places: {ordered_labels:?}");
+
+    // 2) Starting a place drag then pressing Escape cancels it cleanly without changing order.
+    let alpha_key = format!("t:{}", tree::NodeId::Pinned(rt.state.bookmarks.pinned[0].id.clone()).key());
+    let ar = rt.elements().into_iter().find(|e| !e.exiting && e.key.as_deref() == Some(&alpha_key) && e.rect[0] < 600.0).expect("Alpha row").rect;
+    let (x2, y2) = (ar[0] + 40.0, ar[1] + ar[3] * 0.5);
+    rt.pointer_move(x2, y2);
+    rt.pointer_down(x2, y2);
+    rt.pointer_move(x2, y2 + ROW_H);
+    rt.frame(1.0 / 60.0);
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    rt.pointer_up(x2, y2 + ROW_H);
+    frames(&mut rt);
+    let after_cancel: Vec<String> = tree::ordered_place_nodes(&rt.state).into_iter().map(|(_, n)| n.label).collect();
+    assert_eq!(after_cancel, ordered_labels);
+    assert!(rt.state.place_drag.is_none());
+
+    // 3) Small 8 px downward section drag (> 5 px deadzone, no drop indicator) stays a no-op even with unheaded `System` below `Storage`.
+    let places_hdr = rt.elements().into_iter().find(|e| !e.exiting && e.key.as_deref() == Some("sb-sec-hdr-0-places") && e.rect[0] < 600.0).expect("Places header").rect;
+    let storage_hdr = rt.elements().into_iter().find(|e| !e.exiting && e.key.as_deref() == Some("sb-sec-hdr-0-storage") && e.rect[0] < 600.0).expect("Storage header").rect;
+    let sx = storage_hdr[0] + 35.0;
+    let sy = storage_hdr[1] + storage_hdr[3] * 0.5;
+    let order_before_noop = rt.state.settings.sidebar.order.clone();
+    rt.pointer_move(sx, sy);
+    rt.pointer_down(sx, sy);
+    rt.pointer_move(sx, sy + 8.0);
+    frames(&mut rt);
+    rt.pointer_up(sx, sy + 8.0);
+    frames(&mut rt);
+    assert_eq!(rt.state.settings.sidebar.order, order_before_noop, "small 8 px downward drag with no indicator must not reorder past unheaded sections");
+
+    // 4) Directly drag Storage section header above Places header right on the sidebar!
+    let target_y = places_hdr[1] - 10.0;
+    rt.pointer_move(sx, sy);
+    rt.pointer_down(sx, sy);
+    rt.pointer_move(sx, target_y);
+    frames(&mut rt);
+    assert!(rt.presented("sidebar-section-ghost").is_some(), "floating section ghost visible while dragging");
+    rt.pointer_up(sx, target_y);
+    frames(&mut rt);
+    let s_idx = rt.state.settings.sidebar.order.iter().position(|&s| s == crate::sidebar::SidebarSection::Storage).unwrap();
+    let p_idx = rt.state.settings.sidebar.order.iter().position(|&s| s == crate::sidebar::SidebarSection::Places).unwrap();
+    assert!(s_idx < p_idx, "Storage moved above Places: {:?}", rt.state.settings.sidebar.order);
+
+    // 5) Stale/missing virtualized section rects still compute monotonic section_ys and track
+    // trailing row end keys for the bottom drop indicator (even below Storage's child rows).
+    rt.state.sidebar_drag_rects.clear();
+    let storage_hdr2 = rt.elements().into_iter().find(|e| !e.exiting && e.key.as_deref() == Some("sb-sec-hdr-0-storage") && e.rect[0] < 600.0).expect("Storage header after reorder").rect;
+    // Inject a stale non-monotonic rect for Places to prove Phase::Down uses cumulative `lines` layout instead.
+    rt.state.sidebar_drag_rects.insert((0, "sec:places".into()), [0.0, 9999.0, 200.0, 24.0]);
+    let sx2 = storage_hdr2[0] + 35.0;
+    let sy2 = storage_hdr2[1] + storage_hdr2[3] * 0.5;
+    rt.pointer_move(sx2, sy2);
+    rt.pointer_down(sx2, sy2);
+    rt.pointer_move(sx2, sy2 + 300.0);
+    frames(&mut rt);
+    let drag_state = rt.state.sidebar_section_drag.as_ref().expect("active sidebar_section_drag");
+    assert!(
+        drag_state.section_ys.windows(2).all(|w| w[0] < w[1]),
+        "section_ys must stay strictly monotonic even with missing/stale rects: {:?}",
+        drag_state.section_ys
+    );
+    assert!(drag_state.target_vis_idx >= drag_state.visible_sections.len());
+    let expected_end = drag_state.last_section_end_key.as_ref().expect("trailing section end key");
+    assert!(expected_end.starts_with("m:") || expected_end.starts_with("dr:") || expected_end.starts_with("a:"), "trailing row key should belong to last section's items: {expected_end}");
+    rt.pointer_up(sx2, sy2 + 300.0);
+    frames(&mut rt);
+    let p_idx2 = rt.state.settings.sidebar.order.iter().position(|&s| s == crate::sidebar::SidebarSection::Places).unwrap();
+    let s_idx2 = rt.state.settings.sidebar.order.iter().position(|&s| s == crate::sidebar::SidebarSection::Storage).unwrap();
+    assert!(s_idx2 > p_idx2, "Storage moved below Places/end cleanly: {:?}", rt.state.settings.sidebar.order);
+
+    // 6) Floating Customize panel shrinks gracefully (clamps pos on drag) and clears on tab switch away from Explore.
+    rt.click("sidebar-customize-btn-0");
+    frames(&mut rt);
+    rt.state.sidebar_customize.as_mut().unwrap().pos = [1100.0, 760.0];
+    frames(&mut rt);
+    let small_hdr = rt.elements().into_iter().find(|e| !e.exiting && e.key.as_deref() == Some("sidebar-customize-drag-0")).expect("Customize header").rect;
+    let hx = small_hdr[0] + small_hdr[2] * 0.5;
+    let hy = small_hdr[1] + small_hdr[3] * 0.5;
+    rt.pointer_move(hx, hy);
+    rt.pointer_down(hx, hy);
+    rt.pointer_move(hx - 40.0, hy - 20.0);
+    frames(&mut rt);
+    let clamped_origin_x = 1200.0 - 380.0 - 8.0;
+    let dragged_pos = rt.state.sidebar_customize.as_ref().unwrap().pos;
+    assert!(dragged_pos[0] < clamped_origin_x - 20.0, "dragging inward moves immediately from clamped edge: {dragged_pos:?}");
+    rt.pointer_up(hx - 40.0, hy - 20.0);
+    frames(&mut rt);
+
+    set_main_tab(&mut rt.state, MainTab::Accounts);
+    assert!(rt.state.sidebar_customize.is_none(), "switching main tab away from Explore clears hidden Customize panel");
+
     let _ = std::fs::remove_dir_all(&root);
 }
 

@@ -78,6 +78,7 @@ mod seafile;
 mod servers;
 mod services;
 mod shell_new;
+mod sidebar;
 mod sync;
 mod sync_ui;
 mod sysicons;
@@ -393,6 +394,18 @@ struct State {
     shell_new_templates: Vec<shell_new::NewTemplate>,
     /// The tree's right-click menu: pane, node, whether it's open, whether it's empty, and where.
     tree_menu: Option<(usize, tree::Node, bool, bool, rune::PointerPress)>,
+    /// Floating modeless "Customize sidebar" panel state: pane, position, and active header drag.
+    sidebar_customize: Option<sidebar::CustomizePanel>,
+    /// Right-click menu on a sidebar section header: pane, section, and pointer position.
+    sidebar_section_menu: Option<(usize, sidebar::SidebarSection, rune::PointerPress)>,
+    /// Active drag-to-reorder state for an item in `Places` (`NodeId::Pinned` or `NodeId::Place`).
+    place_drag: Option<sidebar::PlaceDrag>,
+    /// Active drag-to-reorder state for a section row inside `Customize sidebar`.
+    section_drag: Option<sidebar::SectionDrag>,
+    /// Active drag-to-reorder state for a section header directly in the sidebar tree.
+    sidebar_section_drag: Option<sidebar::SidebarSectionDrag>,
+    /// Last laid-out rects of draggable sidebar `Places` items and section headers (`(pane, key)`).
+    sidebar_drag_rects: HashMap<(usize, String), [f32; 4]>,
     /// Folders being renamed that a pane or a tab is in: the folder they're in, the folder and
     /// its new place. When the rename's reload of that folder comes back done, the panes and
     /// tabs inside move with it.

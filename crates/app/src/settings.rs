@@ -542,6 +542,8 @@ pub struct Settings {
     pub custom_extractor_folder_args: String,
     /// Modular layout and visible items for right-click context menus.
     pub context_menu: ContextMenuConfig,
+    /// Left navigation sidebar section order, visibility, collapse state, and space-bar options.
+    pub sidebar: crate::sidebar::SidebarConfig,
 }
 
 impl Settings {
@@ -602,6 +604,7 @@ impl Default for Settings {
             custom_extractor_here_args: String::new(),
             custom_extractor_folder_args: String::new(),
             context_menu: ContextMenuConfig::default(),
+            sidebar: crate::sidebar::SidebarConfig::default(),
         }
     }
 }

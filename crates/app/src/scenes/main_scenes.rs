@@ -952,6 +952,21 @@ pub(crate) const MAIN: &[Scene] = &[
         s.panes[1].set_entries(Ok(vec![dir_entry("Shared Assets")]));
         s.tree.version += 1;
     }),
+    ("sidebar-customize", |s| {
+        crate::showcase::main_scene(s);
+        let proj = PathBuf::from(t!("showcase.d_projects_garden_house").to_string());
+        actions::pin_folder(s, &Location::Local(proj));
+        s.settings.sidebar.cloud_account_bars = false;
+        s.sidebar_customize = Some(crate::sidebar::CustomizePanel::initial(0, [214.0, 148.0]));
+        s.tree.version += 1;
+    }),
+    ("sidebar-local-only-bars", |s| {
+        crate::showcase::main_scene(s);
+        s.settings.sidebar.local_drive_bars = true;
+        s.settings.sidebar.cloud_account_bars = false;
+        s.tree.open[0].insert(tree::NodeId::CloudsGroup);
+        s.tree.version += 1;
+    }),
     ("new-file-dialog", |s| {
         s.accounts.clear();
         s.servers.list.clear();

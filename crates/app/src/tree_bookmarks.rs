@@ -126,7 +126,7 @@ pub struct TreeBookmarks {
     pub pinned: Vec<PinnedFolder>,
     #[serde(default)]
     pub recent: Vec<RecentFile>,
-    #[serde(default)]
+    #[serde(default = "default_recent_collapsed")]
     pub recent_collapsed: bool,
     #[serde(default)]
     pub pinned_collapsed: bool,
@@ -139,13 +139,17 @@ fn default_version() -> u32 {
     1
 }
 
+fn default_recent_collapsed() -> bool {
+    true
+}
+
 impl Default for TreeBookmarks {
     fn default() -> Self {
         TreeBookmarks {
             version: 1,
             pinned: Vec::new(),
             recent: Vec::new(),
-            recent_collapsed: false,
+            recent_collapsed: true,
             pinned_collapsed: false,
             file: None,
         }
@@ -357,6 +361,46 @@ impl TreeBookmarks {
             self.save();
         }
     }
+
+    /// Reorders a pinned folder from `from_index` to insertion slot `insert_at` (0..=pinned.len()).
+    pub fn move_pinned(&mut self, from_index: usize, insert_at: usize) -> bool {
+        let len = self.pinned.len();
+        if from_index >= len {
+            return false;
+        }
+        let clamped = insert_at.min(len);
+        let dest = if clamped > from_index { clamped - 1 } else { clamped };
+        if dest == from_index {
+            return false;
+        }
+        let item = self.pinned.remove(from_index);
+        self.pinned.insert(dest, item);
+        self.save();
+        true
+    }
+
+    /// Reorders pinned entries whose ids appear in `ordered_ids` to match that order while
+    /// preserving any remaining entries at the end. Returns true when order changed.
+    pub fn reorder_by_ids(&mut self, ordered_ids: &[&str]) -> bool {
+        if self.pinned.len() <= 1 || ordered_ids.is_empty() {
+            return false;
+        }
+        let orig_ids: Vec<String> = self.pinned.iter().map(|p| p.id.clone()).collect();
+        let mut remaining: Vec<PinnedFolder> = std::mem::take(&mut self.pinned);
+        let mut next = Vec::with_capacity(orig_ids.len());
+        for &id in ordered_ids {
+            if let Some(pos) = remaining.iter().position(|p| p.id == id) {
+                next.push(remaining.remove(pos));
+            }
+        }
+        next.extend(remaining);
+        let changed = next.iter().zip(&orig_ids).any(|(p, orig)| p.id != *orig);
+        self.pinned = next;
+        if changed {
+            self.save();
+        }
+        changed
+    }
 }
 
 #[cfg(test)]
@@ -513,5 +557,35 @@ mod tests {
             server_label: "NAS".into(),
         };
         assert_eq!(srv.display_path(), format!("NAS{SHOWN_SEP}a{SHOWN_SEP}b.txt"));
+    }
+
+    #[test]
+    fn move_pinned_reorders_cleanly_and_persists() {
+        let file = scratch_file("move-pinned");
+        let mut bm = TreeBookmarks::at(Some(file.clone()));
+        for name in ["A", "B", "C", "D"] {
+            bm.pin(name.into(), BookmarkLocation::Mock { path: vec![name.into()] }, 100);
+        }
+        fn labels(b: &TreeBookmarks) -> Vec<&str> {
+            b.pinned.iter().map(|p| p.label.as_str()).collect()
+        }
+        assert_eq!(labels(&bm), ["A", "B", "C", "D"]);
+
+        // No-op when inserting right before or right after the same item.
+        assert!(!bm.move_pinned(1, 1));
+        assert!(!bm.move_pinned(1, 2));
+        assert!(!bm.move_pinned(9, 0));
+
+        // Move "B" (index 1) to the end (insert_at = 4 -> dest 3).
+        assert!(bm.move_pinned(1, 4));
+        assert_eq!(labels(&bm), ["A", "C", "D", "B"]);
+
+        // Move "B" (index 3) to top (insert_at = 0).
+        assert!(bm.move_pinned(3, 0));
+        assert_eq!(labels(&bm), ["B", "A", "C", "D"]);
+
+        let reloaded = TreeBookmarks::at(Some(file.clone()));
+        assert_eq!(labels(&reloaded), ["B", "A", "C", "D"]);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }
 }

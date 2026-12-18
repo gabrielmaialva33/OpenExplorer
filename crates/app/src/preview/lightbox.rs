@@ -166,6 +166,8 @@ pub fn layer(s: &State, k: &Kit, window: [f32; 2], scale: f32, layer: &mut Vec<E
             || s.quit_asked
             || s.menu.is_some()
             || s.tree_menu.is_some()
+            || s.sidebar_customize.is_some()
+            || s.sidebar_section_menu.is_some()
             || s.popup.is_some()
             || s.view_menu_open
             || s.more_menu_open
