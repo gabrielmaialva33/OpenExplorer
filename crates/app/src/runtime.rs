@@ -704,24 +704,12 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // Smooth Ctrl+wheel / pinch zoom, keyboard selection glide, and sort row reorder animations.
     let mut anim_wake = false;
     for p in 0..MAX_PANES {
-        if s.zoom[p].tick(now) {
-            changed = true;
-            if s.zoom[p].is_animating() {
-                anim_wake = true;
-            }
-        }
-        if s.kbd_sel[p].tick(now) {
-            changed = true;
-            if s.kbd_sel[p].is_active() {
-                anim_wake = true;
-            }
-        }
-        if s.row_reorder[p].tick(now) {
-            changed = true;
-            if s.row_reorder[p].is_active() {
-                anim_wake = true;
-            }
-        }
+        changed |= s.zoom[p].tick(now);
+        anim_wake |= s.zoom[p].is_animating();
+        changed |= s.kbd_sel[p].tick(now);
+        anim_wake |= s.kbd_sel[p].is_active();
+        changed |= s.row_reorder[p].tick(now);
+        anim_wake |= s.row_reorder[p].is_active();
     }
     if let Some(fade) = s.lasso_fade {
         changed = true;
@@ -748,7 +736,7 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         anim_wake = true;
     }
     if anim_wake {
-        tx.wake_at(now + 1.0 / 60.0);
+        tx.wake_after(std::time::Duration::ZERO);
     }
     // A rectangle selection held past the list's edge scrolls it.
     if s.lasso.as_ref().is_some_and(|l| l.pane != PICKER_PANE) {

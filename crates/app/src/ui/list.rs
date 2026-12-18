@@ -749,7 +749,7 @@ pub(super) fn list(s: &State, k: &Kit, p: usize) -> El {
                 .on_press(move |s: &mut State, tx: &mut Tx| {
                     set_sort(s, p, c);
                     if s.row_reorder[p].is_active() {
-                        tx.wake_at(s.now + 1.0 / 60.0);
+                        tx.wake_after(std::time::Duration::ZERO);
                     }
                 })
                 .on_drag(move |s: &mut State, d: &mut Drag, _tx: &mut Tx| match d.phase {
@@ -980,7 +980,7 @@ pub(super) fn list(s: &State, k: &Kit, p: usize) -> El {
             }
             let delta = if e.dy > 0.0 { 1.0 } else if e.dy < 0.0 { -1.0 } else { 0.0 };
             if delta != 0.0 && s.zoom[p].step_by(delta, s.now, s.settings.zoom_animated()) && s.zoom[p].is_animating() {
-                tx.wake_at(s.now + 1.0 / 60.0);
+                tx.wake_after(std::time::Duration::ZERO);
             }
             true
         })
@@ -990,7 +990,7 @@ pub(super) fn list(s: &State, k: &Kit, p: usize) -> El {
                 return false;
             }
             if s.zoom[p].scale_by(1.0 + e.delta, s.now, s.settings.zoom_animated()) && s.zoom[p].is_animating() {
-                tx.wake_at(s.now + 1.0 / 60.0);
+                tx.wake_after(std::time::Duration::ZERO);
             }
             true
         })

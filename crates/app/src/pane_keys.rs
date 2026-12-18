@@ -302,19 +302,19 @@ pub(crate) fn key(s: &mut State, p: usize, ev: &KeyEvent, tx: &mut Tx) -> bool {
         // Ctrl+0 resets list zoom; Ctrl+= / Ctrl++ zooms in; Ctrl+- zooms out.
         _ if ev.is_command('0') => {
             if s.zoom[p].reset(s.now, s.settings.zoom_animated()) && s.zoom[p].is_animating() {
-                tx.wake_at(s.now + 1.0 / 60.0);
+                tx.wake_after(std::time::Duration::ZERO);
             }
             return true;
         }
         _ if ev.is_command('=') || ev.is_command('+') => {
             if s.zoom[p].step_by(1.0, s.now, s.settings.zoom_animated()) && s.zoom[p].is_animating() {
-                tx.wake_at(s.now + 1.0 / 60.0);
+                tx.wake_after(std::time::Duration::ZERO);
             }
             return true;
         }
         _ if ev.is_command('-') => {
             if s.zoom[p].step_by(-1.0, s.now, s.settings.zoom_animated()) && s.zoom[p].is_animating() {
-                tx.wake_at(s.now + 1.0 / 60.0);
+                tx.wake_after(std::time::Duration::ZERO);
             }
             return true;
         }
@@ -375,7 +375,7 @@ pub(crate) fn key(s: &mut State, p: usize, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 && s.settings.selection_animated()
             {
                 s.kbd_sel[p].start(from_i, i, s.now);
-                tx.wake_at(s.now + 1.0 / 60.0);
+                tx.wake_after(std::time::Duration::ZERO);
             }
         }
         reveal(s, p, i, &id, tx);

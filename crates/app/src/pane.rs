@@ -429,7 +429,7 @@ pub(crate) fn set_view_size(s: &mut State, p: usize, stop: usize, done: bool, tx
         model::ViewMode::Details => {
             let moved = s.zoom[p].set_row_height(anim::DETAILS_STOPS[stop], s.now, s.settings.zoom_animated());
             if moved && s.zoom[p].is_animating() {
-                tx.wake_at(s.now + 1.0 / 60.0);
+                tx.wake_after(std::time::Duration::ZERO);
             }
         }
         _ => {}

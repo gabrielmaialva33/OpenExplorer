@@ -1024,3 +1024,152 @@ fn options_experimental_mica_badges_and_no_restart_button() {
 
     crate::MICA_SEEN.store(false, Ordering::Relaxed);
 }
+
+fn anim_test_runtime(with_poll: bool) -> rune::Runtime<State> {
+    let mut s = init();
+    s.settings.pane_layout = settings::PaneLayout::One;
+    s.settings.animations = true;
+    s.settings.animate_zoom = true;
+    s.settings.animate_selection = true;
+    s.settings.animate_clipboard = true;
+    for p in 0..MAX_PANES {
+        s.panes[p].go(Location::Mock(Vec::new()));
+        s.panes[p].folder_time = None;
+        s.panes[p].set_entries(Ok(entries(0, 10)));
+        s.panes[p].view_mode = model::ViewMode::Details;
+    }
+    s.panes[0].cursor = Some("f0".into());
+    s.panes[0].selected = ["f0".to_string()].into();
+    s.panes[0].anchor = Some("f0".into());
+    let mut rt = rune::Runtime::new(s, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+    if with_poll {
+        rt.poll = Some(crate::poll);
+    }
+    rt.window_focus(true);
+    rt.frame(1.0 / 240.0);
+    rt
+}
+
+#[test]
+fn active_ui_animations_request_zero_wake_until_settled() {
+    // Handler-initiated wakes (zoom and keyboard selection in pane_keys) request Duration::ZERO.
+    let mut handler_rt = anim_test_runtime(false);
+    handler_rt.poll = Some(|s, now, _| {
+        s.now = now;
+        false
+    });
+    handler_rt.update(|s, tx| {
+        s.now = tx.clock();
+        tx.focus(pane_key(0), true);
+    });
+    handler_rt.frame(1.0 / 240.0);
+    assert_ne!(handler_rt.next_wake(), Some(std::time::Duration::ZERO));
+
+    let ctrl = Mods { ctrl: !cfg!(target_os = "macos"), cmd: cfg!(target_os = "macos"), ..Mods::default() };
+    handler_rt.key(KeyEvent { key: Key::Command('='), mods: ctrl });
+    handler_rt.frame(1.0 / 240.0);
+    assert!(handler_rt.state.zoom[0].is_animating());
+    assert_eq!(handler_rt.next_wake(), Some(std::time::Duration::ZERO), "Ctrl+= handler wake");
+
+    handler_rt.key(KeyEvent::from(Key::Down));
+    handler_rt.frame(1.0 / 240.0);
+    assert!(handler_rt.state.kbd_sel[0].is_active());
+    assert_eq!(handler_rt.next_wake(), Some(std::time::Duration::ZERO), "Arrow handler wake");
+
+    // Poll-driven continuation wakes for all five UI animation tracks request Duration::ZERO
+    // while active and stop requesting Duration::ZERO once settled.
+    let mut rt = anim_test_runtime(true);
+    assert_ne!(rt.next_wake(), Some(std::time::Duration::ZERO));
+
+    // 1. Zoom
+    rt.update(|s, _| assert!(s.zoom[0].step_by(1.0, s.now, true)));
+    rt.frame(1.0 / 240.0);
+    assert!(rt.state.zoom[0].is_animating());
+    assert_eq!(rt.next_wake(), Some(std::time::Duration::ZERO), "zoom active wake");
+    rt.frame(anim::ZOOM_DURATION + 0.01);
+    assert!(!rt.state.zoom[0].is_animating());
+    assert_ne!(rt.next_wake(), Some(std::time::Duration::ZERO), "zoom settled wake");
+
+    // 2. Keyboard selection glide
+    rt.update(|s, _| s.kbd_sel[0].start(0, 5, s.now));
+    rt.frame(1.0 / 240.0);
+    assert!(rt.state.kbd_sel[0].is_active());
+    assert_eq!(rt.next_wake(), Some(std::time::Duration::ZERO), "kbd_sel active wake");
+    rt.frame(anim::ZOOM_DURATION + 0.01);
+    assert!(!rt.state.kbd_sel[0].is_active());
+    assert_ne!(rt.next_wake(), Some(std::time::Duration::ZERO), "kbd_sel settled wake");
+
+    // 3. Sort row reorder
+    rt.update(|s, _| {
+        let mut off = std::collections::HashMap::new();
+        off.insert("f0".to_string(), 2.0);
+        s.row_reorder[0].start(off, s.now);
+    });
+    rt.frame(1.0 / 240.0);
+    assert!(rt.state.row_reorder[0].is_active());
+    assert_eq!(rt.next_wake(), Some(std::time::Duration::ZERO), "row_reorder active wake");
+    rt.frame(anim::ZOOM_DURATION + 0.01);
+    assert!(!rt.state.row_reorder[0].is_active());
+    assert_ne!(rt.next_wake(), Some(std::time::Duration::ZERO), "row_reorder settled wake");
+
+    // 4. Lasso fade
+    rt.update(|s, _| {
+        s.lasso_fade = Some(anim::LassoFade { pane: 0, rect: [10.0, 40.0, 80.0, 60.0], started: s.now });
+    });
+    rt.frame(1.0 / 240.0);
+    assert!(rt.state.lasso_fade.is_some());
+    assert_eq!(rt.next_wake(), Some(std::time::Duration::ZERO), "lasso_fade active wake");
+    rt.frame(anim::LASSO_FADE_DURATION + 0.01);
+    assert!(rt.state.lasso_fade.is_none());
+    assert_ne!(rt.next_wake(), Some(std::time::Duration::ZERO), "lasso_fade settled wake");
+
+    // 5. Clipboard wiggle
+    rt.update(|s, _| {
+        let item = s.panes[0].entries[0].clone();
+        s.clip = Some(actions::Clip {
+            mode: actions::ClipMode::Copy,
+            from: s.panes[0].loc.clone(),
+            items: vec![item],
+            picked_at: s.now,
+        });
+    });
+    rt.frame(1.0 / 240.0);
+    assert_eq!(rt.next_wake(), Some(std::time::Duration::ZERO), "clipboard wiggle active wake");
+    rt.frame(anim::WIGGLE_TOTAL + 0.01);
+    assert_ne!(rt.next_wake(), Some(std::time::Duration::ZERO), "clipboard wiggle settled wake");
+}
+
+#[test]
+fn zoom_steps_at_240hz_without_stalling_near_end() {
+    let mut rt = anim_test_runtime(true);
+    let dt = 1.0 / 240.0;
+    rt.update(|s, _| assert!(s.zoom[0].step_by(1.0, s.now, true)));
+    let target = rt.state.zoom[0].target;
+    let mut prev = rt.state.zoom[0].row_height();
+    let mut advances = 0usize;
+    let mut steps = 0usize;
+
+    // 180 ms at 240 Hz is ~44 frames; allow a small margin and fail if it stalls.
+    while rt.state.zoom[0].is_animating() && steps < 80 {
+        rt.frame(dt);
+        steps += 1;
+        let cur = rt.state.zoom[0].row_height();
+        assert!(cur >= prev, "zoom row_height must be monotonic: {prev} -> {cur}");
+        if cur > prev {
+            advances += 1;
+        }
+        prev = cur;
+        if rt.state.zoom[0].is_animating() {
+            assert_eq!(
+                rt.next_wake(),
+                Some(std::time::Duration::ZERO),
+                "active zoom must keep requesting Duration::ZERO at step {steps} (row_height={cur}, target={target})",
+            );
+        }
+    }
+
+    assert!(!rt.state.zoom[0].is_animating(), "zoom must finish within {steps} frames at 240 Hz");
+    assert!((rt.state.zoom[0].row_height() - target).abs() < 1e-6, "zoom must reach exact target");
+    assert!(advances >= 35, "expected smooth 240 Hz progression across 180 ms, got {advances} advancing frames");
+    assert_ne!(rt.next_wake(), Some(std::time::Duration::ZERO), "settled zoom must stop requesting Duration::ZERO");
+}

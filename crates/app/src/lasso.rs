@@ -293,13 +293,13 @@ pub fn drag(s: &mut State, p: usize, d: &mut Drag, tx: &mut Tx) {
         Phase::Move => {
             // Past an edge, `poll` scrolls on while the pointer rests there.
             if moved(s, p, [d.x, d.y]) {
-                tx.wake_after(std::time::Duration::from_millis(16));
+                tx.wake_after(std::time::Duration::ZERO);
             }
         }
         Phase::Up => {
             released(s, p, d.cancelled());
             if s.lasso_fade.is_some() {
-                tx.wake_at(s.now + 1.0 / 60.0);
+                tx.wake_after(std::time::Duration::ZERO);
             }
         }
     }
@@ -393,10 +393,10 @@ pub fn step(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let dt = if l.stepped > 0.0 { (now - l.stepped).clamp(0.0, 0.05) as f32 } else { 1.0 / 60.0 };
     l.stepped = now;
     let y = (scroll.y + out.signum() * speed(out.abs()) * dt).clamp(0.0, scroll.max_y.max(0.0));
-    tx.wake_after(std::time::Duration::from_millis(16));
     if y == scroll.y {
         return false;
     }
+    tx.wake_after(std::time::Duration::ZERO);
     cell.set(Scroll { y, ..scroll });
     tx.scroll_to_instant(crate::ui::list_key(p), scroll.x, y);
     apply(s);
@@ -656,5 +656,100 @@ mod tests {
         assert_eq!(grid.item_at([8.0 + 136.0 + 10.0, 8.0 + 160.0 + 10.0], 12, 0.0), Some(5));
         assert_eq!(grid.item_at([8.0 + 130.0, 20.0], 12, 0.0), None);
         assert_eq!(grid.item_at([8.0 + 3.0 * 136.0 + 10.0, 8.0 + 2.0 * 160.0 + 10.0], 10, 0.0), None);
+    }
+
+    #[test]
+    fn lasso_edge_scroll_and_fade_wake_at_display_rate_and_stop_at_bounds() {
+        let mut s = crate::init();
+        s.cache = crate::cache::Cache::memory_only();
+        s.settings.pane_layout = crate::settings::PaneLayout::One;
+        s.show_tree[0] = false;
+        s.settings.animations = true;
+        s.settings.animate_selection = true;
+        s.panes[0].go(crate::model::Location::Mock(Vec::new()));
+        s.panes[0].folder_time = None;
+        s.panes[0].set_entries(Ok((0..80)
+            .map(|i| crate::model::Entry {
+                id: format!("f{i}"),
+                name: format!("arquivo {i}"),
+                is_dir: false,
+                size: Some(1),
+                modified: None,
+                target: None,
+                mime: None,
+                md5: None,
+                starred: false,
+                drive_origin: None,
+            })
+            .collect()));
+        s.panes[0].view_mode = crate::model::ViewMode::Details;
+        let mut rt = rune::Runtime::new(s, crate::ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+        rt.poll = Some(crate::poll);
+        rt.window_focus(true);
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_ne!(rt.next_wake(), Some(std::time::Duration::ZERO));
+
+        let view = rt.state.views[0].rect;
+        let cols_w: f32 = rt.state.layout.columns[0].iter().sum();
+        let start_x = view[0] + (cols_w + 20.0).min(view[2] - 24.0);
+        assert!(start_x > view[0] + cols_w, "need empty space right of columns: cols_w={cols_w}, vw={}", view[2]);
+        let start_y = view[1] + HEADER_H + 40.0;
+        let dt = 1.0 / 240.0;
+
+        // Dragging past the top edge when already at y = 0 stops waking after the initial move.
+        rt.pointer_move(start_x, start_y);
+        rt.frame(dt);
+        rt.pointer_down(start_x, start_y);
+        rt.frame(dt);
+        assert!(rt.state.lasso.is_some());
+        rt.pointer_move(start_x, view[1] + 4.0);
+        rt.frame(dt);
+        assert_eq!(rt.next_wake(), Some(std::time::Duration::ZERO));
+        rt.frame(dt);
+        assert_eq!(rt.state.views[0].scroll.get().y, 0.0);
+        assert_ne!(rt.next_wake(), Some(std::time::Duration::ZERO));
+
+        // Dragging past the bottom edge wakes at Duration::ZERO and advances smoothly at 240 Hz.
+        rt.pointer_move(start_x, view[1] + view[3] + 100.0);
+        rt.frame(dt);
+        assert_eq!(rt.next_wake(), Some(std::time::Duration::ZERO));
+        let mut prev_y = rt.state.views[0].scroll.get().y;
+        for _ in 0..10 {
+            rt.frame(dt);
+            assert_eq!(rt.next_wake(), Some(std::time::Duration::ZERO));
+            let y = rt.state.views[0].scroll.get().y;
+            assert!(y > prev_y, "240 Hz lasso edge-scroll must advance: {prev_y} -> {y}");
+            prev_y = y;
+        }
+
+        // Reaching max_y stops waking even while the pointer stays past the bottom edge.
+        let max_y = rt.state.views[0].scroll.get().max_y;
+        assert!(max_y > prev_y);
+        for _ in 0..400 {
+            rt.frame(dt);
+            if rt.state.views[0].scroll.get().y >= max_y {
+                break;
+            }
+        }
+        assert_eq!(rt.state.views[0].scroll.get().y, max_y);
+        rt.frame(dt);
+        assert_ne!(rt.next_wake(), Some(std::time::Duration::ZERO));
+
+        // Releasing starts lasso_fade with Duration::ZERO wakes until fade completion.
+        rt.pointer_up(start_x + 20.0, view[1] + HEADER_H + 60.0);
+        rt.frame(dt);
+        assert!(rt.state.lasso_fade.is_some());
+        assert_eq!(rt.next_wake(), Some(std::time::Duration::ZERO));
+        for _ in 0..60 {
+            rt.frame(dt);
+            if rt.state.lasso_fade.is_none() {
+                break;
+            }
+            assert_eq!(rt.next_wake(), Some(std::time::Duration::ZERO));
+        }
+        assert!(rt.state.lasso_fade.is_none());
+        assert_ne!(rt.next_wake(), Some(std::time::Duration::ZERO));
     }
 }
