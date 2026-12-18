@@ -479,10 +479,10 @@ mod tests {
         assert_eq!(res, Some(Ok(())));
         assert_eq!(
             rt.take_open_with_requests(),
-            vec![rune::OpenWithRequest {
-                application: PathBuf::from("/usr/bin/code"),
-                paths: vec![PathBuf::from("/tmp/a.txt"), PathBuf::from("/tmp/b.txt")],
-            }]
+            vec![rune::OpenWithRequest::new(
+                "/usr/bin/code",
+                ["/tmp/a.txt", "/tmp/b.txt"],
+            )]
         );
         assert!(rt.take_open_with_requests().is_empty());
     }

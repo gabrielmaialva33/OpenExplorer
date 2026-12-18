@@ -858,7 +858,7 @@ pub(super) fn grid_tile_artwork(
     shows_thumbs: bool,
 ) -> El {
     if shows_thumbs
-        && let Some((path, _)) = crate::thumbnails::local_thumb_target(loc, e, s.previews.heif_unavailable)
+        && let Some((path, _)) = crate::thumbnails::local_thumb_target(loc, e, s.previews.missing_codecs())
     {
         let key = crate::thumbnails::key_for(e, path, thumb_px);
         if let crate::thumbnails::ThumbLookup::Ready(art) = s.thumbs.lookup(&key) {

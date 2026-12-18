@@ -213,17 +213,19 @@ fn a_moved_window_is_kept_at_once() {
 /// row of the folder the pane shows.
 #[test]
 fn the_folder_shown_is_the_current_location() {
-    fn labels(v: &serde_json::Value, out: &mut Vec<String>) {
+    fn labels(v: &rune::rune_json::Value, out: &mut Vec<String>) {
         match v {
-            serde_json::Value::Object(o) => {
-                if o.get("current").and_then(|c| c.as_str()) == Some("location")
-                    && let Some(l) = o.get("label").or_else(|| o.get("name")).and_then(|l| l.as_str())
+            rune::rune_json::Value::Object(o) => {
+                if v.get("current").and_then(|c| c.as_str()) == Some("location")
+                    && let Some(l) = v.get("label").or_else(|| v.get("name")).and_then(|l| l.as_str())
                 {
                     out.push(l.to_string());
                 }
-                o.values().for_each(|c| labels(c, out));
+                for (_, c) in o {
+                    labels(c, out);
+                }
             }
-            serde_json::Value::Array(a) => a.iter().for_each(|c| labels(c, out)),
+            rune::rune_json::Value::Array(a) => a.iter().for_each(|c| labels(c, out)),
             _ => {}
         }
     }
@@ -1733,7 +1735,7 @@ fn grid_scene_settles_with_visible_thumbnails_and_artwork_cards() {
         rt.frame(1.0 / 60.0);
         rt.update(|s, tx| {
             poll(s, 0.1, tx);
-            s.thumbs.sync_panes(&s.panes, s.previews.heif_unavailable);
+            s.thumbs.sync_panes(&s.panes, s.previews.missing_codecs());
             s.thumbs.tick();
             done = s.thumbs.settled();
         });
@@ -1749,14 +1751,14 @@ fn grid_scene_settles_with_visible_thumbnails_and_artwork_cards() {
         let ready_count = s.panes[0]
             .entries
             .iter()
-            .filter_map(|e| thumbnails::local_thumb_target(&loc, e, false).map(|(p, _)| thumbnails::key_for(e, p, thumb_px)))
+            .filter_map(|e| thumbnails::local_thumb_target(&loc, e, thumbnails::MissingCodecs::default()).map(|(p, _)| thumbnails::key_for(e, p, thumb_px)))
             .filter(|k| matches!(s.thumbs.lookup(k), thumbnails::ThumbLookup::Ready(_)))
             .count();
         assert!(ready_count >= 4, "expected at least 4 ready grid thumbnails (pngs + svg), got {ready_count}");
         #[cfg(any(windows, target_os = "macos"))]
         {
             let video_entry = s.panes[0].entries.iter().find(|e| e.name == "visita_obra.mp4").expect("visita_obra.mp4 entry");
-            let (v_path, _) = thumbnails::local_thumb_target(&loc, video_entry, false).expect("video thumb target");
+            let (v_path, _) = thumbnails::local_thumb_target(&loc, video_entry, thumbnails::MissingCodecs::default()).expect("video thumb target");
             let v_key = thumbnails::key_for(video_entry, v_path, thumb_px);
             assert!(
                 matches!(s.thumbs.lookup(&v_key), thumbnails::ThumbLookup::Ready(art) if art.kind == thumbnails::ThumbKind::Video),

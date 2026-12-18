@@ -429,7 +429,7 @@ fn the_tree_ring_follows_focus_not_the_window() {
 /// tree: the simulated drive is 1 of 1 under its heading, and headings are no item.
 #[test]
 fn tree_folders_are_counted_among_their_siblings() {
-    fn find<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    fn find<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
         if v["key"] == key {
             return Some(v);
         }
@@ -448,7 +448,7 @@ fn tree_folders_are_counted_among_their_siblings() {
     let tests = lines.iter().rposition(|l| matches!(l, tree::Line::Section { section: sidebar::SidebarSection::Tests, .. })).expect("the Tests section");
     assert!(tests > 1, "rows come before the last section: {}", lines.len());
     let mock = find(&json, &format!("t:{}", lines[tests + 1].key())).expect("the simulated drive's row");
-    assert_eq!((&mock["position"], &mock["setSize"]), (&serde_json::json!(1), &serde_json::json!(1)), "{mock}");
+    assert_eq!((mock["position"].as_u64(), mock["setSize"].as_u64()), (Some(1), Some(1)), "{mock}");
     for line in &lines {
         let Some(row) = find(&json, &format!("t:{}", line.key())) else { continue };
         match line {

@@ -589,30 +589,38 @@ fn dng_has_no_preview() {
     assert!(matches!(&s.preview.as_ref().unwrap().shown, Shown::Failed(why) if why == t!("preview.no_preview_for_this_format")));
 }
 
-/// When system `libheif` is missing (`HeifError::CodecUnavailable`), `tick` asks Windows for
-/// a shell thumbnail on a local file (if not yet asked) and says the format has no preview
-/// elsewhere or on a cloud/server file.
-#[test]
-fn heic_without_libheif_falls_back_cleanly() {
-    assert!(is_heif_unavailable("HEIF/HEIC codec unavailable: could not load system libheif"));
-    assert!(!is_heif_unavailable("HEIF/HEIC decode failed: corrupt bitstream"));
+fn assert_runtime_codec_fallback(
+    dir_name: &str,
+    first_name: &str,
+    second_name: &str,
+    bytes: &[u8],
+    heif: bool,
+) {
+    let flag = |s: &State| if heif { s.previews.heif_unavailable } else { s.previews.avif_unavailable };
+    let set_flag = |s: &mut State, v: bool| {
+        if heif {
+            s.previews.heif_unavailable = v;
+        } else {
+            s.previews.avif_unavailable = v;
+        }
+    };
+    let is_unavail = |err: &str| if heif { is_heif_unavailable(err) } else { is_avif_unavailable(err) };
 
     // Local file: on Windows it asks the shell thumbnail once; elsewhere it fails with
     // no_preview_for_this_format.
-    let dir = std::env::temp_dir().join("openexplorer-preview-test-no-libheif");
+    let dir = std::env::temp_dir().join(dir_name);
     let _ = std::fs::create_dir_all(&dir);
-    let heic_ftyp = b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic";
-    std::fs::write(dir.join("photo.heic"), heic_ftyp).unwrap();
-    let mut s = opened_here(dir.clone(), "photo.heic");
-    handle_image_error(&mut s, true, false);
-    assert!(s.previews.heif_unavailable, "remembered for the session");
+    std::fs::write(dir.join(first_name), bytes).unwrap();
+    let mut s = opened_here(dir.clone(), first_name);
+    handle_image_error(&mut s, heif, !heif, false);
+    assert!(flag(&s), "remembered for the session");
     let lb = s.preview.as_ref().unwrap();
     let expected: String = t!("preview.no_preview_for_this_format").into();
     if cfg!(windows) {
         assert!(lb.asked_shell);
         assert!(matches!(&lb.shown, Shown::Shell(why) if *why == expected));
         // Second failure after shell already asked falls through to Failed, never looping.
-        handle_image_error(&mut s, true, false);
+        handle_image_error(&mut s, heif, !heif, false);
         assert!(matches!(&s.preview.as_ref().unwrap().shown, Shown::Failed(why) if *why == expected));
     } else {
         assert!(!lb.asked_shell);
@@ -620,25 +628,25 @@ fn heic_without_libheif_falls_back_cleanly() {
     }
 
     // Cloud / remote file (no local path): always Failed with no_preview_for_this_format, and
-    // once `heif_unavailable` is remembered, subsequent `start()` skips loading/downloading.
-    let mut s = state_on(0, &["photo.heic", "next.heif"], "photo.heic");
+    // once the missing codec is remembered, subsequent `start()` skips loading/downloading.
+    let mut s = state_on(0, &[first_name, second_name], first_name);
     s.previews.start(ImageCache::new(Arc::new(|| {})));
     assert!(open(&mut s, 0));
     let seq = s.preview.as_ref().unwrap().seq;
-    arrived(&mut s, seq, Ok(heic_ftyp.to_vec()));
-    handle_image_error(&mut s, true, false);
-    assert!(s.previews.heif_unavailable);
+    arrived(&mut s, seq, Ok(bytes.to_vec()));
+    handle_image_error(&mut s, heif, !heif, false);
+    assert!(flag(&s));
     assert!(matches!(&s.preview.as_ref().unwrap().shown, Shown::Failed(why) if *why == expected));
     step(&mut s, 1);
     assert!(matches!(&s.preview.as_ref().unwrap().shown, Shown::Failed(why) if *why == expected));
 
-    // Subsequent local HEIC once `heif_unavailable` is set goes straight to shell/failed
+    // Subsequent local file once the flag is set goes straight to shell/failed
     // without asking Rune to read the file again.
     let mut s2 = init();
-    s2.previews.heif_unavailable = true;
+    set_flag(&mut s2, true);
     s2.panes[0] = Pane::new(Location::Local(dir.clone()));
     crate::load(&mut s2, 0);
-    s2.panes[0].cursor = Some("photo.heic".into());
+    s2.panes[0].cursor = Some(first_name.into());
     assert!(open(&mut s2, 0));
     let lb2 = s2.preview.as_ref().unwrap();
     if cfg!(windows) {
@@ -649,24 +657,58 @@ fn heic_without_libheif_falls_back_cleanly() {
         assert!(matches!(&lb2.shown, Shown::Failed(why) if *why == expected));
     }
 
-    // End-to-end through `tick()` when `libheif` is not installed on this machine.
-    let probe = s.previews.images.as_ref().unwrap().load(heic_ftyp.to_vec());
+    // End-to-end through `tick()` when the runtime codec is not installed on this machine.
+    let probe = s.previews.images.as_ref().unwrap().load(bytes.to_vec());
     let _ = probe.wait();
-    if probe.error().is_some_and(|e| is_heif_unavailable(&e.0)) {
-        let mut s = state_on(0, &["photo.heic"], "photo.heic");
+    if probe.error().is_some_and(|e| is_unavail(&e.0)) {
+        let mut s = state_on(0, &[first_name], first_name);
         s.previews.start(ImageCache::new(Arc::new(|| {})));
         assert!(open(&mut s, 0));
         let seq = s.preview.as_ref().unwrap().seq;
-        arrived(&mut s, seq, Ok(heic_ftyp.to_vec()));
+        arrived(&mut s, seq, Ok(bytes.to_vec()));
         pump(&mut s);
+        assert!(flag(&s));
         assert!(matches!(&s.preview.as_ref().unwrap().shown, Shown::Failed(why) if *why == expected));
 
-        let mut s = opened_here(dir.clone(), "photo.heic");
+        let mut s = opened_here(dir.clone(), first_name);
         pump(&mut s);
         let lb = s.preview.as_ref().unwrap();
         assert_eq!(lb.asked_shell, cfg!(windows));
         assert!(matches!(&lb.shown, Shown::Failed(why) if *why == expected));
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// When system `libheif` is missing (`HeifError::CodecUnavailable`), `tick` asks Windows for
+/// a shell thumbnail on a local file (if not yet asked) and says the format has no preview
+/// elsewhere or on a cloud/server file.
+#[test]
+fn heic_without_libheif_falls_back_cleanly() {
+    assert!(is_heif_unavailable("HEIF/HEIC codec unavailable: could not load system libheif"));
+    assert!(!is_heif_unavailable("HEIF/HEIC decode failed: corrupt bitstream"));
+    assert_runtime_codec_fallback(
+        "openexplorer-preview-test-no-libheif",
+        "photo.heic",
+        "next.heif",
+        b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic",
+        true,
+    );
+}
+
+/// When no runtime AV1/AVIF codec is available (`AVIF codec unavailable`), `tick` remembers that
+/// for the session, asks Windows for a shell thumbnail on a local file, and says the format has
+/// no preview elsewhere or on a cloud/server file.
+#[test]
+fn avif_without_codec_falls_back_cleanly() {
+    assert!(is_avif_unavailable("AVIF codec unavailable: could not load system dav1d"));
+    assert!(!is_avif_unavailable("AVIF: primary item is not av01"));
+    assert_runtime_codec_fallback(
+        "openexplorer-preview-test-no-avif",
+        "photo.avif",
+        "next.avif",
+        include_bytes!("../../tests/data/hello-320.avif"),
+        false,
+    );
 }
 
 /// `bytes` as Space previews them, decoded: as file `name` in a folder here, and as the
@@ -990,16 +1032,33 @@ fn an_exr_decodes() {
     let mut s = state_on(0, &["huge.exr"], "huge.exr");
     s.previews.start(ImageCache::new(Arc::new(|| {})));
     assert!(open(&mut s, 0));
-    handle_image_error(&mut s, false, true);
+    handle_image_error(&mut s, false, false, true);
     let too_many: String = t!("preview.too_many_pixels").into();
     assert!(matches!(&s.preview.as_ref().unwrap().shown, Shown::Failed(why) if *why == too_many));
 }
 
-/// An AVIF decodes (the file is Rune's, MIT: `tests/data/README.md`).
+/// An AVIF decodes when a runtime AV1 codec is present, or falls back cleanly when unavailable
+/// (the file is Rune's, MIT: `tests/data/README.md`).
 #[test]
 fn an_avif_decodes() {
-    let image = previewed("hello.avif", include_bytes!("../../tests/data/hello-320.avif"));
-    assert_eq!(image.intrinsic_size(), Some([320.0, 200.0]));
+    let bytes = include_bytes!("../../tests/data/hello-320.avif");
+    let images = ImageCache::new(Arc::new(|| {}));
+    let probe = images.load(bytes.to_vec());
+    let _ = probe.wait();
+    if probe.error().is_some_and(|e| is_avif_unavailable(&e.0)) {
+        let mut s = state_on(0, &["hello.avif"], "hello.avif");
+        s.previews.start(images);
+        assert!(open(&mut s, 0));
+        let seq = s.preview.as_ref().unwrap().seq;
+        arrived(&mut s, seq, Ok(bytes.to_vec()));
+        pump(&mut s);
+        let expected: String = t!("preview.no_preview_for_this_format").into();
+        assert!(s.previews.avif_unavailable);
+        assert!(matches!(&s.preview.as_ref().unwrap().shown, Shown::Failed(why) if *why == expected));
+    } else {
+        let image = previewed("hello.avif", bytes);
+        assert_eq!(image.intrinsic_size(), Some([320.0, 200.0]));
+    }
 }
 
 /// A JPEG XL decodes.

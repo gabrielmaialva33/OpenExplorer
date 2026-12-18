@@ -653,7 +653,7 @@ pub(super) fn list(s: &State, k: &Kit, p: usize) -> El {
                 grid = grid.on_visible_rows(move |s: &mut State, range| {
                     let count = s.panes[p].entries.len();
                     s.thumbs.demand.set_visible_items(p, s.panes[p].moves, thumb_px, cols, count, range);
-                    s.thumbs.sync_panes(&s.panes, s.previews.heif_unavailable);
+                    s.thumbs.sync_panes(&s.panes, s.previews.missing_codecs());
                     s.thumbs.tick()
                 });
             }

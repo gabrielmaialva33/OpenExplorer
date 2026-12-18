@@ -814,13 +814,11 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     changed |= dragged_away(s, now, tx);
     changed |= preview::tick(s, now, tx);
-    s.thumbs.sync_panes(&s.panes, s.previews.heif_unavailable);
+    s.thumbs.sync_panes(&s.panes, s.previews.missing_codecs());
     let thumbs_came = s.thumbs.tick();
     changed |= thumbs_came;
     for_picker |= thumbs_came;
-    if s.thumbs.heif_unavailable() {
-        s.previews.heif_unavailable = true;
-    }
+    s.previews.merge_missing_codecs(s.thumbs.missing_codecs());
     changed |= compare::tick(s, now, tx);
     if !s.is_placeholder && !in_scene() {
         if s.tray_memory.take_icon_resync() {
