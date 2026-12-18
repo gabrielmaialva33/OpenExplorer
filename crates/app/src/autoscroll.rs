@@ -26,8 +26,6 @@ pub const EDGE: f32 = 48.0;
 pub const SPEED: f32 = 18.0 * 60.0;
 /// The longest step one frame takes, in seconds: a frame that came late doesn't jump the list.
 const LONGEST_STEP: f64 = 0.05;
-/// One frame at 60 Hz, when the next step is due.
-const FRAME: Duration = Duration::from_micros(16_667);
 
 /// How fast to scroll, in points a second, with the pointer at `at` over a viewport running
 /// from `start` to `end`: negative toward the start, by how deep into the edge band the pointer
@@ -166,7 +164,7 @@ pub fn tick(drag: &mut Option<Drag>, panes: &[Pane], keys: impl Fn(usize) -> (St
     let pane = &panes[d.pane];
     let ((list_going, list_moved), (tree_going, tree_moved)) = (pane.list.step(&list, d.at, header, dt, tx), pane.tree.step(&tree, d.at, 0.0, dt, tx));
     if list_going || tree_going {
-        tx.wake_after(FRAME);
+        tx.wake_after(Duration::ZERO);
     }
     list_moved || tree_moved
 }
@@ -265,5 +263,55 @@ mod tests {
         assert!(drag.is_some());
         left(&mut drag, 1);
         assert!(drag.is_none());
+    }
+
+    #[test]
+    fn autoscroll_wakes_at_display_rate_and_stops_at_scroll_limit() {
+        struct Harness {
+            drag: Option<Drag>,
+            panes: [Pane; 1],
+        }
+        fn view(s: &Harness, _: &mut rune::Cx<Harness>) -> El {
+            let viewport = rune::col()
+                .key("list")
+                .w(200.0)
+                .h(200.0)
+                .scroll_xy()
+                .child(rune::el().w(200.0).h(1000.0));
+            s.panes[0].list.on(viewport)
+        }
+        let mut rt = rune::Runtime::new(
+            Harness { drag: None, panes: [Pane::default()] },
+            view,
+            (200.0, 200.0),
+            rune::Env::new(false, 1.0),
+        );
+        rt.poll = Some(|s, now, tx| tick(&mut s.drag, &s.panes, |_| ("list".into(), "tree".into()), 24.0, now, tx));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.panes[0].list.pos.get().max[1], 800.0);
+        assert_eq!(rt.next_wake(), None);
+
+        // Hold the drag near the bottom edge (within EDGE = 48.0 of y = 200.0).
+        rt.update(|s, tx| moved(&mut s.drag, 0, (50.0, 199.0), tx.clock(), tx));
+        let dt = 1.0 / 240.0;
+        let mut prev = rt.state.panes[0].list.pos.get().offset[1];
+        for _ in 0..10 {
+            rt.frame(dt);
+            assert_eq!(rt.next_wake(), Some(Duration::ZERO));
+            let now_y = rt.state.panes[0].list.pos.get().offset[1];
+            assert!(now_y > prev, "240 Hz frame must advance scroll: {prev} -> {now_y}");
+            prev = now_y;
+        }
+
+        // Scroll to the limit, then verify a frame at the limit stops scheduling Duration::ZERO.
+        for _ in 0..250 {
+            rt.frame(dt);
+            if rt.state.panes[0].list.pos.get().offset[1] >= 800.0 {
+                break;
+            }
+        }
+        assert_eq!(rt.state.panes[0].list.pos.get().offset[1], 800.0);
+        rt.frame(dt);
+        assert_ne!(rt.next_wake(), Some(Duration::ZERO));
     }
 }

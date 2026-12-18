@@ -883,7 +883,7 @@ pub(super) fn statusbar(s: &State, k: &Kit, p: usize) -> El {
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut State, tx: &mut Tx| {
                     if s.zoom[p].reset(s.now, s.settings.zoom_animated()) && s.zoom[p].is_animating() {
-                        tx.wake_at(s.now + 1.0 / 60.0);
+                        tx.wake_after(std::time::Duration::ZERO);
                     }
                 })
                 .child(text(format!("{zoom_pct}%")).font(k.ty.caption()).color(k.c.text_accent)),
