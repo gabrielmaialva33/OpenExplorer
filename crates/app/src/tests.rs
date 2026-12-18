@@ -15,13 +15,6 @@ mod navigation_keys;
 mod picker_tree;
 mod ui_misc;
 
-/// The tests that read or write `RESTART`, shared by the whole process, run one at a time.
-pub(super) static RESTART_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-pub(super) fn restart_tests() -> std::sync::MutexGuard<'static, ()> {
-    RESTART_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 /// One pane on a new folder in %TEMP% holding `a.txt`, listed as going there does. The
 /// folder's clock may be coarse: the wait puts whatever the test changes next on a later time.
 pub(super) fn local_pane(name: &str) -> (State, PathBuf) {

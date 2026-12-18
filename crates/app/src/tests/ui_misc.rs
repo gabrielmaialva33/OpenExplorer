@@ -18,7 +18,6 @@ fn account_close_keeps_a_form_opened_since() {
 /// itself once they end.
 #[test]
 fn closing_asks_only_while_transfers_run() {
-    let _one_at_a_time = restart_tests();
     let mut s = init();
     assert_eq!(actions::close_requested(&mut s), rune::CloseResponse::Close);
     let end = || transfers::End::local(std::path::Path::new(r"C:\x"));
@@ -40,19 +39,10 @@ fn closing_asks_only_while_transfers_run() {
     drop(other);
     assert!(actions::quit_question_done(&mut s) && !s.quit_asked);
     assert_eq!(actions::close_requested(&mut s), rune::CloseResponse::Close);
-
-    // Reiniciar put off by a transfer asks the same question; once the transfer ends by itself
-    // and the question goes, a later plain close doesn't open the app again.
-    let last = transfers::queue(&mut s.transfers, None, transfers::Op::Copy, [(end(), end())]);
-    actions::restart(&mut s, &mut Tx::default());
-    assert!(s.quit_asked && actions::restarting());
-    drop(last);
-    assert!(actions::quit_question_done(&mut s) && !actions::restarting());
 }
 
 #[test]
 fn quitting_the_app_asks_like_closing() {
-    let _one_at_a_time = restart_tests();
     let mut s = init();
     let mut tx = Tx::default();
     assert_eq!(actions::quit_requested(&mut s, &mut tx), rune::QuitResponse::Quit);
@@ -81,14 +71,6 @@ fn quitting_the_app_asks_like_closing() {
     assert_eq!(actions::quit_requested(&mut s, &mut tx), rune::QuitResponse::Quit);
     assert!(!s.quit_asked && !s.quit_app && !actions::transfers_running(&s));
     drop(last);
-
-    // ⌘Q while Reiniciar asks quits, and the app doesn't open again.
-    let again = transfers::queue(&mut s.transfers, None, transfers::Op::Copy, [(end(), end())]);
-    actions::restart(&mut s, &mut tx);
-    assert!(s.quit_asked && actions::restarting());
-    assert_eq!(actions::quit_requested(&mut s, &mut tx), rune::QuitResponse::Quit);
-    assert!(!s.quit_asked && !actions::restarting());
-    drop(again);
 }
 
 #[test]
@@ -907,4 +889,138 @@ fn account_window_is_non_resizable_and_titlebar_double_click_does_not_maximize()
     assert_eq!(rt.take_titlebar_action(), Some(rune::TitlebarAction::DoubleClick));
     let (win_after, _) = rt.presented("account-window").expect("account-window after double-click");
     assert_eq!(win_after, win_before, "window bounds stayed (980, 640) after titlebar double-click");
+}
+
+#[test]
+fn runtime_mica_switches_live_without_restart() {
+    use runtime::MicaSync;
+    use settings::{Material, Theme};
+
+    windows::MICA_ASKED.with(|a| a.set(None));
+    windows::MICA_OFF_AT.with(|t| t.set(None));
+
+    // Off-Windows (want == false) does nothing.
+    assert_eq!(runtime::sync_mica_backdrop(false, Material::Mica, Theme::Dark, 1.0), None);
+    assert_eq!(windows::MICA_ASKED.with(std::cell::Cell::get), None);
+
+    // Turning Mica on at runtime applies color scheme alongside backdrop so the promoted HWND
+    // gets the right dark/light tint immediately.
+    assert_eq!(
+        runtime::sync_mica_backdrop(true, Material::Mica, Theme::Dark, 1.0),
+        Some(MicaSync::Apply { scheme: rune::ColorScheme::Dark, backdrop: rune::WindowBackdrop::Mica })
+    );
+    assert_eq!(windows::MICA_ASKED.with(std::cell::Cell::get), Some(Material::Mica));
+
+    // Unchanged material does not re-emit.
+    assert_eq!(runtime::sync_mica_backdrop(true, Material::Mica, Theme::Dark, 1.1), None);
+
+    // Switching Mica -> MicaAlt -> Acrylic updates immediately.
+    assert_eq!(
+        runtime::sync_mica_backdrop(true, Material::MicaAlt, Theme::Dark, 1.2),
+        Some(MicaSync::Apply { scheme: rune::ColorScheme::Dark, backdrop: rune::WindowBackdrop::MicaAlt })
+    );
+    assert_eq!(
+        runtime::sync_mica_backdrop(true, Material::Acrylic, Theme::Light, 1.3),
+        Some(MicaSync::Apply { scheme: rune::ColorScheme::Light, backdrop: rune::WindowBackdrop::Acrylic })
+    );
+
+    // Turning off waits MICA_FADE before clearing so the solid page fill fades in cleanly.
+    let fade_end = 10.0 + windows::MICA_FADE;
+    assert_eq!(runtime::sync_mica_backdrop(false, Material::Acrylic, Theme::Light, 10.0), Some(MicaSync::WakeAt(fade_end)));
+    assert_eq!(windows::MICA_ASKED.with(std::cell::Cell::get), Some(Material::Acrylic));
+    assert_eq!(runtime::sync_mica_backdrop(false, Material::Acrylic, Theme::Light, 10.2), Some(MicaSync::WakeAt(fade_end)));
+    assert_eq!(runtime::sync_mica_backdrop(false, Material::Acrylic, Theme::Light, fade_end), Some(MicaSync::Clear));
+    assert_eq!(windows::MICA_ASKED.with(std::cell::Cell::get), None);
+
+    // End-to-end through poll(): enabling Mica at runtime without starting with it works on
+    // Windows and stays a no-op off Windows.
+    let mut s = init();
+    s.settings.mica = true;
+    s.settings.material = Material::Mica;
+    poll(&mut s, 20.0, &mut Tx::default());
+    assert_eq!(windows::MICA_ASKED.with(std::cell::Cell::get), cfg!(windows).then_some(Material::Mica));
+    s.settings.material = Material::Acrylic;
+    poll(&mut s, 20.1, &mut Tx::default());
+    assert_eq!(windows::MICA_ASKED.with(std::cell::Cell::get), cfg!(windows).then_some(Material::Acrylic));
+    s.settings.mica = false;
+    poll(&mut s, 20.2, &mut Tx::default());
+    assert_eq!(windows::MICA_ASKED.with(std::cell::Cell::get), cfg!(windows).then_some(Material::Acrylic));
+    poll(&mut s, 20.2 + windows::MICA_FADE, &mut Tx::default());
+    assert_eq!(windows::MICA_ASKED.with(std::cell::Cell::get), None);
+
+    windows::MICA_ASKED.with(|a| a.set(None));
+    windows::MICA_OFF_AT.with(|t| t.set(None));
+}
+
+#[test]
+fn options_experimental_mica_badges_and_no_restart_button() {
+    crate::MICA_SEEN.store(false, Ordering::Relaxed);
+
+    let mut s = init();
+    s.settings.mica = true;
+    s.settings.material = settings::Material::Mica;
+    let view = settings::OptionsView::open(settings::OptionsTab::Experimental, &s.settings);
+    s.dialog = Some(actions::Dialog::Options(Box::new(view)));
+
+    let mut rt = rune::Runtime::new(s, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+    // Promoting state: Mica enabled and supported, backdrop not active yet.
+    rt.set_window_backdrop_supported(rune::WindowBackdrop::Mica, true);
+    rt.set_window_backdrop(rune::WindowBackdrop::None);
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    let footer_buttons = |rt: &rune::Runtime<State>| -> Vec<String> {
+        rt.elements()
+            .into_iter()
+            .filter(|e| !e.exiting && e.path.contains("opt-footer") && e.role == "button")
+            .filter_map(|e| e.label.or(e.text))
+            .collect()
+    };
+    let mica_texts = |rt: &rune::Runtime<State>| -> Vec<String> {
+        rt.elements()
+            .into_iter()
+            .filter(|e| !e.exiting && e.path.contains("opt-mica"))
+            .filter_map(|e| e.text)
+            .collect()
+    };
+
+    // Footer has only Done (no Restart button).
+    assert_eq!(footer_buttons(&rt), vec![t!("common.done").to_string()]);
+    // While promoting (supported == true, active == false): neither "On" nor "Not accepted".
+    let promoting = mica_texts(&rt);
+    assert!(!promoting.iter().any(|txt| txt == t!("ui.on_badge")), "unexpected On badge while promoting: {promoting:?}");
+    assert!(!promoting.iter().any(|txt| txt == t!("ui.not_accepted_by_windows")), "false refusal while promoting: {promoting:?}");
+    assert!(rt.presented("row-material").is_some(), "effect selector shows when Mica is enabled");
+
+    // Active state: shows "On" badge.
+    rt.set_window_backdrop(rune::WindowBackdrop::Mica);
+    for _ in 0..2 {
+        rt.frame(1.0 / 60.0);
+    }
+    let active = mica_texts(&rt);
+    assert!(active.iter().any(|txt| txt == t!("ui.on_badge")), "expected On badge when active: {active:?}");
+    assert!(!active.iter().any(|txt| txt == t!("ui.not_accepted_by_windows")));
+    assert!(crate::MICA_SEEN.load(Ordering::Relaxed));
+
+    // Unsupported state (never seen on this window): shows "Not accepted by Windows" on Windows only.
+    crate::MICA_SEEN.store(false, Ordering::Relaxed);
+    rt.set_window_backdrop(rune::WindowBackdrop::None);
+    rt.set_window_backdrop_supported(rune::WindowBackdrop::Mica, false);
+    for _ in 0..2 {
+        rt.frame(1.0 / 60.0);
+    }
+    let refused = mica_texts(&rt);
+    assert_eq!(
+        refused.iter().any(|txt| txt == t!("ui.not_accepted_by_windows")),
+        cfg!(windows),
+        "refusal badge mismatch: {refused:?}"
+    );
+    assert_eq!(
+        refused.iter().any(|txt| txt.contains(t!("ui.windows_didnt_turn_the_effect"))),
+        cfg!(windows),
+        "refusal note mismatch: {refused:?}"
+    );
+
+    crate::MICA_SEEN.store(false, Ordering::Relaxed);
 }

@@ -190,7 +190,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let window = (s.dialog.is_some() || s.tasks.editor.is_some()).then(|| cx.layout_with("window", |r| [r[2], r[3]])).flatten();
     let window_h = window.map(|w| w[1]);
     if !s.dialog_in_picker {
-        dialog(s, &k, window, backdrop, &mut layer);
+        let backdrop_supported = matches!(s.dialog, Some(actions::Dialog::Options(_)))
+            && cx.window_backdrop_supported(s.settings.material.backdrop());
+        dialog(s, &k, window, backdrop, backdrop_supported, &mut layer);
     }
     crate::tasks_ui::dialogs(s, &k, window_h, &mut layer);
     quit_question(s, &k, &mut layer);

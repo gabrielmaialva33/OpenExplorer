@@ -13,24 +13,13 @@ pub(super) fn quit_question(s: &State, k: &Kit, layer: &mut Vec<El>) {
     if !s.quit_asked {
         return;
     }
-    // Reiniciar asks the same question in its own words.
-    let restart = actions::restarting();
-    let note = match (s.transfers.iter().filter(|t| !t.progress.over()).count(), restart) {
-        (1, false) => t!("ui.a_transfer_is_still_in")
-        .to_string(),
-        (1, true) => t!("ui.a_transfer_is_still_in_progress_if")
-        .to_string(),
-        (n, false) => tn!("ui.transfers_running_close", n, number = ui_count(n)),
-        (n, true) => tn!("ui.transfers_running_restart", n, number = ui_count(n)),
-    };
-    let (title, go) = if restart {
-        (t!("ui.restart_open_explorer"), t!("ui.restart_anyway"))
-    } else {
-        (t!("ui.close_open_explorer"), t!("ui.close_anyway"))
+    let note = match s.transfers.iter().filter(|t| !t.progress.over()).count() {
+        1 => t!("ui.a_transfer_is_still_in").to_string(),
+        n => tn!("ui.transfers_running_close", n, number = ui_count(n)),
     };
     let keep = Button::new(t!("ui.keep_transferring")).variant(ButtonVariant::Neutral).on_press(actions::keep_running).build(k).default_button().cursor(Cursor::Pointer);
-    let go = danger_button_tx(k, "quit-anyway", go, actions::quit_anyway);
-    small_dialog(k, "quit", title, &note, &icons::DOWNLOAD, k.c.warning.fg, Vec::new(), el(), vec![keep, go], 420.0, actions::keep_running, layer);
+    let go = danger_button_tx(k, "quit-anyway", t!("ui.close_anyway"), actions::quit_anyway);
+    small_dialog(k, "quit", t!("ui.close_open_explorer"), &note, &icons::DOWNLOAD, k.c.warning.fg, Vec::new(), el(), vec![keep, go], 420.0, actions::keep_running, layer);
 }
 
 /// Confirmation dialog for `@openexplorer.move(paths, to)`, showing the destination folder,
@@ -165,8 +154,8 @@ fn confirm_delete(k: &Kit, key: &str, title: &str, note: &str, items: Option<El>
 }
 
 /// `window`: the window's width and height once known. `backdrop`: Windows shows Mica behind
-/// the main window now.
-pub(crate) fn dialog(s: &State, k: &Kit, window: Option<[f32; 2]>, backdrop: bool, layer: &mut Vec<El>) {
+/// the main window now. `backdrop_supported`: Rune reports the chosen Windows backdrop supported.
+pub(crate) fn dialog(s: &State, k: &Kit, window: Option<[f32; 2]>, backdrop: bool, backdrop_supported: bool, layer: &mut Vec<El>) {
     let window_h = window.map(|w| w[1]);
     let Some(d) = &s.dialog else { return };
     match d {
@@ -297,7 +286,7 @@ pub(crate) fn dialog(s: &State, k: &Kit, window: Option<[f32; 2]>, backdrop: boo
         Dialog::NewEncrypted(c) => crate::encrypted::create_dialog(k, c, layer),
         Dialog::Unlock(u) => crate::encrypted::unlock_dialog(k, u, layer),
         Dialog::Properties(p) => props_dialog(s, k, p, layer),
-        Dialog::Options(opt) => options_dialog(s, k, opt, window, backdrop, layer),
+        Dialog::Options(opt) => options_dialog(s, k, opt, window, backdrop, backdrop_supported, layer),
         Dialog::Conflict(prompt) => conflict_dialog(k, prompt, layer),
         Dialog::PluginMove(prompt) => plugin_move_dialog(k, prompt, layer),
         Dialog::Share(sh) => crate::sharing::share_dialog(s, k, sh, layer),

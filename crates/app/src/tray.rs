@@ -74,7 +74,7 @@ pub fn start(main_win: rune::AppHandle<State>) -> Option<rune::Tray> {
 
 /// Whether closing the main window hides it in the tray rather than quitting: Opções asks for it
 /// (`asked`), the tray is there to bring the window back (`tray`), and the close isn't one that
-/// must end the app (`ending`: Reiniciar, an update being installed, or a quit already asked for).
+/// must end the app (`ending`: an update being installed, or a quit already asked for).
 /// Windows only: on Linux the icon shows only where the desktop hosts one (GNOME needs an
 /// extension), which the app can't tell, and a hidden window would have no way back nor out.
 pub fn close_to_tray(asked: bool, tray: bool, ending: bool) -> bool {
@@ -113,8 +113,8 @@ mod tests {
     }
 
     /// Closing hides the window only when Opções asks and a tray can bring it back, whether or
-    /// not a task is on, and on Windows only; Reiniciar, an update or a quit already asked for
-    /// still end the app.
+    /// not a task is on, and on Windows only; an update or a quit already asked for still end
+    /// the app.
     #[test]
     fn closing_hides_in_the_tray_when_asked() {
         assert_eq!(close_to_tray(true, true, false), cfg!(windows));
