@@ -159,8 +159,19 @@ fn same(s: &mut State, pane: usize, request: u64) {
     let p = &mut s.panes[pane];
     p.loading = false;
     p.prune_selection();
+    let mut miller_redo = false;
+    if p.is_miller_split() {
+        miller_redo = crate::miller::sync_root_listed(p);
+    } else if p.shown_mode() == crate::model::ViewMode::Details {
+        crate::expand::rebuild_pane(s, pane);
+    }
     crate::drop_stale_rename(s, pane);
     crate::adapt(s, pane);
+    if miller_redo {
+        let loc = s.panes[pane].loc.clone();
+        s.panes[pane].miller.evict_cache(&loc);
+        crate::load(s, pane);
+    }
 }
 
 fn locked(s: &mut State, pane: usize, request: u64, server: Server, repo_id: String, repo_name: String, loc: Location) {
@@ -170,6 +181,18 @@ fn locked(s: &mut State, pane: usize, request: u64, server: Server, repo_id: Str
     let p = &mut s.panes[pane];
     p.loading = false;
     p.error = Some(tr!("seafile.library_is_locked", name = repo_name));
+    let mut miller_redo = false;
+    if p.is_miller_split() {
+        miller_redo = crate::miller::sync_root_listed(p);
+    } else if p.shown_mode() == crate::model::ViewMode::Details {
+        crate::expand::rebuild_pane(s, pane);
+    }
+    crate::drop_stale_rename(s, pane);
+    if miller_redo {
+        let cur = s.panes[pane].loc.clone();
+        s.panes[pane].miller.evict_cache(&cur);
+        crate::load(s, pane);
+    }
     let mut password = TextEdit::new("").secure();
     password.focused = true;
     s.dialog = Some(Dialog::SeafileUnlock(Box::new(Unlock {
@@ -502,6 +525,11 @@ fn polled(s: &mut State, pane: usize, request: u64, loc: Location, result: Resul
     }
     let show_hidden = s.settings.show_hidden;
     s.panes[pane].set_entries(Ok(entries(items, show_hidden)));
+    if s.panes[pane].is_miller_split() {
+        crate::miller::sync_root_listed(&mut s.panes[pane]);
+    } else if s.panes[pane].shown_mode() == crate::model::ViewMode::Details {
+        crate::expand::rebuild_pane(s, pane);
+    }
     crate::drop_stale_rename(s, pane);
     if let Location::Server { server, .. } = &loc {
         ask_quota(s, server);

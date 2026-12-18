@@ -1769,3 +1769,362 @@ fn grid_scene_settles_with_visible_thumbnails_and_artwork_cards() {
     assert!(rt.presented("rows-grid").is_some(), "rows-grid rendered");
     let _ = std::fs::remove_dir_all(std::env::temp_dir().join("openexplorer-grid-scene"));
 }
+
+fn mock_dir_entry(name: &str) -> Entry {
+    Entry {
+        id: name.into(),
+        name: name.into(),
+        is_dir: true,
+        size: None,
+        modified: None,
+        target: None,
+        mime: None,
+        md5: None,
+        starred: false,
+        drive_origin: None,
+    }
+}
+
+fn mock_file_entry(name: &str, size: u64) -> Entry {
+    Entry {
+        id: name.into(),
+        name: name.into(),
+        is_dir: false,
+        size: Some(size),
+        modified: None,
+        target: None,
+        mime: None,
+        md5: None,
+        starred: false,
+        drive_origin: None,
+    }
+}
+
+fn mock_nested_drive() -> model::MockDrive {
+    let mut mock = model::MockDrive::empty();
+    mock.add(&[], mock_dir_entry("Projects"));
+    mock.add(&[], mock_file_entry("readme.txt", 42));
+    mock.add(&["Projects".into()], mock_dir_entry("2026"));
+    mock.add(&["Projects".into()], mock_file_entry("notes.md", 120));
+    mock.add(&["Projects".into(), "2026".into()], mock_file_entry("spec.md", 512));
+    mock
+}
+
+#[test]
+fn view_popover_shows_four_modes_expandable_switch_and_folder_split_button() {
+    for (w, h) in [(1280.0, 800.0), (900.0, 700.0)] {
+        let mut s = init();
+        s.mock = mock_nested_drive();
+        s.panes[0] = Pane::new(Location::Mock(Vec::new()));
+        s.panes[0].load_now(&s.mock, false);
+        expand::rebuild_pane(&mut s, 0);
+        s.view_mode_menu = Some(0);
+
+        let mut rt = rune::Runtime::new(s, ui::view, (w, h), rune::Env::new(false, 1.0));
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let (pop_rect, _) = rt.presented("view-popover-0").expect("view popover presented");
+        let tile_keys = [
+            "vm-tile-0-Details",
+            "vm-tile-0-List",
+            "vm-tile-0-Cards",
+            "vm-tile-0-Grid",
+        ];
+        assert!(rt.presented("vm-tile-0-Columns").is_none(), "Columns tile must be removed");
+        let mut prev_right = pop_rect[0];
+        let mut row_y: Option<f32> = None;
+        for key in tile_keys {
+            let (r, _) = rt.presented(key).unwrap_or_else(|| panic!("{key} missing at {w}x{h}"));
+            assert!(r[2] >= 48.0 && r[3] >= 48.0, "{key} clipped at {w}x{h}: {r:?}");
+            assert!(r[0] >= prev_right - 0.5, "{key} overlaps previous tile at {w}x{h}: {r:?}");
+            assert!(r[0] + r[2] <= pop_rect[0] + pop_rect[2] + 0.5, "{key} overflows popover at {w}x{h}: {r:?} vs {pop_rect:?}");
+            if let Some(y) = row_y {
+                assert!((r[1] - y).abs() < 1.0, "{key} wrapped off single row at {w}x{h}: {r:?}");
+            } else {
+                row_y = Some(r[1]);
+            }
+            prev_right = r[0] + r[2];
+        }
+        assert!(rt.presented("sw-vm-expandable-0").is_some(), "expandable folders switch missing at {w}x{h}");
+        assert!(rt.presented("vm-size-0").is_some(), "Size slider shown in Details");
+
+        // Dismiss popover and verify the right-edge '>' split button opens side columns orthogonally.
+        rt.update(|s, _| {
+            s.view_mode_menu = None;
+            s.show_tree[0] = false;
+        });
+        for _ in 0..24 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (sx, sy) = rt.find("split-col").expect("right-edge '>' split button on folder row");
+        press_at(&mut rt, sx, sy);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt.update(|s, _| {
+            assert!(s.panes[0].is_miller_split(), "clicking '>' opens side column at {w}x{h}");
+            assert_eq!(s.panes[0].view_mode, model::ViewMode::Details, "original view_mode preserved");
+            assert_eq!(s.panes[0].miller.cols.len(), 2);
+        });
+    }
+}
+
+#[test]
+fn nested_details_split_carries_chain_and_closing_restores_original_view() {
+    let mut s = init();
+    s.settings.expandable_folders = true;
+    s.mock = mock_nested_drive();
+    s.panes[0] = Pane::new(Location::Mock(Vec::new()));
+    s.panes[0].load_now(&s.mock, false);
+    expand::rebuild_pane(&mut s, 0);
+
+    let mut tx = Tx::default();
+    let sub_key = expand::child_key("Projects", "2026");
+    expand::expand_node(&mut s, &mut tx, 0, "Projects");
+    s.panes[0].cursor = Some(sub_key.clone());
+    s.panes[0].selected = [sub_key.clone()].into();
+
+    // Alt+Right on nested folder `Projects/2026` carries the chain and opens `2026` in col 2.
+    let alt = Mods { alt: true, ..Mods::default() };
+    assert!(key(&mut s, 0, &KeyEvent { key: Key::Right, mods: alt }, &mut tx));
+    assert!(s.panes[0].is_miller_split());
+    assert_eq!(s.panes[0].view_mode, model::ViewMode::Details);
+    assert_eq!(s.panes[0].miller.cols.len(), 3);
+    assert_eq!(s.panes[0].miller.cols[1].loc, Location::Mock(vec!["Projects".into()]));
+    assert_eq!(s.panes[0].miller.cols[2].loc, Location::Mock(vec!["Projects".into(), "2026".into()]));
+
+    // Closing side columns returns to unsplit Details at root.
+    miller::close_split(&mut s, 0, None);
+    assert!(!s.panes[0].is_miller_split());
+    assert_eq!(s.panes[0].view_mode, model::ViewMode::Details);
+    assert_eq!(s.panes[0].loc, Location::Mock(Vec::new()));
+}
+
+#[test]
+fn toggling_expandable_folders_hides_expanded_rows_and_restores_chevrons() {
+    let mut s = init();
+    s.settings.expandable_folders = true;
+    s.mock = mock_nested_drive();
+    s.panes[0] = Pane::new(Location::Mock(Vec::new()));
+    s.panes[0].load_now(&s.mock, false);
+    expand::rebuild_pane(&mut s, 0);
+
+    let nested_key = expand::child_key("Projects", "notes.md");
+    let nested_row_key = row_key(&nested_key);
+    let mut rt = rune::Runtime::new(s, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+    rt.update(|s, tx| expand::expand_node(s, tx, 0, "Projects"));
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.presented(&nested_row_key).is_some(), "nested row visible when expanded");
+    assert!(rt.presented("exp-chev").is_some(), "disclosure chevron visible when enabled");
+
+    rt.update(|s, _| pane::toggle_expandable_folders(s));
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    rt.update(|s, _| {
+        assert!(!s.settings.expandable_folders);
+        assert!(!s.panes[0].expand.has_expanded());
+    });
+    assert!(rt.presented(&nested_row_key).is_none(), "expanded rows hidden when feature disabled");
+    assert!(rt.find("exp-chev").is_none(), "chevrons removed from layout when feature disabled");
+    for _ in 0..40 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.presented("exp-chev").is_none(), "chevrons finished exiting when feature disabled");
+
+    rt.update(|s, _| pane::toggle_expandable_folders(s));
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    rt.update(|s, _| assert!(s.settings.expandable_folders));
+    assert!(rt.presented("exp-chev").is_some(), "chevrons restored when re-enabled");
+}
+
+#[test]
+fn toggling_side_columns_hides_split_buttons_closes_splits_and_disables_alt_right() {
+    let mut s = init();
+    s.settings.side_columns = true;
+    s.show_tree = [false; MAX_PANES];
+    s.mock = mock_nested_drive();
+    s.panes[0] = Pane::new(Location::Mock(Vec::new()));
+    s.panes[0].load_now(&s.mock, false);
+    s.panes[0].selected = ["Projects".into()].into();
+    s.panes[0].cursor = Some("Projects".into());
+
+    let mut rt = rune::Runtime::new(s, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("split-col").is_some(), "'>' split button visible when side_columns is enabled");
+
+    // Open split in tab 0, open a second tab and split it too so we test both active & stashed tabs.
+    rt.update(|s, tx| {
+        assert!(miller::open_side_column_from_unsplit(s, tx, 0, "Projects"));
+        assert!(s.panes[0].is_miller_split());
+        tabs::open_new_tab(s, 0, Location::Mock(Vec::new()));
+        assert!(miller::open_side_column_from_unsplit(s, tx, 0, "Projects"));
+        assert!(s.panes[0].is_miller_split());
+    });
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    // Turn off side columns via toggle_side_columns.
+    rt.update(pane::toggle_side_columns);
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    rt.update(|s, tx| {
+        assert!(!s.settings.side_columns);
+        assert!(!s.panes[0].is_miller_split(), "active split must close when side_columns disabled");
+        assert!(
+            s.tabs[0].items.iter().all(|slot| slot.pane.as_ref().is_none_or(|p| !p.is_miller_split())),
+            "stashed tabs must also close open side columns"
+        );
+        // Alt+Right must NOT open side columns when disabled.
+        s.panes[0].selected = ["Projects".into()].into();
+        s.panes[0].cursor = Some("Projects".into());
+        let alt = Mods { alt: true, ..Mods::default() };
+        assert!(key(s, 0, &KeyEvent { key: Key::Right, mods: alt }, tx));
+        assert!(!s.panes[0].is_miller_split(), "Alt+Right must not open side columns when disabled");
+    });
+    assert!(rt.find("split-col").is_none(), "'>' split button hidden when side_columns is disabled");
+
+    // Re-enable side columns: '>' button returns and Alt+Right opens split again.
+    rt.update(pane::toggle_side_columns);
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("split-col").is_some(), "'>' split button restored when side_columns re-enabled");
+    rt.update(|s, tx| {
+        s.panes[0].selected = ["Projects".into()].into();
+        s.panes[0].cursor = Some("Projects".into());
+        let alt = Mods { alt: true, ..Mods::default() };
+        assert!(key(s, 0, &KeyEvent { key: Key::Right, mods: alt }, tx));
+        assert!(s.panes[0].is_miller_split(), "Alt+Right works again when side_columns re-enabled");
+    });
+}
+
+#[test]
+fn dual_pane_miller_columns_renders_cleanly_at_narrow_900x700() {
+    let mut s = init();
+    s.settings.pane_layout = settings::PaneLayout::Two;
+    s.show_tree = [false; MAX_PANES];
+    s.mock = mock_nested_drive();
+    for p in 0..2 {
+        s.panes[p] = Pane::new(Location::Mock(Vec::new()));
+        s.panes[p].load_now(&s.mock, false);
+        s.panes[p].view_mode = model::ViewMode::Details;
+    }
+
+    let mut rt = rune::Runtime::new(s, ui::view, (900.0, 700.0), rune::Env::new(false, 1.0));
+    rt.update(|s, tx| {
+        assert!(miller::open_side_column_from_unsplit(s, tx, 0, "Projects"));
+        assert!(miller::open_side_column_from_unsplit(s, tx, 1, "Projects"));
+    });
+    for _ in 0..6 {
+        rt.frame(1.0 / 60.0);
+    }
+    for p in 0..2 {
+        let (wrap, _) = rt
+            .presented(&format!("miller-columns-{p}"))
+            .unwrap_or_else(|| panic!("miller-columns-{p} missing"));
+        assert!(wrap[2] > 300.0 && wrap[3] > 300.0, "pane {p} Miller container collapsed: {wrap:?}");
+        assert!(wrap[0] + wrap[2] <= 901.0 && wrap[1] + wrap[3] <= 701.0, "pane {p} overflows 900x700: {wrap:?}");
+        assert!(rt.presented(&format!("miller-col-wrap-{p}-0")).is_some(), "col 0 present in pane {p}");
+        let (col1, _) = rt
+            .presented(&format!("miller-col-wrap-{p}-1"))
+            .unwrap_or_else(|| panic!("col 1 missing in pane {p}"));
+        // Rightmost column must fill to at least the pane's right edge (zero empty void).
+        assert!(
+            col1[0] + col1[2] >= wrap[0] + wrap[2] - 1.5,
+            "pane {p} rightmost column left empty void: col1={col1:?} vs wrap={wrap:?}"
+        );
+    }
+}
+
+#[test]
+fn view_mode_switch_clears_stale_expand_and_miller_state() {
+    let mut s = init();
+    s.settings.expandable_folders = true;
+    s.mock = mock_nested_drive();
+    s.panes[0] = Pane::new(Location::Mock(Vec::new()));
+    s.panes[0].load_now(&s.mock, false);
+    expand::rebuild_pane(&mut s, 0);
+
+    let mut tx = Tx::default();
+    expand::expand_node(&mut s, &mut tx, 0, "Projects");
+    let nested = expand::child_key("Projects", "notes.md");
+    s.panes[0].selected = [nested.clone()].into();
+    s.panes[0].cursor = Some(nested.clone());
+
+    // Leaving Details for List clears expand state and prunes nested selection keys.
+    set_view_mode(&mut s, 0, model::ViewMode::List);
+    assert!(!s.panes[0].expand.has_expanded(), "leaving Details clears expanded folders");
+    assert!(s.panes[0].selected.is_empty(), "nested selection keys pruned when leaving Details");
+    assert!(s.panes[0].cursor.is_none());
+
+    // Open side columns orthogonally from List (`Projects -> 2026`), select leaf `spec.md`,
+    // then switch view mode to Details: miller split must close and root selection must not leak child IDs.
+    assert!(miller::open_side_column_from_unsplit(&mut s, &mut tx, 0, "Projects"));
+    miller::click_row(&mut s, &mut tx, 0, 1, "2026", false, false);
+    miller::click_row(&mut s, &mut tx, 0, 2, "spec.md", false, false);
+    assert_eq!(s.panes[0].miller.cols.len(), 3);
+
+    s.settings.expandable_folders = false;
+    set_view_mode(&mut s, 0, model::ViewMode::Details);
+    assert!(s.panes[0].miller.cols.is_empty(), "switching view mode closes miller split");
+    assert_eq!(s.panes[0].loc, Location::Mock(Vec::new()), "root location restored");
+    assert!(!s.panes[0].selected.contains("spec.md"), "child column selection must not leak onto root");
+
+    // Closing split while root_col.loading == true must not leave pane.loading stuck true.
+    assert!(miller::open_side_column_from_unsplit(&mut s, &mut tx, 0, "Projects"));
+    s.panes[0].miller.cols[0].loading = true;
+    let live_before = s.live[0].load(std::sync::atomic::Ordering::Relaxed);
+    set_view_mode(&mut s, 0, model::ViewMode::Details);
+    assert!(!s.panes[0].loading, "closing split reloads root cleanly instead of sticking loading=true");
+    assert!(s.live[0].load(std::sync::atomic::Ordering::Relaxed) > live_before);
+}
+
+#[test]
+fn details_split_button_sits_at_extreme_right_edge_of_folder_row() {
+    let mut s = init();
+    s.settings.pane_layout = settings::PaneLayout::One;
+    s.show_tree = [false; MAX_PANES];
+    s.mock = mock_nested_drive();
+    s.panes[0] = Pane::new(Location::Mock(Vec::new()));
+    s.panes[0].load_now(&s.mock, false);
+    s.panes[0].view_mode = model::ViewMode::Details;
+
+    let mut rt = rune::Runtime::new(s, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+    for _ in 0..6 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    let (vp_rect, _) = rt.presented("viewport-0").expect("details viewport presented");
+    let (h_name, _) = rt.presented("h-name").expect("Name header presented");
+    let (h_kind, _) = rt.presented("h-kind").expect("Type header presented");
+    let (btn_rect, _) = rt.presented("split-col").expect("split button presented");
+
+    let name_right = h_name[0] + h_name[2];
+    let kind_right = h_kind[0] + h_kind[2];
+    let vp_right = vp_rect[0] + vp_rect[2];
+    let btn_right = btn_rect[0] + btn_rect[2];
+
+    assert!(
+        btn_rect[0] > name_right + 50.0,
+        "split button must NOT sit inside the Name column: btn={btn_rect:?} name_right={name_right}"
+    );
+    assert!(
+        btn_rect[0] >= kind_right - 1.0,
+        "split button must sit to the right of all 4 columns on a wide pane: btn={btn_rect:?} kind_right={kind_right}"
+    );
+    assert!(
+        (vp_right - btn_right).abs() <= 10.0,
+        "split button must sit at the extreme right edge of the row: btn_right={btn_right} vp_right={vp_right}"
+    );
+}

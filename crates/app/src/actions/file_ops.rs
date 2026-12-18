@@ -10,11 +10,10 @@ pub fn open_context_menu(s: &mut State, p: usize, at: rune::PointerPress) {
     s.pane_sort_menu = None;
     s.menu_extract_disabled_reason = None;
 
-    let loc = &s.panes[p].loc;
-    let sel = selected(s, p);
-    if sel.len() == 1
+    if let Ok(Some((loc, sel))) = selected_single_group(s, p)
+        && sel.len() == 1
         && !sel[0].is_dir
-        && matches!(loc, Location::Local(dir) if !crate::network::is_server(dir))
+        && matches!(&loc, Location::Local(dir) if !crate::network::is_server(dir))
         && crate::archive::is_archive(&sel[0].name)
     {
         let detected = crate::archive::detect_extractors();
@@ -130,8 +129,14 @@ pub(crate) fn free_exact_name(
 }
 
 pub(super) fn extract_selected(s: &mut State, p: usize, to_folder: bool) {
-    let loc = s.panes[p].loc.clone();
-    let sel = selected(s, p);
+    let (loc, sel) = match selected_single_group(s, p) {
+        Ok(Some(group)) => group,
+        Ok(None) => (s.panes[p].loc.clone(), Vec::new()),
+        Err(()) => {
+            s.status = t!("actions.multi_folder_not_supported").into();
+            return;
+        }
+    };
     if let Some(why) = why_not_extract(&loc, &sel) {
         s.status = why;
         return;
@@ -178,12 +183,17 @@ pub(super) fn extract_selected(s: &mut State, p: usize, to_folder: bool) {
 }
 
 pub fn compress_to_zip(s: &mut State, p: usize) {
-    let loc = s.panes[p].loc.clone();
-    let sel = selected(s, p);
-    if sel.is_empty() {
-        s.status = t!("archive.select_items_to_compress").into();
-        return;
-    }
+    let (loc, sel) = match selected_single_group(s, p) {
+        Ok(Some(group)) => group,
+        Ok(None) => {
+            s.status = t!("archive.select_items_to_compress").into();
+            return;
+        }
+        Err(()) => {
+            s.status = t!("actions.multi_folder_not_supported").into();
+            return;
+        }
+    };
     if !can_compress_selected(&loc, &sel) {
         s.status = if in_any_trash(&loc) {
             t!("actions.in_trash_read_only").into()
@@ -221,9 +231,9 @@ pub fn compress_to_zip(s: &mut State, p: usize) {
 // R3: Copy path, open in new tab, duplicate, terminal, reveal, selection, refresh
 
 pub fn copy_path(s: &mut State, p: usize, tx: &mut Tx) {
-    let loc = &s.panes[p].loc;
-    let sel = selected(s, p);
-    let paths: Vec<String> = if sel.is_empty() {
+    let groups = selected_groups(s, p);
+    let paths: Vec<String> = if groups.is_empty() {
+        let loc = &s.panes[p].loc;
         if matches!(loc, Location::Computer) {
             Vec::new()
         } else {
@@ -235,8 +245,9 @@ pub fn copy_path(s: &mut State, p: usize, tx: &mut Tx) {
             }
         }
     } else {
-        sel.iter()
-            .filter_map(|e| crate::address::item_path_text(loc, e))
+        groups
+            .iter()
+            .flat_map(|(loc, items)| items.iter().filter_map(|e| crate::address::item_path_text(loc, e)))
             .collect()
     };
     if paths.is_empty() {
@@ -250,9 +261,9 @@ pub fn copy_path(s: &mut State, p: usize, tx: &mut Tx) {
 }
 
 pub fn open_in_new_tab(s: &mut State, p: usize) {
-    let sel = selected(s, p);
-    let target_loc = match sel.as_slice() {
-        [one] if one.is_dir => crate::folder_in(&s.panes[p].loc, one),
+    let groups = selected_groups(s, p);
+    let target_loc = match groups.as_slice() {
+        [(loc, items)] if items.len() == 1 && items[0].is_dir => crate::folder_in(loc, &items[0]),
         _ => s.panes[p].loc.clone(),
     };
     crate::tabs::open_new_tab(s, p, target_loc);
@@ -364,11 +375,14 @@ fn run_duplicates(batch: &crate::transfers::Batch, emit: &dyn Fn(crate::Msg), lo
 }
 
 pub fn duplicate(s: &mut State, p: usize) {
-    let loc = s.panes[p].loc.clone();
-    let sel = selected(s, p);
-    if sel.is_empty() {
-        return;
-    }
+    let (loc, sel) = match selected_single_group(s, p) {
+        Ok(Some(group)) => group,
+        Ok(None) => return,
+        Err(()) => {
+            s.status = t!("actions.multi_folder_not_supported").into();
+            return;
+        }
+    };
     if !editable(&loc) || in_any_trash(&loc) {
         s.status = if in_any_trash(&loc) {
             t!("actions.in_trash_read_only").into()
@@ -517,19 +531,24 @@ pub fn duplicate(s: &mut State, p: usize) {
 }
 
 pub fn open_in_terminal(s: &mut State, p: usize) {
-    let loc = &s.panes[p].loc;
-    let Location::Local(dir) = loc else {
-        s.status = t!("actions.terminal_local_only").into();
-        return;
-    };
-    if crate::network::is_server(dir) {
-        s.status = t!("actions.terminal_local_only").into();
-        return;
-    }
-    let sel = selected(s, p);
-    let target = match sel.as_slice() {
-        [one] if one.is_dir => dir.join(&one.name),
-        _ => dir.clone(),
+    let groups = selected_groups(s, p);
+    let target = match groups.as_slice() {
+        [(Location::Local(dir), items)]
+            if !crate::network::is_server(dir) && items.len() == 1 && items[0].is_dir =>
+        {
+            dir.join(&items[0].name)
+        }
+        _ => {
+            let Location::Local(dir) = &s.panes[p].loc else {
+                s.status = t!("actions.terminal_local_only").into();
+                return;
+            };
+            if crate::network::is_server(dir) {
+                s.status = t!("actions.terminal_local_only").into();
+                return;
+            }
+            dir.clone()
+        }
     };
     if let Err(e) = crate::ops::open_in_terminal(&target) {
         s.status = e;
@@ -537,25 +556,21 @@ pub fn open_in_terminal(s: &mut State, p: usize) {
 }
 
 pub fn reveal_in_os(s: &mut State, p: usize) {
-    let loc = &s.panes[p].loc;
-    let sel = selected(s, p);
-    match loc {
-        Location::Local(dir) => {
-            if crate::network::is_server(dir) {
-                s.status = t!("actions.reveal_local_only").into();
-                return;
+    let groups = selected_groups(s, p);
+    if let Some((loc, items)) = groups.first()
+        && let Some(first) = items.first()
+    {
+        match loc {
+            Location::Local(dir) => {
+                if crate::network::is_server(dir) {
+                    s.status = t!("actions.reveal_local_only").into();
+                    return;
+                }
+                if let Err(e) = crate::ops::reveal_in_os(&dir.join(&first.name)) {
+                    s.status = e;
+                }
             }
-            let res = if let Some(first) = sel.first() {
-                crate::ops::reveal_in_os(&dir.join(&first.name))
-            } else {
-                crate::ops::open_folder_in_os(dir)
-            };
-            if let Err(e) = res {
-                s.status = e;
-            }
-        }
-        Location::Found(_) => {
-            if let Some(first) = sel.first() {
+            Location::Found(_) => {
                 let target = PathBuf::from(&first.id);
                 if crate::network::is_server(&target) {
                     s.status = t!("actions.reveal_local_only").into();
@@ -565,6 +580,19 @@ pub fn reveal_in_os(s: &mut State, p: usize) {
                     s.status = e;
                 }
             }
+            _ => s.status = t!("actions.reveal_local_only").into(),
+        }
+        return;
+    }
+    match &s.panes[p].loc {
+        Location::Local(dir) => {
+            if crate::network::is_server(dir) {
+                s.status = t!("actions.reveal_local_only").into();
+                return;
+            }
+            if let Err(e) = crate::ops::open_folder_in_os(dir) {
+                s.status = e;
+            }
         }
         _ => {
             s.status = t!("actions.reveal_local_only").into();
@@ -573,16 +601,64 @@ pub fn reveal_in_os(s: &mut State, p: usize) {
 }
 
 pub fn select_all(s: &mut State, p: usize) {
+    if s.panes[p].is_miller_split() {
+        crate::miller::select_all_active(s, p);
+        return;
+    }
+    let expandable = s.settings.expandable_folders;
     let pane = &mut s.panes[p];
     pane.selected.clear();
+    if pane.shown_mode() == crate::model::ViewMode::Details
+        && expandable
+        && pane.expand.has_expanded()
+        && !pane.expand.rows.is_empty()
+    {
+        pane.expand.clear_hidden_selection();
+        for row in &pane.expand.rows {
+            if let crate::expand::VisibleRow::Item { key, .. } = row {
+                pane.selected.insert(key.clone());
+            }
+        }
+        return;
+    }
     for entry in &pane.entries {
         pane.selected.insert(entry.id.clone());
     }
 }
 
 pub fn invert_selection(s: &mut State, p: usize) {
+    if s.panes[p].is_miller_split() {
+        let pane = &mut s.panes[p];
+        if let Some(col) = pane.miller.cols.get_mut(pane.miller.active_col) {
+            let prev = std::mem::take(&mut col.selected);
+            for entry in &col.entries {
+                if !prev.contains(&entry.id) {
+                    col.selected.insert(entry.id.clone());
+                }
+            }
+            col.version += 1;
+        }
+        crate::miller::sync_to_pane(&mut s.panes[p]);
+        return;
+    }
+    let expandable = s.settings.expandable_folders;
     let pane = &mut s.panes[p];
     let prev = std::mem::take(&mut pane.selected);
+    if pane.shown_mode() == crate::model::ViewMode::Details
+        && expandable
+        && pane.expand.has_expanded()
+        && !pane.expand.rows.is_empty()
+    {
+        pane.expand.clear_hidden_selection();
+        for row in &pane.expand.rows {
+            if let crate::expand::VisibleRow::Item { key, .. } = row
+                && !prev.contains(key)
+            {
+                pane.selected.insert(key.clone());
+            }
+        }
+        return;
+    }
     for entry in &pane.entries {
         if !prev.contains(&entry.id) {
             pane.selected.insert(entry.id.clone());

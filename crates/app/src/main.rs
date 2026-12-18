@@ -30,6 +30,7 @@ mod dragout;
 mod dnd;
 #[cfg(windows)]
 mod dragwheel;
+mod expand;
 mod finder;
 mod history;
 mod icons;
@@ -41,6 +42,7 @@ mod layouts;
 mod licenses;
 mod media_rename;
 mod mega;
+mod miller;
 mod model;
 mod mounts;
 mod network;
@@ -173,6 +175,10 @@ enum Msg {
     /// Part of a folder listing. `at`, on a Drive listing's last part: where in the change log
     /// it's valid (see [`cache::Pos`]).
     Listed { pane: usize, request: u64, part: Part, result: Result<Vec<Entry>, String>, at: Option<cache::Pos> },
+    /// Part of an inline-expanded subfolder listing in Details view.
+    ExpandListed { pane: usize, moves: u64, key: String, request: u64, part: Part, result: Result<Vec<Entry>, String> },
+    /// Part of a Miller column listing in Columns view.
+    MillerListed { pane: usize, moves: u64, col: usize, request: u64, part: Part, result: Result<Vec<Entry>, String> },
     /// The change log proved the cached listing pane `pane` shows still stands: no need to read
     /// the folder again. It's kept as `listing`, valid at its new position.
     Unchanged { pane: usize, request: u64, listing: cache::Listing },
@@ -260,7 +266,7 @@ enum Msg {
     Installed { reload: Vec<Location>, result: Result<String, String> },
     /// A drag of Drive items `ids` out of pane `from` ended.
     #[cfg(windows)]
-    DragEnded { from: usize, ids: Vec<String>, ended: dragout::Ended },
+    DragEnded { from: usize, groups: Vec<(Location, Vec<Entry>)>, ended: dragout::Ended },
     /// A drag of Drive or server items moved over the main window to `at` (window points), or
     /// off it (`None`): what's under it scrolls with the wheel and near the edges.
     #[cfg(windows)]
@@ -477,6 +483,10 @@ struct State {
     name_edit: rune::TextEdit,
     /// The item being renamed in place, and its pane.
     renaming: Option<(usize, Entry)>,
+    /// Parent folder of the item being renamed in place, when nested (expanded Details or Miller).
+    pub(crate) renaming_loc: Option<Location>,
+    /// Row key of the item being renamed in place when nested in expanded Details.
+    pub(crate) renaming_key: Option<String>,
     /// Each pane's search field.
     search: [rune::TextEdit; MAX_PANES],
     /// Each pane's path bar while it's a field to type an address in.
@@ -509,6 +519,8 @@ struct State {
     props_seq: u64,
     /// What Copiar or Recortar picked up.
     clip: Option<actions::Clip>,
+    /// Extra `(parent, entries)` groups when Copy/Cut spans multiple expanded folders.
+    pub(crate) clip_extra: Vec<(Location, Vec<Entry>)>,
     /// What Desfazer can take back, and Refazer do again.
     undo: undo::History,
     /// Each pane's tree width, which its splitter changes.
@@ -537,6 +549,12 @@ struct State {
     /// Each pane's current listing request, bumped by every load: `poll` drops answers for an
     /// older one, and the listing thread stops fetching pages once the pane has moved on.
     live: [Arc<AtomicU64>; MAX_PANES],
+    /// Monotonic request id counter for inline-expanded subfolder listings.
+    pub(crate) expand_req: AtomicU64,
+    /// Monotonic request id counter for Miller column listings.
+    pub(crate) miller_req: AtomicU64,
+    /// Pending spring-loaded folder expand during drag-and-drop hover.
+    pub(crate) spring_load: Option<expand::SpringLoad>,
     cache: cache::Cache,
     mock: MockDrive,
     accounts: Vec<StoredAccount>,

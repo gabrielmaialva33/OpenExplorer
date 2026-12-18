@@ -128,6 +128,7 @@ fn parity(a: Act) -> Parity {
         Act::PinFolder | Act::UnpinFolder => GuiOnly("pins or unpins a folder in the Quick Access tree"),
         Act::RemoveRecentFile | Act::ClearRecentFiles => GuiOnly("manages recently opened files in the Quick Access tree"),
         Act::OpenInNewTab => GuiOnly("opens a folder in a new tab in the window"),
+        Act::OpenInSideColumn => GuiOnly("opens a folder in a side-by-side Miller column in the window"),
         Act::Duplicate => GuiOnly("duplicates in place beside the item; the CLI copies to an explicit destination with `copy`"),
         Act::OpenInTerminal => GuiOnly("launches an OS terminal window in a local folder"),
         Act::RevealInOs => GuiOnly("opens the OS file manager to highlight a local item"),

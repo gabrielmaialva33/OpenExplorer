@@ -239,6 +239,8 @@ impl State {
             plugin_move_waiting: Default::default(),
             name_edit: rune::TextEdit::new(""),
             renaming: None,
+            renaming_loc: None,
+            renaming_key: None,
             search: std::array::from_fn(|_| rune::TextEdit::new("")),
             address: Default::default(),
             history: Default::default(),
@@ -253,6 +255,7 @@ impl State {
             found_again: [0.0; MAX_PANES],
             props_seq: 0,
             clip: None,
+            clip_extra: Vec::new(),
             undo: Default::default(),
             local_drives: Vec::new(),
             drive_names: HashMap::new(),
@@ -265,6 +268,9 @@ impl State {
             tree: tree::Tree::new(std::iter::empty()),
             layout: Default::default(),
             live: Default::default(),
+            expand_req: std::sync::atomic::AtomicU64::new(0),
+            miller_req: std::sync::atomic::AtomicU64::new(0),
+            spring_load: None,
             cache: cache::Cache::memory_only(),
             mock: MockDrive::empty(),
             accounts: Vec::new(),
@@ -552,7 +558,7 @@ impl State {
             self.search_scope_menu = None;
         }
         if self.renaming.as_ref().is_some_and(|(rp, _)| *rp == p) {
-            self.renaming = None;
+            actions::cancel_rename(self);
         }
         if std::mem::take(&mut self.dialog_in_picker) {
             if matches!(self.dialog, Some(actions::Dialog::Properties(_))) {

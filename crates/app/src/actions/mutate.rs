@@ -50,6 +50,7 @@ pub fn pick_up_item(s: &mut State, parent: Location, item: Entry, mode: ClipMode
     }
     let what = shown(&item.name);
     s.clip = Some(Clip { mode, from: parent, items: vec![item], picked_at: s.now });
+    s.clip_extra.clear();
     s.status = match mode {
         ClipMode::Copy => tr!("actions.copied_what", what),
         ClipMode::Cut => tr!("actions.cut_what", what),
@@ -72,6 +73,16 @@ pub fn deletes_for_good(s: &State, loc: &Location) -> bool {
         return true;
     }
     crate::mega::deletes_for_good(loc)
+}
+
+fn dedup_locations(locs: impl IntoIterator<Item = Location>) -> Vec<Location> {
+    let mut out = Vec::new();
+    for loc in locs {
+        if !out.contains(&loc) {
+            out.push(loc);
+        }
+    }
+    out
 }
 
 /// Asks to delete a folder right-clicked in the navigation tree.
@@ -109,83 +120,155 @@ pub fn ask_new_folder_in(s: &mut State, p: usize, target: Location, _: &mut Tx) 
 }
 
 pub fn ask_delete(s: &mut State, p: usize) {
-    let items = selected(s, p);
-    if items.is_empty() {
+    let groups = selected_groups(s, p);
+    if groups.is_empty() {
         return;
     }
-    // In Lixeira, Del deletes for good, after asking.
-    if in_trash(&s.panes[p].loc) {
-        s.dialog = Some(Dialog::Purge { loc: s.panes[p].loc.clone(), items });
+    if groups.len() == 1 {
+        let (loc, items) = groups.into_iter().next().unwrap();
+        // In Lixeira, Del deletes for good, after asking.
+        if in_trash(&loc) {
+            s.dialog = Some(Dialog::Purge { loc, items });
+            return;
+        }
+        if !items_editable(&loc) {
+            s.status = why_not(&loc);
+            return;
+        }
+        if holds_a_share(&loc, &items) {
+            s.status = share_stays().into();
+            return;
+        }
+        // The network and WSL have no Lixeira: Del deletes for good there, after asking (as
+        // Explorer does). By the items' own paths, so a search's results there count too.
+        if deletes_for_good(s, &loc)
+            || items.iter().filter_map(|e| loc.local_path(e)).any(|path| crate::network::is_remote(&path))
+        {
+            s.dialog = Some(Dialog::Purge { loc, items });
+            return;
+        }
+        s.dialog = Some(Dialog::Delete { pane: p, loc, items });
         return;
     }
-    if !items_editable(&s.panes[p].loc) {
-        return not_here(s, p);
+
+    let mut any_purge = false;
+    let mut any_trash = false;
+    for (loc, items) in &groups {
+        if in_trash(loc) {
+            any_purge = true;
+            continue;
+        }
+        if !items_editable(loc) {
+            s.status = why_not(loc);
+            return;
+        }
+        if holds_a_share(loc, items) {
+            s.status = share_stays().into();
+            return;
+        }
+        if deletes_for_good(s, loc)
+            || items.iter().filter_map(|e| loc.local_path(e)).any(|path| crate::network::is_remote(&path))
+        {
+            any_purge = true;
+        } else {
+            any_trash = true;
+        }
     }
-    if holds_a_share(&s.panes[p].loc, &items) {
-        s.status = share_stays().into();
+    // Never escalate trashable items (e.g. Backblaze B2, MEGA, Recycle Bin) to permanent purge
+    // just because a permanent-only folder (e.g. an encrypted folder or UNC share) is also selected.
+    if any_purge && any_trash {
+        s.status = t!("actions.multi_folder_not_supported").into();
         return;
     }
-    // The network and WSL have no Lixeira: Del deletes for good there, after asking (as
-    // Explorer does). By the items' own paths, so a search's results there count too.
-    let loc = &s.panes[p].loc;
-    if deletes_for_good(s, loc) || items.iter().filter_map(|e| loc.local_path(e)).any(|path| crate::network::is_remote(&path)) {
-        s.dialog = Some(Dialog::Purge { loc: s.panes[p].loc.clone(), items });
-        return;
-    }
-    s.dialog = Some(Dialog::Delete { pane: p, loc: s.panes[p].loc.clone(), items });
+    s.dialog = Some(if any_purge {
+        Dialog::PurgeMulti { groups }
+    } else {
+        Dialog::DeleteMulti { pane: p, groups }
+    });
 }
 
 pub fn delete(s: &mut State) {
-    let Some(Dialog::Delete { pane, loc, items }) = s.dialog.take() else { return };
-    leave_deleted(s, &loc, &items);
-    let n = items.len();
-    match &loc {
-        Location::Local(_) | Location::Found(_) => {
-            let paths: Vec<PathBuf> = items.iter().filter_map(|e| loc.local_path(e)).collect();
-            undo::local_job(s, vec![loc.clone()], to_the_trash, move |rec| {
-                // The Recycle Bin dates items to the second.
-                let since = undo::now_secs() - 1;
-                let sent = ops::to_recycle_bin(&paths);
-                // What left, even if the rest failed, can come back.
-                for path in paths.iter().filter(|p| std::fs::symlink_metadata(p).is_err()) {
-                    rec.add([Step::Unrecycle { path: path.clone(), since }]);
+    let (pane, groups) = match s.dialog.take() {
+        Some(Dialog::Delete { pane, loc, items }) => (pane, vec![(loc, items)]),
+        Some(Dialog::DeleteMulti { pane, groups }) => (pane, groups),
+        _ => return,
+    };
+    delete_groups(s, pane, groups);
+}
+
+fn delete_groups(s: &mut State, pane: usize, groups: Vec<(Location, Vec<Entry>)>) {
+    for (loc, items) in &groups {
+        leave_deleted(s, loc, items);
+    }
+    let n: usize = groups.iter().map(|(_, items)| items.len()).sum();
+    if n == 0 {
+        return;
+    }
+    let reload = dedup_locations(groups.iter().map(|(l, _)| l.clone()));
+    if groups.iter().all(|(l, _)| matches!(l, Location::Local(_) | Location::Found(_))) {
+        let paths: Vec<PathBuf> = groups
+            .iter()
+            .flat_map(|(loc, items)| items.iter().filter_map(|e| loc.local_path(e)))
+            .collect();
+        undo::local_job(s, reload, to_the_trash, move |rec| {
+            // The Recycle Bin dates items to the second.
+            let since = undo::now_secs() - 1;
+            let sent = ops::to_recycle_bin(&paths);
+            // What left, even if the rest failed, can come back.
+            for path in paths.iter().filter(|p| std::fs::symlink_metadata(p).is_err()) {
+                rec.add([Step::Unrecycle { path: path.clone(), since }]);
+            }
+            sent.map(|_| tr!("actions.moved_to_the_recycle_bin", items = count(n)))
+        });
+        s.status = tr!("actions.deleting_items", items = count(n));
+        return;
+    }
+    if groups.iter().all(|(l, _)| matches!(l, Location::Drive { .. } | Location::DriveSearch(_))) {
+        let mut by_email: Vec<(String, Vec<Entry>)> = Vec::new();
+        for (loc, items) in &groups {
+            for (email, group) in group_by_account(loc, items.clone()) {
+                if let Some((_, list)) = by_email.iter_mut().find(|(e, _)| *e == email) {
+                    list.extend(group);
+                } else {
+                    by_email.push((email, group));
                 }
-                sent.map(|_| tr!("actions.moved_to_the_recycle_bin", items = count(n)))
-            });
+            }
         }
-        Location::Drive { email, .. } => {
-            // Lixeira, if a pane shows it, gets the items too.
+        for (email, group) in by_email {
+            let gn = group.len();
             let who = email.clone();
-            undo::drive_job(s, email, account_panes_and(s, email, &loc), to_the_drive_trash, move |d, rec| {
-                for e in items {
+            let mut drive_reload = account_panes(s, &email);
+            for l in &reload {
+                if !drive_reload.contains(l) {
+                    drive_reload.push(l.clone());
+                }
+            }
+            undo::drive_job(s, &email, drive_reload, to_the_drive_trash, move |d, rec| {
+                for e in group {
                     d.trash(&e.id)?;
                     rec.add([Step::DriveRestore { email: who.clone(), id: e.id, name: e.name, empty: false }]);
                 }
-                Ok(tr!("actions.moved_to_the_google_drive", items = count(n)))
+                Ok(tr!("actions.moved_to_the_google_drive", items = count(gn)))
             });
         }
-        Location::DriveSearch(_) => {
-            for (email, group) in group_by_account(&loc, items) {
-                let gn = group.len();
-                let who = email.clone();
-                undo::drive_job(s, &email, account_panes_and(s, &email, &loc), to_the_drive_trash, move |d, rec| {
-                    for e in group {
-                        d.trash(&e.id)?;
-                        rec.add([Step::DriveRestore { email: who.clone(), id: e.id, name: e.name, empty: false }]);
-                    }
-                    Ok(tr!("actions.moved_to_the_google_drive", items = count(gn)))
-                });
+        s.status = tr!("actions.deleting_items", items = count(n));
+        return;
+    }
+    for (loc, items) in groups {
+        match &loc {
+            Location::Server { .. } => {
+                // In a bin the encrypted folders in folders deleted stay kept, for Desfazer to bring
+                // them back whole; deleted for good, they're forgotten once those are gone.
+                if let Err(items) = accounts::delete(s, &loc, items) {
+                    let gone = crate::encrypted::deleting(s, &loc, &items);
+                    crate::servers::delete(s, &loc, items, vec![loc.clone()], gone);
+                }
+            }
+            Location::Computer | Location::Mock(_) => return not_here(s, pane),
+            Location::Local(_) | Location::Found(_) | Location::Drive { .. } | Location::DriveSearch(_) => {
+                delete_groups(s, pane, vec![(loc, items)]);
             }
         }
-        Location::Server { .. } => {
-            // In a bin the encrypted folders in folders deleted stay kept, for Desfazer to bring
-            // them back whole; deleted for good, they're forgotten once those are gone.
-            if let Err(items) = accounts::delete(s, &loc, items) {
-                let gone = crate::encrypted::deleting(s, &loc, &items);
-                crate::servers::delete(s, &loc, items, vec![loc.clone()], gone);
-            }
-        }
-        Location::Computer | Location::Mock(_) => return not_here(s, pane),
     }
     s.status = tr!("actions.deleting_items", items = count(n));
 }
@@ -208,11 +291,12 @@ pub fn restore(s: &mut State, p: usize) {
     if accounts::restore(s, p) {
         return;
     }
-    let items = selected(s, p);
-    let loc = s.panes[p].loc.clone();
+    let Ok(Some((loc, items))) = selected_single_group(s, p) else { return };
     let (false, true, Some(email)) = (items.is_empty(), in_trash(&loc), account(&loc)) else { return };
     let n = items.len();
-    drive_job(s, email, account_panes(s, email), move |d| {
+    let email = email.to_string();
+    let reload = account_panes(s, &email);
+    drive_job(s, &email, reload, move |d| {
         for e in &items {
             d.restore(&e.id)?;
         }
@@ -226,61 +310,131 @@ pub fn restore(s: &mut State, p: usize) {
 /// already deletes for good (a server, a bin): a cloud account's own bin can't be skipped the
 /// same way on every service, nor a search across every Drive account.
 pub fn ask_delete_forever(s: &mut State, p: usize) {
-    let loc = &s.panes[p].loc;
-    if !(loc.is_local() || matches!(loc, Location::Drive { .. })) || in_trash(loc) {
+    let groups = selected_groups(s, p);
+    if groups.is_empty() {
+        return;
+    }
+    let all_purgeable = groups
+        .iter()
+        .all(|(loc, _)| (loc.is_local() || matches!(loc, Location::Drive { .. })) && !in_trash(loc));
+    if !all_purgeable {
         return ask_delete(s, p);
     }
-    let items = selected(s, p);
-    if items.is_empty() {
-        return;
+    for (loc, items) in &groups {
+        if !items_editable(loc) {
+            s.status = why_not(loc);
+            return;
+        }
+        if holds_a_share(loc, items) {
+            s.status = share_stays().into();
+            return;
+        }
     }
-    if !items_editable(&s.panes[p].loc) {
-        return not_here(s, p);
+    if groups.len() == 1 {
+        let (loc, items) = groups.into_iter().next().unwrap();
+        s.dialog = Some(Dialog::Purge { loc, items });
+    } else {
+        s.dialog = Some(Dialog::PurgeMulti { groups });
     }
-    if holds_a_share(&s.panes[p].loc, &items) {
-        s.status = share_stays().into();
-        return;
-    }
-    s.dialog = Some(Dialog::Purge { loc: s.panes[p].loc.clone(), items });
 }
 
 /// Excluir permanentemente: asks first, as it can't be undone.
 pub fn ask_purge(s: &mut State, p: usize) {
-    let items = selected(s, p);
-    if !items.is_empty() && in_trash(&s.panes[p].loc) {
-        s.dialog = Some(Dialog::Purge { loc: s.panes[p].loc.clone(), items });
+    let groups = selected_groups(s, p);
+    if groups.is_empty() {
+        return;
+    }
+    if groups.len() == 1 {
+        let (loc, items) = groups.into_iter().next().unwrap();
+        if in_trash(&loc) {
+            s.dialog = Some(Dialog::Purge { loc, items });
+        }
+    } else if groups.iter().all(|(loc, _)| in_trash(loc)) {
+        s.dialog = Some(Dialog::PurgeMulti { groups });
     }
 }
 
 /// The confirmed Excluir permanentemente.
 pub fn purge(s: &mut State) {
-    let Some(Dialog::Purge { loc, items, .. }) = s.dialog.take() else { return };
-    leave_deleted(s, &loc, &items);
-    let n = items.len();
-    if loc.is_local() {
-        let paths: Vec<PathBuf> = items.iter().filter_map(|e| loc.local_path(e)).collect();
-        local_job(s, vec![loc.clone()], move || ops::delete_forever(&paths).map(|_| tr!("common.deleted_forever_items", items = count(n))));
+    let groups = match s.dialog.take() {
+        Some(Dialog::Purge { loc, items }) => vec![(loc, items)],
+        Some(Dialog::PurgeMulti { groups }) => groups,
+        _ => return,
+    };
+    purge_groups(s, groups);
+}
+
+fn purge_groups(s: &mut State, groups: Vec<(Location, Vec<Entry>)>) {
+    for (loc, items) in &groups {
+        leave_deleted(s, loc, items);
+    }
+    let n: usize = groups.iter().map(|(_, items)| items.len()).sum();
+    if n == 0 {
+        return;
+    }
+    let reload = dedup_locations(groups.iter().map(|(l, _)| l.clone()));
+    if groups.iter().all(|(l, _)| l.is_local()) {
+        let paths: Vec<PathBuf> = groups
+            .iter()
+            .flat_map(|(loc, items)| items.iter().filter_map(|e| loc.local_path(e)))
+            .collect();
+        local_job(s, reload, move || {
+            ops::delete_forever(&paths).map(|_| tr!("common.deleted_forever_items", items = count(n)))
+        });
         s.status = tr!("actions.deleting_forever_items", items = count(n));
         return;
     }
-    if let Location::Server { .. } = &loc {
-        // The encrypted folders in folders deleted are forgotten once those are gone.
-        let gone = crate::encrypted::deleting(s, &loc, &items);
-        // A cloud account may delete for good its own way; if not, the servers' deleting does.
-        if let Err(items) = accounts::purge(s, &loc, items, gone.clone()) {
-            crate::servers::delete(s, &loc, items, vec![loc.clone()], gone);
+    if groups.iter().all(|(l, _)| matches!(l, Location::Drive { .. })) {
+        let mut by_email: Vec<(String, Vec<Entry>)> = Vec::new();
+        for (loc, items) in &groups {
+            let Some(email) = account(loc) else { continue };
+            if let Some((_, list)) = by_email.iter_mut().find(|(e, _)| e == email) {
+                list.extend(items.iter().cloned());
+            } else {
+                by_email.push((email.to_string(), items.clone()));
+            }
+        }
+        for (email, group) in by_email {
+            let gn = group.len();
+            let mut drive_reload = account_panes(s, &email);
+            for l in &reload {
+                if !drive_reload.contains(l) {
+                    drive_reload.push(l.clone());
+                }
+            }
+            drive_job(s, &email, drive_reload, move |d| {
+                for (i, e) in group.iter().enumerate() {
+                    // Say how far it got: what went before an error is gone for good.
+                    d.delete_forever(&e.id).map_err(|err| {
+                        if i == 0 {
+                            err
+                        } else {
+                            tr!("actions.error_already_deleted_forever_items", error = err, items = count(i))
+                        }
+                    })?;
+                }
+                Ok(tr!("common.deleted_forever_items", items = count(gn)))
+            });
         }
         s.status = tr!("actions.deleting_forever_items", items = count(n));
         return;
     }
-    let Some(email) = account(&loc) else { return };
-    drive_job(s, email, account_panes_and(s, email, &loc), move |d| {
-        for (i, e) in items.iter().enumerate() {
-            // Say how far it got: what went before an error is gone for good.
-            d.delete_forever(&e.id).map_err(|err| if i == 0 { err } else { tr!("actions.error_already_deleted_forever_items", error = err, items = count(i)) })?;
+    for (loc, items) in groups {
+        match &loc {
+            Location::Server { .. } => {
+                // The encrypted folders in folders deleted are forgotten once those are gone.
+                let gone = crate::encrypted::deleting(s, &loc, &items);
+                // A cloud account may delete for good its own way; if not, the servers' deleting does.
+                if let Err(items) = accounts::purge(s, &loc, items, gone.clone()) {
+                    crate::servers::delete(s, &loc, items, vec![loc.clone()], gone);
+                }
+            }
+            Location::Local(_) | Location::Found(_) | Location::Drive { .. } => {
+                purge_groups(s, vec![(loc, items)]);
+            }
+            Location::Computer | Location::DriveSearch(_) | Location::Mock(_) => {}
         }
-        Ok(tr!("common.deleted_forever_items", items = count(n)))
-    });
+    }
     s.status = tr!("actions.deleting_forever_items", items = count(n));
 }
 
@@ -309,24 +463,39 @@ pub fn empty_trash(s: &mut State) {
 
 /// Whether the star item adds stars: unless every selected item has one already.
 pub fn stars_to_add(s: &State, p: usize) -> bool {
-    !selected(s, p).iter().all(|e| e.starred)
+    !selected_groups(s, p).iter().flat_map(|(_, items)| items.iter()).all(|e| e.starred)
 }
 
 /// Adicionar estrela or Remover estrela on the selection, as [`stars_to_add`] says.
 pub fn star(s: &mut State, p: usize) {
-    let items = selected(s, p);
-    let loc = s.panes[p].loc.clone();
-    if items.is_empty() || !items_editable(&loc) {
+    let groups = selected_groups(s, p);
+    if groups.is_empty() || !groups.iter().all(|(loc, _)| items_editable(loc)) {
         return;
     }
-    let groups = group_by_account(&loc, items);
-    if groups.is_empty() {
+    let mut by_email: Vec<(String, Vec<Entry>)> = Vec::new();
+    let reload_extra: Vec<Location> = groups.iter().map(|(l, _)| l.clone()).collect();
+    for (loc, items) in groups {
+        for (email, group) in group_by_account(&loc, items) {
+            if let Some((_, list)) = by_email.iter_mut().find(|(e, _)| *e == email) {
+                list.extend(group);
+            } else {
+                by_email.push((email, group));
+            }
+        }
+    }
+    if by_email.is_empty() {
         return;
     }
     let on = stars_to_add(s, p);
-    for (email, group) in groups {
+    for (email, group) in by_email {
         let n = group.len();
-        drive_job(s, &email, account_panes(s, &email), move |d| {
+        let mut reload = account_panes(s, &email);
+        for l in &reload_extra {
+            if !reload.contains(l) {
+                reload.push(l.clone());
+            }
+        }
+        drive_job(s, &email, reload, move |d| {
             for e in &group {
                 d.set_starred(&e.id, on)?;
             }
@@ -342,23 +511,82 @@ pub fn star(s: &mut State, p: usize) {
 /// Starts renaming the selected item in place, as Explorer does: its name turns into a field
 /// with the part before the extension selected. Enter or a click elsewhere renames, Esc cancels.
 pub fn ask_rename(s: &mut State, p: usize, tx: &mut Tx) {
-    let items = selected(s, p);
-    if items.is_empty() {
+    let keyed = selected_with_keys(s, p);
+    if keyed.is_empty() {
         return;
     }
-    if !items_editable(&s.panes[p].loc) {
-        return not_here(s, p);
+    if keyed.len() == 1 {
+        let (row_key, parent_loc, item) = keyed.into_iter().next().unwrap();
+        if !items_editable(&parent_loc) {
+            s.status = why_not(&parent_loc);
+            return;
+        }
+        if holds_a_share(&parent_loc, std::slice::from_ref(&item)) {
+            s.status = share_stays().into();
+            return;
+        }
+        s.name_edit = name_field(&item);
+        s.renaming = Some((p, item.clone()));
+        let is_split = s.panes[p].is_miller_split();
+        let mode = s.panes[p].shown_mode();
+        let expanded_details = !is_split
+            && mode == crate::model::ViewMode::Details
+            && s.settings.expandable_folders
+            && s.panes[p].expand.has_expanded();
+        if is_split {
+            s.renaming_loc = Some(parent_loc);
+            s.renaming_key = None;
+            let col_idx = s.panes[p].miller.active_col;
+            tx.scroll_into_view_in(
+                crate::miller::col_key(p, col_idx),
+                crate::miller::col_row_key(col_idx, &item.id),
+            );
+        } else if expanded_details {
+            s.renaming_loc = Some(parent_loc);
+            s.renaming_key = Some(row_key.clone());
+            tx.scroll_into_view_in(crate::pane_key(p), crate::row_key(&row_key));
+        } else {
+            s.renaming_loc = None;
+            s.renaming_key = None;
+            tx.scroll_into_view_in(crate::pane_key(p), crate::row_key(&item.id));
+        }
+        return;
     }
-    if holds_a_share(&s.panes[p].loc, &items) {
+    let groups = selected_groups(s, p);
+    if groups.len() > 1 {
+        s.status = t!("actions.multi_folder_not_supported").into();
+        return;
+    }
+    let Some((parent_loc, items)) = groups.into_iter().next() else { return };
+    if !items_editable(&parent_loc) {
+        s.status = why_not(&parent_loc);
+        return;
+    }
+    if holds_a_share(&parent_loc, &items) {
         s.status = share_stays().into();
         return;
     }
-    if let [item] = items.as_slice() {
-        s.name_edit = name_field(item);
-        s.renaming = Some((p, item.clone()));
-        tx.scroll_into_view_in(crate::pane_key(p), crate::row_key(&item.id));
-    } else {
+    if parent_loc == s.panes[p].loc {
         crate::batch_rename::open(s, p, items);
+    } else {
+        let selected_ids: std::collections::HashSet<&str> = items.iter().map(|e| e.id.as_str()).collect();
+        let other_names: Vec<String> = s.panes[p]
+            .expand
+            .nodes
+            .values()
+            .find_map(|st| match st {
+                crate::expand::ChildState::Ready { loc, entries, .. } if *loc == parent_loc => Some(entries),
+                _ => None,
+            })
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|e| !selected_ids.contains(e.id.as_str()))
+                    .map(|e| shown(&e.name))
+                    .collect()
+            })
+            .unwrap_or_default();
+        s.open_batch_rename(crate::batch_rename::BatchRename::new(parent_loc, items, other_names));
     }
 }
 
@@ -397,20 +625,25 @@ pub(crate) fn name_problem(loc: &Location, name: &str) -> Option<String> {
 /// says why.
 pub fn commit_rename(s: &mut State) {
     let Some((pane, item)) = s.renaming.clone() else { return };
+    let loc = s.renaming_loc.clone().unwrap_or_else(|| s.panes[pane].loc.clone());
     let name = s.name_edit.text.trim().to_string();
-    if let Some(why) = name_problem(&s.panes[pane].loc, &name) {
+    if let Some(why) = name_problem(&loc, &name) {
         s.status = why;
         return;
     }
     s.renaming = None;
-    apply_name(s, pane, Some(item), name);
+    s.renaming_loc = None;
+    s.renaming_key = None;
+    apply_name_in(s, pane, loc, Some(item), name);
 }
 
 pub fn cancel_rename(s: &mut State) {
     s.renaming = None;
+    s.renaming_loc = None;
+    s.renaming_key = None;
 }
 
-pub fn ask_new_folder(s: &mut State, p: usize, _: &mut Tx) {
+pub fn ask_new_folder(s: &mut State, p: usize, tx: &mut Tx) {
     if !editable(&s.panes[p].loc) {
         return not_here(s, p);
     }
@@ -434,14 +667,22 @@ pub fn ask_new_folder(s: &mut State, p: usize, _: &mut Tx) {
                     reload: vec![loc.clone()],
                 });
                 s.status = tr!("common.folder_name_created", name);
-                crate::refresh(s, p);
+                if s.panes[p].is_miller_split() {
+                    crate::miller::reload_matching_location(s, tx, p, &loc);
+                } else {
+                    crate::refresh(s, p);
+                }
                 if p < s.panes.len() && s.panes[p].loc == loc {
                     s.panes[p].reveal = Some((name.clone(), name));
                     s.panes[p].rename_after_reveal = true;
                 }
                 for q in 0..s.panes.len() {
-                    if q != p && s.panes[q].loc == loc {
-                        crate::refresh(s, q);
+                    if q != p {
+                        if s.panes[q].loc == loc {
+                            crate::refresh(s, q);
+                        }
+                        crate::expand::reload_matching_location(s, tx, q, &loc);
+                        crate::miller::reload_matching_location(s, tx, q, &loc);
                     }
                 }
             }
@@ -476,6 +717,11 @@ pub(crate) fn unique_entry_name(entries: &[Entry], base: &str) -> String {
 /// `.txt` file (cloud/server panes), then selects it and starts inline rename when appropriate.
 pub fn create_from_template(s: &mut State, p: usize, tpl: crate::shell_new::NewTemplate) {
     let loc = s.panes[p].loc.clone();
+    create_from_template_in(s, p, loc, tpl);
+}
+
+/// [`create_from_template`] targeting an explicit folder `loc` (e.g. an expanded folder's menu).
+pub fn create_from_template_in(s: &mut State, p: usize, loc: Location, tpl: crate::shell_new::NewTemplate) {
     if !can_new_file(&loc) {
         s.status = if in_any_trash(&loc) {
             t!("actions.in_trash_read_only").into()
@@ -500,7 +746,22 @@ pub fn create_from_template(s: &mut State, p: usize, tpl: crate::shell_new::NewT
                 format!("{prefix} {}", tpl.label)
             };
             let base = format!("{stem}.txt");
-            let name = unique_entry_name(&s.panes[p].entries, &base);
+            let existing = if s.panes[p].loc == loc {
+                s.panes[p].entries.as_slice()
+            } else {
+                s.panes[p]
+                    .expand
+                    .nodes
+                    .values()
+                    .find_map(|st| match st {
+                        crate::expand::ChildState::Ready { loc: l, entries, .. } if *l == loc => {
+                            Some(entries.as_slice())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(&[])
+            };
+            let name = unique_entry_name(existing, &base);
             if p < s.panes.len() && s.panes[p].loc == loc {
                 s.panes[p].rename_after_reveal = !tpl.dont_rename;
             }
@@ -802,6 +1063,7 @@ impl Drop for TempDirGuard {
 /// Renames `item` to `name`, or with no item creates folder `name`, in pane `pane`'s folder.
 /// Renames `item` (or makes a new folder, `None`) to `name` as typed over the shown one: in
 /// Drive each `／` goes back to the `/` it shows (see [`crate::model::NAME_SLASH`]).
+#[cfg(test)]
 pub fn apply_name(s: &mut State, pane: usize, item: Option<Entry>, name: String) {
     let loc = s.panes[pane].loc.clone();
     apply_name_in(s, pane, loc, item, name);

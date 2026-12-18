@@ -1361,6 +1361,9 @@ fn renew(s: &mut State, server: &Server, moved: bool) {
     if let Some(clip) = &mut s.clip {
         renew(&mut clip.from);
     }
+    for (from, _) in &mut s.clip_extra {
+        renew(from);
+    }
     s.tree.server_changed(&server.id);
     // The panes on it show it again, read with its new settings.
     for p in 0..crate::layout::MAX_PANES {
@@ -1420,11 +1423,18 @@ pub fn remove(s: &mut State, id: &str) {
     let on = |l: &Location| matches!(l, Location::Server { server, .. } if server.id == id);
     if s.clip.as_ref().is_some_and(|c| on(&c.from)) {
         s.clip = None;
+        s.clip_extra.clear();
+    } else {
+        s.clip_extra.retain(|(from, _)| !on(from));
     }
+    let show_hidden = s.settings.show_hidden;
+    let enabled = s.settings.expandable_folders;
     for p in 0..crate::layout::MAX_PANES {
         s.panes[p].back.retain(|l| !on(l));
         s.panes[p].forward.retain(|l| !on(l));
-        if !s.tabs[p].is_picker() && on(&s.panes[p].loc) {
+        crate::expand::purge_matching_locations(&mut s.panes[p], on, show_hidden, enabled);
+        let miller_root_gone = crate::miller::purge_matching_locations_live(s, p, on);
+        if !s.tabs[p].is_picker() && (on(&s.panes[p].loc) || miller_root_gone) {
             crate::switch(s, p, Location::home());
         }
     }

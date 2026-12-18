@@ -570,8 +570,15 @@ pub fn upload(s: &mut State, sources: Vec<PathBuf>, to: &Location, remove: bool,
     }
     let op = if remove { Op::Move } else { Op::Upload };
     let batch = transfers::queue(&mut s.transfers, s.waker.clone(), op, sources.iter().map(|p| (End::local(p), dest.clone())));
-    let at_once = usize::from(s.settings.uploads);
-    s.upload_slots.set_limit(at_once);
+    let colliding = Arc::new(colliding_upload_keys(&sources));
+    let source_keys: Arc<HashSet<String>> = Arc::new(
+        sources
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+            .collect(),
+    );
+    let at_once = if colliding.is_empty() { usize::from(s.settings.uploads) } else { 1 };
+    s.upload_slots.set_limit(usize::from(s.settings.uploads));
     let slots = s.upload_slots.clone();
     let may_have_more = sources.len() > 1 || sources.iter().any(|p| p.is_dir());
     let resolver = crate::actions::make_resolver(s, op, may_have_more, &batch);
@@ -580,6 +587,7 @@ pub fn upload(s: &mut State, sources: Vec<PathBuf>, to: &Location, remove: bool,
     let measured = sources.clone();
     let listed = dir.clone();
     let (by_path, files): (bool, Vec<bool>) = (server.protocol.by_path(), sources.iter().map(|p| !p.is_dir()).collect());
+    let colliding_prep = colliding.clone();
     let prepare = move |c: &mut dyn Conn, batch: &transfers::Batch| {
         // Each row's size, and which are files small enough to go in one batch with others.
         let largest = c.batches().1;
@@ -587,7 +595,7 @@ pub fn upload(s: &mut State, sources: Vec<PathBuf>, to: &Location, remove: bool,
         for (p, src) in batch.rows().iter().zip(&measured) {
             let size = ops::measure(src, &|| p.cancelled());
             p.size(size);
-            small.push(!src.is_dir() && size <= largest);
+            small.push(!src.is_dir() && size <= largest && colliding_prep.is_empty());
         }
         // Lowercased: a server on Windows (or many NAS) takes "Nota.txt" and "nota.txt" for one
         // file, and an upload under the other spelling would replace it.
@@ -622,8 +630,15 @@ pub fn upload(s: &mut State, sources: Vec<PathBuf>, to: &Location, remove: bool,
                     let key = name.to_lowercase();
                     let ex = {
                         let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
-                        let ex = g.0.get(&key).cloned();
-                        if ex.is_none() && !g.1.contains(&key) {
+                        let mut ex = g.0.get(&key).cloned();
+                        if ex.is_none() && g.1.contains(&key) {
+                            drop(g);
+                            if let Ok(Some(stat_item)) = c.stat(&child(&dir, &name)) {
+                                let mut g2 = state.lock().unwrap_or_else(|e| e.into_inner());
+                                g2.0.insert(key.clone(), stat_item.clone());
+                                ex = Some(stat_item);
+                            }
+                        } else if ex.is_none() && !g.1.contains(&key) {
                             g.1.insert(key.clone());
                         }
                         ex
@@ -636,7 +651,7 @@ pub fn upload(s: &mut State, sources: Vec<PathBuf>, to: &Location, remove: bool,
                         Some(ex) => {
                             let renamed = {
                                 let g = state.lock().unwrap_or_else(|e| e.into_inner());
-                                free_name(&name, is_dir, &g.1)
+                                free_name_avoiding(&name, is_dir, &g.1, &source_keys)
                             };
                             let src_info = FileInfo::local(src).unwrap_or_else(|| FileInfo {
                                 name: name.clone(),
@@ -659,7 +674,7 @@ pub fn upload(s: &mut State, sources: Vec<PathBuf>, to: &Location, remove: bool,
                                 }
                                 Decision::KeepBoth | Decision::Replace => {
                                     let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
-                                    let free = free_name(&name, is_dir, &g.1);
+                                    let free = free_name_avoiding(&name, is_dir, &g.1, &source_keys);
                                     g.1.insert(free.to_lowercase());
                                     Action::Send { idx: *i, target: child(&dir, &free), is_dir, merge: false, replace: false }
                                 }
@@ -728,6 +743,23 @@ pub fn upload(s: &mut State, sources: Vec<PathBuf>, to: &Location, remove: bool,
                         }
                         return Err(e);
                     }
+                    let uploaded_name = target.rsplit('/').next().unwrap_or_default().to_string();
+                    let uploaded_key = uploaded_name.to_lowercase();
+                    if !colliding.is_empty() {
+                        let refreshed = c.stat(&target).ok().flatten().unwrap_or_else(|| {
+                            let meta = std::fs::metadata(&sources[*i]).ok();
+                            Item {
+                                name: uploaded_name,
+                                is_dir,
+                                size: (!is_dir).then(|| meta.as_ref().map(|m| m.len())).flatten(),
+                                modified: meta.and_then(|m| m.modified().ok()),
+                                link: false,
+                            }
+                        });
+                        let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+                        g.1.insert(uploaded_key.clone());
+                        g.0.insert(uploaded_key, refreshed);
+                    }
                     if remove && !kept {
                         crate::ops::trash_context().delete(&sources[*i]).map_err(|e| tr!("servers.uploaded_but_couldnt_move_the", error = e))?;
                     }
@@ -743,6 +775,18 @@ pub fn upload(s: &mut State, sources: Vec<PathBuf>, to: &Location, remove: bool,
     transfer(s, &server, reload, at_once, slots, batch, prepare, |(_, small, _): &(_, Vec<bool>, _), i| small[i], again, step);
 }
 
+/// Returns lowercased basenames that appear more than once in `sources` (e.g. `A/report.txt`
+/// and `B/report.txt` from multi-parent expanded Details selection).
+pub(crate) fn colliding_upload_keys(sources: &[PathBuf]) -> HashSet<String> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for src in sources {
+        if let Some(name) = src.file_name() {
+            *counts.entry(name.to_string_lossy().to_lowercase()).or_default() += 1;
+        }
+    }
+    counts.into_iter().filter(|(_, n)| *n > 1).map(|(k, _)| k).collect()
+}
+
 /// `name`, or the first "nome (2).ext" whose lowercase isn't in `taken` (lowercased names).
 pub(crate) fn free_name(name: &str, is_dir: bool, taken: &HashSet<String>) -> String {
     if !taken.contains(&name.to_lowercase()) {
@@ -753,6 +797,31 @@ pub(crate) fn free_name(name: &str, is_dir: bool, taken: &HashSet<String>) -> St
         _ => (name, ""),
     };
     (2..).map(|k| format!("{stem} ({k}){ext}")).find(|n| !taken.contains(&n.to_lowercase())).expect("some number is free")
+}
+
+/// `name`, or the first "nome (2).ext" whose lowercase isn't in `taken` or `reserved`.
+/// When `name` itself is not in `taken`, it is returned as-is so a source's own name in
+/// `reserved` does not force a rename unless it collides with `taken`.
+pub(crate) fn free_name_avoiding(
+    name: &str,
+    is_dir: bool,
+    taken: &HashSet<String>,
+    reserved: &HashSet<String>,
+) -> String {
+    if !taken.contains(&name.to_lowercase()) {
+        return name.to_string();
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 && !is_dir => name.split_at(i),
+        _ => (name, ""),
+    };
+    (2..)
+        .map(|k| format!("{stem} ({k}){ext}"))
+        .find(|n| {
+            let k = n.to_lowercase();
+            !taken.contains(&k) && !reserved.contains(&k)
+        })
+        .expect("some number is free")
 }
 
 /// A file or a folder and all it holds, from the computer to `target` on the server.

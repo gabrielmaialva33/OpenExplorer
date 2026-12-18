@@ -230,6 +230,32 @@ pub(crate) fn key(s: &mut State, p: usize, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if plugin_view {
         return false;
     }
+    if s.panes[p].is_miller_split()
+        && let Some(handled) = miller_key(s, p, ev, tx, page, owns, plain)
+    {
+        return handled;
+    }
+    if s.panes[p].shown_mode() == model::ViewMode::Details
+        && s.settings.expandable_folders
+        && !flow.sideways()
+        && let Some(handled) = details_expand_key(s, p, ev, tx, page, owns, plain)
+    {
+        return handled;
+    }
+    if s.panes[p].shown_mode() == model::ViewMode::Details
+        && !s.settings.expandable_folders
+        && s.settings.side_columns
+        && !flow.sideways()
+        && p != PICKER_PANE
+        && plain
+        && !ev.mods.shift
+        && owns
+        && matches!(ev.key, Key::Right)
+        && s.dialog.is_none()
+        && s.renaming.is_none()
+    {
+        return crate::miller::open_focused_and_enter_side_column(s, tx, p) || s.dialog.is_some();
+    }
     let to = match &ev.key {
         // Ctrl+Shift+C first: `is_command('c')` matches Shift too.
         _ if ev.is_command('c') && ev.mods.shift && !ev.mods.alt => {
@@ -323,8 +349,9 @@ pub(crate) fn key(s: &mut State, p: usize, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.panes[p].selected.clear();
             return true;
         }
-        Key::Escape if owns && s.clip.is_some() => {
+        Key::Escape if owns && (s.clip.is_some() || !s.clip_extra.is_empty()) => {
             s.clip = None;
+            s.clip_extra.clear();
             return true;
         }
         Key::Enter if ev.mods.alt => {
@@ -381,6 +408,295 @@ pub(crate) fn key(s: &mut State, p: usize, ev: &KeyEvent, tx: &mut Tx) -> bool {
         reveal(s, p, i, &id, tx);
     }
     true
+}
+
+/// Miller Columns keyboard navigation and selection shortcuts.
+fn miller_key(
+    s: &mut State,
+    p: usize,
+    ev: &KeyEvent,
+    tx: &mut Tx,
+    page: isize,
+    owns: bool,
+    plain: bool,
+) -> Option<bool> {
+    match &ev.key {
+        Key::Text(t) if t == " " && plain && !ev.mods.shift && owns && !s.typeahead.typing(p, s.now) => {
+            if preview::open(s, p) {
+                tx.focus(rune_kit::image_zoom::KEY, false);
+                return Some(true);
+            }
+            return None;
+        }
+        Key::Text(t) if plain && owns => {
+            let Some(query) = s.typeahead.push(p, t, s.now) else {
+                return Some(false);
+            };
+            crate::miller::ensure_root_pane(&mut s.panes[p]);
+            let col_idx = s.panes[p]
+                .miller
+                .active_col
+                .min(s.panes[p].miller.cols.len().saturating_sub(1));
+            let col = &s.panes[p].miller.cols[col_idx];
+            let at = col.cursor.as_deref().and_then(|c| col.index_of(c));
+            if let Some(i) = keyboard::find(&col.entries, at, query) {
+                let id = col.entries[i].id.clone();
+                crate::miller::click_row(s, tx, p, col_idx, &id, false, false);
+                tx.scroll_into_view_in(
+                    crate::miller::col_key(p, col_idx),
+                    crate::miller::col_row_key(col_idx, &id),
+                );
+            }
+            return Some(true);
+        }
+        Key::Escape if owns => {
+            if !s.panes[p].selected.is_empty() {
+                crate::miller::click_empty(s, p, s.panes[p].miller.active_col);
+                return Some(true);
+            }
+            if s.clip.is_some() || !s.clip_extra.is_empty() {
+                s.clip = None;
+                s.clip_extra.clear();
+                return Some(true);
+            }
+            crate::miller::close_split(s, p, Some(tx));
+            return Some(true);
+        }
+        Key::Up if !ev.mods.alt && !ev.mods.cmd => {
+            crate::miller::key_up_down(s, tx, p, -1, ev.mods.shift);
+            return Some(true);
+        }
+        Key::Down if !ev.mods.alt && !ev.mods.cmd => {
+            crate::miller::key_up_down(s, tx, p, 1, ev.mods.shift);
+            return Some(true);
+        }
+        Key::PageUp if !ev.mods.alt && !ev.mods.cmd => {
+            crate::miller::key_up_down(s, tx, p, -page, ev.mods.shift);
+            return Some(true);
+        }
+        Key::PageDown if !ev.mods.alt && !ev.mods.cmd => {
+            crate::miller::key_up_down(s, tx, p, page, ev.mods.shift);
+            return Some(true);
+        }
+        Key::Home if !ev.mods.alt && !ev.mods.cmd => {
+            let n = s.panes[p].entries.len() as isize;
+            crate::miller::key_up_down(s, tx, p, -n, ev.mods.shift);
+            return Some(true);
+        }
+        Key::End if !ev.mods.alt && !ev.mods.cmd => {
+            let n = s.panes[p].entries.len() as isize;
+            crate::miller::key_up_down(s, tx, p, n, ev.mods.shift);
+            return Some(true);
+        }
+        Key::Right if plain && !ev.mods.shift && owns => {
+            crate::miller::key_right(s, tx, p);
+            return Some(true);
+        }
+        Key::Left if plain && !ev.mods.shift && owns => {
+            crate::miller::key_left(s, tx, p);
+            return Some(true);
+        }
+        Key::Enter if !ev.mods.alt => {
+            crate::miller::key_enter(s, tx, p);
+            return Some(true);
+        }
+        _ if ev.is_command('a') => {
+            crate::miller::select_all_active(s, p);
+            return Some(true);
+        }
+        _ => {}
+    }
+    None
+}
+
+/// Handles Right (expand / enter first child) and Left (collapse / jump to parent) in Details view.
+fn details_expand_sideways(
+    s: &mut State,
+    p: usize,
+    ev: &KeyEvent,
+    tx: &mut Tx,
+    owns: bool,
+    plain: bool,
+) -> Option<bool> {
+    if !plain || ev.mods.shift || !owns {
+        return None;
+    }
+    if matches!(ev.key, Key::Right) {
+        if s.panes[p].expand.rows.is_empty() && !s.panes[p].entries.is_empty() {
+            crate::expand::rebuild_pane(s, p);
+        }
+        let cursor = s.panes[p].cursor.clone()?;
+        let row_info = s.panes[p].expand.row_by_key(&cursor).map(|r| match r {
+            crate::expand::VisibleRow::Item { expandable, expanded, .. } => (*expandable, *expanded),
+            crate::expand::VisibleRow::Note { .. } => (false, false),
+        });
+        let Some((expandable, expanded)) = row_info else { return Some(true) };
+        if expandable && !expanded {
+            crate::expand::expand_node(s, tx, p, &cursor);
+            return Some(true);
+        }
+        if expanded
+            && let Some(idx) = s.panes[p].expand.index_of_key(&cursor)
+            && let Some(crate::expand::VisibleRow::Item { key: child_key, .. }) = s.panes[p].expand.rows.get(idx + 1)
+            && crate::expand::is_descendant_key(child_key, &cursor)
+        {
+            let child_key = child_key.clone();
+            click(s, p, &child_key, Mods::default());
+            reveal(s, p, idx + 1, &child_key, tx);
+        }
+        return Some(true);
+    }
+    if matches!(ev.key, Key::Left) {
+        let cursor = s.panes[p].cursor.clone()?;
+        if s.panes[p].expand.expanded.contains(&cursor) {
+            crate::expand::collapse_node(s, p, &cursor);
+            return Some(true);
+        }
+        if let Some(parent) = crate::expand::parent_key_of(&cursor).map(str::to_string) {
+            let idx = s.panes[p].expand.index_of_key(&parent).unwrap_or(0);
+            click(s, p, &parent, Mods::default());
+            reveal(s, p, idx, &parent, tx);
+        }
+        return Some(true);
+    }
+    None
+}
+
+/// Inline-expandable Details view keyboard navigation: Right expands / enters child, Left collapses /
+/// jumps to parent, and vertical arrows / typeahead / Ctrl+A / Enter walk `VisibleRow::Item` rows.
+fn details_expand_key(
+    s: &mut State,
+    p: usize,
+    ev: &KeyEvent,
+    tx: &mut Tx,
+    page: isize,
+    owns: bool,
+    plain: bool,
+) -> Option<bool> {
+    if let Some(handled) = details_expand_sideways(s, p, ev, tx, owns, plain) {
+        return Some(handled);
+    }
+
+    if !s.panes[p].expand.has_expanded() || s.panes[p].expand.rows.is_empty() {
+        return None;
+    }
+
+    // Collect navigable item indices (skipping synthetic Note rows).
+    let item_rows: Vec<usize> = s.panes[p]
+        .expand
+        .rows
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| matches!(r, crate::expand::VisibleRow::Item { .. }).then_some(i))
+        .collect();
+    let item_count = item_rows.len();
+    let cur_row = s.panes[p].cursor.as_deref().and_then(|c| s.panes[p].expand.index_of_key(c));
+    let cur_pos = cur_row.and_then(|ri| item_rows.iter().position(|&r| r == ri));
+
+    let step_item = |delta: isize| -> Option<usize> {
+        if item_count == 0 {
+            return None;
+        }
+        let pos = match cur_pos {
+            None => 0,
+            Some(i) => (i as isize + delta).clamp(0, item_count as isize - 1) as usize,
+        };
+        Some(item_rows[pos])
+    };
+
+    let target_row = match &ev.key {
+        _ if ev.is_command(' ') => {
+            let pane = &mut s.panes[p];
+            if let Some(c) = pane.cursor.clone()
+                && pane.expand.index_of_key(&c).is_some()
+            {
+                if !pane.selected.remove(&c) {
+                    pane.selected.insert(c.clone());
+                }
+                pane.anchor = Some(c);
+                pane.expand.clear_hidden_selection();
+            }
+            return Some(true);
+        }
+        Key::Text(t) if t == " " && plain && !ev.mods.shift && owns && !s.typeahead.typing(p, s.now) => {
+            return None;
+        }
+        Key::Text(t) if plain && owns => {
+            let Some(query) = s.typeahead.push(p, t, s.now) else {
+                return Some(false);
+            };
+            let rows = &s.panes[p].expand.rows;
+            if let Some(pos) = keyboard::find_by(item_count, cur_pos, query, |idx, out| {
+                if let Some(e) = rows[item_rows[idx]].entry() {
+                    openexplorer_index::fold::fold_into(&model::shown(&e.name), out);
+                }
+            }) {
+                let row_idx = item_rows[pos];
+                let key = rows[row_idx].key().to_string();
+                click(s, p, &key, Mods::default());
+                reveal(s, p, row_idx, &key, tx);
+            }
+            return Some(true);
+        }
+        Key::Up => step_item(-1),
+        Key::Down => step_item(1),
+        Key::PageUp => step_item(-page),
+        Key::PageDown => step_item(page),
+        Key::Home => step_item(-(item_count as isize)),
+        Key::End => step_item(item_count as isize),
+        Key::Enter if !ev.mods.alt => {
+            let key = if s.panes[p].selected.len() == 1 {
+                s.panes[p].selected.iter().next().cloned()
+            } else if s.panes[p].selected.is_empty() {
+                s.panes[p].cursor.clone()
+            } else {
+                s.status = openexplorer_i18n::t!("actions.select_just_one_item_to").into();
+                None
+            };
+            if let Some(k) = key {
+                crate::open(s, p, &k);
+            }
+            return Some(true);
+        }
+        _ if ev.is_command('a') => {
+            let pane = &mut s.panes[p];
+            pane.selected = pane
+                .expand
+                .rows
+                .iter()
+                .filter_map(|r| match r {
+                    crate::expand::VisibleRow::Item { key, .. } => Some(key.clone()),
+                    crate::expand::VisibleRow::Note { .. } => None,
+                })
+                .collect();
+            pane.expand.clear_hidden_selection();
+            return Some(true);
+        }
+        _ => return None,
+    };
+
+    if let Some(row_idx) = target_row {
+        let prev_single = (!ev.mods.cmd && !ev.mods.shift && s.panes[p].selected.len() == 1)
+            .then_some(cur_row)
+            .flatten();
+        let key = s.panes[p].expand.rows[row_idx].key().to_string();
+        if ev.mods.cmd && !ev.mods.shift {
+            s.active = p;
+            s.kbd_sel[p].stop();
+            s.panes[p].cursor = Some(key.clone());
+        } else {
+            click(s, p, &key, Mods { shift: ev.mods.shift, ..Mods::default() });
+            if let Some(from_i) = prev_single
+                && from_i != row_idx
+                && s.settings.selection_animated()
+            {
+                s.kbd_sel[p].start(from_i, row_idx, s.now);
+                tx.wake_after(std::time::Duration::ZERO);
+            }
+        }
+        reveal(s, p, row_idx, &key, tx);
+    }
+    Some(true)
 }
 
 /// Pane-level shortcuts shared by normal file listings and active plugin views.
@@ -457,6 +773,15 @@ pub(crate) fn pane_level_key(s: &mut State, p: usize, ev: &KeyEvent, tx: &mut Tx
             Some(true)
         }
         Key::Right if ev.mods.alt => {
+            if s.settings.side_columns
+                && !plugin_view
+                && p != PICKER_PANE
+                && (crate::miller::open_focused_in_side_column(s, tx, p)
+                    || s.dialog.is_some()
+                    || s.renaming.is_some())
+            {
+                return Some(true);
+            }
             go_forward(s, p);
             Some(true)
         }
@@ -514,6 +839,17 @@ pub(crate) fn menu_from_keys(s: &mut State, p: usize, tx: &mut Tx) {
     let pane = &s.panes[p];
     let row = if pane.selected.is_empty() {
         None
+    } else if pane.shown_mode() == model::ViewMode::Details
+        && s.settings.expandable_folders
+        && pane.expand.has_expanded()
+        && !pane.expand.rows.is_empty()
+    {
+        let cursor = pane
+            .cursor
+            .as_deref()
+            .filter(|c| pane.selected.contains(*c))
+            .and_then(|c| pane.expand.index_of_key(c));
+        cursor.or_else(|| pane.expand.rows.iter().position(|r| pane.selected.contains(r.key())))
     } else {
         let cursor = pane.cursor.as_deref().filter(|c| pane.selected.contains(*c)).and_then(|c| pane.index_of(c));
         cursor.or_else(|| pane.entries.iter().position(|e| pane.selected.contains(&e.id)))

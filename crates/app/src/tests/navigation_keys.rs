@@ -421,8 +421,7 @@ fn the_pane_keys_go_to_the_pane_the_focus_is_in() {
     }
 }
 
-/// Alt+Up goes up a folder and Backspace back, as in Explorer; Ctrl+Shift+1 to 6 pick the
-/// view as Explorer numbers them (4 is no view here).
+/// Alt+Up goes up a folder and Backspace back, as in Explorer; Ctrl+Shift+1 to 6 pick the view.
 #[test]
 fn alt_up_goes_up_backspace_goes_back_and_ctrl_shift_numbers_pick_the_view() {
     let mut s = init();
@@ -441,7 +440,14 @@ fn alt_up_goes_up_backspace_goes_back_and_ctrl_shift_numbers_pick_the_view() {
     // Ctrl+Shift+number, whatever the digit types with Shift: a script's key has no place,
     // so the digit stands for it.
     let cmd_shift = Mods { cmd: true, shift: true, ctrl: !cfg!(target_os = "macos"), ..Mods::default() };
-    for (digit, view) in [('1', model::ViewMode::Grid(4)), ('2', model::ViewMode::Grid(2)), ('3', model::ViewMode::Grid(0)), ('4', model::ViewMode::Grid(0)), ('5', model::ViewMode::List), ('6', model::ViewMode::Details)] {
+    for (digit, view) in [
+        ('1', model::ViewMode::Grid(4)),
+        ('2', model::ViewMode::Grid(2)),
+        ('3', model::ViewMode::Grid(0)),
+        ('5', model::ViewMode::List),
+        ('6', model::ViewMode::Details),
+        ('7', model::ViewMode::Details),
+    ] {
         super::key(&mut s, 1, &KeyEvent { key: Key::Command(digit), mods: cmd_shift }, &mut tx);
         assert_eq!(s.panes[1].view_mode, view, "Ctrl+Shift+{digit}");
     }
@@ -852,4 +858,341 @@ fn opening_or_previewing_file_records_recent_entry() {
     assert!(s.bookmarks.recent.is_empty(), "opening a directory must not record a recent file");
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn details_inline_tree_arrows_and_nested_actions_use_real_parent_location() {
+    let root = std::env::temp_dir().join(format!("openexplorer-expand-keys-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let alpha = root.join("Alpha");
+    std::fs::create_dir_all(&alpha).unwrap();
+    std::fs::write(alpha.join("nested.txt"), b"hello").unwrap();
+    std::fs::write(root.join("top.txt"), b"top").unwrap();
+
+    let mut s = init();
+    s.settings.expandable_folders = true;
+    s.panes[0] = Pane::new(Location::Local(root.clone()));
+    s.panes[0].load_now(&s.mock, false);
+    expand::rebuild_pane(&mut s, 0);
+    s.panes[0].cursor = Some("Alpha".into());
+    s.panes[0].selected = ["Alpha".into()].into();
+    s.panes[0].anchor = Some("Alpha".into());
+
+    let mut tx = Tx::default();
+    let plain = Mods::default();
+    let cmd = Mods { cmd: true, ctrl: true, ..Mods::default() };
+
+    // First Right expands collapsed folder Alpha.
+    assert!(key(&mut s, 0, &KeyEvent { key: Key::Right, mods: plain }, &mut tx));
+    assert!(s.panes[0].expand.expanded.contains("Alpha"));
+
+    // Second Right moves cursor to its first child `Alpha\x1fnested.txt`.
+    let nested_key = expand::child_key("Alpha", "nested.txt");
+    assert!(key(&mut s, 0, &KeyEvent { key: Key::Right, mods: plain }, &mut tx));
+    assert_eq!(s.panes[0].cursor.as_deref(), Some(nested_key.as_str()));
+    assert!(s.panes[0].selected.contains(&nested_key));
+
+    // Ctrl+C on nested item captures the nested parent folder, not pane root.
+    assert!(key(&mut s, 0, &KeyEvent { key: Key::Command('c'), mods: cmd }, &mut tx));
+    let clip = s.clip.as_ref().expect("Ctrl+C populated clipboard");
+    assert_eq!(clip.from, Location::Local(alpha.clone()));
+    assert_eq!(clip.items.len(), 1);
+    assert_eq!(clip.items[0].name, "nested.txt");
+
+    // F2 starts inline rename storing nested `renaming_loc` and `renaming_key`.
+    assert!(key(&mut s, 0, &KeyEvent { key: Key::Function(2), mods: plain }, &mut tx));
+    assert_eq!(s.renaming_loc, Some(Location::Local(alpha.clone())));
+    assert_eq!(s.renaming_key.as_deref(), Some(nested_key.as_str()));
+    actions::cancel_rename(&mut s);
+    assert!(s.renaming.is_none() && s.renaming_loc.is_none() && s.renaming_key.is_none());
+
+    // Delete targets the nested parent folder, not pane root.
+    assert!(key(&mut s, 0, &KeyEvent { key: Key::Delete, mods: plain }, &mut tx));
+    match &s.dialog {
+        Some(actions::Dialog::Delete { loc, items, .. }) => {
+            assert_eq!(loc, &Location::Local(alpha.clone()));
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].name, "nested.txt");
+        }
+        other => panic!("expected Delete dialog for nested item, got {:?}", other.is_some()),
+    }
+    s.dialog = None;
+
+    // First Left jumps cursor from nested child back to parent Alpha; second Left collapses Alpha.
+    assert!(key(&mut s, 0, &KeyEvent { key: Key::Left, mods: plain }, &mut tx));
+    assert_eq!(s.panes[0].cursor.as_deref(), Some("Alpha"));
+    assert!(s.panes[0].expand.expanded.contains("Alpha"));
+
+    assert!(key(&mut s, 0, &KeyEvent { key: Key::Left, mods: plain }, &mut tx));
+    assert!(!s.panes[0].expand.expanded.contains("Alpha"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn miller_columns_keyboard_navigation_sibling_file_and_leaf_preview() {
+    let dir = |name: &str| Entry {
+        id: name.into(),
+        name: name.into(),
+        is_dir: true,
+        size: None,
+        modified: None,
+        target: None,
+        mime: None,
+        md5: None,
+        starred: false,
+        drive_origin: None,
+    };
+    let file = |name: &str, size: u64| Entry {
+        id: name.into(),
+        name: name.into(),
+        is_dir: false,
+        size: Some(size),
+        modified: None,
+        target: None,
+        mime: None,
+        md5: None,
+        starred: false,
+        drive_origin: None,
+    };
+
+    let mut s = init();
+    s.mock = model::MockDrive::empty();
+    s.mock.add(&[], dir("Docs"));
+    s.mock.add(&[], file("other.txt", 10));
+    s.mock.add(&["Docs".into()], dir("Sub"));
+    s.mock.add(&["Docs".into()], file("sibling.txt", 25));
+    s.mock.add(&["Docs".into(), "Sub".into()], file("leaf.txt", 99));
+
+    s.panes[0] = Pane::new(Location::Mock(Vec::new()));
+    s.panes[0].load_now(&s.mock, false);
+    s.panes[0].view_mode = model::ViewMode::Details;
+    s.panes[0].selected = ["Docs".into()].into();
+    s.panes[0].cursor = Some("Docs".into());
+
+    let mut tx = Tx::default();
+    let plain = Mods::default();
+    let alt = Mods { alt: true, ..Mods::default() };
+
+    // Alt+Right on focused folder Docs opens col 1 orthogonally while preserving Details.
+    assert!(key(&mut s, 0, &KeyEvent { key: Key::Right, mods: alt }, &mut tx));
+    assert!(s.panes[0].is_miller_split());
+    assert_eq!(s.panes[0].view_mode, model::ViewMode::Details);
+    assert_eq!(s.panes[0].miller.cols.len(), 2);
+    assert_eq!(s.panes[0].miller.cols[1].loc, Location::Mock(vec!["Docs".into()]));
+
+    // Right enters col 1 and focuses Sub (first entry, a folder); Right again opens & enters col 2.
+    assert!(key(&mut s, 0, &KeyEvent { key: Key::Right, mods: plain }, &mut tx));
+    assert_eq!(s.panes[0].miller.active_col, 1);
+    assert_eq!(s.panes[0].miller.cols[1].cursor.as_deref(), Some("Sub"));
+
+    assert!(key(&mut s, 0, &KeyEvent { key: Key::Right, mods: plain }, &mut tx));
+    assert_eq!(s.panes[0].miller.active_col, 2);
+    assert_eq!(s.panes[0].miller.cols.len(), 3);
+    assert_eq!(s.panes[0].miller.cols[2].loc, Location::Mock(vec!["Docs".into(), "Sub".into()]));
+
+    // Selecting leaf file in last column keeps all column widths completely stable (no preview card resize).
+    let widths_before = s.panes[0].miller.layout_widths(220.0, 960.0);
+    miller::click_row(&mut s, &mut tx, 0, 2, "leaf.txt", false, false);
+    assert_eq!(s.panes[0].miller.layout_widths(220.0, 960.0), widths_before);
+
+    // Selecting sibling file in col 1 keeps col 2 open and preserves opened_child.
+    miller::click_row(&mut s, &mut tx, 0, 1, "sibling.txt", false, false);
+    assert_eq!(s.panes[0].miller.active_col, 1);
+    assert_eq!(s.panes[0].miller.cols.len(), 3, "deeper column stays open on sibling file click");
+    assert_eq!(s.panes[0].miller.cols[1].opened_child.as_deref(), Some("Sub"));
+
+    // Left moves from col 1 to col 0 on Docs; Left in col 0 closes the split back to unsplit Details.
+    assert!(key(&mut s, 0, &KeyEvent { key: Key::Left, mods: plain }, &mut tx));
+    assert_eq!(s.panes[0].miller.active_col, 0);
+    assert_eq!(s.panes[0].miller.cols[0].cursor.as_deref(), Some("Docs"));
+
+    assert!(key(&mut s, 0, &KeyEvent { key: Key::Left, mods: plain }, &mut tx));
+    assert!(!s.panes[0].is_miller_split(), "Left in col 0 closes side columns");
+    assert!(s.panes[0].miller.cols.is_empty());
+    assert_eq!(s.panes[0].view_mode, model::ViewMode::Details);
+    assert!(s.panes[0].selected.contains("Docs"));
+
+    // Re-open with Alt+Right and verify Esc clears selection -> clears clip -> closes split cleanly.
+    assert!(key(&mut s, 0, &KeyEvent { key: Key::Right, mods: alt }, &mut tx));
+    assert!(s.panes[0].is_miller_split());
+    assert!(!s.panes[0].selected.is_empty());
+    s.clip = Some(actions::Clip {
+        mode: actions::ClipMode::Copy,
+        from: Location::Mock(Vec::new()),
+        items: vec![dir("Docs")],
+        picked_at: s.now,
+    });
+    assert!(s.clip.is_some());
+
+    // First Esc clears selection, keeping split and clip intact.
+    assert!(key(&mut s, 0, &KeyEvent { key: Key::Escape, mods: plain }, &mut tx));
+    assert!(s.panes[0].selected.is_empty());
+    assert!(s.clip.is_some());
+    assert!(s.panes[0].is_miller_split());
+
+    // Second Esc clears clipboard, keeping split open.
+    assert!(key(&mut s, 0, &KeyEvent { key: Key::Escape, mods: plain }, &mut tx));
+    assert!(s.clip.is_none());
+    assert!(s.panes[0].is_miller_split());
+
+    // Third Esc (nothing selected, nothing clipped) closes the side columns cleanly.
+    assert!(key(&mut s, 0, &KeyEvent { key: Key::Escape, mods: plain }, &mut tx));
+    assert!(!s.panes[0].is_miller_split(), "Esc with empty selection and clip closes side columns");
+    assert!(s.panes[0].miller.cols.is_empty());
+    assert_eq!(s.panes[0].view_mode, model::ViewMode::Details);
+
+    // Enter on Docs navigates into Docs unsplit.
+    s.panes[0].selected = ["Docs".into()].into();
+    s.panes[0].cursor = Some("Docs".into());
+    assert!(key(&mut s, 0, &KeyEvent { key: Key::Enter, mods: plain }, &mut tx));
+    assert_eq!(s.panes[0].loc, Location::Mock(vec!["Docs".into()]));
+    assert!(!s.panes[0].is_miller_split());
+}
+
+#[test]
+fn nested_rename_clears_renaming_loc_and_key_on_tab_switch_and_cancel() {
+    let root = std::env::temp_dir().join(format!("oe-nested-rename-clear-{}", std::process::id()));
+    let docs = root.join("Docs");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::write(docs.join("sibling.txt"), b"hello").unwrap();
+
+    let mut s = init();
+    s.settings.expandable_folders = true;
+    s.panes[0] = Pane::new(Location::Local(root.clone()));
+    s.panes[0].load_now(&s.mock, false);
+    expand::rebuild_pane(&mut s, 0);
+
+    let mut tx = Tx::default();
+    expand::expand_node(&mut s, &mut tx, 0, "Docs");
+    let nested = expand::child_key("Docs", "sibling.txt");
+    s.panes[0].selected = [nested.clone()].into();
+    s.panes[0].cursor = Some(nested.clone());
+
+    assert!(key(&mut s, 0, &KeyEvent { key: Key::Function(2), mods: Mods::default() }, &mut tx));
+    assert!(s.renaming.is_some());
+    assert_eq!(s.renaming_loc, Some(Location::Local(docs.clone())));
+    assert_eq!(s.renaming_key.as_deref(), Some(nested.as_str()));
+
+    // Opening a new tab cancels rename and clears renaming_loc + renaming_key cleanly.
+    tabs::open_new_tab(&mut s, 0, Location::Local(root.clone()));
+    assert!(s.renaming.is_none());
+    assert!(s.renaming_loc.is_none(), "renaming_loc must clear on tab switch");
+    assert!(s.renaming_key.is_none(), "renaming_key must clear on tab switch");
+
+    // Re-enter nested rename and verify actions::cancel_rename clears all three fields.
+    expand::expand_node(&mut s, &mut tx, 0, "Docs");
+    s.panes[0].selected = [nested.clone()].into();
+    s.panes[0].cursor = Some(nested.clone());
+    assert!(key(&mut s, 0, &KeyEvent { key: Key::Function(2), mods: Mods::default() }, &mut tx));
+    assert!(s.renaming_loc.is_some());
+    actions::cancel_rename(&mut s);
+    assert!(s.renaming.is_none());
+    assert!(s.renaming_loc.is_none());
+    assert!(s.renaming_key.is_none());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn details_plain_right_arrow_splits_when_expandable_folders_off() {
+    let mk = |name: &str, is_dir: bool| Entry {
+        id: name.into(),
+        name: name.into(),
+        is_dir,
+        size: (!is_dir).then_some(12),
+        modified: None,
+        target: None,
+        mime: None,
+        md5: None,
+        starred: false,
+        drive_origin: None,
+    };
+
+    let mut s = init();
+    s.mock = model::MockDrive::empty();
+    s.mock.add(&[], mk("Projects", true));
+    s.mock.add(&[], mk("readme.txt", false));
+    s.mock.add(&["Projects".into()], mk("Drafts", true));
+    s.mock.add(&["Projects".into()], mk("plan.md", false));
+
+    let reset_details = |s: &mut State, focus: &str| {
+        s.panes[0] = Pane::new(Location::Mock(Vec::new()));
+        s.panes[0].load_now(&s.mock, false);
+        s.panes[0].view_mode = model::ViewMode::Details;
+        s.views[0].flow.set(lasso::Flow::default());
+        s.panes[0].selected = [focus.into()].into();
+        s.panes[0].cursor = Some(focus.into());
+        s.panes[0].anchor = Some(focus.into());
+    };
+
+    let mut tx = Tx::default();
+    let plain = Mods::default();
+    let alt = Mods { alt: true, ..Mods::default() };
+
+    // 1. Details with expandable_folders = false, side_columns = true:
+    // plain Right opens col 1 AND enters it; two Left presses return cleanly to unsplit Details.
+    s.settings.expandable_folders = false;
+    s.settings.side_columns = true;
+    reset_details(&mut s, "Projects");
+
+    // Guarded when a dialog is open.
+    s.dialog = Some(actions::Dialog::Purge { loc: Location::Mock(Vec::new()), items: Vec::new() });
+    assert!(!key(&mut s, 0, &KeyEvent { key: Key::Right, mods: plain }, &mut tx));
+    assert!(!s.panes[0].is_miller_split());
+    s.dialog = None;
+
+    assert!(key(&mut s, 0, &KeyEvent { key: Key::Right, mods: plain }, &mut tx));
+    assert!(s.panes[0].is_miller_split(), "plain Right splits into side column when expandable_folders is off");
+    assert_eq!(s.panes[0].miller.cols.len(), 2);
+    assert_eq!(s.panes[0].miller.active_col, 1, "plain Right enters col 1 immediately");
+    assert_eq!(s.panes[0].miller.cols[1].loc, Location::Mock(vec!["Projects".into()]));
+    assert_eq!(s.panes[0].miller.cols[1].cursor.as_deref(), Some("Drafts"));
+    assert!(s.panes[0].miller.cols[1].selected.contains("Drafts"));
+    assert_eq!(s.panes[0].loc, Location::Mock(vec!["Projects".into()]));
+
+    assert!(key(&mut s, 0, &KeyEvent { key: Key::Left, mods: plain }, &mut tx));
+    assert_eq!(s.panes[0].miller.active_col, 0);
+    assert_eq!(s.panes[0].miller.cols[0].cursor.as_deref(), Some("Projects"));
+
+    assert!(key(&mut s, 0, &KeyEvent { key: Key::Left, mods: plain }, &mut tx));
+    assert!(!s.panes[0].is_miller_split(), "second Left closes split back to unsplit Details");
+    assert_eq!(s.panes[0].view_mode, model::ViewMode::Details);
+    assert_eq!(s.panes[0].loc, Location::Mock(Vec::new()));
+    assert!(s.panes[0].selected.contains("Projects"));
+
+    // Plain Right on a file in Details does not split.
+    reset_details(&mut s, "readme.txt");
+    assert!(!key(&mut s, 0, &KeyEvent { key: Key::Right, mods: plain }, &mut tx));
+    assert!(!s.panes[0].is_miller_split());
+
+    // Sideways views (List/Cards/Grid) keep horizontal stepping on plain Right and do not split.
+    reset_details(&mut s, "Projects");
+    s.panes[0].view_mode = model::ViewMode::List;
+    s.views[0].flow.set(lasso::Flow { per_line: 1, rows: false, ..Default::default() });
+    assert!(key(&mut s, 0, &KeyEvent { key: Key::Right, mods: plain }, &mut tx));
+    assert!(!s.panes[0].is_miller_split());
+    assert_eq!(s.panes[0].cursor.as_deref(), Some("readme.txt"));
+
+    // 2. Details with expandable_folders = false, side_columns = false: plain Right does NOT split.
+    s.settings.expandable_folders = false;
+    s.settings.side_columns = false;
+    reset_details(&mut s, "Projects");
+    assert!(!key(&mut s, 0, &KeyEvent { key: Key::Right, mods: plain }, &mut tx));
+    assert!(!s.panes[0].is_miller_split());
+
+    // 3. Details with expandable_folders = true, side_columns = true:
+    // plain Right expands inline (no split), while Alt+Right opens the side column.
+    s.settings.expandable_folders = true;
+    s.settings.side_columns = true;
+    reset_details(&mut s, "Projects");
+    expand::rebuild_pane(&mut s, 0);
+    assert!(key(&mut s, 0, &KeyEvent { key: Key::Right, mods: plain }, &mut tx));
+    assert!(!s.panes[0].is_miller_split(), "plain Right expands inline when expandable_folders is on");
+    assert!(s.panes[0].expand.expanded.contains("Projects"));
+
+    assert!(key(&mut s, 0, &KeyEvent { key: Key::Right, mods: alt }, &mut tx));
+    assert!(s.panes[0].is_miller_split(), "Alt+Right still opens side column when expandable_folders is on");
+    assert_eq!(s.panes[0].miller.cols[1].loc, Location::Mock(vec!["Projects".into()]));
 }
