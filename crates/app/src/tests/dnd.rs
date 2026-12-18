@@ -309,37 +309,37 @@ fn the_wheel_scrolls_the_tree_under_a_drag() {
     use rune::DragOperation as Op;
     let mut scene = DropScene::new("tree-wheel", 60);
     let dados = scene.a.parent().unwrap().to_path_buf();
-    let (r10, r13) = (scene.tree_row(&dados.join("Pasta 10")), scene.tree_row(&dados.join("Pasta 13")));
-    let at = scene.on_tree(&r10);
+    let (r06, r09) = (scene.tree_row(&dados.join("Pasta 06")), scene.tree_row(&dados.join("Pasta 09")));
+    let at = scene.on_tree(&r06);
     let files = vec![scene.a.join("nota.txt")];
     scene.start(&files, at);
-    assert_eq!(scene.offer().1.map(|d| d.1).as_deref(), Some("Pasta 10"));
-    let before = scene.rect(&r10)[1];
+    assert_eq!(scene.offer().1.map(|d| d.1).as_deref(), Some("Pasta 06"));
+    let before = scene.rect(&r06)[1];
 
     // A notch toward the user: three rows down, the pointer held still.
     scene.read(|s| s.outbox.send(Msg::DragWheel { delta: -120 }).unwrap());
     scene.frames();
-    assert_eq!(scene.rect(&r10)[1], before - 3.0 * ROW_H, "the tree scrolled three rows");
-    assert_eq!(scene.read(|s| s.drop_row.clone()), None, "Pasta 10 isn't lit any more");
-    // Let go there: the files go to Pasta 13, under the pointer now.
+    assert_eq!(scene.rect(&r06)[1], before - 3.0 * ROW_H, "the tree scrolled three rows");
+    assert_eq!(scene.read(|s| s.drop_row.clone()), None, "Pasta 06 isn't lit any more");
+    // Let go there: the files go to Pasta 09, under the pointer now.
     scene.rt.drop_files_with(files.clone(), Some(at), Mods::default(), both(), Some(Op::Move));
     // Rune holds a drop on a view that just changed until it's drawn again.
     scene.rt.frame(1.0 / 60.0);
     scene.rt.frame(1.0 / 60.0);
     assert!(scene.transfer_ends_well(), "the move ends well");
-    assert!(dados.join("Pasta 13").join("nota.txt").exists(), "moved into Pasta 13");
+    assert!(dados.join("Pasta 09").join("nota.txt").exists(), "moved into Pasta 09");
 
-    // Another drag, scrolled the same way: its next move lights Pasta 16 and names it.
+    // Another drag, scrolled the same way: its next move lights Pasta 12 and names it.
     let files = vec![scene.a.join("outra.txt")];
     scene.frames();
-    let at = scene.on_tree(&r13);
+    let at = scene.on_tree(&r09);
     scene.start(&files, at);
     scene.read(|s| s.outbox.send(Msg::DragWheel { delta: -120 }).unwrap());
     scene.frames();
     scene.drag_to(at);
-    let key16 = scene.tree_row(&dados.join("Pasta 16")).trim_start_matches("t:").to_string();
-    assert_eq!(scene.read(|s| s.drop_row.clone()), Some(DropRow::Tree(0, key16)), "the row under the pointer is lit");
-    assert_eq!(scene.offer().1.map(|d| d.1).as_deref(), Some("Pasta 16"), "and named");
+    let key12 = scene.tree_row(&dados.join("Pasta 12")).trim_start_matches("t:").to_string();
+    assert_eq!(scene.read(|s| s.drop_row.clone()), Some(DropRow::Tree(0, key12)), "the row under the pointer is lit");
+    assert_eq!(scene.offer().1.map(|d| d.1).as_deref(), Some("Pasta 12"), "and named");
     scene.rt.drag_files_leave();
 }
 

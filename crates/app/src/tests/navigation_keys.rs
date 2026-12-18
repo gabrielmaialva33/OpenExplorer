@@ -546,7 +546,7 @@ fn search_keys_view_keys_and_middle_clicks_on_screen() {
     rt.update(|s, _| shown = Some(s.panes[1].loc.clone()));
     assert_eq!(shown, Some(Location::Local(home.clone())), "the tab in view stays");
     // A folder of the tree, whichever its row: the folder that row goes to.
-    let tree_row = rt.elements().into_iter().find(|e| !e.exiting && e.key.as_deref().is_some_and(|k| k.starts_with("t:")) && e.rect[0] > 700.0).and_then(|e| e.key.clone()).expect("a row of the right pane's tree");
+    let tree_row = rt.elements().into_iter().find(|e| !e.exiting && e.key.as_deref().is_some_and(|k| k.starts_with("t:") && !k.starts_with("t:sec:") && !k.starts_with("t:div:")) && e.rect[0] > 700.0).and_then(|e| e.key.clone()).expect("a row of the right pane's tree");
     let mut goes_to = None;
     rt.update(|s, _| {
         goes_to = tree::lines(s, 1).into_iter().find_map(|line| match &line {

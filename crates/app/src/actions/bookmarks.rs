@@ -122,8 +122,14 @@ pub fn pin_folder(s: &mut State, loc: &Location) {
         .bookmarks
         .pin(label.clone(), target, crate::tree_bookmarks::now_ms())
     {
-        crate::tree_bookmarks::PinOutcome::Pinned(_) => {
+        crate::tree_bookmarks::PinOutcome::Pinned(id) => {
             save_bookmarks_if_persistent(s);
+            if !s.settings.sidebar.places_order.is_empty() {
+                let pin_key = format!("pin:{id}");
+                s.settings.sidebar.places_order.retain(|k| k != &pin_key);
+                s.settings.sidebar.places_order.insert(0, pin_key);
+                s.settings.save();
+            }
             s.tree.version += 1;
             s.status = tr!("actions.pinned_name", name = &label);
         }
@@ -148,6 +154,11 @@ pub fn unpin_folder(s: &mut State, id: &str) {
     if s.bookmarks.unpin(id) {
         s.missing_bookmarks.remove(id);
         save_bookmarks_if_persistent(s);
+        let pin_key = format!("pin:{id}");
+        if s.settings.sidebar.places_order.iter().any(|k| k == &pin_key) {
+            s.settings.sidebar.places_order.retain(|k| k != &pin_key);
+            s.settings.save();
+        }
         s.tree.version += 1;
         s.status = tr!("actions.unpinned_name", name = &label);
     }

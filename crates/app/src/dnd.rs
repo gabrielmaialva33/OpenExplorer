@@ -375,7 +375,7 @@ pub(crate) fn drop_map(s: &State, from: usize, ids: &[String]) -> DropMap {
                             tree::Line::Node { node, .. } => match &node.id {
                                 // Rede, which lists the computers.
                                 tree::NodeId::Network => Spot::Refused(Some(format!("{}.", t!("main.drop_in_one_of_the")))),
-                                tree::NodeId::PinnedGroup | tree::NodeId::RecentGroup | tree::NodeId::Recent(_) => Spot::Refused(None),
+                                tree::NodeId::CloudsGroup | tree::NodeId::RecentGroup | tree::NodeId::Recent(_) => Spot::Refused(None),
                                 tree::NodeId::Pinned(_) => match &node.to {
                                     Some(to) if actions::editable(to) => spot(to),
                                     _ => Spot::Refused(None),

@@ -136,6 +136,8 @@ acts! {
         #[allow(dead_code)]
         NewFromTemplate,
         CustomizeMenu,
+        HideSection,
+        CustomizeSidebar,
     }
 }
 
@@ -189,6 +191,8 @@ impl Act {
             Act::Refresh => t!("actions.refresh"),
             Act::NewFromTemplate => t!("ui.new"),
             Act::CustomizeMenu => t!("ui.customize_menu"),
+            Act::HideSection => t!("sidebar.hide_section"),
+            Act::CustomizeSidebar => t!("sidebar.customize_ellipsis"),
         }
     }
 }

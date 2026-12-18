@@ -536,6 +536,21 @@ fn pane_actions(s: &State, k: &Kit, p: usize, layer: &mut Vec<El>) -> El {
         .on_press(move |s: &mut State| {
             s.active = p;
             s.show_tree[p] = !s.show_tree[p];
+            if !s.show_tree[p] {
+                if s.sidebar_customize.as_ref().is_some_and(|c| c.pane == p) {
+                    s.sidebar_customize = None;
+                    s.section_drag = None;
+                }
+                if s.sidebar_section_menu.as_ref().is_some_and(|(pane, _, _)| *pane == p) {
+                    s.sidebar_section_menu = None;
+                }
+                if s.place_drag.as_ref().is_some_and(|d| d.pane == p) {
+                    s.place_drag = None;
+                }
+                if s.sidebar_section_drag.as_ref().is_some_and(|d| d.pane == p) {
+                    s.sidebar_section_drag = None;
+                }
+            }
         })
         .child(icon(&icons::TOGGLE_TREE, 15.0).color(if tree_on { k.c.text_base } else { k.c.icon_muted }));
 

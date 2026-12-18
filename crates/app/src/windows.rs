@@ -203,6 +203,12 @@ impl State {
             menu_extract_disabled_reason: None,
             shell_new_templates: Vec::new(),
             tree_menu: None,
+            sidebar_customize: None,
+            sidebar_section_menu: None,
+            place_drag: None,
+            section_drag: None,
+            sidebar_section_drag: None,
+            sidebar_drag_rects: HashMap::new(),
             renamed: Vec::new(),
             lasso: None,
             views: Default::default(),
@@ -513,6 +519,19 @@ impl State {
         }
         if self.tree_menu.as_ref().is_some_and(|m| m.0 == p) {
             self.tree_menu = None;
+        }
+        if self.sidebar_customize.as_ref().is_some_and(|c| c.pane == p) {
+            self.sidebar_customize = None;
+            self.section_drag = None;
+        }
+        if self.sidebar_section_menu.as_ref().is_some_and(|(sp, _, _)| *sp == p) {
+            self.sidebar_section_menu = None;
+        }
+        if self.place_drag.as_ref().is_some_and(|d| d.pane == p) {
+            self.place_drag = None;
+        }
+        if self.sidebar_section_drag.as_ref().is_some_and(|d| d.pane == p) {
+            self.sidebar_section_drag = None;
         }
         if self.address_menu.as_ref().is_some_and(|(ap, _)| *ap == p) {
             self.address_menu = None;
@@ -1079,15 +1098,34 @@ pub(crate) fn picker_window_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bo
             refresh_with_scroll(s, PICKER_PANE, tx);
             true
         }
-        // A menu of the view mode or of the search's scope closes first.
-        Key::Escape if s.view_mode_menu.is_some() || s.pane_new_menu.is_some() || s.pane_sort_menu.is_some() || s.search_scope_menu.is_some() => {
+        // A menu of the view mode, sidebar customize, or search scope closes first.
+        Key::Escape
+            if s.view_mode_menu.is_some()
+                || s.pane_new_menu.is_some()
+                || s.pane_sort_menu.is_some()
+                || s.search_scope_menu.is_some()
+                || s.sidebar_customize.is_some()
+                || s.sidebar_section_menu.is_some() =>
+        {
             s.view_mode_menu = None;
             s.pane_new_menu = None;
             s.pane_sort_menu = None;
             s.search_scope_menu = None;
+            s.sidebar_customize = None;
+            s.sidebar_section_menu = None;
+            s.section_drag = None;
             true
         }
-        Key::Escape if s.dialog.is_none() && s.menu.is_none() && s.tree_menu.is_none() && s.address_menu.is_none() && s.address_field_menu.is_none() && s.renaming.is_none() => {
+        Key::Escape
+            if s.dialog.is_none()
+                && s.menu.is_none()
+                && s.tree_menu.is_none()
+                && s.sidebar_customize.is_none()
+                && s.sidebar_section_menu.is_none()
+                && s.address_menu.is_none()
+                && s.address_field_menu.is_none()
+                && s.renaming.is_none() =>
+        {
             crate::sync::browse_close(s);
             true
         }

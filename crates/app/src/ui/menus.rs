@@ -212,6 +212,9 @@ pub(crate) fn address_field_context(s: &State, k: &Kit, picker: bool, layer: &mu
 /// starts from an [`Act`] (see there before adding one).
 pub(crate) fn tree_context(s: &State, k: &Kit, picker: bool, layer: &mut Vec<El>) -> El {
     let anchor = el().key("tree-menu-anchor").size(0.0, 0.0);
+    if let Some((p, section, at)) = s.sidebar_section_menu.filter(|m| (m.0 == layout::PICKER_PANE) == picker) {
+        return crate::sidebar::section_context_menu(s, k, p, section, at, layer);
+    }
     let Some((p, node, open, empty, at)) = s.tree_menu.clone().filter(|m| (m.0 == layout::PICKER_PANE) == picker) else { return anchor };
 
     let act_item = |act: Act| MenuItem::new(act.label());
@@ -268,11 +271,15 @@ pub(crate) fn tree_context(s: &State, k: &Kit, picker: bool, layer: &mut Vec<El>
     };
 
     match &node.id {
-        crate::tree::NodeId::PinnedGroup => {
-            return spaced(context_menu("tree-menu", anchor, Some(at)))
+        crate::tree::NodeId::CloudsGroup => {
+            return spaced(menu_at("tree-menu", anchor, at, |s, _| s.tree_menu = None))
                 .min_width(210.0)
                 .item(expand_item)
-                .on_close(|s: &mut State| s.tree_menu = None)
+                .separator()
+                .item(act_item(Act::CustomizeSidebar).icon(&icons::M_SLIDERS).on_select(move |s: &mut State| {
+                    close_menus(s);
+                    crate::sidebar::open_customize(s, p);
+                }))
                 .build(&menu_kit(k), layer);
         }
         crate::tree::NodeId::RecentGroup => {
@@ -471,12 +478,16 @@ pub(crate) fn tree_context(s: &State, k: &Kit, picker: bool, layer: &mut Vec<El>
         .item(del_item)
         .item(ren_item)
         .separator()
-        .item(new_folder_item)
-        .item(new_file_item);
+        .item(new_folder_item);
+    if !picker {
+        menu = menu.item(new_file_item);
+    }
     if let Some(crypt_item) = crypt_item {
         menu = menu.item(crypt_item);
     }
-    menu = append_local_os_items(menu, &loc);
+    if !picker {
+        menu = append_local_os_items(menu, &loc);
+    }
     if let Some(drives_item) = drives_item {
         menu = menu.separator().item(drives_item);
     }

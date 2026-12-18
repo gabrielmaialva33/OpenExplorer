@@ -135,6 +135,7 @@ fn parity(a: Act) -> Parity {
         Act::Refresh => GuiOnly("reloads the active pane on screen"),
         Act::NewFromTemplate => GuiOnly("creates a file from an OS-registered desktop template with inline rename; the CLI creates files with `touch` or `copy`"),
         Act::CustomizeMenu => GuiOnly("opens the Options dialog to customize the right-click context menu"),
+        Act::HideSection | Act::CustomizeSidebar => GuiOnly("customizes sidebar sections and display options in the window"),
     }
 }
 

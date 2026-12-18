@@ -1482,6 +1482,10 @@ pub fn picker_window_view(s: &State, cx: &mut rune::Cx<State>) -> El {
     let titlebar = rune_kit::WindowTitlebar::from_insets(cx.chrome_insets()).key("picker-titlebar").leading_padding(12.0).fill(k.c.page).leading(title).build(&k);
 
     let mut layer = Vec::new();
+    if crate::sidebar::has_sidebar_overlay(s) {
+        let (w, h) = cx.window_size();
+        crate::sidebar::floating_layers(s, &k, true, [w, h], &mut layer);
+    }
     let menu = ui::context(s, &k, true, &mut layer);
     let tree_menu = ui::tree_context(s, &k, true, &mut layer);
     let address_menu = ui::address_context(s, &k, true, &mut layer);

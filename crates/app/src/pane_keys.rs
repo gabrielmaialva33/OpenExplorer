@@ -52,7 +52,7 @@ pub(crate) fn main_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> boo
     }
     // A menu or a question showing acts on the pane under it: its keys come first.
     let covered = s.dialog.is_some() || s.compare.is_some() || s.preview.is_some() || s.licenses.is_some() || s.quit_asked
-        || s.menu.is_some() || s.tree_menu.is_some() || s.address_menu.is_some() || s.address_field_menu.is_some()
+        || s.menu.is_some() || s.tree_menu.is_some() || s.sidebar_section_menu.is_some() || s.address_menu.is_some() || s.address_field_menu.is_some()
         || s.popup.is_some() || s.transfer_menu.is_some() || s.more_menu_open || s.tab_menu.is_some()
         // A tab's name being typed keeps every key.
         || s.tab_rename.is_some();

@@ -285,6 +285,13 @@ pub(crate) fn set_main_tab(s: &mut State, tab: MainTab) {
     s.pane_new_menu = None;
     s.pane_sort_menu = None;
     s.search_scope_menu = None;
+    if tab != MainTab::Explore {
+        s.sidebar_customize = None;
+        s.sidebar_section_menu = None;
+        s.place_drag = None;
+        s.section_drag = None;
+        s.sidebar_section_drag = None;
+    }
     if tab == MainTab::Accounts {
         ensure_all_quotas(s);
     }
@@ -302,6 +309,11 @@ pub(crate) fn set_pane_layout(s: &mut State, layout: settings::PaneLayout) {
     s.search_scope_menu = None;
     s.menu = None;
     s.tree_menu = None;
+    s.sidebar_customize = None;
+    s.sidebar_section_menu = None;
+    s.place_drag = None;
+    s.section_drag = None;
+    s.sidebar_section_drag = None;
     s.address_menu = None;
     s.tab_menu = None;
     s.address_field_menu = None;

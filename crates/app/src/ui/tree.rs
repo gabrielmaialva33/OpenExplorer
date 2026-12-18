@@ -7,19 +7,44 @@ use super::*;
 /// (which opens and closes it), icon and name (a click opens the folder; a double click opens
 /// or closes the node, as in Explorer). The row the keyboard is on shows a ring while the tree
 /// has focus.
-fn tree_line(s: &State, k: &Kit, p: usize, line: &crate::tree::Line) -> El {
+fn tree_line(s: &State, k: &Kit, p: usize, line: &crate::tree::Line, places_keys: &[String]) -> El {
     use crate::tree::Line;
     let indent = |depth: usize| 4.0 + depth as f32 * 16.0;
+    let animated = s.settings.selection_animated();
+    let fade = |e: El| {
+        if animated {
+            e.transition(rune::Transition::opacity())
+                .transition_motion(rune::Curve::tween(0.11, rune::Easing::EASE_OUT), rune::Curve::tween(0.08, rune::Easing::EASE_IN))
+        } else {
+            e
+        }
+    };
     let (depth, node, open, empty, on) = match line {
-        Line::Heading(label) => return heading(k, label).key(format!("t:{}", line.key())),
+        Line::Section { section, label, count, collapsed, show_customize, primary_customize, divider } => {
+            return crate::sidebar::section_header_row(s, k, p, *section, label, *count, *collapsed, *show_customize, *primary_customize, *divider);
+        }
+        Line::Divider { key } => {
+            return fade(
+                row()
+                    .key(format!("t:{key}"))
+                    .w(tree_shown_w(s, p))
+                    .sticky_left(0.0)
+                    .h(crate::tree::SECTION_DIVIDER_H)
+                    .px(10.0)
+                    .center_y()
+                    .child(el().w_full().h(1.0).fill(k.c.border_weak)),
+            );
+        }
         Line::Note { depth, text: note, .. } => {
-            return row()
-                .key(format!("t:{}", line.key()))
-                .w_full()
-                .h(ROW_H)
-                .pl(indent(*depth) + 22.0)
-                .center_y()
-                .child(text(note.clone()).font(k.ty.text_xsmall).color(k.c.text_faint).truncate().shrink().min_w(0.0).help_when_truncated(note.clone()));
+            return fade(
+                row()
+                    .key(format!("t:{}", line.key()))
+                    .w_full()
+                    .h(ROW_H)
+                    .pl(indent(*depth) + 22.0)
+                    .center_y()
+                    .child(text(note.clone()).font(k.ty.text_xsmall).color(k.c.text_faint).truncate().shrink().min_w(0.0).help_when_truncated(note.clone())),
+            );
         }
         Line::Node { depth, node, open, empty, on, .. } => (*depth, node, *open, *empty, *on),
     };
@@ -141,8 +166,8 @@ fn tree_line(s: &State, k: &Kit, p: usize, line: &crate::tree::Line) -> El {
             });
             icon(glyph, 16.0).color(if is_missing { k.c.text_faint } else { k.c.icon_muted })
         }
-        crate::tree::NodeId::PinnedGroup | crate::tree::NodeId::RecentGroup => {
-            icon(node.fallback, 15.0).color(k.c.icon_muted)
+        crate::tree::NodeId::CloudsGroup | crate::tree::NodeId::RecentGroup => {
+            icon(node.fallback, 15.0).color(if matches!(node.id, crate::tree::NodeId::CloudsGroup) { k.c.text_accent } else { k.c.icon_muted })
         }
         _ => shell_icon(s, node.icon.as_ref(), node.fallback, 16.0),
     };
@@ -201,10 +226,41 @@ fn tree_line(s: &State, k: &Kit, p: usize, line: &crate::tree::Line) -> El {
         .on_secondary_press(move |s: &mut State, at: rune::PointerPress, _: &mut Tx| {
             s.active = p;
             crate::tree::set_cursor(s, p, ctx_here.clone());
+            s.sidebar_section_menu = None;
             s.tree_menu = Some((p, (*ctx_node).clone(), open, empty, at));
         });
+    let place_info = crate::sidebar::place_item_key(&node.id).and_then(|key| places_keys.iter().position(|k| k == &key).map(|idx| (key, idx)));
+    let active_place_drag = s.place_drag.as_ref().filter(|d| d.pane == p && d.moved);
+    let mut base = base;
+    if let Some((drag_key, idx)) = &place_info {
+        let layout_key = drag_key.clone();
+        let drag_key_cb = drag_key.clone();
+        let drag_label = node.label.clone();
+        let drag_icon = node.icon.clone();
+        let drag_fallback = node.fallback;
+        let idx = *idx;
+        base = base
+            .on_layout_tx(move |s: &mut State, r: [f32; 4], tx: &mut Tx| {
+                s.sidebar_drag_rects.insert((p, layout_key.clone()), r);
+                tx.live_only();
+            })
+            .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
+                crate::sidebar::place_drag_handler(s, p, drag_key_cb.clone(), drag_label.clone(), drag_icon.clone(), drag_fallback, is_pinned, idx, d, tx);
+            });
+        if active_place_drag.is_some_and(|d| d.key == *drag_key) {
+            base = base.opacity(0.0).cursor(Cursor::Grabbing);
+        } else if let Some(d) = active_place_drag {
+            let slide = crate::sidebar::drag_slide(d.from_index, d.dest_index, idx, ROW_H);
+            base = base.offset(0.0, slide).animated_changes().motion(crate::anim::ui_spring());
+        }
+    }
     let item = base.w_full().h(line.height()).pl(indent(depth)).pr(6.0).gap(4.0).center_y();
+    let item = if active_place_drag.is_none() { fade(item) } else { item };
+    let is_clouds = matches!(node.id, crate::tree::NodeId::CloudsGroup);
+    let is_recent_group = matches!(node.id, crate::tree::NodeId::RecentGroup);
+    let has_trailing = is_pinned || is_clouds || (is_recent_group && !open);
     let name = text(node.label.clone()).font(k.ty.text_small).color(if is_missing { k.c.text_faint } else { k.c.text_base });
+    let name = if has_trailing { name.truncate().grow(1.0).min_w(0.0) } else { name };
     let inner = row().gap(6.0).center_y().child(row_icon);
     let inner = match tree_meter(s, &node.id) {
         // A disk's free space, or a cloud account's quota, in a bar under its name, as
@@ -217,14 +273,40 @@ fn tree_line(s: &State, k: &Kit, p: usize, line: &crate::tree::Line) -> El {
             let label = col().grow(1.0).min_w(0.0).gap(2.0).child(name).child(bar);
             inner.grow(1.0).min_w(0.0).child(if help.is_empty() { label } else { label.help(help) })
         }
+        None if has_trailing => inner.grow(1.0).min_w(0.0).child(name),
         None => inner.child(name),
     };
     let inner = if is_pinned {
         inner.child(icon(&icons::M_PIN, 12.0).color(if is_missing { k.c.text_faint } else { k.c.icon_faint }))
+    } else if is_clouds {
+        let mut row_with_badges = inner;
+        if !open {
+            let glyphs = crate::sidebar::clouds_preview_icons(s);
+            if !glyphs.is_empty() {
+                let mut micro = row().gap(2.0).center_y();
+                for g in glyphs {
+                    micro = micro.child(icon(g, 11.0));
+                }
+                row_with_badges = row_with_badges.child(micro);
+            }
+        }
+        let count = s.accounts.len() + s.servers.list.iter().filter(|sv| !crate::servers::is_encrypted(sv)).count();
+        row_with_badges.child(crate::sidebar::compact_count_badge(k, count))
+    } else if is_recent_group && !open {
+        inner.child(crate::sidebar::compact_count_badge(k, s.bookmarks.displayed_recent().len()))
     } else {
         inner
     };
-    item.child(arrow).child(inner)
+    if has_trailing {
+        let content_w = (tree_shown_w(s, p) - indent(depth) - 6.0).max(40.0);
+        let mut hdr = row().w(content_w).gap(4.0).center_y().child(arrow).child(inner);
+        if is_clouds {
+            hdr = hdr.key(format!("sb-clouds-hdr-{p}"));
+        }
+        item.child(hdr)
+    } else {
+        item.child(arrow).child(inner)
+    }
 }
 
 /// A selected row's fill, in the list and the tree alike.
@@ -237,7 +319,7 @@ const TREE_BAR_W: f32 = 124.0;
 const TREE_BAR_MIN_W: f32 = 12.0;
 
 /// How wide pane `p`'s tree shows its rows, short of the scroll bar's gutter.
-fn tree_shown_w(s: &State, p: usize) -> f32 {
+pub(crate) fn tree_shown_w(s: &State, p: usize) -> f32 {
     s.layout.tree[p] - crate::scrollbars::GUTTER - 1.0
 }
 
@@ -280,12 +362,12 @@ pub(crate) fn capacity_bar(k: &Kit, used: Option<f32>, height: f32) -> El {
 pub(crate) fn tree_meter(s: &State, id: &crate::tree::NodeId) -> Option<(Option<f32>, String)> {
     use crate::tree::NodeId;
     match id {
-        NodeId::Disk(d) => Some(match s.disk_space.get(d) {
+        NodeId::Disk(d) if s.settings.sidebar.local_drive_bars => Some(match s.disk_space.get(d) {
             Some(sp) => (Some(sp.used()), tr!("common.free_free_of_total", free = format_size(sp.free), total = whole_size(sp.total))),
             None => (None, String::new()),
         }),
-        NodeId::Account(email) => quota_meter(drive_quota(s, email)),
-        NodeId::Server(id, path) if path.is_empty() => {
+        NodeId::Account(email) if s.settings.sidebar.cloud_account_bars => quota_meter(drive_quota(s, email)),
+        NodeId::Server(id, path) if path.is_empty() && s.settings.sidebar.cloud_account_bars => {
             let sv = s.servers.list.iter().find(|sv| &sv.id == id && !crate::servers::is_encrypted(sv))?;
             quota_meter(server_quota(s, sv))
         }
@@ -303,10 +385,6 @@ fn quota_meter(q: HubQuota) -> Option<(Option<f32>, String)> {
     }
 }
 
-fn heading(k: &Kit, label: &str) -> El {
-    row().w_full().h(crate::tree::HEADING_H).px(10.0).pt(6.0).center_y().child(text(label.to_string()).font(k.ty.text_xsmall).color(k.c.text_faint))
-}
-
 /// The scroll view of pane `p`'s tree, which `poll` scrolls to the folder shown.
 pub(crate) fn tree_key(p: usize) -> String {
     format!("tree-scroll-{p}")
@@ -318,13 +396,18 @@ fn tree_content_width(lines: &[crate::tree::Line]) -> f32 {
     let mut widest: f32 = 0.0;
     for line in lines {
         let w = match line {
-            crate::tree::Line::Heading(h) => 20.0 + h.chars().count() as f32 * 7.2,
+            crate::tree::Line::Section { .. } | crate::tree::Line::Divider { .. } => 0.0,
             crate::tree::Line::Note { depth, text, .. } => {
                 4.0 + (*depth as f32) * 16.0 + 22.0 + text.chars().count() as f32 * 7.0 + 16.0
             }
-            crate::tree::Line::Node { depth, node, .. } => {
-                let badge = if matches!(node.id, crate::tree::NodeId::Pinned(_)) { 18.0 } else { 0.0 };
-                4.0 + (*depth as f32) * 16.0 + 16.0 + 4.0 + 16.0 + 6.0 + node.label.chars().count() as f32 * 8.0 + badge + 20.0
+            crate::tree::Line::Node { depth, node, open, .. } => {
+                let collapsed_badge_row = matches!(node.id, crate::tree::NodeId::Pinned(_) | crate::tree::NodeId::CloudsGroup)
+                    || (matches!(node.id, crate::tree::NodeId::RecentGroup) && !*open);
+                if collapsed_badge_row {
+                    0.0
+                } else {
+                    4.0 + (*depth as f32) * 16.0 + 16.0 + 4.0 + 16.0 + 6.0 + node.label.chars().count() as f32 * 8.0 + 20.0
+                }
             }
         };
         if w > widest {
@@ -362,26 +445,76 @@ pub(crate) fn tree_view(s: &State, k: &Kit, p: usize, wrap: impl FnOnce(El) -> E
     // A point short of it, so no rounding at a fractional scale makes a sideways bar.
     let min_w = tree_content_width(&lines).max(tree_shown_w(s, p));
     let (keys, kit, n) = (lines.clone(), k.clone(), lines.len());
+    let places_keys: std::rc::Rc<Vec<String>> = std::rc::Rc::new(
+        lines
+            .iter()
+            .filter_map(|l| match l {
+                crate::tree::Line::Node { node, .. } => crate::sidebar::place_item_key(&node.id),
+                _ => None,
+            })
+            .collect(),
+    );
     let heights: Vec<f32> = lines.iter().map(crate::tree::Line::height).collect();
     // Screen readers say a folder's place among its siblings ("2 of 3"), not among every row.
     let places = crate::tree::set_positions(&lines);
     let mut missing: Vec<String> = s.missing_bookmarks.iter().cloned().collect();
     missing.sort();
-    let rows = col()
+    let animated = s.settings.selection_animated();
+    let growth = if animated {
+        GrowthSpec { spring: crate::anim::ui_spring(), ..GrowthSpec::default() }
+    } else {
+        GrowthSpec { spring: rune::Spring::NONE, ..GrowthSpec::default() }
+    };
+    let mut rows = col()
         .key("tree")
         .w_full()
         .min_w(min_w)
         .pb(6.0)
-        .growth(GrowthSpec::default())
-        .virtual_rows(n, ROW_H, move |_: &State, i| Cow::Owned(format!("t:{}", keys[i].key())), move |s: &State, i| tree_line(s, &kit, p, &lines[i]))
+        .growth(growth)
+        .virtual_rows(
+            n,
+            ROW_H,
+            move |_: &State, i| Cow::Owned(format!("t:{}", keys[i].key())),
+            move |s: &State, i| {
+                let mut row_el = tree_line(s, &kit, p, &lines[i], &places_keys);
+                if let Some(d) = s.sidebar_section_drag.as_ref().filter(|d| d.pane == p && d.moved)
+                    && d.target_vis_idx >= d.visible_sections.len()
+                    && !(d.target_vis_idx == d.from_vis_idx || d.target_vis_idx == d.from_vis_idx + 1)
+                    && d.last_section_end_key.as_deref() == Some(lines[i].key().as_str())
+                {
+                    row_el = row_el.child(crate::sidebar::drop_indicator_line(&kit, 8.0).absolute(0.0, lines[i].height() - 2.0));
+                }
+                row_el
+            },
+        )
         // A row with a bar under its name is taller than the others.
         .virtual_row_heights(move |_: &State, i| heights.get(i).copied())
         .virtual_row_set_pos(move |i| places.get(i).copied().flatten())
-        .virtual_rows_version((s.tree.version, s.panes[p].moves, s.accounts.len(), s.servers.list.len(), missing, crate::drop_row_of(s, p, false).map(str::to_string)));
+        .virtual_rows_version((
+            s.tree.version,
+            s.panes[p].moves,
+            s.accounts.len(),
+            s.servers.list.len(),
+            missing,
+            crate::drop_row_of(s, p, false).map(str::to_string),
+            s.place_drag.as_ref().filter(|d| d.pane == p && d.moved).map(|d| (d.key.clone(), d.dest_index)),
+            s.sidebar_section_drag.as_ref().filter(|d| d.pane == p && d.moved).map(|d| (d.section, d.target_vis_idx)),
+            s.sidebar_customize.as_ref().map(|c| c.pane == p),
+            s.sidebar_section_menu.as_ref().map(|m| (m.0 == p, m.1)),
+            (
+                s.settings.sidebar.local_drive_bars,
+                s.settings.sidebar.cloud_account_bars,
+                s.settings.sidebar.group_cloud_accounts,
+            ),
+        ));
+    if !animated {
+        rows = rows.instant_changes();
+    } else {
+        rows = rows.motion(crate::anim::ui_spring());
+    }
     let at = crate::tree::cursor(s, p).map(|c| format!("t:{c}")).unwrap_or_default();
-    // Opening or closing a node lands at once, as in Explorer, rather than sliding its rows.
     let key = tree_key(p);
-    let viewport = col()
+    let mut viewport = col()
         .key(key.clone())
         .role("tree")
         .label(t!("common.folders"))
@@ -403,11 +536,13 @@ pub(crate) fn tree_view(s: &State, k: &Kit, p: usize, wrap: impl FnOnce(El) -> E
             }
             crate::tree::key(s, p, ev, tx)
         })
-        .instant_changes()
         .w_full()
         .h_full()
         .scroll_xy()
         .child(rows);
+    if !animated {
+        viewport = viewport.instant_changes();
+    }
     // The bars sit in gutters of their own, so scrolled folder names clip cleanly before them.
     crate::scrollbars::xy_bars(k, &key, wrap(viewport), 0.0, ROW_H, s.waker.clone()).w_full().h_full()
 }

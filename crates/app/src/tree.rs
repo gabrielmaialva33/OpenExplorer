@@ -29,15 +29,15 @@ use crate::{Msg, State, background, drive_task, icons};
 /// Which node: also what its folders are kept by.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum NodeId {
-    Desktop,
+    /// A quick-access special folder in `Places` (Desktop, Documents, Downloads, etc.).
+    Place(PathBuf),
     Computer,
     /// Rede: the computers on the network (each a `Local` node, `\\servidor`).
     Network,
-    /// Unidades: the disks again, each with its free space, as Explorer's Storage group.
-    Drives,
-    /// A disk under Unidades: it goes there, but doesn't open in the tree (Este Computador's
-    /// does).
+    /// A disk under `Storage`: goes there, doesn't open in the tree (`This PC`'s does).
     Disk(PathBuf),
+    /// Collapsible `Clouds & Servers` drawer under `Storage`.
+    CloudsGroup,
     /// WSL's distributions, `\\wsl.localhost`.
     Linux,
     Local(PathBuf),
@@ -49,11 +49,9 @@ pub enum NodeId {
     Mock(Vec<String>),
     /// A server added, by id, and its folders from its root.
     Server(String, Vec<String>),
-    /// Top-level collapsible group for pinned folders.
-    PinnedGroup,
     /// A pinned folder entry by bookmark id.
     Pinned(String),
-    /// Top-level collapsible group for recent files.
+    /// Collapsible row for recently opened files.
     RecentGroup,
     /// A recent file entry by bookmark id.
     Recent(String),
@@ -63,18 +61,17 @@ impl NodeId {
     /// Its row's key, unique in a pane's tree.
     pub fn key(&self) -> String {
         match self {
-            NodeId::Desktop => "desktop".into(),
+            NodeId::Place(p) => format!("pl:{}", p.display()),
             NodeId::Computer => "computer".into(),
             NodeId::Network => "network".into(),
-            NodeId::Drives => "drives".into(),
             NodeId::Disk(p) => format!("dr:{}", p.display()),
+            NodeId::CloudsGroup => "clouds-group".into(),
             NodeId::Linux => "linux".into(),
             NodeId::Local(p) => format!("l:{}", p.display()),
             NodeId::Account(e) => format!("a:{e}"),
             NodeId::Drive(e, id) => format!("d:{e}:{id}"),
             NodeId::Mock(segs) => format!("m:{}", segs.join("/")),
             NodeId::Server(id, segs) => format!("s:{id}:{}", segs.join("/")),
-            NodeId::PinnedGroup => "pinned-group".into(),
             NodeId::Pinned(id) => format!("pin:{id}"),
             NodeId::RecentGroup => "recent-group".into(),
             NodeId::Recent(id) => format!("rec:{id}"),
@@ -110,7 +107,7 @@ pub struct Tree {
     /// Folders read so far, of the nodes whose folders aren't known without asking.
     kids: HashMap<NodeId, Kids>,
     /// Each pane's open nodes.
-    open: [HashSet<NodeId>; crate::layout::MAX_PANES],
+    pub(crate) open: [HashSet<NodeId>; crate::layout::MAX_PANES],
     /// Bumped on every change to what the trees show, so the view skips re-reading its rows.
     pub version: u64,
     /// Per pane: bring the node of the folder shown into view once it's in the tree.
@@ -131,10 +128,21 @@ pub struct Tree {
 
 /// A row of a pane's tree.
 pub enum Line {
-    Heading(&'static str),
+    Section {
+        section: crate::sidebar::SidebarSection,
+        label: &'static str,
+        count: usize,
+        collapsed: bool,
+        show_customize: bool,
+        primary_customize: bool,
+        divider: bool,
+    },
+    Divider {
+        key: String,
+    },
     Node {
-        /// Unique in the tree: a folder that shows twice (Downloads under Área de Trabalho and
-        /// under C: › Users › …) gets its id's key, then that key and `#2`.
+        /// Unique in the tree: a folder that shows twice (e.g. a disk under Storage and under
+        /// This PC) gets its id's key, then that key and `#2`.
         key: String,
         depth: usize,
         node: Box<Node>,
@@ -143,7 +151,7 @@ pub enum Line {
         empty: bool,
         /// The node of the folder the pane shows.
         on: bool,
-        /// A bar under its name (a disk under Unidades, an account whose service reports a
+        /// A bar under its name (a disk under Storage, an account whose service reports a
         /// quota): a taller row.
         meter: bool,
     },
@@ -154,8 +162,11 @@ pub enum Line {
 /// How tall a row with a bar under its name is, as Explorer's Storage rows.
 pub const METER_ROW_H: f32 = 30.0;
 
-/// How tall a group's heading is in the tree (Contas, Testes).
+/// How tall a section header row is in the tree (`Places`, `Storage`, `Tests`).
 pub const HEADING_H: f32 = 24.0;
+
+/// How tall a thin divider row is between unheaded sections.
+pub const SECTION_DIVIDER_H: f32 = 9.0;
 
 /// The line at `y` points down the tree's rows, which aren't all one height.
 pub fn line_at(lines: &[Line], y: f32) -> Option<&Line> {
@@ -170,26 +181,27 @@ impl Line {
     /// How tall the row is.
     pub fn height(&self) -> f32 {
         match self {
+            Line::Section { divider, .. } => HEADING_H + if *divider { SECTION_DIVIDER_H } else { 0.0 },
+            Line::Divider { .. } => SECTION_DIVIDER_H,
             Line::Node { meter: true, .. } => METER_ROW_H,
-            Line::Heading(_) => HEADING_H,
             _ => crate::ROW_H,
         }
     }
 
     pub fn key(&self) -> String {
         match self {
-            Line::Heading(h) => format!("h:{h}"),
+            Line::Section { section, .. } => format!("sec:{}", section.key()),
+            Line::Divider { key } => key.clone(),
             Line::Node { key, .. } | Line::Note { key, .. } => key.clone(),
         }
     }
 }
 
 impl Tree {
-    /// The nodes open from the start: Este Computador (once Área de Trabalho is expanded),
-    /// Unidades and each account. Área de Trabalho itself starts collapsed so each pane expands
-    /// it independently on demand.
+    /// `This PC` and `Clouds & Servers` start collapsed by default; connected accounts inside
+    /// `Clouds & Servers` start expanded so opening the drawer shows their spaces right away.
     pub fn new(accounts: impl IntoIterator<Item = String>) -> Tree {
-        let open: HashSet<NodeId> = [NodeId::Computer, NodeId::Drives].into_iter().chain(accounts.into_iter().map(NodeId::Account)).collect();
+        let open: HashSet<NodeId> = accounts.into_iter().map(NodeId::Account).collect();
         Tree { open: std::array::from_fn(|_| open.clone()), ..Tree::default() }
     }
 
@@ -300,24 +312,84 @@ pub fn account_key(s: &State, id: &NodeId) -> Option<String> {
 // ---------------------------------------------------------------------------------------------
 // Nodes
 
-fn desktop_node(places: &Places) -> Option<Node> {
-    let (path, name) = places.desktop.clone()?;
-    Some(Node { id: NodeId::Desktop, label: name, icon: Some(IconKey::Path(path.clone())), fallback: &icons::DESKTOP, to: Some(Location::Local(path)), opens: true })
+fn place_node(path: PathBuf, label: String, fallback: &'static Icon) -> Node {
+    Node {
+        id: NodeId::Place(path.clone()),
+        label,
+        icon: Some(IconKey::Path(path.clone())),
+        fallback,
+        to: Some(Location::Local(path)),
+        opens: false,
+    }
+}
+
+fn place_nodes(s: &State) -> Vec<Node> {
+    let fold = |p: &Path| -> String {
+        let normalized: PathBuf = p.components().collect();
+        let text = normalized.to_string_lossy();
+        if crate::ops::IGNORES_CASE { text.to_lowercase() } else { text.into_owned() }
+    };
+    let mut seen: HashSet<String> = s
+        .bookmarks
+        .pinned
+        .iter()
+        .filter_map(|pin| match &pin.target {
+            BookmarkLocation::Local { path } => Some(fold(path)),
+            _ => None,
+        })
+        .collect();
+    let mut out = Vec::new();
+    if let Some((path, label)) = &s.places.desktop
+        && seen.insert(fold(path))
+    {
+        out.push(place_node(path.clone(), label.clone(), &icons::DESKTOP));
+    }
+    for (path, label) in &s.places.user {
+        if seen.insert(fold(path)) {
+            out.push(place_node(path.clone(), label.clone(), &icons::FOLDER));
+        }
+    }
+    out
+}
+
+/// All `Places` entries (user-pinned folders and OS quick-access shortcuts) in the user's
+/// customized order (`SidebarConfig::places_order`).
+pub(crate) fn ordered_place_nodes(s: &State) -> Vec<(String, Node)> {
+    let os_places = place_nodes(s);
+    let mut items = Vec::with_capacity(s.bookmarks.pinned.len() + os_places.len());
+    for pin in &s.bookmarks.pinned {
+        let node = pinned_node(s, pin);
+        if let Some(key) = crate::sidebar::place_item_key(&node.id) {
+            items.push((key, node));
+        }
+    }
+    for node in os_places {
+        if let Some(key) = crate::sidebar::place_item_key(&node.id) {
+            items.push((key, node));
+        }
+    }
+    s.settings.sidebar.order_places(items)
 }
 
 fn computer_node() -> Node {
     Node { id: NodeId::Computer, label: t!("common.this_pc").into(), icon: Some(IconKey::Computer), fallback: &icons::COMPUTER, to: Some(Location::Computer), opens: true }
 }
 
-/// Unidades, whose press shows Este Computador's disks with their free space.
-fn drives_node() -> Node {
-    Node { id: NodeId::Drives, label: t!("tree.drives").into(), icon: None, fallback: &icons::DISK, to: Some(Location::Computer), opens: true }
-}
-
-/// A disk under Unidades, named as Explorer names it; its bar shows its free space.
+/// A disk under Storage, named as Explorer names it; its bar shows its free space.
 fn drives_disk_node(s: &State, path: &Path, kind: DriveKind) -> Node {
     let label = disk_name(s, path, kind);
     Node { id: NodeId::Disk(path.to_path_buf()), label, icon: Some(IconKey::Path(path.to_path_buf())), fallback: &icons::DISK, to: Some(Location::Local(path.to_path_buf())), opens: false }
+}
+
+fn clouds_group_node() -> Node {
+    Node {
+        id: NodeId::CloudsGroup,
+        label: t!("sidebar.clouds_and_servers").into(),
+        icon: None,
+        fallback: &icons::CLOUD,
+        to: None,
+        opens: true,
+    }
 }
 
 fn network_node() -> Node {
@@ -432,17 +504,6 @@ fn with_encrypted(list: &[openexplorer_remote::Server], nodes: Vec<Node>) -> Vec
         .collect()
 }
 
-fn pinned_group_node() -> Node {
-    Node {
-        id: NodeId::PinnedGroup,
-        label: t!("tree.pinned").into(),
-        icon: None,
-        fallback: &icons::M_PIN,
-        to: None,
-        opens: true,
-    }
-}
-
 fn recent_group_node() -> Node {
     Node {
         id: NodeId::RecentGroup,
@@ -537,7 +598,7 @@ fn bookmark_path_text(s: &State, target: &BookmarkLocation) -> String {
 
 pub fn node_path_text(s: &State, node: &Node) -> Option<String> {
     match &node.id {
-        NodeId::PinnedGroup | NodeId::RecentGroup | NodeId::Computer | NodeId::Network => None,
+        NodeId::CloudsGroup | NodeId::RecentGroup | NodeId::Computer | NodeId::Network => None,
         NodeId::Pinned(id) => s.bookmarks.pinned_by_id(id).map(|pin| bookmark_path_text(s, &pin.target)),
         NodeId::Recent(id) => s.bookmarks.recent_by_id(id).map(|rec| bookmark_path_text(s, &rec.target)),
         _ => node.to.as_ref().map(crate::address::text).filter(|text| !text.is_empty()),
@@ -596,13 +657,18 @@ fn sorted(mut nodes: Vec<Node>) -> Vec<Node> {
 fn kids_of<'a>(s: &'a State, node: &Node) -> Cow<'a, Kids> {
     Cow::Owned(match &node.id {
         NodeId::Computer => Kids::Ready(s.local_drives.iter().map(|(d, kind)| disk_node(s, d, *kind)).collect()),
-        NodeId::Drives => Kids::Ready(s.local_drives.iter().map(|(d, kind)| drives_disk_node(s, d, *kind)).collect()),
         NodeId::Linux => Kids::Ready(s.places.wsl.iter().map(|d| local_node(&s.places, share_path(WSL, d))).collect()),
         NodeId::Network if !s.tree.searched => Kids::Unknown,
         NodeId::Network => Kids::Ready(sorted(s.tree.servers.iter().map(|sv| server_node(sv)).collect())),
+        NodeId::CloudsGroup => {
+            let mut nodes: Vec<Node> = s.accounts.iter().map(|a| account_node(&a.email)).collect();
+            for sv in s.servers.list.iter().filter(|sv| !crate::servers::is_encrypted(sv)) {
+                nodes.push(remote_node(sv, Vec::new()));
+            }
+            Kids::Ready(nodes)
+        }
         NodeId::Account(email) => Kids::Ready([Space::MyDrive, Space::SharedDrives, Space::SharedWithMe, Space::Starred, Space::Recent, Space::Trash].into_iter().map(|sp| space_node(email, sp)).collect()),
         NodeId::Mock(segs) => Kids::Ready(sorted(s.mock.list(segs).into_iter().filter(|e| e.is_dir).map(|e| mock_node(segs.iter().cloned().chain([e.name]).collect())).collect())),
-        NodeId::PinnedGroup => Kids::Ready(s.bookmarks.pinned.iter().map(|pin| pinned_node(s, pin)).collect()),
         NodeId::RecentGroup => Kids::Ready(s.bookmarks.displayed_recent().iter().map(recent_node).collect()),
         id => return s.tree.kids.get(id).map_or(Cow::Owned(Kids::Unknown), Cow::Borrowed),
     })
@@ -617,17 +683,13 @@ fn load(s: &mut State, node: &Node) {
     let id = node.id.clone();
     // Folders read from disk or a server follow Exibir arquivos ocultos: an answer read with the
     // setting since changed is dropped (see `arrived`).
-    let hidden = matches!(node.id, NodeId::Desktop | NodeId::Local(_) | NodeId::Server(..)).then_some(s.settings.show_hidden);
+    let hidden = matches!(node.id, NodeId::Local(_) | NodeId::Server(..)).then_some(s.settings.show_hidden);
     let done = {
         let id = id.clone();
         move |result| Msg::TreeKids { id, hidden, result }
     };
     match (&node.id, node.to.clone()) {
         (NodeId::Network, _) => return search_network(s),
-        (NodeId::Desktop, _) => {
-            let (places, show_hidden) = (s.places.clone(), s.settings.show_hidden);
-            background(s, move |emit| emit(done(crate::catch_panic(t!("tree.read_the_desktop"), || Ok(desktop_kids(&places, show_hidden))))));
-        }
         (NodeId::Local(path), _) => {
             let (places, path, show_hidden) = (s.places.clone(), path.clone(), s.settings.show_hidden);
             background(s, move |emit| emit(done(crate::catch_panic(t!("tree.read_the_folders"), || local_kids(&places, &path, show_hidden)))));
@@ -733,33 +795,6 @@ fn extend_segs(path: &[String], name: &str) -> Vec<String> {
 
 fn extend(path: &[(String, String)], id: &str, name: &str) -> Vec<(String, String)> {
     path.iter().cloned().chain([(id.to_string(), name.to_string())]).collect()
-}
-
-/// Área de Trabalho's folders: the desktop's own (the user's and the shared one), the user's
-/// folders, the home folder and Este Computador, by name.
-fn desktop_kids(places: &Places, show_hidden: bool) -> Vec<Node> {
-    let mut seen = HashSet::new();
-    let mut nodes = Vec::new();
-    let on_desktop = places.desktop.iter().map(|(p, _)| p.clone()).chain(places.desktop_also.iter().cloned());
-    for dir in on_desktop {
-        for path in subfolders(&dir, show_hidden).unwrap_or_default() {
-            if seen.insert(path.clone()) {
-                nodes.push(local_node(places, path));
-            }
-        }
-    }
-    for (path, _) in &places.user {
-        if seen.insert(path.clone()) {
-            nodes.push(local_node(places, path.clone()));
-        }
-    }
-    nodes.extend(beside_computer(places));
-    sorted(nodes)
-}
-
-/// Este Computador, Rede and Linux (where WSL has distributions).
-fn beside_computer(places: &Places) -> Vec<Node> {
-    [computer_node(), network_node()].into_iter().chain((!places.wsl.is_empty()).then(linux_node)).collect()
 }
 
 fn local_kids(places: &Places, dir: &Path, show_hidden: bool) -> Result<Vec<Node>, String> {
@@ -974,14 +1009,9 @@ pub fn space_read(s: &mut State, disk: PathBuf, space: Option<crate::mounts::Dis
 
 /// Re-reads open local and server nodes in the tree after `show_hidden` changes.
 pub fn refresh_hidden(s: &mut State) {
-    s.tree.kids.retain(|id, _| !matches!(id, NodeId::Desktop | NodeId::Local(_) | NodeId::Server(..)));
+    s.tree.kids.retain(|id, _| !matches!(id, NodeId::Local(_) | NodeId::Server(..)));
     s.tree.version += 1;
     let opened: HashSet<NodeId> = s.tree.open.iter().flatten().cloned().collect();
-    if opened.contains(&NodeId::Desktop)
-        && let Some(d) = desktop_node(&s.places)
-    {
-        load(s, &d);
-    }
     for id in opened {
         match id {
             NodeId::Local(path) => {
@@ -1079,18 +1109,10 @@ fn opened(e: &Entry) -> &str {
 
 /// The arrow of `node`: opens it (reading its folders the first time) or closes it.
 pub fn toggle(s: &mut State, p: usize, node: &Node) {
-    match node.id {
-        NodeId::PinnedGroup => {
-            s.bookmarks.set_pinned_collapsed(!s.bookmarks.pinned_collapsed);
-            s.tree.version += 1;
-            return;
-        }
-        NodeId::RecentGroup => {
-            s.bookmarks.set_recent_collapsed(!s.bookmarks.recent_collapsed);
-            s.tree.version += 1;
-            return;
-        }
-        _ => {}
+    if node.id == NodeId::RecentGroup {
+        s.bookmarks.set_recent_collapsed(!s.bookmarks.recent_collapsed);
+        s.tree.version += 1;
+        return;
     }
     if !s.tree.open[p].remove(&node.id) {
         s.tree.open[p].insert(node.id.clone());
@@ -1104,24 +1126,27 @@ pub fn toggle(s: &mut State, p: usize, node: &Node) {
     s.tree.version += 1;
 }
 
-/// The nodes from the tree's top down to the one for `loc` (which may not be read yet). On the
-/// computer the shortest way wins: Downloads under Área de Trabalho rather than under
-/// Este Computador › C: › Users › ….
+/// The nodes from the tree's top down to the one for `loc` (which may not be read yet).
 fn chain(s: &State, loc: &Location) -> Vec<Node> {
     match loc {
         Location::Local(path) => local_chain(s, path),
-        Location::Computer => desktop_node(&s.places).into_iter().chain([computer_node()]).collect(),
+        Location::Computer => vec![computer_node()],
         Location::Found(f) => f.within.as_ref().map(|w| local_chain(s, w)).unwrap_or_default(),
         Location::Mock(segs) => (0..=segs.len()).map(|i| mock_node(segs[..i].to_vec())).collect(),
         Location::DriveSearch(_) => Vec::new(),
         // An encrypted folder hangs where it's kept: the folders down to it, then its own.
         Location::Server { server, path, .. } => {
             let base = server.base.as_deref().filter(|_| crate::servers::is_encrypted(server));
+            let prefix = (s.settings.sidebar.group_cloud_accounts && (!crate::servers::is_encrypted(server) || base.is_some())).then(clouds_group_node);
             let above: Vec<Node> = base.map(|b| (0..server.base_path.len()).map(|i| remote_node(b, server.base_path[..i].to_vec())).collect()).unwrap_or_default();
-            above.into_iter().chain((0..=path.len()).map(|i| remote_node(server, path[..i].to_vec()))).collect()
+            prefix.into_iter().chain(above).chain((0..=path.len()).map(|i| remote_node(server, path[..i].to_vec()))).collect()
         }
         Location::Drive { email, space, path } => {
-            let mut out = vec![account_node(email)];
+            let mut out = Vec::new();
+            if s.settings.sidebar.group_cloud_accounts {
+                out.push(clouds_group_node());
+            }
+            out.push(account_node(email));
             match space {
                 Space::Search(_) => return out,
                 Space::Shared { id, name } => out.extend([space_node(email, Space::SharedDrives), shared_drive_node(email, id.clone(), name.clone())]),
@@ -1140,22 +1165,9 @@ fn chain(s: &State, loc: &Location) -> Vec<Node> {
 
 fn local_chain(s: &State, path: &Path) -> Vec<Node> {
     let places = &s.places;
-    let desktop = desktop_node(places);
-    // Where each top folder hangs from: the desktop's (itself), the user's folders and home
-    // (under Área de Trabalho), the disks (under Este Computador).
-    let mut anchors: Vec<(PathBuf, Vec<Node>)> = Vec::new();
-    if let Some(d) = &desktop
-        && let Some((dir, _)) = &places.desktop
-    {
-        anchors.push((dir.clone(), vec![d.clone()]));
-        for also in &places.desktop_also {
-            anchors.push((also.clone(), vec![d.clone()]));
-        }
-    }
-    let top: Vec<Node> = desktop.iter().cloned().collect();
     // On the network: Rede › the computer (or Linux, for WSL's) › the shared folder › ….
     if let Some((server, share)) = network::unc(path) {
-        let mut out = top;
+        let mut out = Vec::new();
         let spelled = if is_wsl(&server) {
             out.push(linux_node());
             WSL.to_string()
@@ -1175,15 +1187,21 @@ fn local_chain(s: &State, path: &Path) -> Vec<Node> {
         }
         return out;
     }
-    // Without a desktop the tree starts at Este Computador: the user's folders are on the disks.
-    if let Some(d) = &desktop {
-        for (dir, _) in &places.user {
-            anchors.push((dir.clone(), vec![d.clone(), local_node(places, dir.clone())]));
-        }
-    }
+    let mut anchors: Vec<(PathBuf, Vec<Node>)> = Vec::new();
     for (d, kind) in &s.local_drives {
         let disk = disk_node(s, d, *kind);
-        anchors.push((d.clone(), top.iter().cloned().chain([computer_node(), disk]).collect()));
+        anchors.push((d.clone(), vec![computer_node(), disk]));
+    }
+    if anchors.iter().all(|(a, _)| !path.starts_with(a)) {
+        if let Some((dir, name)) = &places.desktop {
+            anchors.push((dir.clone(), vec![place_node(dir.clone(), name.clone(), &icons::DESKTOP)]));
+            for also in &places.desktop_also {
+                anchors.push((also.clone(), vec![place_node(dir.clone(), name.clone(), &icons::DESKTOP)]));
+            }
+        }
+        for (dir, name) in &places.user {
+            anchors.push((dir.clone(), vec![place_node(dir.clone(), name.clone(), &icons::FOLDER)]));
+        }
     }
     // The longest anchor holding `path`, then a node for each folder below it.
     let Some((base, mut out)) = anchors.into_iter().filter(|(a, _)| path.starts_with(a)).max_by_key(|(a, _)| a.components().count()) else { return Vec::new() };
@@ -1205,15 +1223,21 @@ pub fn follow(s: &mut State, p: usize) {
     {
         s.tree.saw_server(&server);
     }
-    // Este Computador and a disk show under Unidades already when it's open: Área de Trabalho
-    // stays as the user left it.
-    let under_drives = s.tree.open[p].contains(&NodeId::Drives)
-        && match &s.panes[p].loc {
-            Location::Computer => true,
-            Location::Local(d) => s.local_drives.iter().any(|(disk, _)| disk == d),
-            _ => false,
-        };
-    let chain = if under_drives { Vec::new() } else { chain(s, &s.panes[p].loc.clone()) };
+    let sb = &s.settings.sidebar;
+    let places_shown = sb.is_visible(crate::sidebar::SidebarSection::Places) && !sb.is_collapsed(crate::sidebar::SidebarSection::Places);
+    let storage_shown = sb.is_visible(crate::sidebar::SidebarSection::Storage) && !sb.is_collapsed(crate::sidebar::SidebarSection::Storage);
+    // Keep `This PC` collapsed when navigating directly to a disk shown in `Storage`, a folder
+    // shown directly in `Places`, or `This PC` itself.
+    let already_top_level = match &s.panes[p].loc {
+        Location::Computer => sb.is_visible(crate::sidebar::SidebarSection::System),
+        Location::Local(d) => {
+            (storage_shown && s.local_drives.iter().any(|(disk, _)| disk == d))
+                || (places_shown && place_nodes(s).iter().any(|n| n.to.as_ref() == Some(&s.panes[p].loc)))
+                || (places_shown && s.bookmarks.pinned.iter().any(|pin| resolve_bookmark_location(s, &pin.target).as_ref() == Some(&s.panes[p].loc)))
+        }
+        loc => places_shown && s.bookmarks.pinned.iter().any(|pin| resolve_bookmark_location(s, &pin.target).as_ref() == Some(loc)),
+    };
+    let chain = if already_top_level { Vec::new() } else { chain(s, &s.panes[p].loc.clone()) };
     for node in chain.iter().take(chain.len().saturating_sub(1)) {
         if node.opens {
             s.tree.open[p].insert(node.id.clone());
@@ -1224,54 +1248,180 @@ pub fn follow(s: &mut State, p: usize) {
     s.tree.version += 1;
 }
 
-/// The rows of pane `p`'s tree, as they show: each open node followed by its folders.
+/// The rows of pane `p`'s tree, as they show in the user's configured section order.
 pub fn lines(s: &State, p: usize) -> Vec<Line> {
+    use crate::sidebar::SidebarSection;
     let current = chain(s, &s.panes[p].loc).pop().map(|n| n.id);
     let mut w = Walk { s, p, current: current.as_ref(), seen: HashMap::new(), out: Vec::new() };
-    match desktop_node(&s.places) {
-        Some(desktop) => w.node(desktop, 0),
-        None => {
-            for node in beside_computer(&s.places) {
-                w.node(node, 0);
+    let mut rendered_any = false;
+    let mut customize_placed = false;
+    let mut prev_section: Option<SidebarSection> = None;
+
+    for sec in s.settings.sidebar.normalized_order() {
+        if !s.settings.sidebar.is_visible(sec) {
+            continue;
+        }
+        match sec {
+            SidebarSection::Places => {
+                let ordered = ordered_place_nodes(s);
+                let total = ordered.len();
+                if total == 0 {
+                    continue;
+                }
+                let collapsed = s.settings.sidebar.is_collapsed(SidebarSection::Places);
+                w.out.push(Line::Section {
+                    section: SidebarSection::Places,
+                    label: t!("sidebar.places"),
+                    count: total,
+                    collapsed,
+                    show_customize: true,
+                    primary_customize: !customize_placed,
+                    divider: rendered_any,
+                });
+                customize_placed = true;
+                rendered_any = true;
+                prev_section = Some(SidebarSection::Places);
+                if !collapsed {
+                    for (_, node) in ordered {
+                        w.node(node, 0);
+                    }
+                }
             }
+            SidebarSection::Recent => {
+                if p == crate::layout::PICKER_PANE || s.bookmarks.recent.is_empty() {
+                    continue;
+                }
+                if rendered_any && prev_section != Some(SidebarSection::Places) {
+                    w.out.push(Line::Divider { key: "div:recent".into() });
+                }
+                w.node(recent_group_node(), 0);
+                rendered_any = true;
+                prev_section = Some(SidebarSection::Recent);
+            }
+            SidebarSection::Storage => {
+                if s.local_drives.is_empty() {
+                    continue;
+                }
+                let collapsed = s.settings.sidebar.is_collapsed(SidebarSection::Storage);
+                w.out.push(Line::Section {
+                    section: SidebarSection::Storage,
+                    label: t!("sidebar.storage"),
+                    count: s.local_drives.len(),
+                    collapsed,
+                    show_customize: true,
+                    primary_customize: !customize_placed,
+                    divider: rendered_any,
+                });
+                customize_placed = true;
+                rendered_any = true;
+                prev_section = Some(SidebarSection::Storage);
+                if !collapsed {
+                    for (d, kind) in &s.local_drives {
+                        w.node(drives_disk_node(s, d, *kind), 0);
+                    }
+                }
+            }
+            SidebarSection::Clouds => {
+                let server_count = s.servers.list.iter().filter(|sv| !crate::servers::is_encrypted(sv)).count();
+                let count = s.accounts.len() + server_count;
+                if count == 0 {
+                    continue;
+                }
+                if s.settings.sidebar.group_cloud_accounts {
+                    if rendered_any && prev_section != Some(SidebarSection::Storage) {
+                        w.out.push(Line::Divider { key: "div:clouds".into() });
+                    }
+                    w.node(clouds_group_node(), 0);
+                    rendered_any = true;
+                    prev_section = Some(SidebarSection::Clouds);
+                } else {
+                    let collapsed = s.settings.sidebar.is_collapsed(SidebarSection::Clouds);
+                    w.out.push(Line::Section {
+                        section: SidebarSection::Clouds,
+                        label: t!("common.accounts"),
+                        count,
+                        collapsed,
+                        show_customize: !customize_placed,
+                        primary_customize: !customize_placed,
+                        divider: rendered_any,
+                    });
+                    customize_placed = true;
+                    rendered_any = true;
+                    prev_section = Some(SidebarSection::Clouds);
+                    if !collapsed {
+                        for a in &s.accounts {
+                            w.node(account_node(&a.email), 0);
+                        }
+                        for sv in s.servers.list.iter().filter(|sv| !crate::servers::is_encrypted(sv)) {
+                            w.node(remote_node(sv, Vec::new()), 0);
+                        }
+                    }
+                }
+            }
+            SidebarSection::System => {
+                if rendered_any {
+                    w.out.push(Line::Divider { key: "div:system".into() });
+                }
+                w.node(computer_node(), 0);
+                w.node(network_node(), 0);
+                if !s.places.wsl.is_empty() {
+                    w.node(linux_node(), 0);
+                }
+                rendered_any = true;
+                prev_section = Some(SidebarSection::System);
+            }
+            SidebarSection::Tests => {
+                if p == crate::layout::PICKER_PANE {
+                    continue;
+                }
+                let collapsed = s.settings.sidebar.is_collapsed(SidebarSection::Tests);
+                w.out.push(Line::Section {
+                    section: SidebarSection::Tests,
+                    label: t!("tree.tests"),
+                    count: 1,
+                    collapsed,
+                    show_customize: !customize_placed,
+                    primary_customize: !customize_placed,
+                    divider: rendered_any,
+                });
+                customize_placed = true;
+                rendered_any = true;
+                prev_section = Some(SidebarSection::Tests);
+                if !collapsed {
+                    w.node(mock_node(Vec::new()), 0);
+                }
+            }
+            SidebarSection::Unknown => {}
         }
     }
-    w.node(drives_node(), 0);
-    if !s.bookmarks.pinned.is_empty() {
-        w.node(pinned_group_node(), 0);
-    }
-    if p != crate::layout::PICKER_PANE && !s.bookmarks.recent.is_empty() {
-        w.node(recent_group_node(), 0);
-    }
-    // Encrypted folders show inside the folder that holds each, not as accounts.
-    let accounts = || s.servers.list.iter().filter(|sv| !crate::servers::is_encrypted(sv));
-    if !s.accounts.is_empty() || accounts().next().is_some() {
-        w.out.push(Line::Heading(t!("common.accounts")));
-    }
-    for a in &s.accounts {
-        w.node(account_node(&a.email), 0);
-    }
-    for server in accounts() {
-        w.node(remote_node(server, Vec::new()), 0);
-    }
-    // Sincronizar's Procurar pasta leaves out the simulated drive, which can't be synchronized.
-    if p != crate::layout::PICKER_PANE {
-        w.out.push(Line::Heading(t!("tree.tests")));
-        w.node(mock_node(Vec::new()), 0);
+    // Self-healing: never let hiding sections lock the user out of Customize sidebar.
+    if !customize_placed {
+        w.out.insert(
+            0,
+            Line::Section {
+                section: SidebarSection::Places,
+                label: t!("sidebar.customize"),
+                count: 0,
+                collapsed: true,
+                show_customize: true,
+                primary_customize: true,
+                divider: false,
+            },
+        );
     }
     w.out
 }
 
 /// Where each of a tree's `lines` sits for screen readers: a node's 1-based place among the
 /// nodes that share its parent (at the top, its section: what comes before the first heading,
-/// or under one), and how many they are. Headings and notes are no item: `None`.
+/// or under one), and how many they are. Section headers, dividers and notes are no item: `None`.
 pub fn set_positions(lines: &[Line]) -> Vec<Option<(usize, Option<usize>)>> {
     // Each line's group and place in it; the group open at each depth; how many each group holds.
     let mut placed = vec![None; lines.len()];
     let (mut open, mut counts): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
     for (i, line) in lines.iter().enumerate() {
         match line {
-            Line::Heading(_) => open.clear(),
+            Line::Section { .. } | Line::Divider { .. } => open.clear(),
             Line::Note { .. } => {}
             Line::Node { depth, .. } => {
                 // A node ends the groups below its depth; the first of a depth starts one.
@@ -1304,7 +1454,6 @@ impl Walk<'_> {
         let (s, p) = (self.s, self.p);
         let open = node.opens
             && match &node.id {
-                NodeId::PinnedGroup => !s.bookmarks.pinned_collapsed,
                 NodeId::RecentGroup => !s.bookmarks.recent_collapsed,
                 _ => s.tree.open[p].contains(&node.id),
             };
@@ -1312,11 +1461,10 @@ impl Walk<'_> {
         // Rede keeps its arrow: closing and opening it looks again.
         let network = node.id == NodeId::Network;
         let empty = matches!(&*kids, Kids::Ready(k) if k.is_empty()) && !network;
-        // A disk under Unidades is the folder shown as much as its row under Este Computador, and
-        // Unidades itself as much as Este Computador.
         let on = match (&node.id, self.current) {
             (NodeId::Disk(d), Some(NodeId::Local(c))) => d == c,
-            (NodeId::Drives, Some(NodeId::Computer)) => true,
+            (NodeId::Place(pl), Some(NodeId::Local(c))) => pl == c,
+            (NodeId::Pinned(_), _) => node.to.as_ref() == Some(&s.panes[p].loc),
             (id, current) => current == Some(id),
         };
         let id = node.id.key();
@@ -1663,27 +1811,33 @@ mod tests {
         nodes.iter().map(|n| n.id.clone()).collect()
     }
 
-    /// Each folder hangs from the nearest special folder: the user's folders and home under
-    /// Área de Trabalho, anything else on a disk under Este Computador.
+    /// Disk folders hang from Este Computador; quick-access folders not under a mounted disk
+    /// hang from their Place entry.
     #[test]
     fn a_folder_hangs_from_the_nearest_special_folder() {
         let (s, root) = scene("hangs");
         let local = |p: &str| NodeId::Local(root.join(p));
-        assert_eq!(ids(&chain(&s, &Location::Local(root.join("Home/Downloads/Filmes")))), [NodeId::Desktop, local("Home/Downloads"), local("Home/Downloads/Filmes")]);
-        assert_eq!(ids(&chain(&s, &Location::Local(root.join("Home/Notas")))), [NodeId::Desktop, local("Home"), local("Home/Notas")]);
-        assert_eq!(ids(&chain(&s, &Location::Local(root.join("Desk/Projeto")))), [NodeId::Desktop, local("Desk/Projeto")]);
-        assert_eq!(ids(&chain(&s, &Location::Local(root.join("Disco/Dados/2024")))), [NodeId::Desktop, NodeId::Computer, local("Disco"), local("Disco/Dados"), local("Disco/Dados/2024")]);
+        let place = |p: &str| NodeId::Place(root.join(p));
+        assert_eq!(ids(&chain(&s, &Location::Local(root.join("Home/Downloads/Filmes")))), [place("Home/Downloads"), local("Home/Downloads/Filmes")]);
+        assert_eq!(ids(&chain(&s, &Location::Local(root.join("Home/Notas")))), [place("Home"), local("Home/Notas")]);
+        assert_eq!(ids(&chain(&s, &Location::Local(root.join("Desk/Projeto")))), [place("Desk"), local("Desk/Projeto")]);
+        assert_eq!(ids(&chain(&s, &Location::Local(root.join("Disco/Dados/2024")))), [NodeId::Computer, local("Disco"), local("Disco/Dados"), local("Disco/Dados/2024")]);
         // The user's folders show by their Windows names.
-        assert_eq!(chain(&s, &Location::Local(root.join("Home")))[1].label, "Pessoal");
+        assert_eq!(chain(&s, &Location::Local(root.join("Home")))[0].label, "Pessoal");
     }
 
-    /// Área de Trabalho holds the desktop's folders, the user's folders and Este Computador,
-    /// by name; a disk's folders read from it.
+    /// Places holds Desktop and user special folders (deduplicated against pinned local folders);
+    /// a disk's folders read from it.
     #[test]
     fn the_desktop_and_a_folder_list_their_folders() {
-        let (s, root) = scene("lists");
+        let (mut s, root) = scene("lists");
+        let place_labels = place_nodes(&s).into_iter().map(|n| n.label).collect::<Vec<_>>();
+        assert_eq!(place_labels, ["Área de Trabalho", "Downloads", "Pessoal"]);
+        // Pinning Downloads deduplicates it out of the unpinned Places tail.
+        crate::actions::pin_folder(&mut s, &Location::Local(root.join("Home/Downloads")));
+        let deduped = place_nodes(&s).into_iter().map(|n| n.label).collect::<Vec<_>>();
+        assert_eq!(deduped, ["Área de Trabalho", "Pessoal"]);
         let labels = |nodes: Vec<Node>| nodes.into_iter().map(|n| n.label).collect::<Vec<_>>();
-        assert_eq!(labels(desktop_kids(&s.places, true)), ["Downloads", "Este Computador", "Linux", "Pessoal", "Projeto", "Rede"]);
         assert_eq!(labels(local_kids(&s.places, &root.join("Home"), true).unwrap()), ["Downloads", "Notas"]);
         assert!(local_kids(&s.places, &root.join("não existe"), true).is_err());
     }
@@ -1698,12 +1852,12 @@ mod tests {
         let local = |p: &str| NodeId::Local(PathBuf::from(p));
         s.tree.saw_server("NAS");
         let nas = chain(&s, &Location::Local(PathBuf::from(r"\\nas\Fotos\2024")));
-        assert_eq!(ids(&nas), [NodeId::Desktop, NodeId::Network, local(r"\\NAS"), local(r"\\NAS\Fotos"), local(r"\\NAS\Fotos\2024")]);
-        assert_eq!(nas.iter().map(|n| n.label.as_str()).collect::<Vec<_>>(), ["Área de Trabalho", "Rede", "NAS", "Fotos", "2024"]);
-        assert_eq!(ids(&chain(&s, &Location::Local(PathBuf::from(r"\\nas")))), [NodeId::Desktop, NodeId::Network, local(r"\\NAS")]);
+        assert_eq!(ids(&nas), [NodeId::Network, local(r"\\NAS"), local(r"\\NAS\Fotos"), local(r"\\NAS\Fotos\2024")]);
+        assert_eq!(nas.iter().map(|n| n.label.as_str()).collect::<Vec<_>>(), ["Rede", "NAS", "Fotos", "2024"]);
+        assert_eq!(ids(&chain(&s, &Location::Local(PathBuf::from(r"\\nas")))), [NodeId::Network, local(r"\\NAS")]);
         let wsl = chain(&s, &Location::Local(PathBuf::from(r"\\wsl.localhost\Ubuntu\home")));
-        assert_eq!(ids(&wsl), [NodeId::Desktop, NodeId::Linux, local(r"\\wsl.localhost\Ubuntu"), local(r"\\wsl.localhost\Ubuntu\home")]);
-        assert_eq!(ids(&chain(&s, &Location::Local(PathBuf::from(r"\\wsl.localhost")))), [NodeId::Desktop, NodeId::Linux]);
+        assert_eq!(ids(&wsl), [NodeId::Linux, local(r"\\wsl.localhost\Ubuntu"), local(r"\\wsl.localhost\Ubuntu\home")]);
+        assert_eq!(ids(&chain(&s, &Location::Local(PathBuf::from(r"\\wsl.localhost")))), [NodeId::Linux]);
         // Linux lists the distributions; Rede, once searched, the computers known.
         let Kids::Ready(distros) = &*kids_of(&s, &linux_node()) else { panic!() };
         assert_eq!(ids(distros), [local(r"\\wsl.localhost\Ubuntu")]);
@@ -1758,7 +1912,7 @@ mod tests {
         let (mut s, root) = scene("learns");
         s.panes[0].go(Location::Local(root.join("Disco/Dados")));
         follow(&mut s, 0);
-        for id in [NodeId::Desktop, NodeId::Computer, NodeId::Local(root.join("Disco"))] {
+        for id in [NodeId::Computer, NodeId::Local(root.join("Disco"))] {
             assert!(s.tree.open[0].contains(&id), "{id:?}");
         }
         let dados = NodeId::Local(root.join("Disco/Dados"));
@@ -1809,19 +1963,18 @@ mod tests {
     #[test]
     fn every_row_has_its_own_key() {
         let (mut s, root) = scene("keys");
-        let downloads = local_node(&s.places, root.join("Home/Downloads"));
-        let home = local_node(&s.places, root.join("Home"));
-        s.tree.kids.insert(NodeId::Desktop, Kids::Ready(vec![downloads.clone(), home.clone()]));
-        s.tree.kids.insert(home.id.clone(), Kids::Ready(vec![downloads.clone(), local_node(&s.places, root.join("Home/Notas"))]));
-        s.tree.kids.insert(downloads.id.clone(), Kids::Loading);
-        s.tree.kids.insert(NodeId::Local(root.join("Home/Notas")), Kids::Loading);
-        for id in [NodeId::Desktop, home.id.clone(), downloads.id.clone(), NodeId::Local(root.join("Home/Notas"))] {
+        let disco = local_node(&s.places, root.join("Disco"));
+        let dados = local_node(&s.places, root.join("Disco/Dados"));
+        s.tree.kids.insert(disco.id.clone(), Kids::Ready(vec![dados.clone()]));
+        s.tree.kids.insert(dados.id.clone(), Kids::Loading);
+        s.tree.searched = true;
+        s.tree.kids.insert(NodeId::Network, Kids::Loading);
+        for id in [NodeId::Computer, disco.id.clone(), dados.id.clone(), NodeId::Network] {
             s.tree.open[0].insert(id);
         }
         let keys: Vec<String> = lines(&s, 0).iter().map(Line::key).collect();
-        assert_eq!(keys.iter().filter(|k| k.starts_with(&downloads.id.key())).count(), 2);
         assert_eq!(keys.len(), keys.iter().collect::<HashSet<_>>().len(), "{keys:#?}");
-        assert_eq!(keys.iter().filter(|k| k.starts_with("note:")).count(), 3);
+        assert_eq!(keys.iter().filter(|k| k.starts_with("note:")).count(), 2);
 
         s.tree.kids.insert(NodeId::Drive("a@b".into(), "root".into()), Kids::Ready(Vec::new()));
         s.tree.open[1].insert(NodeId::Account("a@b".into()));
@@ -1830,28 +1983,27 @@ mod tests {
     }
 
     /// A node's place is among the nodes that share its parent, whatever opened between them;
-    /// headings and notes have none.
+    /// section headers, dividers and notes have none.
     #[test]
     fn a_node_is_counted_among_its_siblings() {
         let (mut s, root) = scene("set-positions");
-        let downloads = local_node(&s.places, root.join("Home/Downloads"));
-        let home = local_node(&s.places, root.join("Home"));
-        let notas = local_node(&s.places, root.join("Home/Notas"));
-        s.tree.kids.insert(NodeId::Desktop, Kids::Ready(vec![downloads.clone(), home.clone()]));
-        s.tree.kids.insert(home.id.clone(), Kids::Ready(vec![downloads.clone(), notas.clone()]));
-        s.tree.kids.insert(notas.id.clone(), Kids::Loading);
-        for id in [NodeId::Desktop, home.id.clone(), notas.id.clone()] {
+        let disco = local_node(&s.places, root.join("Disco"));
+        let dados = local_node(&s.places, root.join("Disco/Dados"));
+        s.tree.kids.insert(disco.id.clone(), Kids::Ready(vec![dados.clone()]));
+        s.tree.kids.insert(dados.id.clone(), Kids::Loading);
+        for id in [NodeId::Computer, disco.id.clone(), dados.id.clone()] {
             s.tree.open[0].insert(id);
         }
         let all = lines(&s, 0);
         let places = set_positions(&all);
         let at = |key: &str| all.iter().position(|l| l.key() == key).unwrap_or_else(|| panic!("no row {key}"));
         let place = |key: &str| places[at(key)];
-        // Under Área de Trabalho: Downloads, then Pessoal, whose own two folders come between.
-        assert_eq!(place(&downloads.id.key()), Some((1, Some(2))));
-        assert_eq!(place(&home.id.key()), Some((2, Some(2))));
-        assert_eq!(place(&format!("{}#2", downloads.id.key())), Some((1, Some(2))));
-        assert_eq!(place(&notas.id.key()), Some((2, Some(2))));
+        // Under System divider: Este Computador (1 of 3), Rede (2 of 3), Linux (3 of 3).
+        assert_eq!(place(&NodeId::Computer.key()), Some((1, Some(3))));
+        assert_eq!(place(&NodeId::Network.key()), Some((2, Some(3))));
+        assert_eq!(place(&NodeId::Linux.key()), Some((3, Some(3))));
+        assert_eq!(place(&disco.id.key()), Some((1, Some(1))));
+        assert_eq!(place(&dados.id.key()), Some((1, Some(1))));
         for (line, place) in all.iter().zip(&places) {
             if !matches!(line, Line::Node { .. }) {
                 assert_eq!(*place, None, "{}", line.key());
@@ -1859,7 +2011,7 @@ mod tests {
         }
         // Each section's top nodes count apart: Testes holds only the simulated drive.
         let last = all.len() - 1;
-        assert!(matches!(all[last - 1], Line::Heading(_)));
+        assert!(matches!(all[last - 1], Line::Section { section: crate::sidebar::SidebarSection::Tests, .. }));
         assert_eq!(places[last], Some((1, Some(1))));
     }
 
@@ -1908,32 +2060,28 @@ mod tests {
         assert!(matches!(s.tree.kids.get(&drive), Some(Kids::Ready(_))));
     }
 
-    /// A scene whose pane 0 shows the simulated drive's top, with Área de Trabalho's folders
-    /// read and nothing of the user's accounts or servers: the rows are Área de Trabalho,
-    /// Downloads, Este Computador › Disco local, Linux, Pessoal, Projeto, Rede, then (under
-    /// Testes) Drive simulado.
+    /// A scene whose pane 0 shows the simulated drive's top, with Places, Storage, System
+    /// (Este Computador collapsed, Rede, Linux), and Tests (Drive simulado).
     fn keyboard_scene(name: &str) -> State {
         let (mut s, _) = scene(name);
         s.accounts.clear();
         s.servers.list.clear();
-        let kids = desktop_kids(&s.places, true);
-        s.tree.kids.insert(NodeId::Desktop, Kids::Ready(kids));
-        s.tree.open[0].insert(NodeId::Desktop);
-        // Unidades closed: its disks would be the machine's own.
-        s.tree.open[0].remove(&NodeId::Drives);
         s.panes[0].go(Location::Mock(Vec::new()));
         s
     }
 
     #[test]
-    fn desktop_starts_collapsed_and_expands_independently_per_pane() {
-        let (mut s, _) = scene("desktop-independent");
-        assert!(!s.tree.open[0].contains(&NodeId::Desktop));
-        assert!(!s.tree.open[1].contains(&NodeId::Desktop));
-        let desktop = desktop_node(&s.places).unwrap();
-        toggle(&mut s, 0, &desktop);
-        assert!(s.tree.open[0].contains(&NodeId::Desktop));
-        assert!(!s.tree.open[1].contains(&NodeId::Desktop));
+    fn this_pc_and_clouds_start_collapsed_and_expand_independently_per_pane() {
+        let (mut s, _) = scene("independent-expand");
+        assert!(!s.tree.open[0].contains(&NodeId::Computer));
+        assert!(!s.tree.open[1].contains(&NodeId::Computer));
+        assert!(!s.tree.open[0].contains(&NodeId::CloudsGroup));
+        toggle(&mut s, 0, &computer_node());
+        assert!(s.tree.open[0].contains(&NodeId::Computer));
+        assert!(!s.tree.open[1].contains(&NodeId::Computer));
+        toggle(&mut s, 0, &clouds_group_node());
+        assert!(s.tree.open[0].contains(&NodeId::CloudsGroup));
+        assert!(!s.tree.open[1].contains(&NodeId::CloudsGroup));
     }
 
     /// The label of the row the keyboard is on.
@@ -1948,15 +2096,15 @@ mod tests {
             .expect("the row shows")
     }
 
-    /// The arrows go row by row past headings, Home and End to the ends; coming in, the keyboard
-    /// lands on the folder shown.
+    /// The arrows go row by row past section headers and dividers, Home and End to the ends;
+    /// coming in, the keyboard lands on the folder shown.
     #[test]
     fn the_arrows_move_through_the_rows() {
         let mut s = keyboard_scene("keys-move");
         focus(&mut s, 0, true);
         assert_eq!(on_row(&s), "Drive simulado");
         press(&mut s, 0, Move::Up, 0.0);
-        assert_eq!(on_row(&s), t!("tree.drives"), "the Testes heading is skipped");
+        assert_eq!(on_row(&s), "Linux", "section headers and dividers are skipped");
         press(&mut s, 0, Move::First, 0.0);
         assert_eq!(on_row(&s), "Área de Trabalho");
         press(&mut s, 0, Move::Up, 0.0);
@@ -1995,9 +2143,9 @@ mod tests {
 
         // Este Computador lists the disks: Enter goes there; the arrows open and close it.
         press(&mut s, 0, Move::First, 0.0);
-        press(&mut s, 0, Move::Down, 0.0);
-        press(&mut s, 0, Move::Down, 0.0);
-        assert_eq!(on_row(&s), "Este Computador");
+        while on_row(&s) != "Este Computador" {
+            press(&mut s, 0, Move::Down, 0.0);
+        }
         press(&mut s, 0, Move::Go, 0.0);
         assert_eq!(s.panes[0].loc, Location::Computer);
         assert_eq!(on_row(&s), "Este Computador");
@@ -2026,9 +2174,8 @@ mod tests {
             press(s, 0, Move::Type(t.into()), now);
             on_row(s)
         };
-        assert_eq!(typed(&mut s, "p", 10.0), "Pessoal", "after the row, going round");
-        assert_eq!(typed(&mut s, "p", 10.2), "Projeto");
-        assert_eq!(typed(&mut s, "P", 10.4), "Pessoal");
+        assert_eq!(typed(&mut s, "p", 10.0), "Pessoal");
+        assert_eq!(typed(&mut s, "p", 10.2), "Pessoal");
         assert_eq!(typed(&mut s, "a", 20.0), "Área de Trabalho");
         assert_eq!(typed(&mut s, "d", 30.0), "Downloads");
         assert_eq!(typed(&mut s, "r", 30.3), "Drive simulado", "“dr” spelled out");
@@ -2089,7 +2236,7 @@ mod tests {
             lines.iter().any(|l| matches!(l, Line::Node { node, .. } if pred(&node.id)))
         };
         let initial = lines(&s, 0);
-        assert!(!has_id(&initial, &|id| matches!(id, NodeId::PinnedGroup)));
+        assert!(!has_id(&initial, &|id| matches!(id, NodeId::Pinned(_))));
         assert!(!has_id(&initial, &|id| matches!(id, NodeId::RecentGroup)));
 
         crate::actions::pin_folder(&mut s, &Location::Local(root.join("Disco/Dados")));
@@ -2111,25 +2258,28 @@ mod tests {
             crate::actions::record_recent_entry(&mut s, &Location::Local(root.join("Disco")), &entry);
         }
 
+        // Recent starts collapsed by default in Option A; expanding reveals up to MAX_RECENT_DISPLAYED.
+        let collapsed = lines(&s, 0);
+        assert!(has_id(&collapsed, &|id| matches!(id, NodeId::Pinned(_))));
+        assert!(has_id(&collapsed, &|id| matches!(id, NodeId::RecentGroup)));
+        assert!(!has_id(&collapsed, &|id| matches!(id, NodeId::Recent(_))));
+
+        toggle(&mut s, 0, &recent_group_node());
         let pane0 = lines(&s, 0);
-        assert!(has_id(&pane0, &|id| matches!(id, NodeId::PinnedGroup)));
-        assert!(has_id(&pane0, &|id| matches!(id, NodeId::Pinned(_))));
-        assert!(has_id(&pane0, &|id| matches!(id, NodeId::RecentGroup)));
         let recent_count = pane0
             .iter()
             .filter(|l| matches!(l, Line::Node { node, .. } if matches!(node.id, NodeId::Recent(_))))
             .count();
         assert_eq!(recent_count, crate::tree_bookmarks::MAX_RECENT_DISPLAYED);
 
-        // Placement: PinnedGroup and RecentGroup appear before Accounts heading.
-        let pin_pos = pane0.iter().position(|l| matches!(l, Line::Node { node, .. } if node.id == NodeId::PinnedGroup)).unwrap();
+        // Placement: Pinned and RecentGroup appear before Storage and CloudsGroup.
+        let pin_pos = pane0.iter().position(|l| matches!(l, Line::Node { node, .. } if matches!(node.id, NodeId::Pinned(_)))).unwrap();
         let rec_pos = pane0.iter().position(|l| matches!(l, Line::Node { node, .. } if node.id == NodeId::RecentGroup)).unwrap();
-        let acc_pos = pane0.iter().position(|l| matches!(l, Line::Heading(_))).unwrap();
-        assert!(pin_pos < rec_pos && rec_pos < acc_pos);
+        let clouds_pos = pane0.iter().position(|l| matches!(l, Line::Node { node, .. } if node.id == NodeId::CloudsGroup)).unwrap();
+        assert!(pin_pos < rec_pos && rec_pos < clouds_pos);
 
         // Picker pane shows Pinned, never Recent.
         let picker = lines(&s, crate::layout::PICKER_PANE);
-        assert!(has_id(&picker, &|id| matches!(id, NodeId::PinnedGroup)));
         assert!(has_id(&picker, &|id| matches!(id, NodeId::Pinned(_))));
         assert!(!has_id(&picker, &|id| matches!(id, NodeId::RecentGroup)));
         assert!(!has_id(&picker, &|id| matches!(id, NodeId::Recent(_))));
@@ -2138,7 +2288,6 @@ mod tests {
     #[test]
     fn bookmark_groups_collapse_and_bump_version() {
         let (mut s, root) = scene("bookmarks-collapse");
-        crate::actions::pin_folder(&mut s, &Location::Local(root.join("Disco")));
         let f = root.join("Disco/note.txt");
         std::fs::write(&f, b"x").unwrap();
         let entry = Entry {
@@ -2155,23 +2304,19 @@ mod tests {
         };
         crate::actions::record_recent_entry(&mut s, &Location::Local(root.join("Disco")), &entry);
 
+        // Recent starts collapsed by default; expanding shows Recent(_), closing hides it again.
+        assert!(s.bookmarks.recent_collapsed);
         let v0 = s.tree.version;
-        set_cursor(&mut s, 0, NodeId::PinnedGroup.key());
-        press(&mut s, 0, Move::Close, 0.0);
-        assert!(s.bookmarks.pinned_collapsed);
+        set_cursor(&mut s, 0, NodeId::RecentGroup.key());
+        press(&mut s, 0, Move::Open, 0.0);
+        assert!(!s.bookmarks.recent_collapsed);
         assert!(s.tree.version > v0);
-        assert!(!lines(&s, 0).iter().any(|l| matches!(l, Line::Node { node, .. } if matches!(node.id, NodeId::Pinned(_)))));
+        assert!(lines(&s, 0).iter().any(|l| matches!(l, Line::Node { node, .. } if matches!(node.id, NodeId::Recent(_)))));
 
         let v1 = s.tree.version;
-        press(&mut s, 0, Move::Open, 0.0);
-        assert!(!s.bookmarks.pinned_collapsed);
-        assert!(s.tree.version > v1);
-        assert!(lines(&s, 0).iter().any(|l| matches!(l, Line::Node { node, .. } if matches!(node.id, NodeId::Pinned(_)))));
-
-        let v2 = s.tree.version;
         toggle(&mut s, 0, &recent_group_node());
         assert!(s.bookmarks.recent_collapsed);
-        assert!(s.tree.version > v2);
+        assert!(s.tree.version > v1);
         assert!(!lines(&s, 0).iter().any(|l| matches!(l, Line::Node { node, .. } if matches!(node.id, NodeId::Recent(_)))));
     }
 
@@ -2186,6 +2331,7 @@ mod tests {
             Some(0),
             100,
         );
+        s.bookmarks.set_recent_collapsed(false);
         let all = lines(&s, 0);
         let rec_node = all
             .iter()
@@ -2295,6 +2441,7 @@ mod tests {
         };
         crate::actions::record_recent_entry(&mut s, &server_loc, &server_file);
         let rec_id = s.bookmarks.recent[0].id.clone();
+        s.bookmarks.set_recent_collapsed(false);
 
         let all = lines(&s, 0);
         let pin_node = all
@@ -2320,5 +2467,114 @@ mod tests {
             node_path_text(&s, rec_node).as_deref(),
             Some(format!("mega://ana@exemplo.com/{cloud_area}/Fotos/praia.jpg").as_str())
         );
+    }
+
+    #[test]
+    fn option_a_sections_meters_and_self_healing() {
+        use crate::sidebar::SidebarSection;
+        let (mut s, root) = scene("option-a-sections");
+        s.accounts.push(crate::StoredAccount {
+            email: "ana@gmail.com".into(),
+            name: "Ana".into(),
+            client_id: String::new(),
+        });
+        let disk = root.join("Disco");
+        s.disk_space.insert(disk.clone(), crate::mounts::DiskSpace { total: 100, free: 40 });
+        s.quotas.insert(
+            "ana@gmail.com".into(),
+            Some(openexplorer_gdrive::Quota { limit: Some(100), usage: 20, in_drive: 20, in_trash: 0 }),
+        );
+
+        // Local ON, Cloud OFF: Disk has meter=true (30px), Account has meter=false (ROW_H).
+        s.settings.sidebar.local_drive_bars = true;
+        s.settings.sidebar.cloud_account_bars = false;
+        s.tree.open[0].insert(NodeId::CloudsGroup);
+        let all = lines(&s, 0);
+        let disk_line = all.iter().find(|l| matches!(l, Line::Node { node, .. } if node.id == NodeId::Disk(disk.clone()))).unwrap();
+        let acc_line = all.iter().find(|l| matches!(l, Line::Node { node, .. } if node.id == NodeId::Account("ana@gmail.com".into()))).unwrap();
+        assert_eq!(disk_line.height(), METER_ROW_H);
+        assert_eq!(acc_line.height(), crate::ROW_H);
+
+        // Local OFF, Cloud ON: Disk loses bar, Account gains bar.
+        s.settings.sidebar.local_drive_bars = false;
+        s.settings.sidebar.cloud_account_bars = true;
+        let all = lines(&s, 0);
+        let disk_line = all.iter().find(|l| matches!(l, Line::Node { node, .. } if node.id == NodeId::Disk(disk.clone()))).unwrap();
+        let acc_line = all.iter().find(|l| matches!(l, Line::Node { node, .. } if node.id == NodeId::Account("ana@gmail.com".into()))).unwrap();
+        assert_eq!(disk_line.height(), crate::ROW_H);
+        assert_eq!(acc_line.height(), METER_ROW_H);
+
+        // Ungrouped clouds render a Clouds Section instead of CloudsGroup.
+        s.settings.sidebar.group_cloud_accounts = false;
+        let ungrouped = lines(&s, 0);
+        assert!(ungrouped.iter().any(|l| matches!(l, Line::Section { section: SidebarSection::Clouds, .. })));
+        assert!(!ungrouped.iter().any(|l| matches!(l, Line::Node { node, .. } if node.id == NodeId::CloudsGroup)));
+
+        // Hiding every section still leaves a single customize trigger so user can recover.
+        for sec in SidebarSection::ALL {
+            s.settings.sidebar.set_visible(sec, false);
+        }
+        let healed = lines(&s, 0);
+        assert_eq!(healed.len(), 1);
+        assert!(matches!(healed[0], Line::Section { show_customize: true, primary_customize: true, .. }));
+
+        // Leaving only an unheaded section (System) visible still provides a customize trigger.
+        s.settings.sidebar.set_visible(SidebarSection::System, true);
+        let system_only = lines(&s, 0);
+        assert!(matches!(
+            system_only[0],
+            Line::Section { show_customize: true, primary_customize: true, .. }
+        ));
+    }
+
+    #[test]
+    fn follow_opens_collapsed_clouds_group_for_hosted_encrypted_folder_only() {
+        use openexplorer_remote::{Protocol, Server};
+        let (mut s, _root) = scene("encrypted-chain");
+        let nas = Server {
+            id: "nas".into(),
+            name: "NAS".into(),
+            protocol: Protocol::Sftp,
+            brand: None,
+            host: "127.0.0.1".into(),
+            port: 22,
+            user: String::new(),
+            root: "/".into(),
+            key: None,
+            host_key: None,
+            cert: None,
+            connections: 4,
+            implicit: false,
+            base_id: String::new(),
+            base_path: Vec::new(),
+            base: None,
+        };
+        let vault = crate::encrypted::folder_on(&nas, vec!["Docs".into()], "Vault".into());
+        let orphan = Server { id: "orphan".into(), name: "Orphan".into(), base: None, ..vault.clone() };
+        s.servers.list = vec![nas.clone(), vault.clone()];
+        s.settings.sidebar.group_cloud_accounts = true;
+        s.tree.kids.insert(NodeId::Server("nas".into(), Vec::new()), Kids::Ready(vec![remote_node(&vault, Vec::new())]));
+
+        let hosted_loc = crate::servers::folder(&vault, Vec::new());
+        let hosted_chain: Vec<NodeId> = chain(&s, &hosted_loc).into_iter().map(|n| n.id).collect();
+        assert_eq!(
+            hosted_chain,
+            vec![
+                NodeId::CloudsGroup,
+                NodeId::Server("nas".into(), Vec::new()),
+                NodeId::Server(vault.id.clone(), Vec::new()),
+            ]
+        );
+
+        assert!(!s.tree.open[0].contains(&NodeId::CloudsGroup));
+        s.panes[0].loc = hosted_loc;
+        follow(&mut s, 0);
+        assert!(s.tree.open[0].contains(&NodeId::CloudsGroup), "follow must open CloudsGroup for hosted crypt folder");
+        let rendered = lines(&s, 0);
+        assert!(rendered.iter().any(|l| matches!(l, Line::Node { node, on: true, .. } if node.id == NodeId::Server(vault.id.clone(), Vec::new()))));
+
+        let orphan_loc = crate::servers::folder(&orphan, Vec::new());
+        let orphan_chain: Vec<NodeId> = chain(&s, &orphan_loc).into_iter().map(|n| n.id).collect();
+        assert!(!orphan_chain.contains(&NodeId::CloudsGroup), "orphaned crypt folder must not prepend CloudsGroup");
     }
 }

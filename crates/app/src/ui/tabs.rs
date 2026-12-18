@@ -285,10 +285,11 @@ pub(super) fn tab_ghost(s: &State, k: &Kit) -> Option<El> {
 }
 
 /// Closes every menu, for one about to open.
-pub(super) fn close_menus(s: &mut State) {
+pub(crate) fn close_menus(s: &mut State) {
     crate::tabs::close_picker_filter(s);
     actions::close_context_menu(s);
     s.tree_menu = None;
+    s.sidebar_section_menu = None;
     s.address_menu = None;
     s.tab_menu = None;
     s.view_mode_menu = None;

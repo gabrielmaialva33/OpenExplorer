@@ -54,7 +54,7 @@ pub(crate) use options::fold;
 pub(crate) use options::{ctx_preview_file, ctx_preview_empty, found_tabs, mini_rows_normalized};
 pub(crate) use pane::{pane, window_edges, fit_view, listed_name, address_key, search_key};
 pub(crate) use primitives::{bare_modal, dialog_title, dialog_close_button, dialog_head, dialog_foot, page_dialog, danger_button, danger_button_tx, dialog_body_height, opt_nav_item, opt_nav_row, opt_nav_fill, opt_page_fill, opt_page_color, opt_line, opt_card, opt_surface, opt_divider, opt_words, opt_row_title, opt_group, opt_page, opt_page_about, opt_control_row, acct_line, account_tip, acct_group, acct_lock, eye_toggle, warn_strip, acct_note, acct_connected, acct_ready, opt_switch_row, opt_switch, OptChoice, Dropdown, Tone, tone, count_chip, tone_dot, popup_surface, popup_fill, shell_icon, entry_icon, whole_size};
-pub(crate) use tree::{selection_fill, capacity_bar, tree_meter, tree_key};
+pub(crate) use tree::{selection_fill, capacity_bar, tree_meter, tree_key, tree_shown_w};
 
 use accounts_hub::accounts_hub;
 use chrome::{transfers, explorer_titlebar, toolbar, Split, splitter, panes, statusbar, quota_help};
@@ -65,7 +65,8 @@ use options::{toggle_show_hidden, toggle_show_extensions, toggle_adaptive_layout
 use options_plugins::{plugin_permissions_dialog, plugin_settings_dialog, plugins_page};
 use pane::{pane_border, title_panes, pane_drop_hover};
 use primitives::{dropdown_surface, opt_title, opt_icon_control_row, opt_icon_divider, opt_icon_switch_row, opt_icon_group, ui_count, results, grid_tile_artwork, kind_icon};
-use tabs::{close_menus, tab_strip, tab_ghost, TitleSlot, new_tab_picker};
+pub(crate) use tabs::close_menus;
+use tabs::{tab_strip, tab_ghost, TitleSlot, new_tab_picker};
 #[cfg(test)]
 use tabs::open_folders_in_tabs;
 use tree::tree;
@@ -157,8 +158,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // The acrylic background (Experimental, off Windows) shows through the same parts.
     let see_through = backdrop || s.acrylic;
     let insets = cx.chrome_insets();
-    // Menus and dialogs draw in a layer above everything.
+    // Menus and dialogs draw in a layer above everything; floating Customize renders under menus and dialogs.
     let mut layer = Vec::new();
+    if crate::sidebar::has_sidebar_overlay(s) {
+        let (w, h) = cx.window_size();
+        crate::sidebar::floating_layers(s, &k, false, [w, h], &mut layer);
+    }
     // File explorer mode (Opções, Experimental): the panes' tabs are the title bar, as in
     // Windows' File Explorer, and the row of Explorar, Contas, Sincronizar and Agendar goes.
     let explorer = s.settings.explorer_mode;
@@ -239,7 +244,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                     || s.view_mode_menu.is_some()
                     || s.pane_new_menu.is_some()
                     || s.pane_sort_menu.is_some()
-                    || s.search_scope_menu.is_some())
+                    || s.search_scope_menu.is_some()
+                    || s.sidebar_customize.is_some()
+                    || s.sidebar_section_menu.is_some())
             {
                 s.view_menu_open = false;
                 s.more_menu_open = false;
@@ -247,6 +254,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 s.pane_new_menu = None;
                 s.pane_sort_menu = None;
                 s.search_scope_menu = None;
+                s.sidebar_customize = None;
+                s.sidebar_section_menu = None;
+                s.section_drag = None;
                 return true;
             }
             if ev.key == rune::Key::Function(5) {
