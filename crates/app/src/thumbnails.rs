@@ -48,9 +48,29 @@ pub enum ThumbKind {
     Video,
 }
 
+/// Session-level codec unavailability flags learned from Rune image decode failures.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MissingCodecs {
+    pub heif: bool,
+    pub avif: bool,
+}
+
+impl MissingCodecs {
+    /// Merges newly discovered missing codecs into `self`.
+    pub fn merge(&mut self, other: Self) {
+        self.heif |= other.heif;
+        self.avif |= other.avif;
+    }
+}
+
 /// Whether `ext` (lowercased) is a HEIF/HEIC container needing system `libheif`.
 pub fn is_heif_ext(ext: &str) -> bool {
     matches!(ext, "heic" | "heif")
+}
+
+/// Whether `ext` (lowercased) is an AVIF container needing a runtime AV1 codec off Apple OSes.
+pub fn is_avif_ext(ext: &str) -> bool {
+    ext == "avif"
 }
 
 /// Whether `ext` (lowercased) matches the image formats decoded by `preview::decodes`.
@@ -92,14 +112,14 @@ pub fn is_video_ext(ext: &str) -> bool {
     }
 }
 
-/// Classifies `e` as a thumbnail candidate, enforcing directory, `heif_unavailable`, and `128 MiB` image limits.
-pub fn classify(e: &Entry, heif_unavailable: bool) -> Option<ThumbKind> {
+/// Classifies `e` as a thumbnail candidate, enforcing directory, `missing` codec, and `128 MiB` image limits.
+pub fn classify(e: &Entry, missing: MissingCodecs) -> Option<ThumbKind> {
     if e.is_dir {
         return None;
     }
     let ext = e.ext()?;
     if is_image_ext(&ext) {
-        if heif_unavailable && is_heif_ext(&ext) {
+        if (missing.heif && is_heif_ext(&ext)) || (missing.avif && is_avif_ext(&ext)) {
             return None;
         }
         if e.size.is_some_and(|n| n > MAX_THUMB_IMAGE_BYTES) {
@@ -115,8 +135,8 @@ pub fn classify(e: &Entry, heif_unavailable: bool) -> Option<ThumbKind> {
 
 /// Returns `(local_path, kind)` only when `e` is a local file (`Location::Local` or `Location::Found`)
 /// eligible for content thumbnail decoding.
-pub fn local_thumb_target(loc: &Location, e: &Entry, heif_unavailable: bool) -> Option<(PathBuf, ThumbKind)> {
-    let kind = classify(e, heif_unavailable)?;
+pub fn local_thumb_target(loc: &Location, e: &Entry, missing: MissingCodecs) -> Option<(PathBuf, ThumbKind)> {
+    let kind = classify(e, missing)?;
     let path = loc.local_path(e)?;
     Some((path, kind))
 }
@@ -594,8 +614,8 @@ pub struct ThumbStore {
     remote_deferred_set: HashSet<RemoteThumbKey>,
     last_sync_seq: Option<u64>,
     last_pane_versions: [u64; MAX_PANES],
-    last_heif_unavailable: bool,
-    heif_unavailable: bool,
+    last_missing_codecs: MissingCodecs,
+    missing_codecs: MissingCodecs,
     version: u64,
 }
 
@@ -618,8 +638,8 @@ impl Default for ThumbStore {
             remote_deferred_set: HashSet::new(),
             last_sync_seq: None,
             last_pane_versions: [0; MAX_PANES],
-            last_heif_unavailable: false,
-            heif_unavailable: false,
+            last_missing_codecs: MissingCodecs::default(),
+            missing_codecs: MissingCodecs::default(),
             version: 0,
         }
     }
@@ -639,6 +659,10 @@ pub fn remote_image_limits() -> ImageLimits {
 
 fn is_heif_unavailable(err: &str) -> bool {
     err.starts_with("HEIF/HEIC codec unavailable")
+}
+
+fn is_avif_unavailable(err: &str) -> bool {
+    err.starts_with("AVIF codec unavailable")
 }
 
 fn start_image(images: &ImageCache, key: &ThumbKey) -> Image {
@@ -677,9 +701,9 @@ impl ThumbStore {
         self.version
     }
 
-    /// Whether `libheif` was already observed missing during thumbnail decoding.
-    pub fn heif_unavailable(&self) -> bool {
-        self.heif_unavailable
+    /// Runtime codecs already observed missing during thumbnail decoding.
+    pub fn missing_codecs(&self) -> MissingCodecs {
+        self.missing_codecs
     }
 
     /// Looks up `key` in the thumbnail cache or pending queue without mutating state.
@@ -885,10 +909,10 @@ impl ThumbStore {
 
     /// Synchronizes pending/queued decodes with `panes` and current [`ThumbDemand`] using the stored
     /// `ImageCache` and `Waker`.
-    pub fn sync_panes(&mut self, panes: &[Pane], heif_unavailable: bool) {
+    pub fn sync_panes(&mut self, panes: &[Pane], missing: MissingCodecs) {
         let images = self.images.take();
         let waker = self.waker.clone();
-        self.sync_panes_opt(images.as_ref(), waker.as_ref(), panes, heif_unavailable);
+        self.sync_panes_opt(images.as_ref(), waker.as_ref(), panes, missing);
         self.images = images;
     }
 
@@ -897,10 +921,10 @@ impl ThumbStore {
         images: Option<&ImageCache>,
         waker: Option<&Waker>,
         panes: &[Pane],
-        heif_unavailable: bool,
+        missing: MissingCodecs,
     ) {
-        self.heif_unavailable |= heif_unavailable;
-        let skip_heif = self.heif_unavailable;
+        self.missing_codecs.merge(missing);
+        let skip_codecs = self.missing_codecs;
         let demand_seq = self.demand.seq();
         let mut versions = [0u64; MAX_PANES];
         for (p, pane) in panes.iter().take(MAX_PANES).enumerate() {
@@ -908,7 +932,7 @@ impl ThumbStore {
         }
         let unchanged = self.last_sync_seq == Some(demand_seq)
             && self.last_pane_versions == versions
-            && self.last_heif_unavailable == skip_heif
+            && self.last_missing_codecs == skip_codecs
             && self.deferred.is_empty();
         if unchanged {
             return;
@@ -935,7 +959,7 @@ impl ThumbStore {
             }
             for (pos, &idx) in dem.needed_indices.iter().enumerate() {
                 let Some(e) = pane.entries.get(idx) else { continue };
-                let Some((path, kind)) = local_thumb_target(&pane.loc, e, skip_heif) else {
+                let Some((path, kind)) = local_thumb_target(&pane.loc, e, skip_codecs) else {
                     continue;
                 };
                 let key = key_for(e, path, dem.generation.scaled_px);
@@ -967,7 +991,7 @@ impl ThumbStore {
 
         self.last_sync_seq = Some(demand_seq);
         self.last_pane_versions = versions;
-        self.last_heif_unavailable = skip_heif;
+        self.last_missing_codecs = skip_codecs;
     }
 
     fn pending_counts(&self) -> (usize, usize) {
@@ -1062,7 +1086,10 @@ impl ThumbStore {
                             }),
                             Some(err) => {
                                 if is_heif_unavailable(&err.0) {
-                                    self.heif_unavailable = true;
+                                    self.missing_codecs.heif = true;
+                                }
+                                if is_avif_unavailable(&err.0) {
+                                    self.missing_codecs.avif = true;
                                 }
                                 CacheEntry::Failed
                             }
@@ -1235,30 +1262,38 @@ mod tests {
             "tiff", "avif", "jxl", "exr",
         ] {
             let e = file_entry(&format!("photo.{ext}"), Some(1024));
-            assert_eq!(classify(&e, false), Some(ThumbKind::Image), "{ext}");
+            assert_eq!(classify(&e, MissingCodecs::default()), Some(ThumbKind::Image), "{ext}");
         }
 
-        // HEIC/HEIF skipped when libheif was already observed missing.
-        assert_eq!(classify(&file_entry("a.heic", Some(1024)), true), None);
-        assert_eq!(classify(&file_entry("b.HEIF", Some(1024)), true), None);
-        assert_eq!(classify(&file_entry("c.png", Some(1024)), true), Some(ThumbKind::Image));
+        // HEIC/HEIF skipped when libheif was already observed missing; AVIF skipped when AV1 codec was missing.
+        let no_heif = MissingCodecs { heif: true, avif: false };
+        assert_eq!(classify(&file_entry("a.heic", Some(1024)), no_heif), None);
+        assert_eq!(classify(&file_entry("b.HEIF", Some(1024)), no_heif), None);
+        assert_eq!(classify(&file_entry("c.avif", Some(1024)), no_heif), Some(ThumbKind::Image));
+        assert_eq!(classify(&file_entry("d.png", Some(1024)), no_heif), Some(ThumbKind::Image));
+
+        let no_avif = MissingCodecs { heif: false, avif: true };
+        assert_eq!(classify(&file_entry("a.avif", Some(1024)), no_avif), None);
+        assert_eq!(classify(&file_entry("b.AVIF", Some(1024)), no_avif), None);
+        assert_eq!(classify(&file_entry("c.heic", Some(1024)), no_avif), Some(ThumbKind::Image));
+        assert_eq!(classify(&file_entry("d.png", Some(1024)), no_avif), Some(ThumbKind::Image));
 
         // Camera RAW and non-media formats do not route through image thumbnail decode.
         for ext in ["cr2", "nef", "arw", "dng", "raw", "pdf", "txt", "zip"] {
-            assert_eq!(classify(&file_entry(&format!("f.{ext}"), Some(1024)), false), None, "{ext}");
+            assert_eq!(classify(&file_entry(&format!("f.{ext}"), Some(1024)), MissingCodecs::default()), None, "{ext}");
         }
 
         // Directories never classify as thumbnails even with media-looking names.
-        assert_eq!(classify(&dir_entry("album.jpg"), false), None);
-        assert_eq!(classify(&dir_entry("clips.mp4"), false), None);
+        assert_eq!(classify(&dir_entry("album.jpg"), MissingCodecs::default()), None);
+        assert_eq!(classify(&dir_entry("clips.mp4"), MissingCodecs::default()), None);
 
         // 128 MiB limit applies to images, not videos.
         assert_eq!(
-            classify(&file_entry("exact.png", Some(MAX_THUMB_IMAGE_BYTES)), false),
+            classify(&file_entry("exact.png", Some(MAX_THUMB_IMAGE_BYTES)), MissingCodecs::default()),
             Some(ThumbKind::Image)
         );
         assert_eq!(
-            classify(&file_entry("huge.png", Some(MAX_THUMB_IMAGE_BYTES + 1)), false),
+            classify(&file_entry("huge.png", Some(MAX_THUMB_IMAGE_BYTES + 1)), MissingCodecs::default()),
             None
         );
 
@@ -1266,23 +1301,23 @@ mod tests {
         {
             for ext in ["mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv", "mpg", "mpeg", "m2ts"] {
                 let e = file_entry(&format!("clip.{ext}"), Some(512 << 20));
-                assert_eq!(classify(&e, false), Some(ThumbKind::Video), "{ext}");
+                assert_eq!(classify(&e, MissingCodecs::default()), Some(ThumbKind::Video), "{ext}");
             }
-            assert_eq!(classify(&file_entry("legacy.flv", Some(1024)), false), None);
+            assert_eq!(classify(&file_entry("legacy.flv", Some(1024)), MissingCodecs::default()), None);
         }
         #[cfg(target_os = "macos")]
         {
             for ext in ["mp4", "m4v", "mov"] {
                 let e = file_entry(&format!("clip.{ext}"), Some(512 << 20));
-                assert_eq!(classify(&e, false), Some(ThumbKind::Video), "{ext}");
+                assert_eq!(classify(&e, MissingCodecs::default()), Some(ThumbKind::Video), "{ext}");
             }
             for ext in ["mkv", "webm", "avi", "flv"] {
-                assert_eq!(classify(&file_entry(&format!("clip.{ext}"), Some(1024)), false), None);
+                assert_eq!(classify(&file_entry(&format!("clip.{ext}"), Some(1024)), MissingCodecs::default()), None);
             }
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         {
-            assert_eq!(classify(&file_entry("clip.mp4", Some(1024)), false), None);
+            assert_eq!(classify(&file_entry("clip.mp4", Some(1024)), MissingCodecs::default()), None);
         }
     }
 
@@ -1291,7 +1326,7 @@ mod tests {
         let e = file_entry("photo.jpg", Some(4096));
         let local = Location::Local(PathBuf::from("photos"));
         assert_eq!(
-            local_thumb_target(&local, &e, false),
+            local_thumb_target(&local, &e, MissingCodecs::default()),
             Some((PathBuf::from("photos").join("photo.jpg"), ThumbKind::Image))
         );
 
@@ -1303,17 +1338,17 @@ mod tests {
             place: "Disk".into(),
         }));
         assert_eq!(
-            local_thumb_target(&found, &found_entry, false),
+            local_thumb_target(&found, &found_entry, MissingCodecs::default()),
             Some((PathBuf::from("found/photo.jpg"), ThumbKind::Image))
         );
 
-        assert_eq!(local_thumb_target(&Location::Mock(vec!["Fotos".into()]), &e, false), None);
-        assert_eq!(local_thumb_target(&Location::Computer, &e, false), None);
+        assert_eq!(local_thumb_target(&Location::Mock(vec!["Fotos".into()]), &e, MissingCodecs::default()), None);
+        assert_eq!(local_thumb_target(&Location::Computer, &e, MissingCodecs::default()), None);
         assert_eq!(
             local_thumb_target(
                 &Location::drive("a@b.com", crate::model::Space::MyDrive),
                 &e,
-                false
+                MissingCodecs::default()
             ),
             None
         );
@@ -1405,7 +1440,7 @@ mod tests {
 
         // 15 rows * 4 cols = 60 visible items (> MAX_PENDING_IMAGES = 48).
         store.demand.set_visible_rows(0, 1, 96, 4, pane.entries.len(), 0..15);
-        store.sync_panes(std::slice::from_ref(&pane), false);
+        store.sync_panes(std::slice::from_ref(&pane), MissingCodecs::default());
 
         assert_eq!(store.pending.len(), MAX_PENDING_IMAGES);
         assert!(!store.deferred.is_empty());
@@ -1419,7 +1454,7 @@ mod tests {
 
         // Scale change from 96 px -> 192 px cancels old pending work immediately.
         store.demand.set_visible_rows(0, 1, 192, 4, pane.entries.len(), 0..15);
-        store.sync_panes(std::slice::from_ref(&pane), false);
+        store.sync_panes(std::slice::from_ref(&pane), MissingCodecs::default());
         assert!(!store.pending.contains_key(&k0));
         let k0_hi = key_for(&pane.entries[0], dir.path().join("img_000.tif"), 192);
         assert!(matches!(store.lookup(&k0_hi), ThumbLookup::Pending));
@@ -1429,7 +1464,7 @@ mod tests {
         pane.entries.clear();
         pane.version = 2;
         store.demand.set_pane_view(0, 2, 192, 4, 0);
-        store.sync_panes(std::slice::from_ref(&pane), false);
+        store.sync_panes(std::slice::from_ref(&pane), MissingCodecs::default());
         assert!(store.pending.is_empty());
         assert!(store.deferred.is_empty());
         assert!(store.settled());
@@ -1474,7 +1509,7 @@ mod tests {
 
         // Only row 0 (items 0..4) is visible.
         store.demand.set_visible_rows(0, 1, 96, 4, pane.entries.len(), 0..1);
-        store.sync_panes(std::slice::from_ref(&pane), false);
+        store.sync_panes(std::slice::from_ref(&pane), MissingCodecs::default());
         assert!(!store.settled());
 
         let start = Instant::now();
@@ -1501,7 +1536,7 @@ mod tests {
         assert!(matches!(store.lookup(&offscreen_key), ThumbLookup::Unavailable));
 
         let version_before = store.version();
-        store.sync_panes(std::slice::from_ref(&pane), false);
+        store.sync_panes(std::slice::from_ref(&pane), MissingCodecs::default());
         assert!(store.pending.is_empty(), "failed entry must not be re-queued");
         assert!(!store.tick());
         assert_eq!(store.version(), version_before);
@@ -1522,7 +1557,7 @@ mod tests {
         let mut store = ThumbStore::default();
         store.start(ImageCache::new(Arc::new(|| {})), Arc::new(|| {}));
         store.demand.set_visible_rows(0, 1, 96, 4, 1, 0..1);
-        store.sync_panes(std::slice::from_ref(&pane), false);
+        store.sync_panes(std::slice::from_ref(&pane), MissingCodecs::default());
         assert!(!store.settled());
 
         let start = Instant::now();
@@ -1561,7 +1596,7 @@ mod tests {
         store.start(ImageCache::new(Arc::new(|| {})), Arc::new(|| {}));
         // 30 rows * 20 cols = 600 simultaneously visible items.
         store.demand.set_visible_rows(0, 1, 48, 20, count, 0..30);
-        store.sync_panes(std::slice::from_ref(&pane), false);
+        store.sync_panes(std::slice::from_ref(&pane), MissingCodecs::default());
 
         let start = Instant::now();
         while !store.settled() && start.elapsed() < Duration::from_secs(10) {
@@ -1658,7 +1693,7 @@ mod tests {
         let mut store = ThumbStore::default();
         store.start(images, Arc::new(|| {}));
         store.demand.set_visible_items(0, 1, 96, 4, 1, 0..1);
-        store.sync_panes(std::slice::from_ref(&pane), false);
+        store.sync_panes(std::slice::from_ref(&pane), MissingCodecs::default());
         let start = Instant::now();
         while !store.settled() && start.elapsed() < Duration::from_secs(3) {
             store.tick();
@@ -1748,7 +1783,7 @@ mod tests {
         let mut store = ThumbStore::default();
         store.start(images, Arc::new(|| {}));
         store.demand.set_visible_items(0, 1, 96, 4, 1, 0..1);
-        store.sync_panes(std::slice::from_ref(&pane), false);
+        store.sync_panes(std::slice::from_ref(&pane), MissingCodecs::default());
         let start = Instant::now();
         while !store.settled() && start.elapsed() < Duration::from_secs(3) {
             store.tick();
@@ -1882,7 +1917,7 @@ mod tests {
         }
 
         store.demand.set_visible_items(0, 1, 96, 4, 1, 0..1);
-        store.sync_panes(std::slice::from_ref(&pane), false);
+        store.sync_panes(std::slice::from_ref(&pane), MissingCodecs::default());
         let start = Instant::now();
         while !store.settled() && start.elapsed() < Duration::from_secs(2) {
             store.tick();

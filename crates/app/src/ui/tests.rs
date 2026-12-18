@@ -138,7 +138,7 @@ fn open_folders_in_tabs_requests_multi_folder_dialog_and_opens_subfolders_when_c
 
 use crate::model::Entry;
 
-fn render_context_a11y(s: State, picker: bool) -> serde_json::Value {
+fn render_context_a11y(s: State, picker: bool) -> rune::rune_json::Value {
     let view_fn = if picker {
         |s: &State, _cx: &mut rune::Cx<State>| {
             let k = kit(false);
@@ -163,7 +163,7 @@ fn render_context_a11y(s: State, picker: bool) -> serde_json::Value {
     rt.accessibility_json()
 }
 
-fn collect_menu_items(val: &serde_json::Value, out: &mut Vec<(String, bool)>) {
+fn collect_menu_items(val: &rune::rune_json::Value, out: &mut Vec<(String, bool)>) {
     if val.get("role").and_then(|r| r.as_str()) == Some("menu-item") {
         let name = val.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
         let disabled = val

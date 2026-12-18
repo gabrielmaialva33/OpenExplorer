@@ -12,9 +12,9 @@
 //! drawn on a thread of its own. The newest file asked for wins: a read for one left behind
 //! stops, and what it brings is dropped.
 //!
-//! On Windows, an image on this computer Rune can't show (HEIC without system libheif, camera
-//! RAW, over 8192 pixels a side) shows the large thumbnail Windows makes of it instead, when
-//! Windows can make one.
+//! On Windows, an image on this computer Rune can't show (HEIC/AVIF without a runtime codec,
+//! camera RAW, over 8192 pixels a side) shows the large thumbnail Windows makes of it instead,
+//! when Windows can make one.
 //!
 //! A video or an audio file plays with Rune's player (Media Foundation on Windows, AVFoundation
 //! on macOS, GStreamer on Linux), with sound, as it opens: one on this computer from its path,
@@ -77,11 +77,26 @@ pub struct Previews {
     /// System `libheif` was already seen missing in this process, so subsequent HEIF/HEIC files
     /// skip decoding/downloading and go straight to Windows' thumbnail or the fallback card.
     pub(crate) heif_unavailable: bool,
+    /// Runtime AV1/AVIF codec was already seen missing in this process, so subsequent AVIF files
+    /// skip decoding/downloading and go straight to Windows' thumbnail or the fallback card.
+    pub(crate) avif_unavailable: bool,
 }
 
 impl Previews {
     pub fn start(&mut self, images: ImageCache) {
         self.images = Some(images);
+    }
+
+    pub(crate) fn missing_codecs(&self) -> crate::thumbnails::MissingCodecs {
+        crate::thumbnails::MissingCodecs {
+            heif: self.heif_unavailable,
+            avif: self.avif_unavailable,
+        }
+    }
+
+    pub(crate) fn merge_missing_codecs(&mut self, missing: crate::thumbnails::MissingCodecs) {
+        self.heif_unavailable |= missing.heif;
+        self.avif_unavailable |= missing.avif;
     }
 
     pub(crate) fn images(&self) -> Option<&ImageCache> {
@@ -219,9 +234,9 @@ fn is_media(e: &Entry) -> bool {
     matches!(e.kind(), Kind::Video | Kind::Audio)
 }
 
-/// The formats this build decodes: standard web/desktop images, AVIF, JPEG XL, OpenEXR, and
-/// HEIF/HEIC (via system `libheif` loaded at runtime; when it isn't installed, `tick` falls back
-/// to Windows' thumbnail on a local file or says the format has no preview). Other images (RAW)
+/// The formats this build decodes: standard web/desktop images, JPEG XL, OpenEXR, and
+/// HEIF/HEIC and AVIF (via OS-native / runtime codecs; when unavailable, `tick` falls back to
+/// Windows' thumbnail on a local file or says the format has no preview). Other images (RAW)
 /// show why there's no preview, and nothing is downloaded for them; on Windows, one here shows
 /// Windows' thumbnail. RAW files stay away from the decoder even when shaped like a TIFF (NEF, ARW,
 /// DNG): it would show the small picture inside, or the sensor's data, as if it were the photo.
@@ -235,6 +250,10 @@ fn entry_modified_secs(e: &Entry) -> Option<u64> {
 
 fn is_heif(e: &Entry) -> bool {
     matches!(e.ext().as_deref(), Some("heic" | "heif"))
+}
+
+fn is_avif(e: &Entry) -> bool {
+    matches!(e.ext().as_deref(), Some("avif"))
 }
 
 /// Why a file over `cap` bytes has no preview.
@@ -461,7 +480,9 @@ pub fn start(s: &mut State) {
     if (crate::preview_office::is_supported() || win_supports_entry(&e)) && crate::preview_office::is_office_entry(&e) {
         return start_office(s, e, loc, seq);
     }
-    let can_decode = decodes(&e) && !(s.previews.heif_unavailable && is_heif(&e));
+    let can_decode = decodes(&e)
+        && !(s.previews.heif_unavailable && is_heif(&e))
+        && !(s.previews.avif_unavailable && is_avif(&e));
     let Some(lb) = &mut s.preview else { return };
     let here = matches!(loc, Location::Local(_) | Location::Found(_));
     lb.shown = if !can_decode {
@@ -1302,12 +1323,12 @@ pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     {
         lb.landed = true;
         changed = true;
-        image.error().map(|e| (is_heif_unavailable(&e.0), is_over_budget(&e.0)))
+        image.error().map(|e| (is_heif_unavailable(&e.0), is_avif_unavailable(&e.0), is_over_budget(&e.0)))
     } else {
         None
     };
-    if let Some((no_heif, over_budget)) = image_error {
-        handle_image_error(s, no_heif, over_budget);
+    if let Some((no_heif, no_avif, over_budget)) = image_error {
+        handle_image_error(s, no_heif, no_avif, over_budget);
     }
     // A PDF asks for what its pages lack at the zoom shown (it changed, or the window did),
     // and keeps its place through a zoom.
@@ -1370,22 +1391,30 @@ fn is_heif_unavailable(err: &str) -> bool {
     err.starts_with("HEIF/HEIC codec unavailable")
 }
 
+/// Whether Rune failed to decode an AVIF image because no runtime AV1 codec is available.
+fn is_avif_unavailable(err: &str) -> bool {
+    err.starts_with("AVIF codec unavailable")
+}
+
 /// Whether Rune refused an image because its decoded or float-source buffer exceeds the pixel
 /// budget (e.g. a 12/16 bpp OpenEXR under 8192 px a side but over 256 MiB).
 fn is_over_budget(err: &str) -> bool {
     err.contains("exceeds pixel budget")
 }
 
-/// Replaces an image Rune couldn't decode: when `libheif` isn't installed (`no_heif`), remembers
-/// that for the session, asks Windows' shell thumbnail for a local file, and elsewhere or in a
-/// cloud says the format has no preview; otherwise a local file too wide or heavy for Rune is
-/// scaled down or sent to Windows, or marked unreadable / too many pixels.
-fn handle_image_error(s: &mut State, no_heif: bool, over_budget: bool) {
+/// Replaces an image Rune couldn't decode: when a runtime HEIF/AVIF codec isn't installed (`no_heif`
+/// or `no_avif`), remembers that for the session, asks Windows' shell thumbnail for a local file,
+/// and elsewhere or in a cloud says the format has no preview; otherwise a local file too wide or
+/// heavy for Rune is scaled down or sent to Windows, or marked unreadable / too many pixels.
+fn handle_image_error(s: &mut State, no_heif: bool, no_avif: bool, over_budget: bool) {
     if no_heif {
         s.previews.heif_unavailable = true;
     }
+    if no_avif {
+        s.previews.avif_unavailable = true;
+    }
     let Some(lb) = &mut s.preview else { return };
-    if no_heif {
+    if no_heif || no_avif {
         if cfg!(windows)
             && !lb.asked_shell
             && let Some(path) = lb.loc.local_path(&lb.items[lb.at])

@@ -45,11 +45,35 @@ opt-level = 2
 # `lto = "thin"` for cross-crate dead-code stripping and smaller release binaries.
 [profile.release.package.rune]
 codegen-units = 16
+[profile.release.package.rune-runtime]
+codegen-units = 16
+[profile.release.package.rune-runtime-a11y]
+codegen-units = 16
+[profile.release.package.rune-runtime-paint]
+codegen-units = 16
+[profile.release.package.rune-host]
+codegen-units = 16
+[profile.release.package.rune-shell]
+codegen-units = 16
+[profile.release.package.rune-devtools]
+codegen-units = 16
+[profile.release.package.rune-el]
+codegen-units = 8
 [profile.release.package.rune-text]
 codegen-units = 8
-[profile.release.package.rune-render]
+[profile.release.package.rune-text-fonts]
+codegen-units = 8
+[profile.release.package.rune-text-raster]
+codegen-units = 8
+[profile.release.package.rune-render-core]
+codegen-units = 8
+[profile.release.package.rune-render-fx]
 codegen-units = 8
 [profile.release.package.rune-image]
+codegen-units = 8
+[profile.release.package.rune-media-surface]
+codegen-units = 8
+[profile.release.package.rune-media-av]
 codegen-units = 8
 [profile.release.package.rune-core]
 codegen-units = 8
@@ -59,14 +83,17 @@ codegen-units = 8
 codegen-units = 8
 [profile.release.package.rune-present]
 codegen-units = 4
-[profile.release.package.harfrust]
-codegen-units = 4
 [profile.release.package.skrifa]
 codegen-units = 4
 [profile.release.package.read-fonts]
 codegen-units = 4
 
 # Keep small, compute-dense inner-loop leaf crates at -O3.
+[profile.release.package.rune-cpu-boot]
+opt-level = 3
+codegen-units = 4
+[profile.release.package.rune-shape]
+opt-level = 3
 [profile.release.package.rune-motion]
 opt-level = 3
 [profile.release.package.rune-paint]
