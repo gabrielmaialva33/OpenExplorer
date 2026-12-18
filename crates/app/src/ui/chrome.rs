@@ -820,14 +820,43 @@ fn gutter(s: &State, k: &Kit, left: usize, right: usize, centered: bool) -> El {
 
 pub(super) fn statusbar(s: &State, k: &Kit, p: usize) -> El {
     let pane = &s.panes[p];
-    let n = pane.entries.len();
+    let expanded_details = !pane.is_miller_split() && pane.shown_mode() == ViewMode::Details && s.settings.expandable_folders && pane.expand.has_expanded();
+    let (n, sel_count, sel_bytes) = if expanded_details {
+        let mut items = 0usize;
+        let mut count = 0usize;
+        let mut bytes = 0u64;
+        for row in &pane.expand.rows {
+            if let crate::expand::VisibleRow::Item { key, entry, .. } = row {
+                items += 1;
+                if pane.selected.contains(key) {
+                    count += 1;
+                    if let Some(sz) = entry.size {
+                        bytes = bytes.saturating_add(sz);
+                    }
+                }
+            }
+        }
+        (items, count, bytes)
+    } else {
+        let mut count = 0usize;
+        let mut bytes = 0u64;
+        if !pane.selected.is_empty() {
+            for e in &pane.entries {
+                if pane.selected.contains(&e.id) {
+                    count += 1;
+                    if let Some(sz) = e.size {
+                        bytes = bytes.saturating_add(sz);
+                    }
+                }
+            }
+        }
+        (pane.entries.len(), count, bytes)
+    };
     let mut left = tn!("ui.item_count", n, number = thousands(n));
-    let picked: Vec<_> = if pane.selected.is_empty() { Vec::new() } else { pane.entries.iter().filter(|e| pane.selected.contains(&e.id)).collect() };
-    if !picked.is_empty() {
-        let bytes: u64 = picked.iter().filter_map(|e| e.size).sum();
-        left.push_str(&tn!("ui.selected", picked.len(), number = thousands(picked.len())));
-        if bytes > 0 {
-            left.push_str(&format!(" ({})", format_size(bytes)));
+    if sel_count > 0 {
+        left.push_str(&tn!("ui.selected", sel_count, number = thousands(sel_count)));
+        if sel_bytes > 0 {
+            left.push_str(&format!(" ({})", format_size(sel_bytes)));
         }
     }
     if pane.loading {

@@ -274,10 +274,28 @@ fn apply(s: &mut State) {
     let Some(l) = &s.lasso else { return };
     let p = l.pane;
     let scroll = s.views[p].scroll.get();
-    let width: f32 = s.layout.columns[p].iter().sum();
     let pane = &s.panes[p];
-    let rows = hits_with_row_h(l.rect(scroll), pane.entries.len(), width, s.zoom[p].row_height());
-    let selected = picked(&l.before, pane.entries[rows].iter().map(|e| e.id.clone()), l.toggle);
+    let expanded = pane.shown_mode() == crate::model::ViewMode::Details
+        && s.settings.expandable_folders
+        && pane.expand.has_expanded()
+        && !pane.expand.rows.is_empty();
+    let mut cols_w = s.layout.columns[p];
+    if expanded && pane.expand.max_depth_visible > 0 {
+        cols_w[0] = cols_w[0].max(crate::expand::name_col_min_width(s.zoom[p].icon_size(), pane.expand.max_depth_visible));
+    }
+    let width: f32 = cols_w.iter().sum();
+    let selected = if expanded {
+        let rows = hits_with_row_h(l.rect(scroll), pane.expand.rows.len(), width, s.zoom[p].row_height());
+        let touched = pane.expand.rows[rows].iter().filter_map(|r| match r {
+            crate::expand::VisibleRow::Item { key, .. } => Some(key.clone()),
+            crate::expand::VisibleRow::Note { .. } => None,
+        });
+        picked(&l.before, touched, l.toggle)
+    } else {
+        let rows = hits_with_row_h(l.rect(scroll), pane.entries.len(), width, s.zoom[p].row_height());
+        picked(&l.before, pane.entries[rows].iter().map(|e| e.id.clone()), l.toggle)
+    };
+    s.panes[p].expand.clear_hidden_selection();
     s.panes[p].selected = selected;
 }
 
@@ -364,6 +382,27 @@ pub fn released(s: &mut State, p: usize, cancelled: bool) {
         pane.selected = l.before;
         pane.anchor = l.anchor;
         pane.cursor = l.cursor;
+        return;
+    }
+    let expanded = pane.shown_mode() == crate::model::ViewMode::Details
+        && s.settings.expandable_folders
+        && pane.expand.has_expanded()
+        && !pane.expand.rows.is_empty();
+    if expanded {
+        let rows = hits_with_row_h(l.rect(scroll), pane.expand.rows.len(), f32::MAX, row_h);
+        if !l.moved || rows.is_empty() {
+            return;
+        }
+        let mut items = pane.expand.rows[rows].iter().filter_map(|r| match r {
+            crate::expand::VisibleRow::Item { key, .. } => Some(key.as_str()),
+            crate::expand::VisibleRow::Note { .. } => None,
+        });
+        let Some(first) = items.next().map(str::to_string) else { return };
+        let last = items.next_back().map_or_else(|| first.clone(), str::to_string);
+        let down = content(l.pointer, scroll)[1] >= l.start[1];
+        let (from, to) = if down { (first, last) } else { (last, first) };
+        pane.anchor = Some(from);
+        pane.cursor = Some(to);
         return;
     }
     let rows = hits_with_row_h(l.rect(scroll), pane.entries.len(), f32::MAX, row_h);

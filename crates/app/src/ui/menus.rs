@@ -532,11 +532,18 @@ pub(super) fn push_normalized_entries(mut menu: rune_kit::Menu, entries: Vec<Men
 /// Shared `New` menu entries used by both the pane command bar (`+ New ▾`) and the right-click
 /// context menu (`New ›`).
 pub(super) fn new_menu_entries(s: &State, p: usize, close: fn(&mut State)) -> Vec<MenuEntry> {
-    let loc = &s.panes[p].loc;
-    let editable = actions::editable(loc);
-    let can_new_file = actions::can_new_file(loc);
-    let is_local_non_server = matches!(loc, Location::Local(dir) if !crate::network::is_server(dir));
+    new_menu_entries_in(s, p, s.panes[p].loc.clone(), close)
+}
+
+/// [`new_menu_entries`] creating items inside `target` (the pane's active folder/Miller column, or
+/// a right-clicked folder).
+fn new_menu_entries_in(s: &State, p: usize, target: Location, close: fn(&mut State)) -> Vec<MenuEntry> {
+    let locked = crate::encrypted::is_locked(&target);
+    let editable = !locked && actions::editable(&target);
+    let can_new_file = !locked && actions::can_new_file(&target);
+    let is_local_non_server = matches!(&target, Location::Local(dir) if !crate::network::is_server(dir));
     let mut entries = Vec::new();
+    let nf_target = target.clone();
     entries.push(MenuEntry::item(
         MenuItem::new(t!("shell_new.folder"))
             .key("new-folder")
@@ -545,18 +552,22 @@ pub(super) fn new_menu_entries(s: &State, p: usize, close: fn(&mut State)) -> Ve
             .disabled(!editable)
             .on_select_tx(move |s: &mut State, tx: &mut Tx| {
                 close(s);
-                actions::ask_new_folder(s, p, tx);
+                if s.panes[p].loc == nf_target {
+                    actions::ask_new_folder(s, p, tx);
+                } else {
+                    actions::ask_new_folder_in(s, p, nf_target.clone(), tx);
+                }
             }),
     ));
-    if crate::encrypted::offered(loc) {
+    if crate::encrypted::offered(&target) {
+        let enc_target = target.clone();
         entries.push(MenuEntry::item(
             MenuItem::new(Act::NewEncryptedFolder.label())
                 .key("new-encrypted")
                 .icon(&icons::M_FOLDER_LOCK)
                 .on_select(move |s: &mut State| {
                     close(s);
-                    let loc = s.panes[p].loc.clone();
-                    crate::encrypted::ask_create(s, p, loc);
+                    crate::encrypted::ask_create(s, p, enc_target.clone());
                 }),
         ));
     }
@@ -591,13 +602,19 @@ pub(super) fn new_menu_entries(s: &State, p: usize, close: fn(&mut State)) -> Ve
             mi = mi.icon(&icons::M_FILE_PLUS);
         }
         let tpl_for_cb = tpl.clone();
+        let tpl_target = target.clone();
         mi = mi.on_select(move |s: &mut State| {
             close(s);
-            actions::create_from_template(s, p, tpl_for_cb.clone());
+            if s.panes[p].loc == tpl_target {
+                actions::create_from_template(s, p, tpl_for_cb.clone());
+            } else {
+                actions::create_from_template_in(s, p, tpl_target.clone(), tpl_for_cb.clone());
+            }
         });
         entries.push(MenuEntry::item(mi));
     }
     entries.push(MenuEntry::Separator);
+    let file_target = target;
     entries.push(MenuEntry::item(
         MenuItem::new(t!("shell_new.blank_file"))
             .key("new-blank-file")
@@ -605,7 +622,11 @@ pub(super) fn new_menu_entries(s: &State, p: usize, close: fn(&mut State)) -> Ve
             .disabled(!can_new_file)
             .on_select_tx(move |s: &mut State, tx: &mut Tx| {
                 close(s);
-                actions::ask_new_file(s, p, tx);
+                if s.panes[p].loc == file_target {
+                    actions::ask_new_file(s, p, tx);
+                } else {
+                    actions::ask_new_file_in(s, p, file_target.clone());
+                }
             }),
     ));
     normalize_entries(entries)
@@ -704,9 +725,11 @@ fn quick_bar_btn(
 pub(crate) fn context(s: &State, k: &Kit, picker: bool, layer: &mut Vec<El>) -> El {
     let anchor = el().key("menu-anchor").size(0.0, 0.0);
     let Some((p, at)) = s.menu.filter(|m| (m.0 == layout::PICKER_PANE) == picker) else { return anchor };
-    let loc = &s.panes[p].loc;
-    let sel = actions::selected(s, p);
+    let groups = actions::selected_groups(s, p);
+    let keyed = actions::selected_with_keys(s, p);
+    let sel: Vec<crate::model::Entry> = groups.iter().flat_map(|(_, items)| items.iter().cloned()).collect();
     let n = sel.len();
+    let loc = if groups.len() == 1 { &groups[0].0 } else { &s.panes[p].loc };
     let single_entry = (n == 1).then(|| &sel[0]);
     let single_dir = single_entry.is_some_and(|e| e.is_dir);
     let editable = actions::editable(loc);
@@ -764,11 +787,18 @@ pub(crate) fn context(s: &State, k: &Kit, picker: bool, layer: &mut Vec<El>) -> 
     }
 
     let cfg = &s.settings.context_menu;
-    let changeable = actions::items_editable(loc);
+    let changeable = if n == 0 {
+        actions::items_editable(loc)
+    } else {
+        groups.iter().all(|(l, _)| actions::items_editable(l))
+    };
     let can_copy_path = !matches!(loc, Location::Computer | Location::DriveSearch(_));
     let is_local_non_server = matches!(loc, Location::Local(dir) if !crate::network::is_server(dir));
     let is_local_or_found = is_local_non_server || matches!(loc, Location::Found(_));
-    let has_entries = !s.panes[p].entries.is_empty();
+    let has_entries = !s.panes[p].entries.is_empty()
+        || (s.panes[p].shown_mode() == crate::model::ViewMode::Details
+            && s.panes[p].expand.has_expanded()
+            && !s.panes[p].expand.rows.is_empty());
     let pin_toggle_item = |target_loc: Location| {
         if actions::is_location_pinned(s, &target_loc) {
             MenuItem::new(Act::UnpinFolder.label()).icon(&icons::M_PIN_OFF).on_select(move |s: &mut State| {
@@ -785,9 +815,13 @@ pub(crate) fn context(s: &State, k: &Kit, picker: bool, layer: &mut Vec<El>) -> 
 
     let mut entries: Vec<MenuEntry> = Vec::new();
     if n > 0 {
-        let single_dir_target = single_entry.filter(|e| e.is_dir).map(|e| crate::folder_in(loc, e));
-        let can_paste_on_item = single_dir_target.as_ref().is_some_and(|target| actions::can_paste_to(s, target));
-        let cut_ok = actions::cuttable(loc);
+        let single_dir_target = single_entry
+            .filter(|e| e.is_dir)
+            .map(|e| crate::encrypted::opened(s, crate::folder_in(loc, e)));
+        let locked_dir_target = single_dir_target.as_ref().is_some_and(crate::encrypted::is_locked);
+        let can_paste_on_item = !locked_dir_target
+            && single_dir_target.as_ref().is_some_and(|target| actions::can_paste_to(s, target));
+        let cut_ok = groups.iter().all(|(l, _)| actions::cuttable(l));
 
         if cfg.style == crate::settings::ContextMenuStyle::Compact {
             let paste_target = single_dir_target.clone();
@@ -827,16 +861,45 @@ pub(crate) fn context(s: &State, k: &Kit, picker: bool, layer: &mut Vec<El>) -> 
         // Primary open & navigation actions
         if n == 1 {
             entries.push(MenuEntry::item(item(Act::Open, &icons::M_OPEN, "Enter", true, |s, p, tx| {
-                if let [one] = actions::selected(s, p).as_slice()
+                if let [(parent_loc, items)] = actions::selected_groups(s, p).as_slice()
+                    && let [one] = items.as_slice()
                     && !one.is_dir
                 {
-                    let loc = s.panes[p].loc.clone();
-                    actions::record_recent_entry(s, &loc, one);
+                    actions::record_recent_entry(s, parent_loc, one);
                 }
                 actions::open(s, p, tx);
             })));
-            if !picker && s.panes[p].loc.is_local() {
-                let can_open_with = crate::open_with::validate_local_files(&s.panes[p].loc, &actions::selected(s, p)).is_ok();
+            if !s.panes[p].is_miller_split()
+                && s.panes[p].shown_mode() == crate::model::ViewMode::Details
+                && s.settings.expandable_folders
+                && let [(row_key, parent_loc, entry)] = keyed.as_slice()
+                && crate::expand::is_expandable(parent_loc, entry)
+            {
+                let expanded = s.panes[p].expand.expanded.contains(row_key);
+                let toggle_item = if expanded {
+                    item(Act::Collapse, &icons::CHEVRON_DOWN, "", true, |s, p, _| actions::collapse_selected(s, p))
+                } else {
+                    item(Act::Expand, &icons::CHEVRON, "", true, actions::expand_selected)
+                };
+                entries.push(MenuEntry::item(toggle_item));
+            }
+            if s.settings.side_columns
+                && !picker
+                && let [(_, parent_loc, entry)] = keyed.as_slice()
+                && crate::expand::is_expandable(parent_loc, entry)
+            {
+                entries.push(MenuEntry::item(item(
+                    Act::OpenInSideColumn,
+                    &icons::VM_COLUMNS,
+                    "Alt+→",
+                    true,
+                    |s, p, tx| {
+                        crate::miller::open_focused_in_side_column(s, tx, p);
+                    },
+                )));
+            }
+            if !picker && loc.is_local() {
+                let can_open_with = crate::open_with::validate_local_files(loc, &sel).is_ok();
                 entries.push(MenuEntry::item(item(Act::OpenWith, &icons::M_OPEN, "", can_open_with, actions::open_with)));
             }
             if !picker && single_dir && cfg.show_open_in_new_tab {
@@ -989,15 +1052,17 @@ pub(crate) fn context(s: &State, k: &Kit, picker: bool, layer: &mut Vec<El>) -> 
         // Secondary actions grouped under `More actions ›` (or flat if only 1 visible)
         let show_term = n == 1 && single_dir && is_local_non_server && cfg.show_terminal;
         let show_rev = n == 1 && is_local_or_found && cfg.show_reveal;
+        let show_new_on_item = cfg.show_new_on_items && !locked_dir_target;
         let other_secondary_count = usize::from(show_term)
             + usize::from(show_rev)
             + if cfg.show_selection_tools { 2 } else { 0 }
             + usize::from(cfg.show_refresh);
-        let nested_new = cfg.show_new_on_items && other_secondary_count > 0;
+        let nested_new = show_new_on_item && other_secondary_count > 0;
         let mut secondary: Vec<MenuEntry> = Vec::new();
-        if cfg.show_new_on_items {
+        if show_new_on_item {
             let sub_id = if nested_new { ContextSub::MoreNew } else { ContextSub::New };
-            let new_entries = new_menu_entries(s, p, actions::close_context_menu);
+            let new_target = single_dir_target.clone().unwrap_or_else(|| loc.clone());
+            let new_entries = new_menu_entries_in(s, p, new_target, actions::close_context_menu);
             secondary.push(MenuEntry::item(
                 MenuItem::new(t!("ui.new"))
                     .key("ctx-new")
@@ -1211,11 +1276,11 @@ pub(crate) fn context(s: &State, k: &Kit, picker: bool, layer: &mut Vec<El>) -> 
                         let Some((cur_pi, cur_ci)) = s.plugins.find_command(&pid, &cid) else {
                             return;
                         };
-                        let selection: Vec<PathBuf> = s.panes[p]
-                            .entries
+                        let selection: Vec<PathBuf> = actions::selected_groups(s, p)
                             .iter()
-                            .filter(|e| s.panes[p].selected.contains(&e.id))
-                            .filter_map(|e| s.panes[p].loc.local_path(e))
+                            .flat_map(|(parent_loc, items)| {
+                                items.iter().filter_map(|e| parent_loc.local_path(e))
+                            })
                             .collect();
                         if let Location::Local(dir) = s.panes[p].loc.clone()
                             && let Err(err) = s.plugins.run_command(cur_pi, cur_ci, &dir, &selection, Some(tx))

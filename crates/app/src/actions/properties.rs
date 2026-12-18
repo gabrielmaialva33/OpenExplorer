@@ -89,12 +89,11 @@ pub(super) fn props_job(s: &State, id: u64, failed: fn(String) -> PropUpdate, wo
 }
 
 pub fn properties(s: &mut State, p: usize) {
-    let items = selected(s, p);
-    if items.is_empty() {
-        return;
+    match selected_single_group(s, p) {
+        Ok(Some((loc, items))) => properties_of(s, p, loc, items),
+        Ok(None) => {}
+        Err(()) => s.status = t!("actions.multi_folder_not_supported").into(),
     }
-    let loc = s.panes[p].loc.clone();
-    properties_of(s, p, loc, items);
 }
 
 /// Opens Propriedades for `items` belonging to `loc` (used both by the file list and by

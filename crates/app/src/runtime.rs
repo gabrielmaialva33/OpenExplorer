@@ -12,8 +12,8 @@ use crate::windows::{MICA_ASKED, MICA_FADE, MICA_OFF_AT, PENDING_MAIN_FOCUS, PEN
 use crate::{
     MainTab, Msg, Part, State, accounts, actions, adapt, anim, ask_quota,
     autoscroll, b2, cache, caches, changed_here, compare, drag_scrolled, dragged_away,
-    drop_stale_rename, dropbox, encrypted, finder, handle_plugin_action, in_scene, is_sync_listing,
-    keep_drive, lasso, load, local_changed, media_rename, mega, name_shared_drives, navigate,
+    drop_stale_rename, dropbox, encrypted, expand, finder, handle_plugin_action, in_scene, is_sync_listing,
+    keep_drive, lasso, load, local_changed, media_rename, mega, miller, name_shared_drives, navigate,
     notify_badge, onedrive, ops, placed, plugin_catalog, power, preview, refresh,
     refresh_drive_map, reveal, scroll_anchor, scrollbars, seafile, servers, sharing,
     shell_new_icon_keys, sync, sync_plugin_roots, sysicons, tabs, tasks, telegram, tips, transfers,
@@ -206,6 +206,12 @@ pub(crate) fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed
         Msg::DiskSpace(disk, space) => *changed |= tree::space_read(s, disk, space),
         Msg::ServerChecked { attempt, result, secret } => servers::checked(s, attempt, result, secret),
         Msg::Encrypted(answer) => encrypted::arrived(s, answer),
+        Msg::ExpandListed { pane, moves, key, request, part, result } => {
+            expand::on_listed(s, tx, pane, moves, key, request, part, result);
+        }
+        Msg::MillerListed { pane, moves, col, request, part, result } => {
+            miller::on_listed(s, tx, pane, moves, col, request, part, result);
+        }
         Msg::Listed { pane, request, part, result, at } => {
             if s.live[pane].load(Ordering::Relaxed) != request {
                 return;
@@ -238,7 +244,6 @@ pub(crate) fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed
             } else {
                 p.prune_selection();
             }
-            drop_stale_rename(s, pane);
             if first && ok {
                 adapt(s, pane);
             }
@@ -246,17 +251,30 @@ pub(crate) fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed
             if let Some(e) = locked {
                 encrypted::listing_failed(s, pane, &e);
             }
-            // A complete fresh listing replaces the cached one.
+            let mut miller_redo = false;
+            if s.panes[pane].is_miller_split() {
+                miller_redo = miller::sync_root_listed(&mut s.panes[pane]);
+            } else if ok && s.panes[pane].shown_mode() == crate::model::ViewMode::Details {
+                expand::rebuild_pane(s, pane);
+            }
+            // A complete fresh listing replaces the cached one unless a mid-load mutation marked it dirty.
             if ok
                 && !more
                 && !is_cached
+                && !miller_redo
                 && let Some(k) = cache::key(&s.panes[pane].loc)
             {
                 let entries = Arc::new(s.panes[pane].entries.clone());
                 s.cache.put(k, entries, at);
             }
+            drop_stale_rename(s, pane);
             if ok {
                 scroll_anchor::restore_on_listing(s, pane, is_cached, more, tx);
+            }
+            if miller_redo {
+                let loc = s.panes[pane].loc.clone();
+                s.panes[pane].miller.evict_cache(&loc);
+                load(s, pane);
             }
         }
         Msg::Unchanged { pane, request, listing } => {
@@ -267,14 +285,25 @@ pub(crate) fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed
             let p = &mut s.panes[pane];
             p.loading = false;
             p.prune_selection();
-            drop_stale_rename(s, pane);
             adapt(s, pane);
-            if let Some(k) = cache::key(&s.panes[pane].loc) {
+            let mut miller_redo = false;
+            if s.panes[pane].is_miller_split() {
+                miller_redo = miller::sync_root_listed(&mut s.panes[pane]);
+            } else if s.panes[pane].shown_mode() == crate::model::ViewMode::Details {
+                expand::rebuild_pane(s, pane);
+            }
+            drop_stale_rename(s, pane);
+            if !miller_redo && let Some(k) = cache::key(&s.panes[pane].loc) {
                 s.cache.keep(k, listing);
             }
             scroll_anchor::restore_on_listing(s, pane, false, false, tx);
+            if miller_redo {
+                let loc = s.panes[pane].loc.clone();
+                s.panes[pane].miller.evict_cache(&loc);
+                load(s, pane);
+            }
         }
-        Msg::Placed(what) => placed(s, *what),
+        Msg::Placed(what) => placed(s, *what, tx),
         Msg::Settled(folders) => s.settled.extend(folders),
         Msg::Done { reload, result } => {
             changed_here(s, &reload);
@@ -307,10 +336,21 @@ pub(crate) fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed
                 // A folder whose panes took every change as Google answered it isn't read
                 // again, unless a listing of it was still coming in (it may predate them).
                 let loc = s.panes[p].loc.clone();
-                if reload.contains(&loc) && (s.panes[p].loading || !s.settled.contains(&loc)) || s.relist.contains(&loc) {
+                let reloaded_pane =
+                    reload.contains(&loc) && (s.panes[p].loading || !s.settled.contains(&loc)) || s.relist.contains(&loc);
+                if reloaded_pane {
                     let sync_listing = is_sync_listing(s, &loc);
                     scroll_anchor::capture_for_refresh_with_sync(s, p, sync_listing, tx);
                     load(s, p);
+                }
+                for target in &reload {
+                    if s.panes[p].expand.has_expanded() {
+                        expand::reload_matching_location(s, tx, p, target);
+                    }
+                    if s.panes[p].is_miller_split() {
+                        let skip_active = reloaded_pane && *target == loc;
+                        miller::reload_matching_location_inner(s, tx, p, target, skip_active);
+                    }
                 }
             }
             s.settled.retain(|l| !reload.contains(l));
@@ -375,7 +415,7 @@ pub(crate) fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed
         Msg::RunTask { id } => tasks::run_now(s, &id),
         Msg::StopTask { id } => tasks::stop(s, &id),
         Msg::Task(answer) => *changed |= tasks::arrived(s, answer),
-        Msg::Changes { email, result } => watch::arrived(s, email, result, now),
+        Msg::Changes { email, result } => watch::arrived(s, email, result, now, tx),
         Msg::Quota { email, result } => {
             if s.accounts.iter().any(|a| a.email == email) {
                 match result {
@@ -392,7 +432,7 @@ pub(crate) fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed
         Msg::Share { item, update } => sharing::update(s, &item, update),
         Msg::Link(answer) => sharing::link_answer(s, answer, tx),
         #[cfg(windows)]
-        Msg::DragEnded { from, ids, ended } => drive_drag_ended(s, from, ids, ended),
+        Msg::DragEnded { from, groups, ended } => drive_drag_ended(s, from, groups, ended),
         #[cfg(windows)]
         Msg::DriveDragAt { at } => drive_drag_at(s, at, tx),
         Msg::SharedDrives { email, names, roles } => {
@@ -421,6 +461,11 @@ pub(crate) fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed
                 return;
             }
             s.panes[pane].set_entries(result);
+            if s.panes[pane].is_miller_split() {
+                miller::sync_root_listed(&mut s.panes[pane]);
+            } else if s.panes[pane].shown_mode() == crate::model::ViewMode::Details {
+                expand::rebuild_pane(s, pane);
+            }
             // Partial: asked again until every disk is read.
             if !info.indexing.is_empty() || info.service == finder::Service::Starting {
                 s.found_again[pane] = now + FOUND_AGAIN;
@@ -710,6 +755,8 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         anim_wake |= s.kbd_sel[p].is_active();
         changed |= s.row_reorder[p].tick(now);
         anim_wake |= s.row_reorder[p].is_active();
+        changed |= s.panes[p].expand.anim.tick(now);
+        anim_wake |= s.panes[p].expand.anim.is_active();
     }
     if let Some(fade) = s.lasso_fade {
         changed = true;
@@ -808,6 +855,12 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         tx.wake_at(at);
     }
     changed |= local_changed(s, now, tx);
+    changed |= expand::tick_timers(s, tx, now);
+    if let Some(at) = expand::next_timer_at(s) {
+        tx.wake_at(at);
+    }
+    changed |= miller::tick_timers(s, tx, now);
+    changed |= tick_spring_load(s, now, tx);
     // Procurar pasta's pane scrolls in its own window (see `poll_picker_window`).
     for p in (0..MAX_PANES).filter(|&p| p != PICKER_PANE) {
         changed |= bring_into_view(s, p, tx);
@@ -846,6 +899,55 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+/// Spring-loaded folder hover during drag-and-drop: after 600 ms over a collapsed Details folder
+/// or a Miller folder, opens it automatically.
+fn tick_spring_load(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    const SPRING_LOAD_SECS: f64 = 0.60;
+    let Some(sl) = &s.spring_load else {
+        return false;
+    };
+    let due = sl.hovered_since + SPRING_LOAD_SECS;
+    if now < due {
+        tx.wake_at(due);
+        return false;
+    }
+    let Some(sl) = s.spring_load.take() else {
+        return false;
+    };
+    if sl.pane >= MAX_PANES || s.panes[sl.pane].moves != sl.moves || s.tabs[sl.pane].is_picker() {
+        return false;
+    }
+    let is_split = s.panes[sl.pane].is_miller_split();
+    let mode = s.panes[sl.pane].shown_mode();
+    if is_split {
+        let (col_idx, entry_id) = match crate::dnd::parse_miller_spring_key(&sl.key) {
+            Some((c, id)) => (c, id),
+            None => (s.panes[sl.pane].miller.active_col, sl.key.as_str()),
+        };
+        if let Some(entry) = s.panes[sl.pane]
+            .miller
+            .cols
+            .get(col_idx)
+            .and_then(|c| c.entry(entry_id))
+            .filter(|e| e.is_dir)
+            .cloned()
+        {
+            if s.settings.animations {
+                tx.animated();
+            }
+            miller::open_folder_at(s, tx, sl.pane, col_idx, &entry, false);
+            return true;
+        }
+    } else if mode == crate::model::ViewMode::Details
+        && s.settings.expandable_folders
+        && !s.panes[sl.pane].expand.expanded.contains(&sl.key)
+    {
+        expand::expand_node(s, tx, sl.pane, &sl.key);
+        return true;
+    }
+    false
+}
+
 /// What pane `p` brings into view once it shows it, in the window `tx` draws (the main
 /// window's, or Procurar pasta's for its pane): the item of Mostrar na pasta once its folder
 /// lists it, and the tree's node of the folder shown. Also closes the address field the
@@ -869,9 +971,22 @@ pub(crate) fn bring_into_view(s: &mut State, p: usize, tx: &mut Tx) -> bool {
             pane.selected = [id.clone()].into();
             pane.cursor = Some(id.clone());
             pane.anchor = Some(id.clone());
-            reveal(s, p, i, &id, tx);
+            if pane.is_miller_split() {
+                let active_col = pane.miller.active_col;
+                if let Some(col) = pane.miller.cols.get_mut(active_col) {
+                    col.selected = [id.clone()].into();
+                    col.cursor = Some(id.clone());
+                    col.anchor = Some(id.clone());
+                    col.version += 1;
+                }
+                tx.scroll_into_view_in(miller::col_key(p, active_col), miller::col_row_key(active_col, &id));
+            } else {
+                reveal(s, p, i, &id, tx);
+            }
             if let Some(entry) = entry_for_rename {
                 s.name_edit = actions::name_field(&entry);
+                s.renaming_loc = Some(s.panes[p].loc.clone());
+                s.renaming_key = None;
                 s.renaming = Some((p, entry));
             }
             changed = true;

@@ -15,6 +15,15 @@ pub const TREE_W: f32 = 190.0;
 pub const TREE_MIN: f32 = 120.0;
 pub const TREE_MAX: f32 = 480.0;
 
+/// Default, minimum and maximum widths of a Miller column.
+pub const MILLER_COL_W: f32 = 220.0;
+pub const MILLER_COL_MIN: f32 = 140.0;
+pub const MILLER_COL_MAX: f32 = 480.0;
+
+fn default_miller_col_w() -> f32 {
+    MILLER_COL_W
+}
+
 /// The list's columns, in order: Nome, Tamanho, Data, Tipo. Each has its own width, as in
 /// Windows Explorer; together they can be wider than the pane, which then scrolls sideways.
 pub const COLS: [f32; 4] = [240.0, 86.0, 128.0, 130.0];
@@ -78,6 +87,9 @@ pub struct Layout {
     pub sync_order: [u8; 8],
     /// The size Procurar pasta's window was last left at.
     pub picker: [f32; 2],
+    /// Default width of a Miller column.
+    #[serde(default = "default_miller_col_w")]
+    pub miller_col_w: f32,
 }
 
 impl Default for Layout {
@@ -91,6 +103,7 @@ impl Default for Layout {
             sync_cols: SYNC_COLS,
             sync_order: SYNC_ORDER,
             picker: BROWSE,
+            miller_col_w: MILLER_COL_W,
         }
     }
 }
@@ -152,6 +165,10 @@ pub fn clamp_tree(w: f32) -> f32 {
     if w.is_finite() { w.clamp(TREE_MIN, TREE_MAX) } else { TREE_W }
 }
 
+pub fn clamp_miller_col(w: f32) -> f32 {
+    if w.is_finite() { w.clamp(MILLER_COL_MIN, MILLER_COL_MAX) } else { MILLER_COL_W }
+}
+
 fn file() -> std::path::PathBuf {
     openexplorer_gdrive::config_dir().join("layout.json")
 }
@@ -172,6 +189,7 @@ impl Layout {
             sync_cols: std::array::from_fn(|i| clamp_sync_col(i, l.sync_cols[i])),
             sync_order: sync_order(l.sync_order),
             picker: std::array::from_fn(|i| if l.picker[i].is_finite() { l.picker[i].max(BROWSE_MIN[i]) } else { BROWSE[i] }),
+            miller_col_w: clamp_miller_col(l.miller_col_w),
         }
     }
 
@@ -203,6 +221,10 @@ mod tests {
         assert_eq!(clamp_queue_h(f32::INFINITY), QUEUE_H);
         assert_eq!(clamp_queue_col(1, 5.0), QUEUE_COL_MIN);
         assert_eq!((clamp_sync_col(0, 5.0), clamp_sync_col(0, 400.0), clamp_sync_col(7, f32::NAN)), (SYNC_COL_MIN, 400.0, SYNC_COLS[7]));
+        assert_eq!(clamp_miller_col(260.0), 260.0);
+        assert_eq!(clamp_miller_col(50.0), MILLER_COL_MIN);
+        assert_eq!(clamp_miller_col(900.0), MILLER_COL_MAX);
+        assert_eq!(clamp_miller_col(f32::NAN), MILLER_COL_W);
     }
 
     /// The comparison's columns move about by their headers; an order that isn't each column
@@ -231,5 +253,9 @@ mod tests {
         // A column order saved with two panes: the other two take the default one.
         let l: Layout = serde_json::from_str(r#"{"col_order":[[1,0,2,3],[3,2,1,0]]}"#).unwrap();
         assert_eq!(l.col_order, [[1, 0, 2, 3], [3, 2, 1, 0], COL_ORDER, COL_ORDER, COL_ORDER]);
+        assert_eq!(l.miller_col_w, MILLER_COL_W);
+        // Saved Miller column width round-trips cleanly.
+        let l: Layout = serde_json::from_str(r#"{"miller_col_w":280.0}"#).unwrap();
+        assert_eq!(l.miller_col_w, 280.0);
     }
 }

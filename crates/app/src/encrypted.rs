@@ -348,11 +348,20 @@ fn ask(s: &mut State, p: usize, folder: Server, to: Location, new: bool) {
     })));
 }
 
+/// Whether `loc` is a kept encrypted folder whose password is not currently unlocked in memory.
+pub fn is_locked(loc: &Location) -> bool {
+    matches!(
+        loc,
+        Location::Server { server, .. }
+            if server.protocol == Protocol::Crypt
+                && openexplorer_remote::store::secret(&server.id).is_none()
+    )
+}
+
 /// Open as encrypted folder, on the one folder selected in pane `p`: one made by rclone or on
 /// another computer, opened with its password and kept from then on.
 pub fn ask_open_as(s: &mut State, p: usize, _: &mut Tx) {
-    let loc = s.panes[p].loc.clone();
-    let Some(e) = open_as_target(s, p) else { return };
+    let Some((loc, e)) = open_as_target(s, p) else { return };
     let Location::Server { server, .. } = &loc else { return };
     let f = folder_on(server, segs_of(&loc, &e), e.name.clone());
     let to = folder_of(&f);
@@ -361,10 +370,10 @@ pub fn ask_open_as(s: &mut State, p: usize, _: &mut Tx) {
 
 /// The folder Open as encrypted folder would open in pane `p`: the one selected, of a place
 /// that takes encrypted folders, not one already.
-pub fn open_as_target(s: &State, p: usize) -> Option<Entry> {
-    let loc = &s.panes[p].loc;
-    let [e] = actions::selected(s, p).try_into().ok()?;
-    (e.is_dir && offered(loc) && of_entry(s, loc, &e).is_none()).then_some(e)
+pub fn open_as_target(s: &State, p: usize) -> Option<(Location, Entry)> {
+    let Ok(Some((loc, items))) = actions::selected_single_group(s, p) else { return None };
+    let [e] = items.try_into().ok()?;
+    (e.is_dir && offered(&loc) && of_entry(s, &loc, &e).is_none()).then_some((loc, e))
 }
 
 /// Open: the password is tried on a thread, over a connection of its own (the pool's may hold
@@ -1269,5 +1278,50 @@ mod tests {
         assert_eq!(forgotten_with(&s, &nas.id), Some(tn!("encrypted.its_encrypted_folders_will_be", 2usize)));
         assert!(forgotten_with(&s, &nas.id).unwrap().contains('2'));
         assert_eq!(forgotten_with(&s, "other"), None);
+    }
+
+    /// A locked encrypted folder reports `is_locked`, mixed trash+permanent delete refuses
+    /// instead of escalating to permanent purge, and unsupported multi-parent server paste
+    /// refuses without clearing a cut clipboard.
+    #[test]
+    fn locked_crypt_safety_mixed_delete_and_multi_server_paste() {
+        let (mut s, nas, cofre) = guarded();
+        let cofre_loc = folder(&cofre, Vec::new());
+        assert!(is_locked(&cofre_loc), "unlocked secret not present -> locked");
+
+        // Mixed trashable (B2 bucket) + permanent-only (Crypt folder) must refuse plain Del.
+        let b2 = account(&format!("b2-test-{}", std::process::id()), Protocol::B2);
+        let b2_loc = folder(&b2, segs(&["bucket"]));
+        let b2_file = Entry { id: "a.txt".into(), name: "a.txt".into(), is_dir: false, size: Some(1), modified: None, target: None, mime: None, md5: None, starred: false, drive_origin: None };
+        let vault_file = Entry { id: "secret.txt".into(), name: "secret.txt".into(), is_dir: false, size: Some(1), modified: None, target: None, mime: None, md5: None, starred: false, drive_origin: None };
+
+        s.settings.expandable_folders = true;
+        s.panes[0].view_mode = crate::model::ViewMode::Details;
+        s.panes[0].loc = b2_loc.clone();
+        s.panes[0].entries = vec![dir("Cofre"), b2_file.clone()];
+        s.panes[0].expand.expanded.insert("Cofre".into());
+        s.panes[0].expand.nodes.insert(
+            "Cofre".into(),
+            crate::expand::ChildState::Ready { loc: cofre_loc.clone(), entries: vec![vault_file.clone()], folder_time: None },
+        );
+        crate::expand::rebuild_pane(&mut s, 0);
+        let nested_key = crate::expand::child_key("Cofre", "secret.txt");
+        s.panes[0].selected = ["a.txt".to_string(), nested_key].into();
+
+        actions::ask_delete(&mut s, 0);
+        assert!(s.dialog.is_none(), "mixed trashable + permanent-only delete must refuse");
+        assert_eq!(s.status, t!("actions.multi_folder_not_supported"));
+
+        // Unsupported multi-parent server paste refuses and preserves Cut clipboard.
+        let nas_a = folder(&nas, segs(&["A"]));
+        let nas_b = folder(&nas, segs(&["B"]));
+        let dest = folder(&nas, segs(&["Dest"]));
+        s.clip = Some(actions::Clip { mode: actions::ClipMode::Cut, from: nas_a, items: vec![b2_file], picked_at: 0.0 });
+        s.clip_extra = vec![(nas_b, vec![vault_file])];
+        s.status.clear();
+        actions::paste_into(&mut s, dest);
+        assert_eq!(s.status, t!("actions.multi_folder_not_supported"));
+        assert!(s.clip.is_some(), "refused cut paste must not drop s.clip");
+        assert_eq!(s.clip_extra.len(), 1);
     }
 }

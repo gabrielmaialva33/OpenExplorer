@@ -304,12 +304,48 @@ pub fn open(s: &mut State, p: usize) -> bool {
     // The cursor in a selection of several: the selection's files. Else all the pane's, in the
     // order it shows them. The cursor on what has no preview (a folder, a zip) isn't among them.
     let selection = pane.selected.len() >= 2 && pane.selected.contains(cursor);
-    let items: Vec<Entry> = pane.entries.iter().filter(|e| previewable(e) && (!selection || pane.selected.contains(&e.id))).cloned().collect();
-    let Some(at) = items.iter().position(|e| e.id == cursor) else { return false };
+    let expanded_details = pane.shown_mode() == crate::model::ViewMode::Details
+        && s.settings.expandable_folders
+        && pane.expand.has_expanded()
+        && !pane.expand.rows.is_empty();
+    let (loc, items, at) = if expanded_details {
+        let Some(target_loc) = pane.expand.rows.iter().find_map(|r| match r {
+            crate::expand::VisibleRow::Item { key, parent_loc, entry, .. }
+                if key == cursor && previewable(entry) =>
+            {
+                Some(parent_loc.clone())
+            }
+            _ => None,
+        }) else {
+            return false;
+        };
+        let mut items = Vec::new();
+        let mut at = None;
+        for r in &pane.expand.rows {
+            let crate::expand::VisibleRow::Item { key, parent_loc, entry, .. } = r else { continue };
+            if *parent_loc == target_loc && previewable(entry) && (!selection || pane.selected.contains(key)) {
+                if key == cursor {
+                    at = Some(items.len());
+                }
+                items.push(entry.clone());
+            }
+        }
+        let Some(at) = at else { return false };
+        (target_loc, items, at)
+    } else {
+        let items: Vec<Entry> = pane
+            .entries
+            .iter()
+            .filter(|e| previewable(e) && (!selection || pane.selected.contains(&e.id)))
+            .cloned()
+            .collect();
+        let Some(at) = items.iter().position(|e| e.id == cursor) else { return false };
+        (pane.loc.clone(), items, at)
+    };
     let images = items.iter().all(|e| e.kind() == Kind::Image);
     let lightbox = Lightbox {
         pane: p,
-        loc: pane.loc.clone(),
+        loc,
         items,
         at,
         seq: 0,

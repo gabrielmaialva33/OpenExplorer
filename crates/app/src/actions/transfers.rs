@@ -4,23 +4,29 @@
 use super::*;
 
 pub fn pick_up(s: &mut State, p: usize, mode: ClipMode) {
-    let items = selected(s, p);
-    if items.is_empty() {
+    let groups = selected_groups(s, p);
+    if groups.is_empty() {
         return;
     }
-    let loc = s.panes[p].loc.clone();
-    // A cut needs the folder the items leave, or Drive to tell it; a copy only the items.
-    let ok = if mode == ClipMode::Cut { cuttable(&loc) } else { items_editable(&loc) };
-    if !ok {
-        return not_here(s, p);
+    for (loc, _) in &groups {
+        // A cut needs the folder the items leave, or Drive to tell it; a copy only the items.
+        let ok = if mode == ClipMode::Cut { cuttable(loc) } else { items_editable(loc) };
+        if !ok {
+            s.status = why_not(loc);
+            return;
+        }
     }
-    let n = count(items.len());
+    let total: usize = groups.iter().map(|(_, items)| items.len()).sum();
+    let n = count(total);
     s.status = if mode == ClipMode::Cut {
         tr!("actions.cut_items_use_paste_ctrl", items = n)
     } else {
         tr!("actions.copied_items_use_paste_ctrl", items = n)
     };
-    s.clip = Some(Clip { mode, from: loc, items, picked_at: s.now });
+    let mut iter = groups.into_iter();
+    let (from, items) = iter.next().unwrap();
+    s.clip = Some(Clip { mode, from, items, picked_at: s.now });
+    s.clip_extra = iter.collect();
 }
 
 /// Whether items of `from` can be copied or moved into `to` as it is: same disk, a Drive folder
@@ -53,7 +59,10 @@ pub(crate) fn clip_fits(clip: &Clip, to: &Location) -> bool {
 
 /// Whether Colar can paste the clip into pane `p`.
 pub fn can_paste(s: &State, p: usize) -> bool {
-    s.clip.as_ref().is_some_and(|c| clip_fits(c, &s.panes[p].loc))
+    let to = &s.panes[p].loc;
+    s.clip
+        .as_ref()
+        .is_some_and(|c| clip_fits(c, to) && s.clip_extra.iter().all(|(from, _)| fits(from, to)))
 }
 
 /// The arrows between the panes: copies pane `from`'s selection into the folder pane `to`
@@ -65,19 +74,20 @@ pub fn copy_across(s: &mut State, from: usize, to: usize) {
 
 /// [`copy_across`] into the folder `dest`: the one a pane shows, or one of a pane's tree.
 pub fn copy_into(s: &mut State, from: usize, dest: Location) {
-    let items = selected(s, from);
-    if items.is_empty() {
+    let groups = selected_groups(s, from);
+    if groups.is_empty() {
         s.status = t!("actions.select_what_to_copy_in").into();
         return;
     }
-    let loc = s.panes[from].loc.clone();
-    if !items_editable(&loc) {
-        return match loc {
-            Location::Mock(_) => not_here(s, from),
-            _ => s.status = t!("actions.cant_copy_from_here").into(),
-        };
+    for (loc, _) in &groups {
+        if !items_editable(loc) {
+            return match loc {
+                Location::Mock(_) => s.status = why_not(loc),
+                _ => s.status = t!("actions.cant_copy_from_here").into(),
+            };
+        }
     }
-    transfer_to(s, ClipMode::Copy, loc, items, dest);
+    transfer_groups_to(s, ClipMode::Copy, groups, dest);
 }
 
 /// Whether a drag of Drive or server items from `from` into `to` moves them: only within one
@@ -107,17 +117,16 @@ pub fn move_across(s: &mut State, from: usize, to: usize) {
 /// the one a pane shows, or one of a pane's tree. As Recortar here and Colar there would,
 /// without touching what was picked up; where Recortar can't take the items (Drive's views),
 /// they're copied.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(test)]
 pub fn move_into(s: &mut State, from: usize, dest: Location) {
-    let loc = s.panes[from].loc.clone();
-    if !cuttable(&loc) {
-        return copy_into(s, from, dest);
-    }
-    let items = selected(s, from);
-    if items.is_empty() {
+    let groups = selected_groups(s, from);
+    if groups.is_empty() {
         return;
     }
-    transfer_to(s, ClipMode::Cut, loc, items, dest);
+    if groups.iter().any(|(loc, _)| !cuttable(loc)) {
+        return copy_into(s, from, dest);
+    }
+    transfer_groups_to(s, ClipMode::Cut, groups, dest);
 }
 
 pub fn paste(s: &mut State, p: usize) {
@@ -128,20 +137,122 @@ pub fn paste(s: &mut State, p: usize) {
 /// Whether `s.clip` can be pasted directly into `to`.
 pub fn can_paste_to(s: &State, to: &Location) -> bool {
     let Some(clip) = &s.clip else { return false };
-    editable(to) && clip_fits(clip, to)
+    editable(to) && clip_fits(clip, to) && s.clip_extra.iter().all(|(from, _)| fits(from, to))
 }
 
-/// Pastes `s.clip` into `to` (used both by the file list and by right-clicking a folder in the
-/// navigation tree).
+/// Whether a multi-parent `(parent, items)` transfer into `to` can run safely without concurrent
+/// destination conflict races (single parent, all-local sources batched together, Drive -> Drive
+/// serialized via `Turn::queue`, or Drive -> Local serialized via `Turn::queue`).
+pub(crate) fn multi_group_supported(groups: &[(Location, Vec<Entry>)], to: &Location) -> bool {
+    groups.len() <= 1
+        || groups.iter().all(|(from, _)| matches!(from, Location::Local(_) | Location::Found(_)))
+        || (matches!(to, Location::Drive { .. } | Location::Local(_))
+            && groups.iter().all(|(from, _)| matches!(from, Location::Drive { .. } | Location::DriveSearch(_))))
+}
+
+/// Pastes `s.clip` (plus any extra multi-folder groups in `s.clip_extra`) into `to` (used both by
+/// the file list and by right-clicking a folder in the navigation tree).
 pub fn paste_into(s: &mut State, to: Location) {
     let Some(clip) = &s.clip else { return };
-    let can_clear = clip_fits(clip, &to);
-    let (mode, from, items) = (clip.mode, clip.from.clone(), clip.items.clone());
+    let mode = clip.mode;
+    let mut groups = vec![(clip.from.clone(), clip.items.clone())];
+    groups.extend(s.clip_extra.clone());
+    let can_clear = groups.iter().all(|(from, _)| fits(from, &to)) && multi_group_supported(&groups, &to);
     // A cut is used once; a copy can be pasted again.
     if mode == ClipMode::Cut && can_clear {
         s.clip = None;
+        s.clip_extra.clear();
     }
-    transfer_to(s, mode, from, items, to);
+    transfer_groups_to(s, mode, groups, to);
+}
+
+/// Copies or moves one or more `(parent, items)` groups into `to`.
+/// Local multi-parent transfers combine all paths into one batch; Drive multi-parent transfers into
+/// Drive or Local serialize through [`Turn::queue`]; other heterogeneous/server multi-parent
+/// transfers are refused to prevent concurrent silent overwrites.
+pub(crate) fn transfer_groups_to(s: &mut State, mode: ClipMode, groups: Vec<(Location, Vec<Entry>)>, to: Location) {
+    if groups.is_empty() {
+        return;
+    }
+    if groups.len() == 1 {
+        let (from, items) = groups.into_iter().next().unwrap();
+        return transfer_to(s, mode, from, items, to);
+    }
+    if (matches!(to, Location::Drive { .. }) && drive_folder(&to).is_none())
+        || (matches!(to, Location::Server { .. }) && !editable(&to))
+    {
+        s.status = why_not(&to);
+        return;
+    }
+    for (from, _) in &groups {
+        if !fits(from, &to) {
+            s.status = match (from, &to) {
+                (Location::Local(_) | Location::Found(_), Location::Drive { .. }) => open_drive_folder(),
+                _ => t!("actions.cant_paste_here").into(),
+            };
+            return;
+        }
+    }
+    let mut reload = vec![to.clone()];
+    for (from, _) in &groups {
+        if !reload.contains(from) {
+            reload.push(from.clone());
+        }
+    }
+    if groups.iter().all(|(from, _)| matches!(from, Location::Local(_) | Location::Found(_))) {
+        let kept_here = groups.iter().any(|(from, items)| copies_instead(s, mode, from, items, &to));
+        let eff_mode = if kept_here { ClipMode::Copy } else { mode };
+        let sources: Vec<PathBuf> = groups
+            .iter()
+            .flat_map(|(from, items)| items.iter().filter_map(|e| from.local_path(e)))
+            .collect();
+        let op = if eff_mode == ClipMode::Cut { Op::Move } else { Op::Copy };
+        match &to {
+            Location::Local(dst) => local_transfer(s, op, sources, dst.clone(), reload, None),
+            Location::Drive { .. } => upload(s, sources, &to, eff_mode == ClipMode::Cut, reload),
+            Location::Server { .. } => crate::servers::upload(s, sources, &to, eff_mode == ClipMode::Cut, reload),
+            _ => {}
+        }
+        if kept_here {
+            s.status = t!("encrypted.copying_not_moving_it_holds").into();
+        }
+        return;
+    }
+    if matches!(to, Location::Drive { .. })
+        && groups.iter().all(|(from, _)| matches!(from, Location::Drive { .. } | Location::DriveSearch(_)))
+    {
+        let mut batches: Vec<(Location, String, Vec<Entry>)> = Vec::new();
+        for (from, items) in groups {
+            for (src, group) in group_by_account(&from, items) {
+                batches.push((from.clone(), src, group));
+            }
+        }
+        let turns = Turn::queue(batches.len());
+        for ((from, src, group), turn) in batches.into_iter().zip(turns) {
+            match drive_acting(s, &from, &src, &to, mode == ClipMode::Cut) {
+                Some(who) => drive_within(s, mode, &from, group, &to, &who, reload.clone(), turn),
+                None => crate::relay::drive_to_drive(s, &src, &from, group, &to, mode == ClipMode::Cut, reload.clone(), turn),
+            }
+        }
+        return;
+    }
+    if let Location::Local(dst) = &to
+        && groups.iter().all(|(from, _)| matches!(from, Location::Drive { .. } | Location::DriveSearch(_)))
+    {
+        let mut batches: Vec<(Location, String, Vec<Entry>)> = Vec::new();
+        for (from, items) in groups {
+            for (email, group) in group_by_account(&from, items) {
+                batches.push((from.clone(), email, group));
+            }
+        }
+        let then = if mode == ClipMode::Cut { Then::Trash } else { Then::Nothing };
+        let turns = Turn::queue(batches.len());
+        for ((from, email, group), turn) in batches.into_iter().zip(turns) {
+            download_batch(s, &from, email, group, dst.clone(), then, reload.clone(), Some(turn));
+        }
+        return;
+    }
+    s.status = t!("actions.multi_folder_not_supported").into();
 }
 
 /// Whether moving `items` of `from` into `to` copies them instead: an encrypted folder kept in
@@ -947,6 +1058,26 @@ pub fn download(s: &mut State, from: &Location, items: Vec<Entry>, dst: PathBuf,
         s.status = t!("actions.cant_download_from_here").into();
         return;
     }
+    // Items of several accounts (a search of all of them): one turn after another so colliding
+    // names into the same folder prompt instead of racing.
+    let turns = (groups.len() > 1).then(|| Turn::queue(groups.len()));
+    let mut turns = turns.into_iter().flatten();
+    for (email, group) in groups {
+        download_batch(s, from, email, group, dst.clone(), then, reload.clone(), turns.next());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_batch(
+    s: &mut State,
+    from: &Location,
+    email: String,
+    group: Vec<Entry>,
+    dst: PathBuf,
+    then: Then,
+    reload: Vec<Location>,
+    turn: Option<Turn>,
+) {
     let to = End::local(&dst);
     let (at_once, segmented) = (s.settings.downloads.into(), s.settings.segmented_downloads);
     s.download_slots.set_limit(at_once);
@@ -956,44 +1087,40 @@ pub fn download(s: &mut State, from: &Location, items: Vec<Entry>, dst: PathBuf,
     let recyclable = undo::has_recycle_bin(&dst);
     let op = if then == Then::Trash { Op::Move } else { Op::Copy };
     let src_root = End::drive(from, None).text;
-    // Items of several accounts (a search of all of them): a batch each, every one asking
-    // about the names taken in the destination.
-    for (email, group) in groups {
-        let batch = crate::transfers::queue(&mut s.transfers, s.waker.clone(), op, group.iter().map(|e| (End::drive_item(from, e), to.clone())));
-        let files: Vec<DriveFile> = group.iter().map(drive_file).collect();
-        let may_have_more = group.len() > 1 || group.iter().any(|e| e.is_dir);
-        let resolver = (then != Then::Open).then(|| make_resolver(s, Op::Download, may_have_more, &batch));
-        let who = email.clone();
-        let dst = dst.clone();
-        let reload = reload.clone();
-        let slots = slots.clone();
-        let src_root = src_root.clone();
-        undo::drive_job(s, &email, reload, move |n| transfer_words(op, n), move |d, rec| {
-            let finish = |i: usize, path: &std::path::Path, created: bool, kept: bool| {
-                let f = &files[i];
-                let arrived = (created && recyclable).then(|| Step::Recycle { path: path.to_path_buf() });
-                match then {
-                    Then::Nothing => {
-                        if let Some(step) = arrived {
-                            rec.add([step]);
-                        }
-                        Ok(())
+    let batch = crate::transfers::queue(&mut s.transfers, s.waker.clone(), op, group.iter().map(|e| (End::drive_item(from, e), to.clone())));
+    let files: Vec<DriveFile> = group.iter().map(drive_file).collect();
+    let may_have_more = group.len() > 1 || group.iter().any(|e| e.is_dir);
+    let resolver = (then != Then::Open).then(|| make_resolver(s, Op::Download, may_have_more, &batch));
+    let who = email.clone();
+    undo::drive_job(s, &email, reload, move |n| transfer_words(op, n), move |d, rec| {
+        let _turn = turn;
+        if let Some(t) = &_turn {
+            t.wait();
+        }
+        let finish = |i: usize, path: &std::path::Path, created: bool, kept: bool| {
+            let f = &files[i];
+            let arrived = (created && recyclable).then(|| Step::Recycle { path: path.to_path_buf() });
+            match then {
+                Then::Nothing => {
+                    if let Some(step) = arrived {
+                        rec.add([step]);
                     }
-                    Then::Trash => {
-                        if !kept {
-                            d.trash(&f.id)?;
-                            rec.add(arrived.into_iter().chain([Step::DriveRestore { email: who.clone(), id: f.id.clone(), name: f.name.clone(), empty: false }]));
-                        } else if let Some(step) = arrived {
-                            rec.add([step]);
-                        }
-                        Ok(())
-                    }
-                    Then::Open => ops::open(path),
+                    Ok(())
                 }
-            };
-            crate::downloads::run(d, &who, &batch, &files, &dst, &src_root, at_once, segmented, &slots, resolver.as_ref(), &finish)
-        });
-    }
+                Then::Trash => {
+                    if !kept {
+                        d.trash(&f.id)?;
+                        rec.add(arrived.into_iter().chain([Step::DriveRestore { email: who.clone(), id: f.id.clone(), name: f.name.clone(), empty: false }]));
+                    } else if let Some(step) = arrived {
+                        rec.add([step]);
+                    }
+                    Ok(())
+                }
+                Then::Open => ops::open(path),
+            }
+        };
+        crate::downloads::run(d, &who, &batch, &files, &dst, &src_root, at_once, segmented, &slots, resolver.as_ref(), &finish)
+    });
 }
 
 /// Cancelar on a row of the queue.

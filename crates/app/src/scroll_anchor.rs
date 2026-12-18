@@ -21,6 +21,9 @@ pub const LIST_HORIZ_MAX: usize = 2000;
 /// Returns the child virtual-list element key for `pane`, or `None` when `pane` uses the
 /// non-virtual horizontal `ViewMode::List` (`n <= LIST_HORIZ_MAX`).
 pub fn active_list_key(pane: &Pane) -> Option<&'static str> {
+    if pane.is_miller_split() {
+        return None;
+    }
     match pane.shown_mode() {
         ViewMode::Details => Some("rows"),
         ViewMode::Grid(_) | ViewMode::Cards(_) | ViewMode::Tiles => Some("rows-grid"),
@@ -88,6 +91,34 @@ pub fn resolve_best_anchor(
         }
     }
     None
+}
+
+/// Picks the first anchor in `anchors` whose key still exists in `pane` (including expanded
+/// inline Details tree rows when present) and qualifies it with `scope`.
+pub fn resolve_best_anchor_in_pane(
+    anchors: &[ScrollAnchor],
+    pane: &Pane,
+    scope: &str,
+) -> Option<ScrollAnchor> {
+    if pane.shown_mode() == ViewMode::Details
+        && pane.expand.has_expanded()
+        && !pane.expand.rows.is_empty()
+    {
+        for anchor in anchors {
+            let raw = unqualify_key(anchor.key());
+            let id = raw.strip_prefix("r:").unwrap_or(raw);
+            let exists = pane
+                .expand
+                .rows
+                .iter()
+                .any(|r| r.key() == id || crate::row_key(r.key()) == raw);
+            if exists {
+                return Some(ScrollAnchor::new(qualify_key(scope, raw), anchor.local_offset()));
+            }
+        }
+        return None;
+    }
+    resolve_best_anchor(anchors, &pane.entries, scope)
 }
 
 fn capture_for_pane(
@@ -190,7 +221,7 @@ pub fn restore_on_listing(
 
     let scope = scoped_list_key(p, pane).unwrap_or_else(|| crate::pane_key(pane));
     let mut restored = false;
-    if let Some(anchor) = resolve_best_anchor(&p.scroll_anchors, &p.entries, &scope) {
+    if let Some(anchor) = resolve_best_anchor_in_pane(&p.scroll_anchors, p, &scope) {
         tx.scroll_to_anchor(anchor);
         restored = true;
     } else if (!is_cached && !more) || p.scroll_anchors.is_empty() {

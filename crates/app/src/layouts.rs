@@ -14,6 +14,10 @@ pub const CAP: usize = 2_000;
 enum Layout {
     Details,
     List,
+    /// Legacy variant from earlier `layouts.json` files; mapped back to `ViewMode::Details`
+    /// now that side-by-side Miller columns work orthogonally from any view mode.
+    #[serde(alias = "columns")]
+    Columns,
     Cards,
     Grid,
 }
@@ -30,7 +34,7 @@ struct Kept {
 impl Kept {
     fn mode(&self) -> ViewMode {
         match self.layout {
-            Layout::Details => ViewMode::Details,
+            Layout::Details | Layout::Columns => ViewMode::Details,
             Layout::List => ViewMode::List,
             Layout::Cards => ViewMode::Cards(0).at_stop(self.stop),
             Layout::Grid => ViewMode::Grid(0).at_stop(self.stop),
@@ -139,6 +143,15 @@ mod tests {
         let text = serde_json::to_vec(&l.kept).unwrap();
         let back: Vec<Kept> = serde_json::from_slice(&text).unwrap();
         assert_eq!(back, l.kept);
+    }
+
+    #[test]
+    fn legacy_columns_layout_deserializes_as_details() {
+        let raw = r#"[{"folder":"C:\\a","layout":"Columns","stop":0},{"folder":"C:\\b","layout":"columns"}]"#;
+        let kept: Vec<Kept> = serde_json::from_str(raw).unwrap();
+        let l = Layouts { kept, file: None };
+        assert_eq!(l.get("C:\\a"), Some(ViewMode::Details));
+        assert_eq!(l.get("C:\\b"), Some(ViewMode::Details));
     }
 
     #[test]

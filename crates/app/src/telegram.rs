@@ -444,6 +444,11 @@ fn reload(s: &mut State, p: usize, id: i64) -> bool {
         })
         .collect();
     s.panes[p].set_entries(Ok(entries));
+    if s.panes[p].is_miller_split() {
+        crate::miller::sync_root_listed(&mut s.panes[p]);
+    } else if s.panes[p].shown_mode() == crate::model::ViewMode::Details {
+        crate::expand::rebuild_pane(s, p);
+    }
     crate::drop_stale_rename(s, p);
     true
 }

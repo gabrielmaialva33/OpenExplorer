@@ -6,10 +6,10 @@ use rune::Tx;
 
 use crate::model::{Entry, Location, MockDrive, Space};
 use crate::{
-    ContextSub, MainTab, actions, adapt_shown, b2, caches, dropbox, encrypted, mega, model,
-    network, onedrive, ops, places, plugin_catalog, preview, seafile, servers, set_main_tab,
-    settings, sharing, shell_new, showcase, switch, sync, tabs, tasks_ui, transfers, tree,
-    tree_bookmarks, undo, updater,
+    ContextSub, MainTab, State, actions, adapt_shown, b2, caches, dropbox, encrypted, expand,
+    layout, mega, miller, model, network, onedrive, ops, places, plugin_catalog, preview, seafile,
+    servers, set_main_tab, settings, sharing, shell_new, showcase, switch, sync, tabs, tasks_ui,
+    transfers, tree, tree_bookmarks, undo, updater,
 };
 
 use super::dialogs::*;
@@ -1184,4 +1184,289 @@ pub(crate) const MAIN: &[Scene] = &[
         s.active = 0;
         s.tree.version += 1;
     }),
+    // Inline expandable folders (Details tree) and orthogonal Miller side columns, mock-only.
+    ("details-expanded", details_expanded_scene),
+    ("details-expanded-popover", |s| {
+        details_expanded_scene(s);
+        s.view_mode_menu = Some(0);
+    }),
+    ("miller-columns", |s| miller_columns_scene(s, false)),
+    ("miller-columns-dual-narrow", |s| miller_columns_scene(s, true)),
 ];
+
+fn mock_item(name: &str, is_dir: bool, size: Option<u64>, days_ago: u64) -> Entry {
+    let modified = Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_797_540_000 - days_ago * 86_400));
+    Entry {
+        id: name.into(),
+        name: name.into(),
+        is_dir,
+        size: if is_dir { None } else { size },
+        modified,
+        target: None,
+        mime: None,
+        md5: None,
+        starred: false,
+        drive_origin: None,
+    }
+}
+
+fn details_expanded_scene(s: &mut State) {
+    s.accounts.clear();
+    s.servers.list.clear();
+    s.bookmarks = Default::default();
+    s.missing_bookmarks.clear();
+    s.settings.pane_layout = settings::PaneLayout::Two;
+    s.settings.expandable_folders = true;
+    s.settings.show_hidden = true;
+    s.show_tree = [false; layout::MAX_PANES];
+    s.now = 1.0;
+
+    let root0 = Location::Mock(vec!["Projetos".into(), "OpenExplorer".into()]);
+    let p0 = &mut s.panes[0];
+    p0.go(root0.clone());
+    p0.view_mode = model::ViewMode::Details;
+    p0.set_entries(Ok(vec![
+        mock_item("crates", true, None, 0),
+        mock_item("docs", true, None, 5),
+        mock_item("README.md", false, Some(9_620), 2),
+        mock_item("CHANGELOG.md", false, Some(14_200), 1),
+    ]));
+
+    let k_crates = "crates".to_string();
+    let k_app = expand::child_key(&k_crates, "app");
+    let k_src = expand::child_key(&k_app, "src");
+    let k_ui = expand::child_key(&k_src, "ui");
+    let k_list = expand::child_key(&k_ui, "list.rs");
+    let k_cloud = expand::child_key(&k_crates, "Backup Drive");
+    let k_empty = expand::child_key(&k_crates, "Vazia");
+
+    for k in [&k_crates, &k_app, &k_src, &k_ui, &k_cloud, &k_empty] {
+        p0.expand.expanded.insert(k.clone());
+    }
+    p0.expand.nodes.insert(
+        k_crates.clone(),
+        expand::ChildState::Ready {
+            loc: Location::Mock(vec!["Projetos".into(), "OpenExplorer".into(), "crates".into()]),
+            entries: vec![
+                mock_item("app", true, None, 0),
+                mock_item("Backup Drive", true, None, 1),
+                mock_item("Vazia", true, None, 3),
+            ],
+            folder_time: None,
+        },
+    );
+    p0.expand.nodes.insert(
+        k_app.clone(),
+        expand::ChildState::Ready {
+            loc: Location::Mock(vec!["Projetos".into(), "OpenExplorer".into(), "crates".into(), "app".into()]),
+            entries: vec![
+                mock_item("src", true, None, 0),
+                mock_item("Cargo.toml", false, Some(3_180), 2),
+            ],
+            folder_time: None,
+        },
+    );
+    p0.expand.nodes.insert(
+        k_src.clone(),
+        expand::ChildState::Ready {
+            loc: Location::Mock(vec!["Projetos".into(), "OpenExplorer".into(), "crates".into(), "app".into(), "src".into()]),
+            entries: vec![
+                mock_item("ui", true, None, 0),
+                mock_item("actions", true, None, 1),
+            ],
+            folder_time: None,
+        },
+    );
+    p0.expand.nodes.insert(
+        k_ui.clone(),
+        expand::ChildState::Ready {
+            loc: Location::Mock(vec!["Projetos".into(), "OpenExplorer".into(), "crates".into(), "app".into(), "src".into(), "ui".into()]),
+            entries: vec![
+                mock_item("list.rs", false, Some(43_820), 0),
+                mock_item("miller.rs", false, Some(18_840), 0),
+            ],
+            folder_time: None,
+        },
+    );
+    p0.expand.nodes.insert(
+        k_cloud,
+        expand::ChildState::Loading {
+            loc: Location::Mock(vec!["Projetos".into(), "OpenExplorer".into(), "crates".into(), "Backup Drive".into()]),
+            request: 1,
+            started_at: -5.0,
+            spinner_shown_at: Some(0.0),
+        },
+    );
+    p0.expand.nodes.insert(
+        k_empty,
+        expand::ChildState::Ready {
+            loc: Location::Mock(vec!["Projetos".into(), "OpenExplorer".into(), "crates".into(), "Vazia".into()]),
+            entries: Vec::new(),
+            folder_time: None,
+        },
+    );
+    p0.selected = [k_list.clone()].into();
+    p0.cursor = Some(k_list);
+    let (loc0, entries0, sort0) = (p0.loc.clone(), p0.entries.clone(), p0.sort);
+    p0.expand.rebuild(&loc0, &entries0, sort0, true, true, s.now);
+    p0.version += 1;
+
+    let root1 = Location::Mock(vec!["Fotos".into()]);
+    let p1 = &mut s.panes[1];
+    p1.go(root1.clone());
+    p1.view_mode = model::ViewMode::Details;
+    p1.set_entries(Ok(vec![
+        mock_item("Viagem 2026", true, None, 1),
+        mock_item("Documentos", true, None, 4),
+        mock_item("praia_por_do_sol.jpg", false, Some(5_054_000), 1),
+        mock_item("Leia-me.txt", false, Some(2_310), 12),
+    ]));
+    p1.expand.expanded.insert("Viagem 2026".into());
+    p1.expand.nodes.insert(
+        "Viagem 2026".into(),
+        expand::ChildState::Ready {
+            loc: Location::Mock(vec!["Fotos".into(), "Viagem 2026".into()]),
+            entries: vec![
+                mock_item("IMG_0001.jpg", false, Some(3_145_728), 1),
+                mock_item("IMG_0002.jpg", false, Some(4_290_000), 1),
+                mock_item("video_drone.mp4", false, Some(48_200_000), 2),
+            ],
+            folder_time: None,
+        },
+    );
+    let (loc1, entries1, sort1) = (p1.loc.clone(), p1.entries.clone(), p1.sort);
+    p1.expand.rebuild(&loc1, &entries1, sort1, true, true, s.now);
+    p1.version += 1;
+    s.active = 0;
+}
+
+fn seed_miller_col(
+    loc: Location,
+    entries: Vec<Entry>,
+    opened_child: Option<&str>,
+    selected: Option<&str>,
+    width_override: Option<f32>,
+) -> miller::MillerCol {
+    let mut col = miller::MillerCol::new(loc);
+    col.entries = entries;
+    col.opened_child = opened_child.map(str::to_string);
+    if let Some(sel) = selected {
+        col.selected.insert(sel.to_string());
+        col.cursor = Some(sel.to_string());
+        col.anchor = Some(sel.to_string());
+    }
+    col.width_override = width_override;
+    col.version = 1;
+    col
+}
+
+fn miller_columns_scene(s: &mut State, narrow: bool) {
+    s.accounts.clear();
+    s.servers.list.clear();
+    s.bookmarks = Default::default();
+    s.missing_bookmarks.clear();
+    s.settings.pane_layout = settings::PaneLayout::Two;
+    s.settings.show_hidden = true;
+    s.show_tree = [false; layout::MAX_PANES];
+
+    let col_w = if narrow { Some(200.0) } else { Some(196.0) };
+
+    // Left pane: sibling file selected ('ct.log') while 'OpenExplorer' keeps its collapsed '>'
+    // badge and deeper columns ('OpenExplorer' -> 'bench') stay open.
+    let p0 = &mut s.panes[0];
+    p0.go(Location::Mock(vec!["Projetos".into()]));
+    p0.view_mode = model::ViewMode::Details;
+    p0.miller.cols = vec![
+        seed_miller_col(
+            Location::Mock(vec!["Projetos".into()]),
+            vec![
+                mock_item(".mbx-cache", true, None, 2),
+                mock_item("OpenExplorer", true, None, 0),
+                mock_item("worktrees", true, None, 1),
+                mock_item("ct.log", false, Some(14_540), 0),
+                mock_item("conf.txt", false, Some(1_240), 3),
+                mock_item("fix-6987.patch", false, Some(6_820), 5),
+                mock_item("README.md", false, Some(4_900), 6),
+            ],
+            Some("OpenExplorer"),
+            Some("ct.log"),
+            col_w,
+        ),
+        seed_miller_col(
+            Location::Mock(vec!["Projetos".into(), "OpenExplorer".into()]),
+            vec![
+                mock_item(".agents", true, None, 1),
+                mock_item(".git", true, None, 0),
+                mock_item("bench", true, None, 0),
+                mock_item("crates", true, None, 0),
+                mock_item("docs", true, None, 2),
+                mock_item("tools", true, None, 3),
+                mock_item(".gitignore", false, Some(640), 10),
+                mock_item("AGENTS.md", false, Some(8_120), 1),
+                mock_item("Cargo.toml", false, Some(2_410), 2),
+            ],
+            Some("bench"),
+            None,
+            col_w,
+        ),
+        seed_miller_col(
+            Location::Mock(vec!["Projetos".into(), "OpenExplorer".into(), "bench".into()]),
+            vec![
+                mock_item("results", true, None, 0),
+                mock_item("compare.ps1", false, Some(12_400), 2),
+                mock_item("linux-copy.sh", false, Some(4_120), 4),
+                mock_item("local-copy.ps1", false, Some(7_850), 3),
+                mock_item("README.md", false, Some(3_400), 7),
+            ],
+            None,
+            None,
+            col_w,
+        ),
+    ];
+    p0.miller.active_col = 0;
+    miller::sync_to_pane(p0);
+
+    // Right pane: 3-column cascade focused on deepest folder.
+    let p1 = &mut s.panes[1];
+    p1.go(Location::Mock(vec!["Drive".into()]));
+    p1.view_mode = model::ViewMode::List;
+    p1.miller.cols = vec![
+        seed_miller_col(
+            Location::Mock(vec!["Drive".into()]),
+            vec![
+                mock_item("Documentos", true, None, 1),
+                mock_item("Fotos", true, None, 2),
+                mock_item("Backups", true, None, 5),
+                mock_item("Leia-me.txt", false, Some(2_310), 14),
+            ],
+            Some("Documentos"),
+            None,
+            col_w,
+        ),
+        seed_miller_col(
+            Location::Mock(vec!["Drive".into(), "Documentos".into()]),
+            vec![
+                mock_item("Relatórios 2026", true, None, 0),
+                mock_item("Contratos", true, None, 3),
+                mock_item("Orçamento.xlsx", false, Some(184_220), 2),
+            ],
+            Some("Relatórios 2026"),
+            None,
+            col_w,
+        ),
+        seed_miller_col(
+            Location::Mock(vec!["Drive".into(), "Documentos".into(), "Relatórios 2026".into()]),
+            vec![
+                mock_item("Resumo Q4.pdf", false, Some(1_240_500), 0),
+                mock_item("Notas.md", false, Some(8_120), 1),
+                mock_item("Planilha final.xlsx", false, Some(312_000), 2),
+            ],
+            None,
+            None,
+            col_w,
+        ),
+    ];
+    p1.miller.active_col = 2;
+    miller::sync_to_pane(p1);
+    s.active = 0;
+}
