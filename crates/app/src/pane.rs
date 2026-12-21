@@ -805,6 +805,92 @@ pub(crate) fn now_secs() -> u64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+/// Whether a Drive search reload should gather every page in the background and swap the list
+/// once at the end, avoiding clearing and reordering results already on screen.
+fn quiet_search_reload(fresh: bool, entries: &[Entry]) -> bool {
+    fresh && !entries.is_empty()
+}
+
+/// Runs a single-account Drive search, either gathering pages into `gathered` until the last
+/// one (`quiet`) or streaming each page as it lands. Updates `first` so a mid-search error keeps
+/// results already shown.
+#[allow(clippy::too_many_arguments)]
+fn run_single_search(
+    pane: usize,
+    request: u64,
+    quiet: bool,
+    first: &mut bool,
+    gathered: &mut Vec<Entry>,
+    live: &std::sync::atomic::AtomicU64,
+    emit: &impl Fn(Msg),
+    search: impl FnOnce(&mut dyn FnMut(Vec<Entry>, bool) -> bool) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut deliver = |entries: Vec<Entry>, more: bool| {
+        if live.load(Ordering::Relaxed) != request {
+            return false;
+        }
+        if quiet {
+            gathered.extend(entries);
+            if !more {
+                emit(Msg::Listed { pane, request, part: Part::WHOLE, result: Ok(std::mem::take(gathered)), at: None });
+            }
+        } else {
+            emit(Msg::Listed { pane, request, part: Part::Page { first: *first, more }, result: Ok(entries), at: None });
+            *first = false;
+        }
+        live.load(Ordering::Relaxed) == request
+    };
+    search(&mut deliver)
+}
+
+/// Coordinates page delivery across concurrent account workers in a multi-account Drive search.
+struct MultiSearchDelivery {
+    pane: usize,
+    request: u64,
+    quiet: bool,
+    sent_first: std::sync::Mutex<bool>,
+    gathered: std::sync::Mutex<Vec<Entry>>,
+}
+
+impl MultiSearchDelivery {
+    fn new(pane: usize, request: u64, quiet: bool) -> Self {
+        Self { pane, request, quiet, sent_first: std::sync::Mutex::new(false), gathered: std::sync::Mutex::new(Vec::new()) }
+    }
+
+    fn push_page(&self, entries: Vec<Entry>, emit: &impl Fn(Msg)) {
+        if entries.is_empty() {
+            return;
+        }
+        if self.quiet {
+            self.gathered.lock().unwrap().extend(entries);
+        } else {
+            // Hold `sent_first` across `emit` so the `first: true` page strictly precedes any `first: false` page.
+            let mut first_guard = self.sent_first.lock().unwrap();
+            let first = !*first_guard;
+            *first_guard = true;
+            emit(Msg::Listed { pane: self.pane, request: self.request, part: Part::Page { first, more: true }, result: Ok(entries), at: None });
+        }
+    }
+
+    fn finish(&self, ok_count: usize, warns: Vec<(String, String)>, emit: &impl Fn(Msg)) {
+        let first = !self.quiet && !*self.sent_first.lock().unwrap();
+        if ok_count == 0 && !warns.is_empty() {
+            let combined = warns.iter().map(|(e, msg)| format!("{e}: {msg}")).collect::<Vec<_>>().join(" · ");
+            emit(Msg::Listed { pane: self.pane, request: self.request, part: Part::Page { first, more: false }, result: Err(combined), at: None });
+        } else {
+            if !warns.is_empty() {
+                emit(Msg::DriveSearchWarnings { pane: self.pane, request: self.request, warnings: warns });
+            }
+            let (part, result) = if self.quiet {
+                (Part::WHOLE, Ok(std::mem::take(&mut *self.gathered.lock().unwrap())))
+            } else {
+                (Part::Page { first, more: false }, Ok(Vec::new()))
+            };
+            emit(Msg::Listed { pane: self.pane, request: self.request, part, result, at: None });
+        }
+    }
+}
+
 /// Lists the pane's current folder: in place for local and simulated folders, in the
 /// background for Drive. Unless `fresh`, a Drive folder whose cached listing the change log
 /// proves unchanged keeps it instead of being read again.
@@ -837,6 +923,7 @@ pub(crate) fn list(s: &mut State, p: usize, fresh: bool) {
             .map(|a| (AccountRef::of(s, &a.email), s.shared_drive_names.get(&a.email).cloned()))
             .collect();
         let pane = &mut s.panes[p];
+        let quiet = quiet_search_reload(fresh, &pane.entries);
         pane.loading = true;
         pane.error = None;
         pane.free = None;
@@ -851,7 +938,7 @@ pub(crate) fn list(s: &mut State, p: usize, fresh: bool) {
                 }
             };
             let seen = std::sync::Mutex::new(std::collections::HashSet::<String>::new());
-            let sent_first = std::sync::Mutex::new(false);
+            let delivery = MultiSearchDelivery::new(p, request, quiet);
             let warnings = std::sync::Mutex::new(Vec::<(String, String)>::new());
             let succeeded = std::sync::atomic::AtomicUsize::new(0);
             std::thread::scope(|scope| {
@@ -859,7 +946,7 @@ pub(crate) fn list(s: &mut State, p: usize, fresh: bool) {
                     let email = account.email.clone();
                     let text = text.as_str();
                     let (out, wake) = (out.clone(), wake.clone());
-                    let (live, seen, sent_first, warnings, succeeded) = (&live, &seen, &sent_first, &warnings, &succeeded);
+                    let (live, seen, delivery, warnings, succeeded) = (&live, &seen, &delivery, &warnings, &succeeded);
                     scope.spawn(move || {
                         let emit = |msg: Msg| send(&out, &wake, msg);
                         let drive = match catch_panic(t!("main.open_account"), || account.open(&emit)) {
@@ -872,6 +959,9 @@ pub(crate) fn list(s: &mut State, p: usize, fresh: bool) {
                         let (mut asked, sd_names) = init_shared_drives_discovery(cached_sd, &drive, &email, &out, &wake);
                         let res = catch_panic(t!("common.search_task"), || {
                             drive.search_with_workers(text, &openexplorer_gdrive::search::Within::Everything, per_account_workers, |files, _more| {
+                                if live.load(Ordering::Relaxed) != request {
+                                    return false;
+                                }
                                 maybe_learn_shared_drives(&mut asked, &files, &sd_names, &drive, &email, &out, &wake);
                                 let entries: Vec<Entry> = {
                                     let mut guard = seen.lock().unwrap();
@@ -881,13 +971,7 @@ pub(crate) fn list(s: &mut State, p: usize, fresh: bool) {
                                         .map(|f| entry_of_search(&email, f, &sd_names, true))
                                         .collect()
                                 };
-                                if !entries.is_empty() {
-                                    // Hold `sent_first` across `emit` so the `first: true` page strictly precedes any `first: false` page.
-                                    let mut first_guard = sent_first.lock().unwrap();
-                                    let first = !*first_guard;
-                                    *first_guard = true;
-                                    emit(Msg::Listed { pane: p, request, part: Part::Page { first, more: true }, result: Ok(entries), at: None });
-                                }
+                                delivery.push_page(entries, &emit);
                                 live.load(Ordering::Relaxed) == request
                             })
                         });
@@ -905,16 +989,8 @@ pub(crate) fn list(s: &mut State, p: usize, fresh: bool) {
             }
             let warns = warnings.into_inner().unwrap();
             let ok_count = succeeded.into_inner();
-            let first = !*sent_first.lock().unwrap();
-            if ok_count == 0 && !warns.is_empty() {
-                let combined = warns.iter().map(|(e, msg)| format!("{e}: {msg}")).collect::<Vec<_>>().join(" · ");
-                send(&out, &wake, Msg::Listed { pane: p, request, part: Part::Page { first, more: false }, result: Err(combined), at: None });
-            } else {
-                if !warns.is_empty() {
-                    send(&out, &wake, Msg::DriveSearchWarnings { pane: p, request, warnings: warns });
-                }
-                send(&out, &wake, Msg::Listed { pane: p, request, part: Part::Page { first, more: false }, result: Ok(Vec::new()), at: None });
-            }
+            let emit = |msg: Msg| send(&out, &wake, msg);
+            delivery.finish(ok_count, warns, &emit);
         });
         return;
     }
@@ -1004,13 +1080,13 @@ pub(crate) fn list(s: &mut State, p: usize, fresh: bool) {
     let (check, provable) = checks(s, &s.panes[p].loc, fresh);
     let watched = provable.as_ref().and_then(|_| watch::token(s, &email));
     let pane = &mut s.panes[p];
-    let mut quiet = in_memory.is_some();
+    let mut quiet = in_memory.is_some() || (matches!(&space, Space::Search(_)) && path.is_empty() && quiet_search_reload(fresh, &pane.entries));
     if let Some(listing) = &in_memory {
         pane.set_entries(Ok(listing.entries.to_vec()));
     }
     pane.loading = true;
     pane.error = None;
-    if quiet {
+    if in_memory.is_some() {
         adapt(s, p);
     }
     let live = s.live[p].clone();
@@ -1055,39 +1131,39 @@ pub(crate) fn list(s: &mut State, p: usize, fresh: bool) {
         // so the list doesn't shrink to the first page and grow back.
         let mut first = true;
         let mut gathered = Vec::new();
-        let mut page = |files: Vec<DriveFile>, more: bool| {
-            let entries = files.into_iter().map(entry_of);
-            if quiet {
-                gathered.extend(entries);
-                if !more {
-                    emit(Msg::Listed { pane: p, request, part: Part::WHOLE, result: Ok(std::mem::take(&mut gathered)), at: at.clone() });
-                }
-            } else {
-                emit(Msg::Listed { pane: p, request, part: Part::Page { first, more }, result: Ok(entries.collect()), at: if more { None } else { at.clone() } });
-                first = false;
-            }
-            live.load(Ordering::Relaxed) == request
-        };
         // A panic here (a bad value from Drive, say) must not leave the pane loading forever.
-        let result = catch_panic(t!("common.list"), || match (&space, folder.as_deref()) {
+        let result = catch_panic(t!("common.list"), || {
+            if let (Space::Search(q), None) = (&space, folder.as_deref()) {
+                let (mut asked, sd_names) = init_shared_drives_discovery(cached_sd, &drive, &email, &names_out, &names_wake);
+                return run_single_search(p, request, quiet, &mut first, &mut gathered, &live, &emit, |deliver| {
+                    drive.search(&q.text, &q.within, |files, more| {
+                        maybe_learn_shared_drives(&mut asked, &files, &sd_names, &drive, &email, &names_out, &names_wake);
+                        let entries: Vec<Entry> = files.into_iter().map(|f| entry_of_search(&email, f, &sd_names, false)).collect();
+                        deliver(entries, more)
+                    })
+                });
+            }
+            let mut page = |files: Vec<DriveFile>, more: bool| {
+                let entries = files.into_iter().map(entry_of);
+                if quiet {
+                    gathered.extend(entries);
+                    if !more {
+                        emit(Msg::Listed { pane: p, request, part: Part::WHOLE, result: Ok(std::mem::take(&mut gathered)), at: at.clone() });
+                    }
+                } else {
+                    emit(Msg::Listed { pane: p, request, part: Part::Page { first, more }, result: Ok(entries.collect()), at: if more { None } else { at.clone() } });
+                    first = false;
+                }
+                live.load(Ordering::Relaxed) == request
+            };
+            match (&space, folder.as_deref()) {
             (Space::MyDrive, f) => drive.list(f.unwrap_or("root"), None, &mut page),
             (Space::Shared { id, .. }, f) => drive.list(f.unwrap_or(id), Some(id), &mut page),
             (Space::Trash, Some(f)) => drive.list_trashed(f, &mut page),
             // A folder opened from Compartilhados comigo, Com estrela or Recentes lists as any
             // folder, in whichever drive it sits.
             (Space::SharedWithMe | Space::Starred | Space::Recent | Space::Search(_), Some(f)) => drive.list(f, None, &mut page),
-            (Space::Search(q), None) => {
-                let (mut asked, sd_names) = init_shared_drives_discovery(cached_sd, &drive, &email, &names_out, &names_wake);
-                let mut first_search = true;
-                let mut search_page = |files: Vec<DriveFile>, more: bool| {
-                    maybe_learn_shared_drives(&mut asked, &files, &sd_names, &drive, &email, &names_out, &names_wake);
-                    let entries: Vec<Entry> = files.into_iter().map(|f| entry_of_search(&email, f, &sd_names, false)).collect();
-                    emit(Msg::Listed { pane: p, request, part: Part::Page { first: first_search, more }, result: Ok(entries), at: None });
-                    first_search = false;
-                    live.load(Ordering::Relaxed) == request
-                };
-                drive.search(&q.text, &q.within, &mut search_page)
-            }
+            (Space::Search(_), None) => unreachable!(),
             (Space::SharedWithMe | Space::Starred | Space::Recent | Space::Trash, None) => match space.view() {
                 Some(v) => drive.view(v, &mut page),
                 None => Ok(()),
@@ -1112,6 +1188,7 @@ pub(crate) fn list(s: &mut State, p: usize, fresh: bool) {
                     })
                     .collect::<Vec<_>>()
             }).map(|entries| emit(listed(Part::WHOLE, Ok(entries)))),
+            }
         });
         if let Err(e) = result {
             // Over a cached or partly shown listing, keep it and only report the error.
@@ -1537,3 +1614,145 @@ pub(crate) fn set_sort_exact(s: &mut State, p: usize, col: SortCol, asc: bool) {
 
 // ---------------------------------------------------------------------------------------------
 // Drag and drop
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn entry(id: &str) -> Entry {
+        Entry {
+            id: id.into(),
+            name: format!("{id}.mkv"),
+            is_dir: false,
+            size: Some(10),
+            modified: None,
+            target: None,
+            mime: Some("video/x-matroska".into()),
+            md5: None,
+            starred: false,
+            drive_origin: None,
+        }
+    }
+
+    type ListedRow = (Option<(bool, bool)>, Result<Vec<String>, String>);
+
+    fn listed_msgs(msgs: Vec<Msg>) -> Vec<ListedRow> {
+        msgs.into_iter()
+            .filter_map(|m| match m {
+                Msg::Listed { part, result, .. } => {
+                    let kind = match part {
+                        Part::Cached => None,
+                        Part::Page { first, more } => Some((first, more)),
+                    };
+                    Some((kind, result.map(|v| v.into_iter().map(|e| e.id).collect())))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn reloading_a_populated_drive_search_gathers_quietly_into_one_update() {
+        use std::sync::atomic::AtomicU64;
+        let whole = Some((true, false));
+        let sample = [entry("a")];
+        assert!(quiet_search_reload(true, &sample));
+        assert!(!quiet_search_reload(false, &sample));
+        assert!(!quiet_search_reload(true, &[]));
+
+        // Quiet reload gathers multiple pages and emits exactly one `Part::WHOLE`.
+        let live = AtomicU64::new(7);
+        let msgs = RefCell::new(Vec::new());
+        let (mut first, mut gathered) = (true, Vec::new());
+        run_single_search(0, 7, true, &mut first, &mut gathered, &live, &|m| msgs.borrow_mut().push(m), |deliver| {
+            assert!(deliver(vec![entry("a")], true));
+            assert!(deliver(vec![entry("b"), entry("c")], true));
+            assert!(deliver(vec![], false));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(listed_msgs(msgs.into_inner()), vec![(whole, Ok(vec!["a".into(), "b".into(), "c".into()]))]);
+
+        // Quiet reload with zero results still emits one empty `Part::WHOLE` to clear the old list.
+        let msgs = RefCell::new(Vec::new());
+        let (mut first, mut gathered) = (true, Vec::new());
+        run_single_search(0, 7, true, &mut first, &mut gathered, &live, &|m| msgs.borrow_mut().push(m), |deliver| {
+            assert!(deliver(vec![], false));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(listed_msgs(msgs.into_inner()), vec![(whole, Ok(vec![]))]);
+
+        // If the request is superseded mid-search, nothing is emitted.
+        let live = AtomicU64::new(7);
+        let msgs = RefCell::new(Vec::new());
+        let (mut first, mut gathered) = (true, Vec::new());
+        run_single_search(0, 7, true, &mut first, &mut gathered, &live, &|m| msgs.borrow_mut().push(m), |deliver| {
+            assert!(deliver(vec![entry("a")], true));
+            live.store(8, Ordering::Relaxed);
+            assert!(!deliver(vec![entry("b")], false));
+            Ok(())
+        })
+        .unwrap();
+        assert!(msgs.into_inner().is_empty());
+
+        // Non-quiet search keeps live streaming and clears `first` so later errors keep shown items.
+        let live = AtomicU64::new(7);
+        let msgs = RefCell::new(Vec::new());
+        let (mut first, mut gathered) = (true, Vec::new());
+        run_single_search(0, 7, false, &mut first, &mut gathered, &live, &|m| msgs.borrow_mut().push(m), |deliver| {
+            assert!(deliver(vec![entry("a")], true));
+            assert!(deliver(vec![entry("b")], false));
+            Ok(())
+        })
+        .unwrap();
+        assert!(!first);
+        assert_eq!(
+            listed_msgs(msgs.into_inner()),
+            vec![
+                (Some((true, true)), Ok(vec!["a".into()])),
+                (Some((false, false)), Ok(vec!["b".into()])),
+            ]
+        );
+    }
+
+    #[test]
+    fn reloading_a_multi_account_search_gathers_quietly_into_one_update() {
+        let whole = Some((true, false));
+        // Quiet reload emits no intermediate pages and one final `Part::WHOLE`.
+        let delivery = MultiSearchDelivery::new(1, 9, true);
+        let msgs = RefCell::new(Vec::new());
+        let emit = |m: Msg| msgs.borrow_mut().push(m);
+        delivery.push_page(vec![entry("a")], &emit);
+        delivery.push_page(vec![entry("b"), entry("c")], &emit);
+        assert!(msgs.borrow().is_empty());
+        delivery.finish(2, vec![("x@y".into(), "falha".into())], &emit);
+        let out = msgs.into_inner();
+        assert!(out.iter().any(|m| matches!(m, Msg::DriveSearchWarnings { pane: 1, request: 9, .. })));
+        assert_eq!(listed_msgs(out), vec![(whole, Ok(vec!["a".into(), "b".into(), "c".into()]))]);
+
+        // Quiet reload where every account fails reports `first: false` so shown results stay.
+        let delivery = MultiSearchDelivery::new(1, 9, true);
+        let msgs = RefCell::new(Vec::new());
+        let emit = |m: Msg| msgs.borrow_mut().push(m);
+        delivery.finish(0, vec![("a@b".into(), "sem rede".into())], &emit);
+        assert_eq!(listed_msgs(msgs.into_inner()), vec![(Some((false, false)), Err("a@b: sem rede".into()))]);
+
+        // Streaming (non-quiet) search still emits pages as they arrive.
+        let delivery = MultiSearchDelivery::new(1, 9, false);
+        let msgs = RefCell::new(Vec::new());
+        let emit = |m: Msg| msgs.borrow_mut().push(m);
+        delivery.push_page(vec![entry("a")], &emit);
+        delivery.push_page(vec![entry("b")], &emit);
+        delivery.finish(1, vec![], &emit);
+        assert_eq!(
+            listed_msgs(msgs.into_inner()),
+            vec![
+                (Some((true, true)), Ok(vec!["a".into()])),
+                (Some((false, true)), Ok(vec!["b".into()])),
+                (Some((false, false)), Ok(vec![])),
+            ]
+        );
+    }
+}

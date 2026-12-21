@@ -173,7 +173,7 @@ pub fn arrived(s: &mut State, email: String, result: Result<Fetched, String>, no
     wake_in(s, EVERY);
     if resync {
         for p in 0..crate::layout::MAX_PANES {
-            if shows(&s.panes[p], &email) {
+            if shows(&s.panes[p], &email) && tracks_changes(&s.panes[p]) {
                 crate::load(s, p);
             }
         }
@@ -183,7 +183,7 @@ pub fn arrived(s: &mut State, email: String, result: Result<Fetched, String>, no
     }
     openexplorer_gdrive::log(&format!("mudanças de {email}: {} itens", changes.len()));
     for p in 0..crate::layout::MAX_PANES {
-        if !shows(&s.panes[p], &email) {
+        if !shows(&s.panes[p], &email) || !tracks_changes(&s.panes[p]) {
             continue;
         }
         if s.panes[p].loading {
@@ -304,6 +304,13 @@ fn wake_in(s: &State, secs: f64) {
 /// Whether pane `pane` shows a place in `email`'s Drive.
 fn shows(pane: &Pane, email: &str) -> bool {
     matches!(&pane.loc, Location::Drive { email: e, .. } if e == email)
+}
+
+/// Whether `pane`'s listing is kept up to date by Drive's change log (search results stay as
+/// found and a trashed folder's contents change only by actions here).
+fn tracks_changes(pane: &Pane) -> bool {
+    let Location::Drive { space, path, .. } = &pane.loc else { return false };
+    !matches!((space, path.last()), (Space::Search(_), None) | (Space::Trash, Some(_)))
 }
 
 /// Whether `changes` make what `pane` shows (a place in their account's Drive) differ from a
@@ -517,5 +524,61 @@ mod tests {
         let drives = pane(Space::SharedDrives, &[], &[]);
         assert!(stale(&drives, &[Change { file_id: "0A".into(), file: None, parents: Vec::new(), trashed: false, drive: true }], None));
         assert!(!stale(&drives, &[change(file("n", "n.txt"), &["raiz"])], None));
+    }
+
+    #[test]
+    fn loading_search_and_trash_subfolder_are_not_reloaded_by_changes() {
+        use std::sync::atomic::Ordering;
+        let search_space = || Space::Search(Box::new(crate::model::Search { text: "anime".into(), within: openexplorer_gdrive::search::Within::Everything, place: crate::actions::all_of_drive() }));
+        let make_state = || {
+            let mut s = crate::init();
+            s.accounts.push(openexplorer_gdrive::store::StoredAccount { email: "a@b".into(), name: "A".into(), client_id: String::new() });
+            s.watch.insert("a@b".into(), Watch { token: Some("t1".into()), ..Watch::default() });
+            s
+        };
+        let changes = || Fetched::Changes { changes: vec![change(file("x", "x.mkv"), &["f1"])], token: "t2".into() };
+
+        // 1. Loading Drive search results ignore incoming changes and don't schedule a reload.
+        let mut s = make_state();
+        s.panes[0] = pane(search_space(), &[], &[]);
+        s.panes[0].loading = true;
+        let before = s.live[0].load(Ordering::Relaxed);
+        arrived(&mut s, "a@b".into(), Ok(changes()), 0.0);
+        assert_eq!(s.watch["a@b"].redo[0], None);
+        s.panes[0].loading = false;
+        assert!(!tick(&mut s, 0.0));
+        assert_eq!(s.live[0].load(Ordering::Relaxed), before);
+
+        // 2. Loading a trashed subfolder ignores incoming changes as well.
+        let mut s = make_state();
+        s.panes[0] = pane(Space::Trash, &["f1"], &[]);
+        s.panes[0].loading = true;
+        arrived(&mut s, "a@b".into(), Ok(changes()), 0.0);
+        assert_eq!(s.watch["a@b"].redo[0], None);
+
+        // 3. A real folder opened from search, and a My Drive folder, DO schedule `redo`.
+        for space in [search_space(), Space::MyDrive] {
+            let mut s = make_state();
+            s.panes[0] = pane(space, &["f1"], &[]);
+            s.panes[0].loading = true;
+            let expected = s.panes[0].loc.clone();
+            arrived(&mut s, "a@b".into(), Ok(changes()), 0.0);
+            assert_eq!(s.watch["a@b"].redo[0], Some(expected));
+        }
+
+        // 4. `resync` after a rejected token does NOT reload search results, but DOES reload My Drive.
+        let mut s = make_state();
+        s.watch.get_mut("a@b").unwrap().resync = true;
+        s.panes[0] = pane(search_space(), &[], &[]);
+        let before = s.live[0].load(Ordering::Relaxed);
+        arrived(&mut s, "a@b".into(), Ok(Fetched::Start { token: "t3".into(), root: "raiz".into() }), 0.0);
+        assert_eq!(s.live[0].load(Ordering::Relaxed), before);
+
+        let mut s = make_state();
+        s.watch.get_mut("a@b").unwrap().resync = true;
+        s.panes[0] = pane(Space::MyDrive, &["f1"], &[]);
+        let before = s.live[0].load(Ordering::Relaxed);
+        arrived(&mut s, "a@b".into(), Ok(Fetched::Start { token: "t3".into(), root: "raiz".into() }), 0.0);
+        assert_eq!(s.live[0].load(Ordering::Relaxed), before + 1);
     }
 }
