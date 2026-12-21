@@ -284,8 +284,12 @@ pub fn between_servers(s: &mut State, from: &Location, items: Vec<Entry>, to: &L
     let src_place = end(from, None).text;
     let dst_place = end(to, None).text;
     let pool = s.servers.pool.clone();
+    let ticket = s.transfer_lanes.relay.register();
     background(s, move |emit| {
         let result = catch_panic(t!("relay.copy_between_servers"), || {
+            let Some(_slot) = ticket.acquire_unless(|| batch.all_stopped()) else {
+                return batch.summary();
+            };
             let same = a.id == b.id;
             // A server allowing a single connection relays each file through the disk, which
             // the bar counts twice: down, then up.
@@ -497,7 +501,11 @@ pub fn server_to_drive(s: &mut State, from: &Location, items: Vec<Entry>, to: &L
     let dst_place = End::drive(to, None).text;
     let pool = s.servers.pool.clone();
     let dst_email = email.clone();
+    let ticket = s.transfer_lanes.relay.register();
     let work = move |d: &Drive| {
+        let Some(_slot) = ticket.acquire_unless(|| batch.all_stopped()) else {
+            return batch.summary();
+        };
         with(&pool, &server, |c| {
             // Down and then up: the bar counts the bytes twice.
             for ((p, e), path) in batch.rows().iter().zip(&items).zip(&paths) {
@@ -701,10 +709,18 @@ fn drive_to_server_account(s: &mut State, email: &str, from: &Location, items: V
     let dst_place = end(to, None).text;
     let pool = s.servers.pool.clone();
     let src_email = email.clone();
+    let early_ticket = turn.is_first().then(|| s.transfer_lanes.relay.register());
+    let lane = s.transfer_lanes.relay.clone();
     let work = move |d: &Drive| {
         // Held until the job is over, which lets the next one go.
         let turn = turn;
-        turn.wait();
+        if !turn.wait_unless(|| batch.all_stopped()) {
+            return batch.summary();
+        }
+        let ticket = early_ticket.unwrap_or_else(|| lane.register());
+        let Some(_slot) = ticket.acquire_unless(|| batch.all_stopped()) else {
+            return batch.summary();
+        };
         with(&pool, &server, |c| {
             // Down and then up: the bar counts the bytes twice. A folder's size isn't known.
             for (p, f) in batch.rows().iter().zip(&files) {
@@ -906,10 +922,18 @@ pub fn drive_to_drive(s: &mut State, src: &str, from: &Location, items: Vec<Entr
     let dst_place = End::drive(to, None).text;
     let src_email = src.to_string();
     let dst_email = dst.clone();
+    let early_ticket = turn.is_first().then(|| s.transfer_lanes.relay.register());
+    let lane = s.transfer_lanes.relay.clone();
     let work = move |a: &Drive, b: &Drive| {
         // Held until the job is over, which lets the next one go.
         let turn = turn;
-        turn.wait();
+        if !turn.wait_unless(|| batch.all_stopped()) {
+            return batch.summary();
+        }
+        let ticket = early_ticket.unwrap_or_else(|| lane.register());
+        let Some(_slot) = ticket.acquire_unless(|| batch.all_stopped()) else {
+            return batch.summary();
+        };
         // Down and then up: the bar counts the bytes twice. A folder's size isn't known.
         for (p, f) in batch.rows().iter().zip(&files) {
             if let (false, Some(size)) = (f.is_dir, f.size) {

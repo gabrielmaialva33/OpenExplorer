@@ -399,7 +399,12 @@ pub fn duplicate(s: &mut State, p: usize) {
             let loc_clone = loc.clone();
             let items: Vec<(String, bool)> =
                 sel.into_iter().map(|e| (e.name, e.is_dir)).collect();
+            let ticket = s.transfer_lanes.local.register();
             crate::background(s, move |emit| {
+                let Some(_slot) = ticket.acquire_unless(|| batch.all_stopped()) else {
+                    emit(crate::Msg::Done { reload: vec![loc_clone], result: batch.summary() });
+                    return;
+                };
                 let mut taken = std::collections::HashSet::new();
                 if let Ok(rd) = std::fs::read_dir(&dir_clone) {
                     for de in rd.flatten() {
@@ -463,7 +468,12 @@ pub fn duplicate(s: &mut State, p: usize) {
             // The items as listed, each a folder of its own: a shortcut to a folder is duplicated as
             // the folder it lists, as before.
             let items: Vec<DriveFile> = sel.iter().map(|e| DriveFile { target: None, drive_id: None, owned_by_me: Some(true), ..drive_file(e) }).collect();
+            let ticket = s.transfer_lanes.drive.register();
             crate::background(s, move |emit| {
+                let Some(_slot) = ticket.acquire_unless(|| batch.all_stopped()) else {
+                    emit(crate::Msg::Done { reload: vec![loc_clone], result: batch.summary() });
+                    return;
+                };
                 let listed = aref.open(emit).and_then(|drive| {
                     let mut taken = std::collections::HashSet::new();
                     drive

@@ -787,3 +787,66 @@ fn memory_warning_trims_unused_icons_and_closed_posters() {
 fn main_image_gpu_budget_avoids_eviction_loop_on_large_photos() {
     assert_eq!(main_image_gpu_budget(), None);
 }
+
+/// Separate local transfer batches run strictly in FIFO order; cancelling a waiting batch leaves
+/// the rest of the queue moving cleanly once the active batch resumes.
+#[test]
+fn local_transfers_run_in_fifo_batch_order() {
+    let mut s = init();
+    s.cache = cache::Cache::memory_only();
+    let root = std::env::temp_dir().join(format!("oe-local-fifo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let src = root.join("src");
+    let dst1 = root.join("dst1");
+    let dst2 = root.join("dst2");
+    let dst3 = root.join("dst3");
+    for d in [&src, &dst1, &dst2, &dst3] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(src.join("dragon_ball.txt"), "new-db").unwrap();
+    std::fs::write(src.join("mob_psycho.txt"), "mob").unwrap();
+    std::fs::write(src.join("one_piece.txt"), "op").unwrap();
+    std::fs::write(dst1.join("dragon_ball.txt"), "old-db").unwrap();
+
+    actions::local_transfer(&mut s, transfers::Op::Copy, vec![src.join("dragon_ball.txt")], dst1.clone(), vec![], None);
+    actions::local_transfer(&mut s, transfers::Op::Copy, vec![src.join("mob_psycho.txt")], dst2.clone(), vec![], None);
+    actions::local_transfer(&mut s, transfers::Op::Copy, vec![src.join("one_piece.txt")], dst3.clone(), vec![], None);
+
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(10) {
+        poll(&mut s, 0.0, &mut Tx::default());
+        if matches!(&s.dialog, Some(actions::Dialog::Conflict(_))) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(matches!(&s.dialog, Some(actions::Dialog::Conflict(_))), "batch 1 should pause on conflict");
+
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    poll(&mut s, 0.0, &mut Tx::default());
+    assert!(!dst2.join("mob_psycho.txt").exists(), "batch 2 started before batch 1 finished");
+    assert!(!dst3.join("one_piece.txt").exists(), "batch 3 started before batch 1 finished");
+    assert_eq!(s.transfers[1].progress.stage(), ops::Stage::Waiting);
+    assert_eq!(s.transfers[2].progress.stage(), ops::Stage::Waiting);
+
+    actions::cancel_transfer(&s.transfers[1].progress);
+    assert_eq!(s.transfers[1].progress.stage(), ops::Stage::Cancelled);
+
+    actions::answer_conflict(&mut s, Some(conflict::Choice::Replace));
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(10) {
+        poll(&mut s, 0.0, &mut Tx::default());
+        if !actions::transfers_running(&s) && s.dialog.is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    assert_eq!(std::fs::read_to_string(dst1.join("dragon_ball.txt")).unwrap(), "new-db");
+    assert!(!dst2.join("mob_psycho.txt").exists());
+    assert_eq!(std::fs::read_to_string(dst3.join("one_piece.txt")).unwrap(), "op");
+    assert_eq!(s.transfers[0].progress.stage(), ops::Stage::Done);
+    assert_eq!(s.transfers[1].progress.stage(), ops::Stage::Cancelled);
+    assert_eq!(s.transfers[2].progress.stage(), ops::Stage::Done);
+    let _ = std::fs::remove_dir_all(&root);
+}

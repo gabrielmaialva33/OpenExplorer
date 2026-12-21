@@ -236,13 +236,26 @@ impl Turn {
         (0..n).map(|mine| Turn { over: over.clone(), mine }).collect()
     }
 
-    /// Waits until every job before this one is over (it ran, failed, or never started).
-    pub(crate) fn wait(&self) {
+    /// Whether this job is the first in its turn group (needs no prior job to finish).
+    pub(crate) fn is_first(&self) -> bool {
+        self.mine == 0
+    }
+
+    /// Waits until every job before this one is over (it ran, failed, or never started),
+    /// returning `false` if `stop` becomes `true` while waiting.
+    pub(crate) fn wait_unless(&self, stop: impl Fn() -> bool) -> bool {
         let (over, changed) = &*self.over;
         let mut done = over.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         while !done[..self.mine].iter().all(|&d| d) {
-            done = changed.wait(done).unwrap_or_else(std::sync::PoisonError::into_inner);
+            if stop() {
+                return false;
+            }
+            done = changed
+                .wait_timeout(done, std::time::Duration::from_millis(100))
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
         }
+        true
     }
 }
 
@@ -329,10 +342,18 @@ pub(super) fn drive_within(s: &mut State, mode: ClipMode, from: &Location, items
     // searched again at the end, where they may or may not still match.
     let folders: Vec<Location> = std::iter::once(to.clone()).chain(left_from.clone()).collect();
     let settle = teller(s);
+    let early_ticket = turn.is_first().then(|| s.transfer_lanes.drive.register());
+    let lane = s.transfer_lanes.drive.clone();
     undo::drive_job(s, &email, reload, move |n| transfer_words(op, n), move |d, rec| {
         // Held until the job is over, which lets the next one go.
         let turn = turn;
-        turn.wait();
+        if !turn.wait_unless(|| batch.all_stopped()) {
+            return batch.summary();
+        }
+        let ticket = early_ticket.unwrap_or_else(|| lane.register());
+        let Some(_slot) = ticket.acquire_unless(|| batch.all_stopped()) else {
+            return batch.summary();
+        };
         // Whether the panes took every change as it happened: a folder merged into another, or
         // an item that failed partway, leaves them to be read again at the end.
         let all_told = std::sync::atomic::AtomicBool::new(true);
@@ -536,7 +557,11 @@ pub fn local_transfer(
     // which would have to delete them for good.
     let recyclable = undo::has_recycle_bin(&dst);
     let max_threads = s.local_transfers_cap;
+    let ticket = s.transfer_lanes.local.register();
     undo::local_job(s, reload, move |n| transfer_words(op, n), move |rec| {
+        let Some(_slot) = ticket.acquire_unless(|| batch.all_stopped()) else {
+            return batch.summary();
+        };
         let move_item = op == Op::Move;
         let n = ops::copy_threads_capped(move_item, &sources, &dst, max_threads);
         // What Desfazer keeps of a row that went.
@@ -779,12 +804,12 @@ pub fn upload(s: &mut State, sources: Vec<PathBuf>, to: &Location, remove: bool,
     let batch = crate::transfers::queue(&mut s.transfers, s.waker.clone(), op, sources.iter().map(|p| (End::local(p), dest.clone())));
     let at_once = s.settings.uploads.into();
     s.upload_slots.set_limit(at_once);
-    let slots = s.upload_slots.clone();
+    let ticket = s.upload_slots.register();
     let may_have_more = sources.len() > 1 || sources.iter().any(|p| p.is_dir());
     let resolver = make_resolver(s, op, may_have_more, &batch);
     let dst_place = dest.text;
     drive_job(s, &email.clone(), reload, move |d| {
-        crate::uploads::run_with_conflict(d, &email, &batch, &sources, &parent, &dst_place, initial_existing, remove, at_once, &slots, Some(&resolver))
+        crate::uploads::run_with_conflict(d, &email, &batch, &sources, &parent, &dst_place, initial_existing, remove, at_once, &ticket, Some(&resolver))
     });
 }
 
@@ -950,7 +975,6 @@ pub fn download(s: &mut State, from: &Location, items: Vec<Entry>, dst: PathBuf,
     let to = End::local(&dst);
     let (at_once, segmented) = (s.settings.downloads.into(), s.settings.segmented_downloads);
     s.download_slots.set_limit(at_once);
-    let slots = s.download_slots.clone();
     // Desfazer sends what arrived to the Recycle Bin (not where there's none), and after
     // Recortar takes the originals out of the Drive trash. Abrir isn't kept.
     let recyclable = undo::has_recycle_bin(&dst);
@@ -966,7 +990,7 @@ pub fn download(s: &mut State, from: &Location, items: Vec<Entry>, dst: PathBuf,
         let who = email.clone();
         let dst = dst.clone();
         let reload = reload.clone();
-        let slots = slots.clone();
+        let ticket = s.download_slots.register();
         let src_root = src_root.clone();
         undo::drive_job(s, &email, reload, move |n| transfer_words(op, n), move |d, rec| {
             let finish = |i: usize, path: &std::path::Path, created: bool, kept: bool| {
@@ -991,7 +1015,7 @@ pub fn download(s: &mut State, from: &Location, items: Vec<Entry>, dst: PathBuf,
                     Then::Open => ops::open(path),
                 }
             };
-            crate::downloads::run(d, &who, &batch, &files, &dst, &src_root, at_once, segmented, &slots, resolver.as_ref(), &finish)
+            crate::downloads::run(d, &who, &batch, &files, &dst, &src_root, at_once, segmented, &ticket, resolver.as_ref(), &finish)
         });
     }
 }

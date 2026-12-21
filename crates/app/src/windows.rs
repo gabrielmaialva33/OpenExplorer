@@ -298,6 +298,7 @@ impl State {
             settings: Default::default(),
             upload_slots: Arc::new(work::Slots::new(usize::from(settings::Settings::default().uploads))),
             download_slots: Arc::new(work::Slots::new(usize::from(settings::Settings::default().downloads))),
+            transfer_lanes: Default::default(),
             local_transfers_cap: None,
             headless: false,
             transfers: Vec::new(),

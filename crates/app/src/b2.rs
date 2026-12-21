@@ -857,11 +857,14 @@ fn resume_upload(s: &mut State, id: &str) {
     let batch = crate::transfers::queue(&mut s.transfers, s.waker.clone(), crate::transfers::Op::Upload, [(crate::transfers::End::local(&local), crate::servers::end(&into, Some(&file)))]);
     let (pool, path) = (s.servers.pool.clone(), format!("/{bucket}/{name}"));
     s.upload_slots.set_limit(usize::from(s.settings.uploads));
-    let slots = s.upload_slots.clone();
+    let ticket = s.upload_slots.register();
     background(s, move |emit| {
         let result = catch_panic(t!("b2.resume_the_upload"), || {
             batch.rows()[0].size(size);
-            let _slot = slots.acquire_unless(|| batch.rows()[0].over());
+            let Some(_slot) = ticket.acquire_unless(|| batch.all_stopped()) else {
+                return batch.summary();
+            };
+            ticket.drained();
             batch.run(|_, p| {
                 crate::servers::with(&pool, &server, |c| {
                     let mut last = 0;

@@ -604,6 +604,8 @@ struct State {
     /// Shared concurrency caps across all upload and download batches.
     upload_slots: Arc<work::Slots>,
     download_slots: Arc<work::Slots>,
+    /// Separate single-job FIFO lanes for local, Drive, server, and relay transfers.
+    transfer_lanes: work::Lanes,
     /// Optional cap on concurrent local copy threads (set by CLI `--transfers`).
     local_transfers_cap: Option<usize>,
     /// True in headless CLI mode: skips GUI-only `poll` work (icons, animations, transfer live

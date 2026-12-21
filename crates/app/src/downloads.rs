@@ -24,7 +24,7 @@ use crate::conflict::{self, Decision, FileInfo, Resolver};
 use crate::model::shown;
 use crate::ops::{self, CANCELLED, Progress, Stage};
 use crate::transfers::Batch;
-use crate::work::{Queue, Slots};
+use crate::work::{Queue, SlotTicket};
 
 /// What a row runs once all of it arrived: `(row, path made, whether it made it new, whether
 /// something in it was skipped)`.
@@ -204,19 +204,25 @@ pub fn run(
     src_root: &str,
     at_once: usize,
     segmented: bool,
-    slots: &Slots,
+    ticket: &SlotTicket,
     resolver: Option<&Resolver>,
     finish: &Finish<'_>,
 ) -> Result<String, String> {
     let rows = batch.rows();
-    let names = Names::default();
-    let mut first = Vec::new();
-    let mut state = Vec::with_capacity(items.len());
     for (row, f) in items.iter().enumerate() {
         let total = known_size(f);
         if total > 0 || (!f.is_dir && !google(f)) {
             rows[row].size(total);
         }
+    }
+    if !ticket.wait_turn(|| batch.all_stopped()) {
+        return batch.summary();
+    }
+    let names = Names::default();
+    let mut first = Vec::new();
+    let mut state = Vec::with_capacity(items.len());
+    for (row, f) in items.iter().enumerate() {
+        let total = known_size(f);
         let raw_name = ops::windows_name(&if f.is_dir { f.name.clone() } else { local_name(f) });
         let desired = dst.join(&raw_name);
         if f.is_dir {
@@ -292,6 +298,15 @@ pub fn run(
             });
         }
     }
+    let undispatched = AtomicUsize::new(first.len());
+    if first.is_empty() {
+        ticket.drained();
+    }
+    let dispatch_done = || {
+        if undispatched.fetch_sub(1, Ordering::AcqRel) == 1 {
+            ticket.drained();
+        }
+    };
     let queue = Queue::new(first);
     // Folders already read in each row: a shortcut back up the tree doesn't loop.
     let visited = Mutex::new(HashSet::<(usize, String)>::new());
@@ -306,9 +321,13 @@ pub fn run(
                         let (p, st) = (&rows[row], &state[row]);
                         if skip(row) {
                             st.skipped.store(true, Ordering::Relaxed);
+                            dispatch_done();
                         } else {
                             match names.resolve_file(email, &dir, &raw_name, &file, &src_place, resolver, || skip(row)) {
-                                Claimed::Cancel => st.skipped.store(true, Ordering::Relaxed),
+                                Claimed::Cancel => {
+                                    st.skipped.store(true, Ordering::Relaxed);
+                                    dispatch_done();
+                                }
                                 Claimed::Skip => {
                                     if is_top {
                                         st.row_skipped.store(true, Ordering::Relaxed);
@@ -316,6 +335,7 @@ pub fn run(
                                         st.kept.store(true, Ordering::Relaxed);
                                         p.unsize(known_size(&file));
                                     }
+                                    dispatch_done();
                                 }
                                 Claimed::Write { path: to, created } => {
                                     if is_top {
@@ -324,7 +344,8 @@ pub fn run(
                                             *m = to.clone();
                                         }
                                     }
-                                    let _slot = slots.acquire_unless(|| skip(row));
+                                    let _slot = ticket.acquire_unless(|| skip(row));
+                                    dispatch_done();
                                     if skip(row) {
                                         st.skipped.store(true, Ordering::Relaxed);
                                     } else {
@@ -357,7 +378,7 @@ pub fn run(
                         continue;
                     }
 
-                    let _slot = slots.acquire_unless(|| skip(work.row()));
+                    let _slot = ticket.acquire_unless(|| skip(work.row()));
                     // Other folders waiting are read with this one, in one listing.
                     let mut group = vec![work];
                     if _slot.is_some() && matches!(group[0], Work::Folder { .. }) {
@@ -395,6 +416,7 @@ pub fn run(
                                         p.size(st.total.fetch_add(bytes, Ordering::Relaxed) + bytes);
                                         st.left.fetch_add(more.len(), Ordering::Relaxed);
                                         p.add_items(more.len() as u64);
+                                        undispatched.fetch_add(more.len(), Ordering::AcqRel);
                                         queue.add(more);
                                     })
                                 }
@@ -410,6 +432,7 @@ pub fn run(
                                 }
                             }
                         }
+                        dispatch_done();
                         p.item_done();
                         // The row's last piece of work ends it.
                         if st.left.fetch_sub(1, Ordering::Relaxed) == 1 {
@@ -661,7 +684,7 @@ mod tests {
         let mut rows = Vec::new();
         let end = crate::transfers::End::local(&dst);
         let batch = crate::transfers::queue(&mut rows, None, crate::transfers::Op::Download, [(end.clone(), end)]);
-        let out = run(&d, "", &batch, std::slice::from_ref(&folder), &dst, "", 4, true, &Slots::new(4), None, &|_, _, _, _| Ok(()));
+        let out = run(&d, "", &batch, std::slice::from_ref(&folder), &dst, "", 4, true, &std::sync::Arc::new(crate::work::Slots::new(4)).register(), None, &|_, _, _, _| Ok(()));
         println!("{out:?}");
         let made: Vec<PathBuf> = walk(&dst);
         let p = &rows[0].progress;

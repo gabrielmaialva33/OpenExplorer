@@ -345,11 +345,16 @@ impl Batch {
         }
     }
 
+    /// Whether every row in this batch is finished or cancelled.
+    pub fn all_stopped(&self) -> bool {
+        self.rows.iter().all(|p| p.over() || p.cancelled())
+    }
+
     /// For jobs that run several rows at once: the next row, by the counter `at` they share,
     /// begun; cancelled ones are ended and passed over. The caller ends it with its result.
     pub fn next(&self, at: &std::sync::atomic::AtomicUsize) -> Option<(usize, &Progress)> {
         loop {
-            let i = at.fetch_add(1, Ordering::Relaxed);
+            let i = at.fetch_add(1, Ordering::AcqRel);
             let p = self.rows.get(i)?;
             if p.cancelled() || !p.begin() {
                 p.end(Err(CANCELLED.into()));
