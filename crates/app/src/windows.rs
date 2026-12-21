@@ -302,6 +302,8 @@ impl State {
             local_transfers_cap: None,
             headless: false,
             transfers: Vec::new(),
+            moving: Vec::new(),
+            moving_version: 0,
             transfer_menu: None,
             transfers_live: 0,
             queue_looks: Vec::new(),

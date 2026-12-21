@@ -850,3 +850,73 @@ fn local_transfers_run_in_fifo_batch_order() {
     assert_eq!(s.transfers[2].progress.stage(), ops::Stage::Done);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn moving_items_dim_until_batch_finishes_and_failed_row_undims_immediately() {
+    let mut s = init();
+    s.cache = cache::Cache::memory_only();
+    let loc = Location::Drive { email: "t@t".into(), space: Space::MyDrive, path: vec![("src".into(), "Animes".into())] };
+    let file = |id: &str, name: &str| Entry {
+        id: id.into(),
+        name: name.into(),
+        is_dir: false,
+        size: Some(100),
+        modified: None,
+        target: None,
+        mime: None,
+        md5: None,
+        starred: false,
+        drive_origin: None,
+    };
+    s.panes[0].go(loc.clone());
+    s.panes[0].view_mode = model::ViewMode::Details;
+    s.panes[0].set_entries(Ok(vec![file("1", "a.mkv"), file("2", "b.mkv"), file("3", "c.mkv")]));
+    let end = transfers::End::drive(&loc, None);
+    let batch = transfers::queue(&mut s.transfers, None, transfers::Op::Move, [(end.clone(), end.clone()), (end.clone(), end)]);
+    let (batch_done, guard) = transfers::FinishGuard::pair();
+    transfers::track_moving(
+        &mut s.moving,
+        &mut s.moving_version,
+        &loc,
+        ["1".to_string(), "2".to_string()],
+        batch.rows(),
+        Some(batch_done),
+    );
+    let mut rt = rune::Runtime::new(s, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+    rt.frame(0.016);
+    let row_opacity = |rt: &mut rune::Runtime<State>, key: &str| -> f32 {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing row {key}"))
+            .opacity
+    };
+    assert!((row_opacity(&mut rt, "r:1") - 0.55).abs() < 0.01);
+    assert!((row_opacity(&mut rt, "r:2") - 0.55).abs() < 0.01);
+    assert!((row_opacity(&mut rt, "r:3") - 1.0).abs() < 0.01);
+
+    // Row 0 finishes OK while the batch is still open -> stays dimmed.
+    // Row 1 fails -> un-dims immediately after poll.
+    batch.rows()[0].begin();
+    batch.rows()[0].end(Ok(()));
+    batch.rows()[1].begin();
+    batch.rows()[1].end(Err("boom".into()));
+    rt.update_if(|s, tx| poll(s, 0.1, tx));
+    assert_eq!(rt.state.moving.len(), 1, "failed row must leave s.moving on poll");
+    assert_eq!(rt.state.moving[0].id, "1");
+    for _ in 0..10 {
+        rt.frame(0.032);
+    }
+    assert!((row_opacity(&mut rt, "r:1") - 0.55).abs() < 0.01, "done item stays dimmed until batch ends");
+    assert!((row_opacity(&mut rt, "r:2") - 1.0).abs() < 0.01, "failed item must un-dim immediately");
+
+    // Batch emits LeftMany and drops FinishGuard -> row 0 leaves and `moving` empties.
+    rt.update(|s, _| {
+        s.outbox.send(Msg::LeftMany(vec![(loc.clone(), "1".into())])).unwrap();
+    });
+    drop(guard);
+    rt.update_if(|s, tx| poll(s, 0.2, tx));
+    rt.frame(0.016);
+    assert!(rt.state.moving.is_empty());
+    assert_eq!(rt.state.panes[0].entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["2", "3"]);
+}

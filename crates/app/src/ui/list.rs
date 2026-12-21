@@ -353,6 +353,10 @@ pub(super) fn list(s: &State, k: &Kit, p: usize) -> El {
     let clip_ids: std::rc::Rc<std::collections::HashSet<String>> = std::rc::Rc::new(
         s.clip.as_ref().filter(|c| c.from == pane.loc).map(|c| c.items.iter().map(|it| it.id.clone()).collect()).unwrap_or_default(),
     );
+    let moving_ids: std::rc::Rc<std::collections::HashSet<String>> = std::rc::Rc::new(
+        crate::transfers::moving_ids_for(&s.moving, &pane.loc),
+    );
+    let cut_clip = s.clip.as_ref().is_some_and(|c| c.mode == ClipMode::Cut);
 
     let n = pane.entries.len();
     let show_header = mode == ViewMode::Details;
@@ -379,6 +383,7 @@ pub(super) fn list(s: &State, k: &Kit, p: usize) -> El {
                 let found = pane.loc.finds();
                 let clip_match = s.clip.as_ref().filter(|_| clip_ids.contains(&e.id));
                 let is_cut = clip_match.is_some_and(|c| c.mode == ClipMode::Cut);
+                let is_dimmed = is_cut || moving_ids.contains(&e.id);
                 // As wide as the columns: past them is empty space, where a drag draws a rectangle.
                 let mut r = row().key(row_key(&e.id)).role("row").label(shown(&e.name)).focus_selected(is_sel).w(total).h(row_h).center_y();
                 if sel_anim {
@@ -401,8 +406,8 @@ pub(super) fn list(s: &State, k: &Kit, p: usize) -> El {
                     r.fill(stripe).hover(hover)
                 };
                 if clip_anim {
-                    r = r.opacity(if is_cut { 0.55 } else { 1.0 }).opacity_motion(crate::anim::hover_curve());
-                } else if is_cut {
+                    r = r.opacity(if is_dimmed { 0.55 } else { 1.0 }).opacity_motion(crate::anim::hover_curve());
+                } else if is_dimmed {
                     r = r.opacity(0.55);
                 }
                 if s.row_reorder[p].is_active() {
@@ -460,7 +465,7 @@ pub(super) fn list(s: &State, k: &Kit, p: usize) -> El {
                 .growth(GrowthSpec::default())
                 .virtual_rows(n, row_h, move |s: &State, i| Cow::Owned(row_key(&s.panes[p].entries[i].id)), build)
                 .virtual_fill(rune::VirtualFill::Lazy)
-                .virtual_rows_version((pane.version, mode, w.map(f32::to_bits), order, row_h.to_bits(), s.settings.show_extensions, s.renaming.as_ref().map(|(rp, e)| (*rp, e.id.clone())), crate::drop_row_of(s, p, true).map(str::to_string)))
+                .virtual_rows_version((pane.version, s.moving_version, mode, w.map(f32::to_bits), order, row_h.to_bits(), s.settings.show_extensions, s.renaming.as_ref().map(|(rp, e)| (*rp, e.id.clone())), crate::drop_row_of(s, p, true).map(str::to_string)))
         }
         ViewMode::List => {
             let radius = k.radius.sm;
@@ -481,6 +486,9 @@ pub(super) fn list(s: &State, k: &Kit, p: usize) -> El {
                     .radius(radius)
                     .clip_soft(radius);
                 r = if is_sel { r.fill(selected) } else { r.hover(hover) };
+                if (cut_clip && clip_ids.contains(&e.id)) || moving_ids.contains(&e.id) {
+                    r = r.opacity(0.55);
+                }
                 if s.active == p && !is_sel && pane.cursor.as_deref() == Some(e.id.as_str()) {
                     r = r.outline(1.0, -1.0, ring);
                 }
@@ -553,7 +561,7 @@ pub(super) fn list(s: &State, k: &Kit, p: usize) -> El {
                     )
                     .virtual_grid_cols(cols)
                     .virtual_fill(rune::VirtualFill::Lazy)
-                    .virtual_rows_version((pane.version, mode, cols, s.settings.show_extensions, s.renaming.as_ref().map(|(rp, e)| (*rp, e.id.clone())), crate::drop_row_of(s, p, true).map(str::to_string)))
+                    .virtual_rows_version((pane.version, s.moving_version, mode, cols, s.settings.show_extensions, s.renaming.as_ref().map(|(rp, e)| (*rp, e.id.clone())), crate::drop_row_of(s, p, true).map(str::to_string)))
             }
         }
         // Grid's tiles hold the icon over the name; Cards' the icon left of three lines; Tiles
@@ -596,6 +604,9 @@ pub(super) fn list(s: &State, k: &Kit, p: usize) -> El {
                     .radius(radius)
                     .clip_soft(radius);
                 tile = if is_sel { tile.fill(selected) } else { tile.hover(hover) };
+                if (cut_clip && clip_ids.contains(&e.id)) || moving_ids.contains(&e.id) {
+                    tile = tile.opacity(0.55);
+                }
                 if s.active == p && !is_sel && pane.cursor.as_deref() == Some(e.id.as_str()) {
                     tile = tile.outline(1.0, -1.0, ring);
                 }
@@ -641,6 +652,7 @@ pub(super) fn list(s: &State, k: &Kit, p: usize) -> El {
                 .virtual_fill(rune::VirtualFill::Lazy)
                 .virtual_rows_version((
                     pane.version,
+                    s.moving_version,
                     mode,
                     cols,
                     scale.to_bits(),

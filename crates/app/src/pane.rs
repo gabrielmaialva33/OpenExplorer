@@ -536,6 +536,9 @@ pub(crate) fn local_changed(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if model::folder_time(dir) == *time {
             continue;
         }
+        if crate::transfers::has_moving_in(&s.moving, &pane.loc) {
+            continue;
+        }
         scroll_anchor::capture_for_refresh(s, p, tx);
         load(s, p);
         changed = true;
@@ -716,14 +719,30 @@ pub(crate) fn changed_here(s: &mut State, reload: &[Location]) {
 /// new name, still selected and focused if the old one was. A folder moving also changes
 /// the tree's folders there. A pane still reading that folder may get an answer from before
 /// the change: it's read again at the job's end (see [`State::relist`]).
-pub(crate) fn placed(s: &mut State, what: actions::Placed) {
+pub(crate) fn placed(s: &mut State, what: actions::Placed, tx: &mut Tx) {
     let mut folders = Vec::new();
     // The panes where what left was selected, or had the keyboard: a renamed server item
     // arrives under another id in the same pane, and keeps both.
     let mut held: Vec<(usize, bool, bool)> = Vec::new();
-    if let Some((loc, id)) = what.left {
+    let left_at = what.left.as_ref().map(|(loc, _)| places_showing(s, loc));
+    let arrived_at = what.arrived.as_ref().map(|(loc, _)| places_showing(s, loc));
+    let left_id = what.left.as_ref().map(|(_, id)| id.as_str());
+    let arrived_id = what.arrived.as_ref().map(|(_, e)| e.id.as_str());
+    let mut anchors: Vec<(usize, scroll_anchor::SyncAnchor)> = Vec::new();
+    for p in 0..MAX_PANES {
+        let in_left = left_at.as_ref().is_some_and(|at| at.contains(&p));
+        let in_arrived = arrived_at.as_ref().is_some_and(|at| at.contains(&p));
+        if !in_left && !in_arrived {
+            continue;
+        }
+        if let Some(a) = scroll_anchor::capture_sync(s, p, |eid| {
+            (!in_left || left_id != Some(eid)) && (!in_arrived || arrived_id != Some(eid))
+        }) {
+            anchors.push((p, a));
+        }
+    }
+    if let (Some((loc, id)), Some(at)) = (what.left, left_at) {
         let mut was_dir = false;
-        let at = places_showing(s, &loc);
         for &p in &at {
             let pane = &mut s.panes[p];
             held.push((p, pane.selected.contains(&id), pane.cursor.as_deref() == Some(id.as_str())));
@@ -737,8 +756,7 @@ pub(crate) fn placed(s: &mut State, what: actions::Placed) {
             folders.push(loc);
         }
     }
-    if let Some((loc, entry)) = what.arrived {
-        let at = places_showing(s, &loc);
+    if let (Some((loc, entry)), Some(at)) = (what.arrived, arrived_at) {
         for &p in &at {
             let pane = &mut s.panes[p];
             pane.entries.retain(|e| e.id != entry.id);
@@ -759,6 +777,63 @@ pub(crate) fn placed(s: &mut State, what: actions::Placed) {
         if entry.is_dir {
             folders.push(loc);
         }
+    }
+    for (p, anchor) in anchors {
+        scroll_anchor::restore_sync(s, p, anchor, tx);
+    }
+    for loc in folders {
+        tree::reread(s, &loc);
+    }
+}
+
+/// Removes many moved source items from the panes showing their folders (and cached listings) in
+/// one atomic pass with synchronous scroll anchoring.
+pub(crate) fn remove_many(s: &mut State, lefts: Vec<(Location, String)>, tx: &mut Tx) {
+    if lefts.is_empty() {
+        return;
+    }
+    let mut by_loc: Vec<(Location, std::collections::HashSet<String>)> = Vec::new();
+    for (loc, id) in lefts {
+        if let Some((_, ids)) = by_loc.iter_mut().find(|(l, _)| *l == loc) {
+            ids.insert(id);
+        } else {
+            by_loc.push((loc, [id].into_iter().collect()));
+        }
+    }
+    let mut by_pane: [Option<std::collections::HashSet<String>>; MAX_PANES] = std::array::from_fn(|_| None);
+    let mut loc_panes: Vec<(Location, Vec<usize>, std::collections::HashSet<String>)> = Vec::with_capacity(by_loc.len());
+    for (loc, ids) in by_loc {
+        let at = places_showing(s, &loc);
+        for &p in &at {
+            by_pane[p].get_or_insert_default().extend(ids.iter().cloned());
+        }
+        loc_panes.push((loc, at, ids));
+    }
+    let mut folders: Vec<Location> = Vec::new();
+    for (p, removed) in by_pane.iter().enumerate() {
+        let Some(removed) = removed else { continue };
+        let anchor = scroll_anchor::capture_sync(s, p, |eid| !removed.contains(eid));
+        let pane = &mut s.panes[p];
+        let was_dir = pane.entries.iter().any(|e| removed.contains(&e.id) && e.is_dir);
+        if was_dir {
+            for (loc, at, ids) in &loc_panes {
+                if at.contains(&p)
+                    && !folders.contains(loc)
+                    && pane.entries.iter().any(|e| ids.contains(&e.id) && e.is_dir)
+                {
+                    folders.push(loc.clone());
+                }
+            }
+        }
+        pane.entries.retain(|e| !removed.contains(&e.id));
+        pane.version += 1;
+        pane.prune_selection();
+        if let Some(a) = anchor {
+            scroll_anchor::restore_sync(s, p, a, tx);
+        }
+    }
+    for (loc, at, ids) in loc_panes {
+        keep_placed(s, &loc, &at, |entries| entries.retain(|e| !ids.contains(&e.id)));
     }
     for loc in folders {
         tree::reread(s, &loc);

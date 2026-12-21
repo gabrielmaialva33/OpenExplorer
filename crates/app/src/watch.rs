@@ -85,7 +85,7 @@ pub fn catch_up(s: &mut State, at: f64) {
 
 /// Asks each account a pane shows what changed, once its time has come, and reads again the
 /// panes that were still listing when changes came (see [`Watch::redo`]).
-pub fn tick(s: &mut State, now: f64) -> bool {
+pub fn tick(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
     let accounts = &s.accounts;
     s.watch.retain(|email, _| accounts.iter().any(|a| &a.email == email));
     let mut reloaded = false;
@@ -95,12 +95,13 @@ pub fn tick(s: &mut State, now: f64) -> bool {
         for w in s.watch.values_mut() {
             if w.redo[p].as_ref().is_some_and(|l| *l != pane.loc) {
                 w.redo[p] = None;
-            } else if w.redo[p].is_some() && !pane.loading {
+            } else if w.redo[p].is_some() && !pane.loading && !crate::transfers::has_moving_in(&s.moving, &pane.loc) {
                 w.redo[p] = None;
                 again = true;
             }
         }
         if again {
+            crate::scroll_anchor::capture_for_refresh_with_sync(s, p, false, tx);
             crate::load(s, p);
             reloaded = true;
         }
@@ -130,7 +131,7 @@ pub fn tick(s: &mut State, now: f64) -> bool {
 
 /// An ask for `email` came back: the panes and the tree take in what changed, and the next ask
 /// is set.
-pub fn arrived(s: &mut State, email: String, result: Result<Fetched, String>, now: f64) {
+pub fn arrived(s: &mut State, email: String, result: Result<Fetched, String>, now: f64, tx: &mut rune::Tx) {
     // Disconnected meanwhile.
     let Some(w) = s.watch.get_mut(&email) else { return };
     w.busy = false;
@@ -174,7 +175,15 @@ pub fn arrived(s: &mut State, email: String, result: Result<Fetched, String>, no
     if resync {
         for p in 0..crate::layout::MAX_PANES {
             if shows(&s.panes[p], &email) && tracks_changes(&s.panes[p]) {
-                crate::load(s, p);
+                if crate::transfers::has_moving_in(&s.moving, &s.panes[p].loc) {
+                    let loc = s.panes[p].loc.clone();
+                    if let Some(w) = s.watch.get_mut(&email) {
+                        w.redo[p] = Some(loc);
+                    }
+                } else {
+                    crate::scroll_anchor::capture_for_refresh_with_sync(s, p, false, tx);
+                    crate::load(s, p);
+                }
             }
         }
     }
@@ -192,7 +201,15 @@ pub fn arrived(s: &mut State, email: String, result: Result<Fetched, String>, no
                 w.redo[p] = Some(loc);
             }
         } else if stale(&s.panes[p], &changes, root.as_deref()) {
-            crate::load(s, p);
+            if crate::transfers::has_moving_in(&s.moving, &s.panes[p].loc) {
+                let loc = s.panes[p].loc.clone();
+                if let Some(w) = s.watch.get_mut(&email) {
+                    w.redo[p] = Some(loc);
+                }
+            } else {
+                crate::scroll_anchor::capture_for_refresh_with_sync(s, p, false, tx);
+                crate::load(s, p);
+            }
         }
     }
     crate::tree::drive_changed(s, &email, &changes, root.as_deref());
@@ -538,22 +555,23 @@ mod tests {
         };
         let changes = || Fetched::Changes { changes: vec![change(file("x", "x.mkv"), &["f1"])], token: "t2".into() };
 
+        let mut tx = rune::Tx::default();
         // 1. Loading Drive search results ignore incoming changes and don't schedule a reload.
         let mut s = make_state();
         s.panes[0] = pane(search_space(), &[], &[]);
         s.panes[0].loading = true;
         let before = s.live[0].load(Ordering::Relaxed);
-        arrived(&mut s, "a@b".into(), Ok(changes()), 0.0);
+        arrived(&mut s, "a@b".into(), Ok(changes()), 0.0, &mut tx);
         assert_eq!(s.watch["a@b"].redo[0], None);
         s.panes[0].loading = false;
-        assert!(!tick(&mut s, 0.0));
+        assert!(!tick(&mut s, 0.0, &mut tx));
         assert_eq!(s.live[0].load(Ordering::Relaxed), before);
 
         // 2. Loading a trashed subfolder ignores incoming changes as well.
         let mut s = make_state();
         s.panes[0] = pane(Space::Trash, &["f1"], &[]);
         s.panes[0].loading = true;
-        arrived(&mut s, "a@b".into(), Ok(changes()), 0.0);
+        arrived(&mut s, "a@b".into(), Ok(changes()), 0.0, &mut tx);
         assert_eq!(s.watch["a@b"].redo[0], None);
 
         // 3. A real folder opened from search, and a My Drive folder, DO schedule `redo`.
@@ -562,7 +580,7 @@ mod tests {
             s.panes[0] = pane(space, &["f1"], &[]);
             s.panes[0].loading = true;
             let expected = s.panes[0].loc.clone();
-            arrived(&mut s, "a@b".into(), Ok(changes()), 0.0);
+            arrived(&mut s, "a@b".into(), Ok(changes()), 0.0, &mut tx);
             assert_eq!(s.watch["a@b"].redo[0], Some(expected));
         }
 
@@ -571,14 +589,43 @@ mod tests {
         s.watch.get_mut("a@b").unwrap().resync = true;
         s.panes[0] = pane(search_space(), &[], &[]);
         let before = s.live[0].load(Ordering::Relaxed);
-        arrived(&mut s, "a@b".into(), Ok(Fetched::Start { token: "t3".into(), root: "raiz".into() }), 0.0);
+        arrived(&mut s, "a@b".into(), Ok(Fetched::Start { token: "t3".into(), root: "raiz".into() }), 0.0, &mut tx);
         assert_eq!(s.live[0].load(Ordering::Relaxed), before);
 
         let mut s = make_state();
         s.watch.get_mut("a@b").unwrap().resync = true;
         s.panes[0] = pane(Space::MyDrive, &["f1"], &[]);
         let before = s.live[0].load(Ordering::Relaxed);
-        arrived(&mut s, "a@b".into(), Ok(Fetched::Start { token: "t3".into(), root: "raiz".into() }), 0.0);
+        arrived(&mut s, "a@b".into(), Ok(Fetched::Start { token: "t3".into(), root: "raiz".into() }), 0.0, &mut tx);
+        assert_eq!(s.live[0].load(Ordering::Relaxed), before + 1);
+    }
+
+    #[test]
+    fn changes_are_deferred_while_items_are_moving_out_of_pane() {
+        use std::sync::atomic::Ordering;
+        let mut s = crate::init();
+        s.accounts.push(openexplorer_gdrive::store::StoredAccount { email: "a@b".into(), name: "A".into(), client_id: String::new() });
+        s.watch.insert("a@b".into(), Watch { token: Some("t1".into()), ..Watch::default() });
+        s.panes[0] = pane(Space::MyDrive, &["f1"], &[file("1", "a.mkv")]);
+        let loc = s.panes[0].loc.clone();
+        let end = crate::transfers::End::drive(&loc, None);
+        let batch = crate::transfers::queue(&mut s.transfers, None, crate::transfers::Op::Move, [(end.clone(), end)]);
+        let (batch_done, guard) = crate::transfers::FinishGuard::pair();
+        crate::transfers::track_moving(&mut s.moving, &mut s.moving_version, &loc, ["1".to_string()], batch.rows(), Some(batch_done));
+
+        let mut tx = rune::Tx::default();
+        let before = s.live[0].load(Ordering::Relaxed);
+        let changes = Fetched::Changes { changes: vec![change(file("x", "x.mkv"), &["f1"])], token: "t2".into() };
+        arrived(&mut s, "a@b".into(), Ok(changes), 0.0, &mut tx);
+        assert_eq!(s.live[0].load(Ordering::Relaxed), before, "must defer reload while moving");
+        assert_eq!(s.watch["a@b"].redo[0], Some(loc));
+        assert!(!tick(&mut s, 0.0, &mut tx), "must stay deferred while move is active");
+
+        // Once the move ends, `tick` performs the deferred reload.
+        batch.rows()[0].begin();
+        batch.rows()[0].end(Ok(()));
+        drop(guard);
+        assert!(tick(&mut s, 0.0, &mut tx), "deferred reload runs once move finishes");
         assert_eq!(s.live[0].load(Ordering::Relaxed), before + 1);
     }
 }

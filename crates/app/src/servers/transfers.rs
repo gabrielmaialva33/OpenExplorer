@@ -131,6 +131,7 @@ fn transfer<P: Send + Sync + 'static>(
             }
             batch.summary()
         });
+        drop(step);
         emit(Msg::Done { reload, result });
     });
 }
@@ -321,6 +322,11 @@ pub fn download(s: &mut State, from: &Location, items: Vec<Entry>, dst: PathBuf,
     let paths: Vec<String> = items.iter().filter_map(|e| path_of(from, e)).collect();
     let to = End::local(&dst);
     let batch = transfers::queue(&mut s.transfers, s.waker.clone(), Op::Download, items.iter().map(|e| (end(from, Some(&e.name)), to.clone())));
+    let finish_guard = (then == Then::Trash).then(|| {
+        let (batch_done, guard) = transfers::FinishGuard::pair();
+        transfers::track_moving(&mut s.moving, &mut s.moving_version, from, items.iter().map(|e| e.id.clone()), batch.rows(), Some(batch_done));
+        guard
+    });
     let at_once = usize::from(s.settings.downloads);
     s.download_slots.set_limit(at_once);
     let ticket = s.download_slots.register();
@@ -478,6 +484,10 @@ pub fn download(s: &mut State, from: &Location, items: Vec<Entry>, dst: PathBuf,
         }
     };
     let step = move |c: &mut dyn Conn, shared: &Shared, rows: &[(usize, &Progress)], on_dispatched: &dyn Fn()| rows.iter().map(|(i, p)| one(c, shared, *i, p, on_dispatched)).collect();
+    let step = move |c: &mut dyn Conn, shared: &Shared, rows: &[(usize, &Progress)], on_dispatched: &dyn Fn()| {
+        let _ = &finish_guard;
+        step(c, shared, rows, on_dispatched)
+    };
     let is_file = files.clone();
     transfer(s, server, reload, at_once, ticket, is_file, batch, prepare, |_, _| false, move |_, i| files[i], step);
 }
@@ -619,6 +629,11 @@ pub fn upload(s: &mut State, sources: Vec<PathBuf>, to: &Location, remove: bool,
     }
     let op = if remove { Op::Move } else { Op::Upload };
     let batch = transfers::queue(&mut s.transfers, s.waker.clone(), op, sources.iter().map(|p| (End::local(p), dest.clone())));
+    let finish_guard = remove.then(|| {
+        let (batch_done, guard) = transfers::FinishGuard::pair();
+        transfers::track_local_moving(&mut s.moving, &mut s.moving_version, &sources, batch.rows(), Some(batch_done));
+        guard
+    });
     let at_once = usize::from(s.settings.uploads);
     s.upload_slots.set_limit(at_once);
     let ticket = s.upload_slots.register();
@@ -793,6 +808,10 @@ pub fn upload(s: &mut State, sources: Vec<PathBuf>, to: &Location, remove: bool,
     // arrived would be taken for conflicts.
     let is_file = files.clone();
     let again = move |_: &(Taken, Vec<bool>, Went), i: usize| by_path && files[i];
+    let step = move |c: &mut dyn Conn, shared: &(Taken, Vec<bool>, Went), rows: &[(usize, &Progress)], on_dispatched: &dyn Fn()| {
+        let _ = &finish_guard;
+        step(c, shared, rows, on_dispatched)
+    };
     transfer(s, &server, reload, at_once, ticket, is_file, batch, prepare, |(_, small, _): &(_, Vec<bool>, _), i| small[i], again, step);
 }
 
@@ -1219,8 +1238,11 @@ pub fn move_within(s: &mut State, from: &Location, items: Vec<Entry>, to: &Locat
     let paths: Vec<String> = items.iter().filter_map(|e| path_of(from, e)).collect();
     let batch = transfers::queue(&mut s.transfers, s.waker.clone(), Op::Move, items.iter().map(|e| (end(from, Some(&e.name)), end(to, None))));
     let at = server.clone();
+    let (batch_done, finish_guard) = transfers::FinishGuard::pair();
+    transfers::track_moving(&mut s.moving, &mut s.moving_version, from, items.iter().map(|e| e.id.clone()), batch.rows(), Some(batch_done));
     let ticket = s.transfer_lanes.server.register();
     undo::server_job_queued(s, &server, ticket, batch, reload, |n| tr!("servers.move_items", items = undo::items(n)), move |c, batch, rec| {
+        let _finish_guard = finish_guard;
         let pinned = pin_all(c, &paths);
         // As many at once as the server takes in a batch (Dropbox's), else one at a time.
         let most = c.batches().0.max(1);

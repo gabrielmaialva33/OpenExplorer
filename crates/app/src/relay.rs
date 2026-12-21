@@ -284,9 +284,15 @@ pub fn between_servers(s: &mut State, from: &Location, items: Vec<Entry>, to: &L
     let src_place = end(from, None).text;
     let dst_place = end(to, None).text;
     let pool = s.servers.pool.clone();
+    let finish_guard = cut.then(|| {
+        let (batch_done, guard) = transfers::FinishGuard::pair();
+        transfers::track_moving(&mut s.moving, &mut s.moving_version, from, items.iter().map(|e| e.id.clone()), batch.rows(), Some(batch_done));
+        guard
+    });
     let ticket = s.transfer_lanes.relay.register();
     background(s, move |emit| {
         let result = catch_panic(t!("relay.copy_between_servers"), || {
+            let _finish_guard = finish_guard;
             let Some(_slot) = ticket.acquire_unless(|| batch.all_stopped()) else {
                 return batch.summary();
             };
@@ -501,8 +507,14 @@ pub fn server_to_drive(s: &mut State, from: &Location, items: Vec<Entry>, to: &L
     let dst_place = End::drive(to, None).text;
     let pool = s.servers.pool.clone();
     let dst_email = email.clone();
+    let finish_guard = cut.then(|| {
+        let (batch_done, guard) = transfers::FinishGuard::pair();
+        transfers::track_moving(&mut s.moving, &mut s.moving_version, from, items.iter().map(|e| e.id.clone()), batch.rows(), Some(batch_done));
+        guard
+    });
     let ticket = s.transfer_lanes.relay.register();
     let work = move |d: &Drive| {
+        let _finish_guard = finish_guard;
         let Some(_slot) = ticket.acquire_unless(|| batch.all_stopped()) else {
             return batch.summary();
         };
@@ -709,9 +721,15 @@ fn drive_to_server_account(s: &mut State, email: &str, from: &Location, items: V
     let dst_place = end(to, None).text;
     let pool = s.servers.pool.clone();
     let src_email = email.clone();
+    let finish_guard = cut.then(|| {
+        let (batch_done, guard) = transfers::FinishGuard::pair();
+        transfers::track_moving(&mut s.moving, &mut s.moving_version, from, items.iter().map(|e| e.id.clone()), batch.rows(), Some(batch_done));
+        guard
+    });
     let early_ticket = turn.is_first().then(|| s.transfer_lanes.relay.register());
     let lane = s.transfer_lanes.relay.clone();
     let work = move |d: &Drive| {
+        let _finish_guard = finish_guard;
         // Held until the job is over, which lets the next one go.
         let turn = turn;
         if !turn.wait_unless(|| batch.all_stopped()) {
@@ -922,9 +940,15 @@ pub fn drive_to_drive(s: &mut State, src: &str, from: &Location, items: Vec<Entr
     let dst_place = End::drive(to, None).text;
     let src_email = src.to_string();
     let dst_email = dst.clone();
+    let finish_guard = cut.then(|| {
+        let (batch_done, guard) = transfers::FinishGuard::pair();
+        transfers::track_moving(&mut s.moving, &mut s.moving_version, from, items.iter().map(|e| e.id.clone()), batch.rows(), Some(batch_done));
+        guard
+    });
     let early_ticket = turn.is_first().then(|| s.transfer_lanes.relay.register());
     let lane = s.transfer_lanes.relay.clone();
     let work = move |a: &Drive, b: &Drive| {
+        let _finish_guard = finish_guard;
         // Held until the job is over, which lets the next one go.
         let turn = turn;
         if !turn.wait_unless(|| batch.all_stopped()) {
