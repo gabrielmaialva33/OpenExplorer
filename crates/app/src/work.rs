@@ -3,7 +3,8 @@
 //! whole tree is walked.
 
 use std::collections::VecDeque;
-use std::sync::{Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 /// The shared list of work, and how many workers are busy (more work may still come from them).
 pub struct Queue<W> {
@@ -71,25 +72,55 @@ impl<W> Drop for Finished<'_, W> {
     }
 }
 
+struct SlotsState {
+    in_use: usize,
+    limit: usize,
+    next_id: u64,
+    dispatching: VecDeque<u64>,
+}
+
 /// A shared limit on how many transfers run at the same time across all batches (uploads or
 /// downloads), so starting a second batch while one is under way still honours the cap in
-/// Opções instead of multiplying it.
+/// Opções instead of multiplying it. Batches holding a [`SlotTicket`] are served in FIFO order
+/// until the front batch has no more undispatched work, after which later batches may use idle
+/// slots.
 pub struct Slots {
-    state: Mutex<(usize, usize)>,
+    state: Mutex<SlotsState>,
     ready: Condvar,
 }
 
 impl Slots {
     pub fn new(limit: usize) -> Slots {
-        Slots { state: Mutex::new((0, limit.max(1))), ready: Condvar::new() }
+        Slots {
+            state: Mutex::new(SlotsState {
+                in_use: 0,
+                limit: limit.max(1),
+                next_id: 0,
+                dispatching: VecDeque::new(),
+            }),
+            ready: Condvar::new(),
+        }
     }
 
     /// Updates the cap (from Opções). Raising it wakes waiting workers at once; lowering it
     /// lets those already running finish before more start.
     pub fn set_limit(&self, limit: usize) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.1 = limit.max(1);
+        s.limit = limit.max(1);
         self.ready.notify_all();
+    }
+
+    /// Registers a new batch at the back of the FIFO queue.
+    pub fn register(self: &Arc<Slots>) -> SlotTicket {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let id = s.next_id;
+        s.next_id += 1;
+        s.dispatching.push_back(id);
+        SlotTicket {
+            slots: self.clone(),
+            id,
+            drained: AtomicBool::new(false),
+        }
     }
 
     /// Waits until a slot is free and takes it. Drop the returned [`Slot`] when the work ends.
@@ -101,22 +132,105 @@ impl Slots {
     /// [`Self::acquire`], giving up (`None`) once `stop` says the work needs no slot any more: a
     /// batch cancelled while it waits behind another ends at once, not when that one frees a
     /// slot. `stop` is asked about every tenth of a second while it waits.
+    #[cfg(test)]
     pub fn acquire_unless(&self, stop: impl Fn() -> bool) -> Option<Slot<'_>> {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        while s.0 >= s.1 {
+        loop {
             if stop() {
                 return None;
             }
+            if s.dispatching.is_empty() && s.in_use < s.limit {
+                s.in_use += 1;
+                return Some(Slot(self));
+            }
             s = self.ready.wait_timeout(s, std::time::Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner()).0;
         }
-        s.0 += 1;
-        Some(Slot(self))
     }
 
     fn release(&self) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.0 -= 1;
-        self.ready.notify_one();
+        s.in_use -= 1;
+        self.ready.notify_all();
+    }
+}
+
+/// A batch's FIFO position in [`Slots`]. Dropping it marks the batch drained so waiting batches
+/// are never blocked indefinitely.
+pub struct SlotTicket {
+    slots: Arc<Slots>,
+    id: u64,
+    drained: AtomicBool,
+}
+
+impl SlotTicket {
+    /// Waits until this ticket reaches the front of the FIFO dispatching queue (or `stop`
+    /// returns `true`, in which case this returns `false`).
+    pub fn wait_turn(&self, stop: impl Fn() -> bool) -> bool {
+        let mut s = self.slots.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if stop() {
+                drop(s);
+                self.drained();
+                return false;
+            }
+            if s.dispatching.front().is_none_or(|&front| front >= self.id) {
+                return true;
+            }
+            s = self.slots.ready.wait_timeout(s, std::time::Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+
+    /// Waits until this ticket is at the front and a slot is free, returning `None` if `stop`
+    /// becomes `true` while waiting.
+    pub fn acquire_unless(&self, stop: impl Fn() -> bool) -> Option<Slot<'_>> {
+        let mut s = self.slots.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if stop() {
+                return None;
+            }
+            if s.dispatching.front().is_none_or(|&front| front >= self.id) && s.in_use < s.limit {
+                s.in_use += 1;
+                return Some(Slot(&self.slots));
+            }
+            s = self.slots.ready.wait_timeout(s, std::time::Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+
+    /// Marks this batch as having no more undispatched work so later batches can use idle slots.
+    pub fn drained(&self) {
+        if !self.drained.swap(true, Ordering::AcqRel) {
+            let mut s = self.slots.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = s.dispatching.iter().position(|&id| id == self.id) {
+                s.dispatching.remove(pos);
+            }
+            self.slots.ready.notify_all();
+        }
+    }
+}
+
+impl Drop for SlotTicket {
+    fn drop(&mut self) {
+        self.drained();
+    }
+}
+
+/// Separate single-job FIFO lanes for non-upload/download transfer operations.
+#[derive(Clone)]
+pub struct Lanes {
+    pub local: Arc<Slots>,
+    pub drive: Arc<Slots>,
+    pub server: Arc<Slots>,
+    pub relay: Arc<Slots>,
+}
+
+impl Default for Lanes {
+    fn default() -> Lanes {
+        Lanes {
+            local: Arc::new(Slots::new(1)),
+            drive: Arc::new(Slots::new(1)),
+            server: Arc::new(Slots::new(1)),
+            relay: Arc::new(Slots::new(1)),
+        }
     }
 }
 
@@ -246,5 +360,117 @@ mod tests {
             assert!(waiter.join().unwrap(), "a cancelled wait took a slot");
         });
         drop(held);
+    }
+
+    #[test]
+    fn fifo_batches_keep_priority_and_spill_into_idle_slots() {
+        let slots = Arc::new(Slots::new(2));
+        let t1 = slots.register();
+        let t2 = slots.register();
+        let events = Mutex::new(Vec::<&'static str>::new());
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let release_t1_last = Arc::new((Mutex::new(false), Condvar::new()));
+        let t2_spilled = Arc::new(AtomicBool::new(false));
+        let t2_waiting = AtomicBool::new(false);
+
+        let soon = |what: &dyn Fn() -> bool| {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !what() && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            what()
+        };
+
+        std::thread::scope(|scope| {
+            // Batch 1 holds slot 1 while still dispatching, leaving slot 2 idle.
+            let b1_first = t1.acquire_unless(|| false).unwrap();
+            active.fetch_add(1, Ordering::SeqCst);
+            peak.fetch_max(1, Ordering::SeqCst);
+            events.lock().unwrap().push("b1-1");
+
+            // Batch 2 tries to start while Batch 1 still has undispatched work: it must wait.
+            let b2 = scope.spawn(|| {
+                t2_waiting.store(true, Ordering::SeqCst);
+                let _slot = t2.acquire_unless(|| false).unwrap();
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                events.lock().unwrap().push("b2-1");
+                if !*release_t1_last.0.lock().unwrap() {
+                    t2_spilled.store(true, Ordering::SeqCst);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                active.fetch_sub(1, Ordering::SeqCst);
+            });
+            assert!(soon(&|| t2_waiting.load(Ordering::SeqCst)));
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            assert_eq!(events.lock().unwrap().as_slice(), ["b1-1"], "batch 2 stole an idle slot while batch 1 was dispatching");
+
+            // Batch 1 dispatches its last item and drops its first slot; once drained, Batch 2
+            // spills into the idle slot while Batch 1's last item is still running.
+            let b1_last = t1.acquire_unless(|| false).unwrap();
+            let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            events.lock().unwrap().push("b1-2");
+            drop(b1_first);
+            active.fetch_sub(1, Ordering::SeqCst);
+
+            // Still not drained: Batch 2 must still wait even with a free slot.
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            assert_eq!(events.lock().unwrap().as_slice(), ["b1-1", "b1-2"], "batch 2 started before batch 1 drained");
+
+            // Now Batch 1 has no more undispatched work: Batch 2 spills into the idle slot.
+            t1.drained();
+            assert!(soon(&|| t2_spilled.load(Ordering::SeqCst)), "batch 2 didn't spill into the idle slot after batch 1 drained");
+            assert!(peak.load(Ordering::SeqCst) <= 2);
+
+            *release_t1_last.0.lock().unwrap() = true;
+            release_t1_last.1.notify_all();
+            drop(b1_last);
+            active.fetch_sub(1, Ordering::SeqCst);
+            b2.join().unwrap();
+        });
+        assert_eq!(events.lock().unwrap().as_slice(), ["b1-1", "b1-2", "b2-1"]);
+    }
+
+    #[test]
+    fn cancelled_ticket_unblocks_next_batch_immediately() {
+        let slots = Arc::new(Slots::new(1));
+        let t1 = slots.register();
+        let t2 = slots.register();
+        let t3 = slots.register();
+
+        let held = t1.acquire_unless(|| false).unwrap();
+        let cancel_t2 = AtomicBool::new(false);
+        let t2_done = AtomicBool::new(false);
+        let t3_got_turn = AtomicBool::new(false);
+
+        std::thread::scope(|scope| {
+            let h2 = scope.spawn(|| {
+                let got = t2.wait_turn(|| cancel_t2.load(Ordering::SeqCst));
+                assert!(!got, "cancelled wait_turn should return false");
+                assert!(t2.acquire_unless(|| true).is_none());
+                drop(t2);
+                t2_done.store(true, Ordering::SeqCst);
+            });
+            let h3 = scope.spawn(|| {
+                assert!(t3.wait_turn(|| false));
+                t3_got_turn.store(true, Ordering::SeqCst);
+                let _s = t3.acquire_unless(|| false).unwrap();
+            });
+
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!(!t3_got_turn.load(Ordering::SeqCst));
+
+            cancel_t2.store(true, Ordering::SeqCst);
+            h2.join().unwrap();
+            assert!(t2_done.load(Ordering::SeqCst));
+
+            // Once t1 is drained/dropped and its slot released, t3 immediately proceeds.
+            t1.drained();
+            drop(held);
+            h3.join().unwrap();
+            assert!(t3_got_turn.load(Ordering::SeqCst));
+        });
     }
 }

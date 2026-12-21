@@ -204,6 +204,8 @@ enum Msg {
     /// A Drive job moved, copied, replaced or renamed one item, as Google just answered: the panes
     /// showing those folders, and the listings kept of them, take it at once (see [`placed`]).
     Placed(Box<actions::Placed>),
+    /// Source items removed together at the end of a Drive move batch (see [`pane::remove_many`]).
+    LeftMany(Vec<(Location, String)>),
     /// A Drive job's folders, every change of which the panes took as it happened (see
     /// [`placed`]): the [`Msg::Done`] that follows doesn't read them again.
     Settled(Vec<Location>),
@@ -622,6 +624,8 @@ struct State {
     /// Shared concurrency caps across all upload and download batches.
     upload_slots: Arc<work::Slots>,
     download_slots: Arc<work::Slots>,
+    /// Separate single-job FIFO lanes for local, Drive, server, and relay transfers.
+    transfer_lanes: work::Lanes,
     /// Optional cap on concurrent local copy threads (set by CLI `--transfers`).
     local_transfers_cap: Option<usize>,
     /// True in headless CLI mode: skips GUI-only `poll` work (icons, animations, transfer live
@@ -629,6 +633,10 @@ struct State {
     headless: bool,
     /// Copies and moves under way, each with its bar.
     transfers: Vec<transfers::Transfer>,
+    /// Source items currently queued or moving, dimmed in their source pane until the move ends.
+    moving: Vec<transfers::Moving>,
+    /// Bumped whenever `moving` changes so virtualized file lists re-render dimmed state.
+    moving_version: u64,
     /// The transfer queue's right-click menu: the row it was opened on, and where.
     transfer_menu: Option<(Option<Arc<ops::Progress>>, rune::PointerPress)>,
     /// How many rows were still waiting or running at the last frame.

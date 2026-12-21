@@ -200,6 +200,90 @@ pub fn restore_if_pending(s: &mut State, pane: usize, tx: &mut Tx) -> bool {
     restore_on_listing(s, pane, false, more, tx)
 }
 
+/// Snapshot of the first visible surviving item before an in-place `pane.entries` edit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SyncAnchor {
+    scroll_x: f32,
+    scroll_y: f32,
+    per_line: usize,
+    step_y: f32,
+    id: String,
+    old_line: usize,
+}
+
+/// Captures the first visible surviving entry synchronously from `s.views[p]` before an in-place
+/// mutation of `s.panes[p].entries`.
+pub fn capture_sync(s: &State, p: usize, survives: impl Fn(&str) -> bool) -> Option<SyncAnchor> {
+    let pane = s.panes.get(p)?;
+    if pane.is_miller_split()
+        || (pane.shown_mode() == ViewMode::Details && pane.expand.has_expanded())
+    {
+        return None;
+    }
+    let scroll = s.views.get(p)?.scroll.get();
+    if scroll.y <= 0.0 || pane.entries.is_empty() {
+        return None;
+    }
+    let (per_line, origin_y, step_y) = match pane.shown_mode() {
+        ViewMode::Details => (1, 0.0, s.zoom[p].row_height()),
+        ViewMode::Grid(_) | ViewMode::Cards(_) => {
+            let flow = s.views[p].flow.get();
+            if !flow.rows || flow.step[1] <= 0.0 {
+                return None;
+            }
+            (flow.per_line.max(1), flow.origin[1], flow.step[1])
+        }
+        ViewMode::List if pane.entries.len() > LIST_HORIZ_MAX => {
+            let flow = s.views[p].flow.get();
+            if !flow.rows || flow.step[1] <= 0.0 {
+                return None;
+            }
+            (flow.per_line.max(1), flow.origin[1], flow.step[1])
+        }
+        _ => return None,
+    };
+    if step_y <= 0.0 {
+        return None;
+    }
+    let first_line = ((scroll.y - origin_y).max(0.0) / step_y).floor() as usize;
+    let start_idx = first_line.saturating_mul(per_line).min(pane.entries.len());
+    let (offset, entry) = pane.entries[start_idx..].iter().enumerate().find(|(_, e)| survives(&e.id))?;
+    Some(SyncAnchor {
+        scroll_x: scroll.x,
+        scroll_y: scroll.y,
+        per_line,
+        step_y,
+        id: entry.id.clone(),
+        old_line: (start_idx + offset) / per_line,
+    })
+}
+
+/// Adjusts `s.views[p].scroll` and emits `tx.scroll_to_instant` so `anchor.id` stays at its
+/// previous viewport Y offset after an in-place mutation of `s.panes[p].entries`.
+pub fn restore_sync(s: &mut State, p: usize, anchor: SyncAnchor, tx: &mut Tx) -> bool {
+    let Some(pane) = s.panes.get(p) else {
+        return false;
+    };
+    // Crossing downward out of virtual List mode switches to horizontal columns where `new_y` is meaningless.
+    if pane.shown_mode() == ViewMode::List && pane.entries.len() <= LIST_HORIZ_MAX {
+        return false;
+    }
+    let Some(new_idx) = pane.entries.iter().position(|e| e.id == anchor.id) else {
+        return false;
+    };
+    let new_line = new_idx / anchor.per_line.max(1);
+    if new_line == anchor.old_line {
+        return false;
+    }
+    let delta = (new_line as isize - anchor.old_line as isize) as f32 * anchor.step_y;
+    let new_y = (anchor.scroll_y + delta).max(0.0);
+    let mut cur = s.views[p].scroll.get();
+    cur.y = new_y;
+    s.views[p].scroll.set(cur);
+    tx.scroll_to_instant(crate::ui::list_key(p), anchor.scroll_x, new_y);
+    true
+}
+
 /// Restores a pending scroll position on `pane` during `Msg::Listed` / `Msg::Unchanged`.
 ///
 /// `Part::Cached` (`is_cached == true`) applies the best match for the cached listing while keeping
@@ -545,5 +629,106 @@ mod tests {
         assert!(!rt.state.panes[0].pending_scroll_restore);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_anchor_keeps_viewport_steady_when_items_are_removed_or_inserted_above() {
+        let mut s = crate::init();
+        s.cache = crate::cache::Cache::memory_only();
+        let loc = Location::Drive {
+            email: "t@t".into(),
+            space: crate::model::Space::MyDrive,
+            path: vec![("src".into(), "Animes".into())],
+        };
+        s.panes[0] = Pane::new(loc.clone());
+        s.panes[0].view_mode = ViewMode::Details;
+        s.panes[0].sort = (SortCol::Name, true);
+        let items: Vec<Entry> = (0..100)
+            .map(|i| Entry { name: format!("ep_{i:03}.mkv"), ..entry(&format!("id_{i:03}")) })
+            .collect();
+        s.cache.put(crate::cache::key(&loc).unwrap(), std::sync::Arc::new(items.clone()), None);
+        s.panes[0].set_entries(Ok(items));
+
+        let mut rt = rune::Runtime::new(s, crate::ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+        let row_h = rt.state.zoom[0].row_height();
+        let start_y = 50.0 * row_h;
+        rt.update(|_, tx| {
+            tx.scroll_to_instant(crate::ui::list_key(0), 0.0, start_y);
+        });
+        rt.frame(0.0);
+        let vp_top = rt.presented(&crate::ui::list_key(0)).expect("viewport presented").0[1];
+        let y_of = |rt: &rune::Runtime<State>, id: &str| {
+            rt.presented(&format!("viewport-0/table/rows/r:{id}"))
+                .unwrap_or_else(|| panic!("row {id} not presented"))
+                .0[1]
+                - vp_top
+        };
+        let ep50_before = y_of(&rt, "id_050");
+
+        // Remove 10 items above via Msg::LeftMany / pane::remove_many -> ep_050 stays at exact same Y
+        // and cache drops the removed IDs.
+        let lefts: Vec<(Location, String)> = (0..10).map(|i| (loc.clone(), format!("id_{i:03}"))).collect();
+        rt.update(|s, tx| {
+            crate::pane::remove_many(s, lefts, tx);
+        });
+        rt.frame(0.0);
+        assert!(
+            (y_of(&rt, "id_050") - ep50_before).abs() < 1e-2,
+            "ep_050 jumped after remove_many: before={ep50_before}, after={}",
+            y_of(&rt, "id_050")
+        );
+        let cached = rt.state.cache.get(&crate::cache::key(&loc).unwrap()).unwrap();
+        assert_eq!(cached.entries.len(), 90);
+        assert!(!cached.entries.iter().any(|e| e.id == "id_000"));
+
+        // Insert 3 items that sort before ep_050.mkv -> ep_050 stays at exact same Y.
+        rt.update(|s, tx| {
+            for i in 0..3 {
+                let new_item = Entry { name: format!("a_new_{i}.mkv"), ..entry(&format!("new_{i}")) };
+                crate::pane::placed(
+                    s,
+                    crate::actions::Placed { left: None, arrived: Some((loc.clone(), new_item)) },
+                    tx,
+                );
+            }
+        });
+        rt.frame(0.0);
+        assert!(
+            (y_of(&rt, "id_050") - ep50_before).abs() < 1e-2,
+            "ep_050 jumped after placed inserts: before={ep50_before}, after={}",
+            y_of(&rt, "id_050")
+        );
+
+        // In-place rename of the top visible item (same id, sorts to end) must anchor on its
+        // neighbor (id_051) instead of chasing the renamed item to the bottom.
+        let first_visible = rt.state.panes[0]
+            .entries
+            .iter()
+            .filter_map(|e| {
+                let y = rt.presented(&format!("viewport-0/table/rows/r:{}", e.id))?.0[1] - vp_top;
+                (y >= 0.0 && y < row_h).then(|| (e.id.clone(), y))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .expect("visible top row")
+            .0;
+        let top_idx = rt.state.panes[0].entries.iter().position(|e| e.id == first_visible).unwrap();
+        let neighbor_id = rt.state.panes[0].entries[top_idx + 1].id.clone();
+        let neighbor_before = y_of(&rt, &neighbor_id);
+        let scroll_before = rt.state.views[0].scroll.get().y;
+        rt.update(|s, tx| {
+            let renamed = Entry { name: "zzz_renamed.mkv".into(), ..entry(&first_visible) };
+            crate::pane::placed(
+                s,
+                crate::actions::Placed { left: None, arrived: Some((loc.clone(), renamed)) },
+                tx,
+            );
+        });
+        rt.frame(0.0);
+        assert!(
+            (y_of(&rt, &neighbor_id) - neighbor_before).abs() < 1e-2,
+            "neighbor jumped on in-place rename: before={neighbor_before}, after={}",
+            y_of(&rt, &neighbor_id)
+        );
+        assert!((rt.state.views[0].scroll.get().y - (scroll_before - row_h)).abs() < 1e-2);
     }
 }

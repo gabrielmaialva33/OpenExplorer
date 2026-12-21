@@ -512,7 +512,7 @@ fn jobs_into_one_folder_take_turns() {
     let job = |turn: Turn, n: usize| {
         let log = log.clone();
         std::thread::spawn(move || {
-            turn.wait();
+            assert!(turn.wait_unless(|| false));
             log.lock().unwrap().push(n);
             std::thread::sleep(std::time::Duration::from_millis(20));
         })

@@ -281,6 +281,30 @@ pub fn server_job(
     });
 }
 
+/// [`server_job`] that waits for `ticket` before acquiring a pool connection.
+#[allow(clippy::too_many_arguments)]
+pub fn server_job_queued(
+    s: &State,
+    server: &Server,
+    ticket: crate::work::SlotTicket,
+    batch: crate::transfers::Batch,
+    reload: Vec<Location>,
+    what: impl FnOnce(usize) -> String + Send + 'static,
+    work: impl FnOnce(&mut dyn Conn, &crate::transfers::Batch, &Rec) -> Result<String, String> + Send + 'static,
+) {
+    let (pool, server) = (s.servers.pool.clone(), server.clone());
+    background(s, move |emit| {
+        let rec = Rec::default();
+        let result = catch_panic(t!("common.work_on_the_server"), || {
+            let Some(_slot) = ticket.acquire_unless(|| batch.all_stopped()) else {
+                return batch.summary();
+            };
+            crate::servers::with(&pool, &server, |c| work(c, &batch, &rec))
+        });
+        emit(did(&rec, what, reload, result));
+    });
+}
+
 // ---------------------------------------------------------------------------------------------
 // Undoing
 

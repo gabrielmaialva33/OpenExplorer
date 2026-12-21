@@ -25,7 +25,9 @@ use crate::conflict::{self, Decision, FileInfo, Resolver};
 use crate::model::{Entry, shown};
 use crate::ops::{self, CANCELLED, Progress, Stage};
 use crate::transfers::Batch;
-use crate::work::{Queue, Slots};
+use crate::work::Queue;
+#[cfg(test)]
+use crate::work::Slots;
 
 /// What to do with a file whose name is already in the Drive folder it goes into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -418,12 +420,15 @@ pub fn run_with_conflict(
     initial_existing: Option<Vec<Existing>>,
     remove: bool,
     at_once: usize,
-    slots: &Slots,
+    ticket: &crate::work::SlotTicket,
     resolver: Option<&Resolver>,
 ) -> Result<String, String> {
     let rows = batch.rows();
     for (p, src) in rows.iter().zip(sources) {
         p.size(ops::measure(src, &|| p.cancelled()));
+    }
+    if !ticket.wait_turn(|| batch.all_stopped()) {
+        return batch.summary();
     }
     let existing = match initial_existing {
         Some(list) => list,
@@ -540,6 +545,15 @@ pub fn run_with_conflict(
         }
     }
 
+    let undispatched = AtomicUsize::new(first.len());
+    if first.is_empty() {
+        ticket.drained();
+    }
+    let dispatch_done = || {
+        if undispatched.fetch_sub(1, Ordering::AcqRel) == 1 {
+            ticket.drained();
+        }
+    };
     let queue = Queue::new(first);
     std::thread::scope(|scope| {
         for _ in 0..at_once.max(1) {
@@ -608,7 +622,8 @@ pub fn run_with_conflict(
                                 }
                             }
                             if do_send {
-                                let _slot = slots.acquire_unless(skip);
+                                let _slot = ticket.acquire_unless(skip);
+                                dispatch_done();
                                 if skip() {
                                     st.skipped.store(true, Ordering::Relaxed);
                                 } else {
@@ -625,10 +640,12 @@ pub fn run_with_conflict(
                                         }
                                     }
                                 }
+                            } else {
+                                dispatch_done();
                             }
                         }
                         CWork::Folder { dir, name, parent, into, dst_place, .. } => {
-                            let _slot = slots.acquire_unless(skip);
+                            let _slot = ticket.acquire_unless(skip);
                             if skip() {
                                 st.skipped.store(true, Ordering::Relaxed);
                             } else {
@@ -639,6 +656,7 @@ pub fn run_with_conflict(
                                     Ok(more) => {
                                         st.left.fetch_add(more.len(), Ordering::Relaxed);
                                         p.add_items(more.len() as u64);
+                                        undispatched.fetch_add(more.len(), Ordering::AcqRel);
                                         queue.add(more);
                                     }
                                     Err(e) if e == CANCELLED => st.skipped.store(true, Ordering::Relaxed),
@@ -649,6 +667,7 @@ pub fn run_with_conflict(
                                     }
                                 }
                             }
+                            dispatch_done();
                         }
                     }
                     p.item_done();

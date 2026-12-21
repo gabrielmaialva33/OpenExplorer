@@ -787,3 +787,136 @@ fn memory_warning_trims_unused_icons_and_closed_posters() {
 fn main_image_gpu_budget_avoids_eviction_loop_on_large_photos() {
     assert_eq!(main_image_gpu_budget(), None);
 }
+
+/// Separate local transfer batches run strictly in FIFO order; cancelling a waiting batch leaves
+/// the rest of the queue moving cleanly once the active batch resumes.
+#[test]
+fn local_transfers_run_in_fifo_batch_order() {
+    let mut s = init();
+    s.cache = cache::Cache::memory_only();
+    let root = std::env::temp_dir().join(format!("oe-local-fifo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let src = root.join("src");
+    let dst1 = root.join("dst1");
+    let dst2 = root.join("dst2");
+    let dst3 = root.join("dst3");
+    for d in [&src, &dst1, &dst2, &dst3] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(src.join("dragon_ball.txt"), "new-db").unwrap();
+    std::fs::write(src.join("mob_psycho.txt"), "mob").unwrap();
+    std::fs::write(src.join("one_piece.txt"), "op").unwrap();
+    std::fs::write(dst1.join("dragon_ball.txt"), "old-db").unwrap();
+
+    actions::local_transfer(&mut s, transfers::Op::Copy, vec![src.join("dragon_ball.txt")], dst1.clone(), vec![], None);
+    actions::local_transfer(&mut s, transfers::Op::Copy, vec![src.join("mob_psycho.txt")], dst2.clone(), vec![], None);
+    actions::local_transfer(&mut s, transfers::Op::Copy, vec![src.join("one_piece.txt")], dst3.clone(), vec![], None);
+
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(10) {
+        poll(&mut s, 0.0, &mut Tx::default());
+        if matches!(&s.dialog, Some(actions::Dialog::Conflict(_))) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(matches!(&s.dialog, Some(actions::Dialog::Conflict(_))), "batch 1 should pause on conflict");
+
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    poll(&mut s, 0.0, &mut Tx::default());
+    assert!(!dst2.join("mob_psycho.txt").exists(), "batch 2 started before batch 1 finished");
+    assert!(!dst3.join("one_piece.txt").exists(), "batch 3 started before batch 1 finished");
+    assert_eq!(s.transfers[1].progress.stage(), ops::Stage::Waiting);
+    assert_eq!(s.transfers[2].progress.stage(), ops::Stage::Waiting);
+
+    actions::cancel_transfer(&s.transfers[1].progress);
+    assert_eq!(s.transfers[1].progress.stage(), ops::Stage::Cancelled);
+
+    actions::answer_conflict(&mut s, Some(conflict::Choice::Replace));
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(10) {
+        poll(&mut s, 0.0, &mut Tx::default());
+        if !actions::transfers_running(&s) && s.dialog.is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    assert_eq!(std::fs::read_to_string(dst1.join("dragon_ball.txt")).unwrap(), "new-db");
+    assert!(!dst2.join("mob_psycho.txt").exists());
+    assert_eq!(std::fs::read_to_string(dst3.join("one_piece.txt")).unwrap(), "op");
+    assert_eq!(s.transfers[0].progress.stage(), ops::Stage::Done);
+    assert_eq!(s.transfers[1].progress.stage(), ops::Stage::Cancelled);
+    assert_eq!(s.transfers[2].progress.stage(), ops::Stage::Done);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn moving_items_dim_until_batch_finishes_and_failed_row_undims_immediately() {
+    let mut s = init();
+    s.cache = cache::Cache::memory_only();
+    let loc = Location::Drive { email: "t@t".into(), space: Space::MyDrive, path: vec![("src".into(), "Animes".into())] };
+    let file = |id: &str, name: &str| Entry {
+        id: id.into(),
+        name: name.into(),
+        is_dir: false,
+        size: Some(100),
+        modified: None,
+        target: None,
+        mime: None,
+        md5: None,
+        starred: false,
+        drive_origin: None,
+    };
+    s.panes[0].go(loc.clone());
+    s.panes[0].view_mode = model::ViewMode::Details;
+    s.panes[0].set_entries(Ok(vec![file("1", "a.mkv"), file("2", "b.mkv"), file("3", "c.mkv")]));
+    let end = transfers::End::drive(&loc, None);
+    let batch = transfers::queue(&mut s.transfers, None, transfers::Op::Move, [(end.clone(), end.clone()), (end.clone(), end)]);
+    let (batch_done, guard) = transfers::FinishGuard::pair();
+    transfers::track_moving(
+        &mut s.moving,
+        &mut s.moving_version,
+        &loc,
+        ["1".to_string(), "2".to_string()],
+        batch.rows(),
+        Some(batch_done),
+    );
+    let mut rt = rune::Runtime::new(s, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+    rt.frame(0.016);
+    let row_opacity = |rt: &mut rune::Runtime<State>, key: &str| -> f32 {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing row {key}"))
+            .opacity
+    };
+    assert!((row_opacity(&mut rt, "r:1") - 0.55).abs() < 0.01);
+    assert!((row_opacity(&mut rt, "r:2") - 0.55).abs() < 0.01);
+    assert!((row_opacity(&mut rt, "r:3") - 1.0).abs() < 0.01);
+
+    // Row 0 finishes OK while the batch is still open -> stays dimmed.
+    // Row 1 fails -> un-dims immediately after poll.
+    batch.rows()[0].begin();
+    batch.rows()[0].end(Ok(()));
+    batch.rows()[1].begin();
+    batch.rows()[1].end(Err("boom".into()));
+    rt.update_if(|s, tx| poll(s, 0.1, tx));
+    assert_eq!(rt.state.moving.len(), 1, "failed row must leave s.moving on poll");
+    assert_eq!(rt.state.moving[0].id, "1");
+    for _ in 0..10 {
+        rt.frame(0.032);
+    }
+    assert!((row_opacity(&mut rt, "r:1") - 0.55).abs() < 0.01, "done item stays dimmed until batch ends");
+    assert!((row_opacity(&mut rt, "r:2") - 1.0).abs() < 0.01, "failed item must un-dim immediately");
+
+    // Batch emits LeftMany and drops FinishGuard -> row 0 leaves and `moving` empties.
+    rt.update(|s, _| {
+        s.outbox.send(Msg::LeftMany(vec![(loc.clone(), "1".into())])).unwrap();
+    });
+    drop(guard);
+    rt.update_if(|s, tx| poll(s, 0.2, tx));
+    rt.frame(0.016);
+    assert!(rt.state.moving.is_empty());
+    assert_eq!(rt.state.panes[0].entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["2", "3"]);
+}

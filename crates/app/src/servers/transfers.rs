@@ -95,27 +95,33 @@ fn transfer<P: Send + Sync + 'static>(
     server: &Server,
     reload: Vec<Location>,
     at_once: usize,
-    slots: Arc<crate::work::Slots>,
+    ticket: crate::work::SlotTicket,
+    is_file: Vec<bool>,
     batch: transfers::Batch,
     prepare: impl FnOnce(&mut dyn Conn, &transfers::Batch) -> Result<P, String> + Send + 'static,
     joins: impl Fn(&P, usize) -> bool + Send + Sync + 'static,
     again: impl Fn(&P, usize) -> bool + Send + Sync + 'static,
-    step: impl Fn(&mut dyn Conn, &P, &[(usize, &Progress)]) -> Vec<Result<(), String>> + Send + Sync + 'static,
+    step: impl Fn(&mut dyn Conn, &P, &[(usize, &Progress)], &dyn Fn()) -> Vec<Result<(), String>> + Send + Sync + 'static,
 ) {
     let workers = at_once.min(server.limit().saturating_sub(1)).min(batch.rows().len()).max(1);
     let (pool, server) = (s.servers.pool.clone(), server.clone());
     background(s, move |emit| {
         let result = catch_panic(t!("servers.transfer"), || {
+            // Wait for our FIFO turn before holding any server connection.
+            if !ticket.wait_turn(|| batch.all_stopped()) {
+                return batch.summary();
+            }
             let shared = with(&pool, &server, |c| prepare(c, &batch))?;
             let next = std::sync::atomic::AtomicUsize::new(0);
+            let held_count = std::sync::atomic::AtomicUsize::new(0);
             let failed = std::sync::Mutex::new(None);
             std::thread::scope(|scope| {
                 for _ in 0..workers {
-                    let slots = &slots;
+                    let (ticket, is_file, held_count) = (&ticket, is_file.as_slice(), &held_count);
                     scope.spawn(|| {
                         let lease = |work: &mut dyn FnMut(&mut dyn Conn) -> Result<bool, String>| with(&pool, &server, |c| work(c));
                         // A worker that couldn't log in leaves its rows to the others.
-                        if let Err(e) = worker(&lease, &|| pool.wakes(), &patience, slots, &batch, &next, &shared, &joins, &again, &step) {
+                        if let Err(e) = worker(&lease, &|| pool.wakes(), &patience, ticket, &batch, &next, is_file, held_count, &shared, &joins, &again, &step) {
                             failed.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(e);
                         }
                     });
@@ -126,6 +132,7 @@ fn transfer<P: Send + Sync + 'static>(
             }
             batch.summary()
         });
+        drop(step);
         emit(Msg::Done { reload, result });
     });
 }
@@ -149,7 +156,7 @@ fn patience(n: u32) -> bool {
 type Lease<'a> = dyn Fn(&mut dyn FnMut(&mut dyn Conn) -> Result<bool, String>) -> Result<bool, String> + 'a;
 
 /// What a worker of [`transfer`] does with a run of rows on a connection: each one's result.
-type RunRows<'a, P> = dyn Fn(&mut dyn Conn, &P, &[(usize, &Progress)]) -> Vec<Result<(), String>> + 'a;
+type RunRows<'a, P> = dyn Fn(&mut dyn Conn, &P, &[(usize, &Progress)], &dyn Fn()) -> Vec<Result<(), String>> + 'a;
 
 /// One worker of [`transfer`]: takes rows in turn over a connection from `lease`, and over a new
 /// one once `wakes` moved on (the system slept) or after a failed row whose connection no
@@ -161,16 +168,38 @@ pub(super) fn worker<P>(
     lease: &Lease,
     wakes: &dyn Fn() -> u64,
     patience: &dyn Fn(u32) -> bool,
-    slots: &crate::work::Slots,
+    ticket: &crate::work::SlotTicket,
     batch: &transfers::Batch,
     next: &std::sync::atomic::AtomicUsize,
+    is_file: &[bool],
+    held_count: &std::sync::atomic::AtomicUsize,
     shared: &P,
     joins: &dyn Fn(&P, usize) -> bool,
     again: &dyn Fn(&P, usize) -> bool,
     step: &RunRows<P>,
 ) -> Result<(), String> {
-    let done = || next.load(Ordering::Relaxed) >= batch.rows().len() || batch.rows().iter().all(|p| p.over());
+    let maybe_drain = || {
+        let all_over = batch.rows().iter().all(|p| p.over());
+        let no_more_files = next.load(Ordering::Acquire) >= batch.rows().len()
+            && held_count.load(Ordering::Acquire) == 0
+            && batch.rows().iter().enumerate().all(|(i, p)| is_file.get(i).copied().unwrap_or(true) || p.over());
+        if all_over || no_more_files {
+            ticket.drained();
+        }
+    };
+    let next_row = |at: &std::sync::atomic::AtomicUsize| {
+        held_count.fetch_add(1, Ordering::AcqRel);
+        match batch.next(at) {
+            Some(r) => Some(r),
+            None => {
+                held_count.fetch_sub(1, Ordering::AcqRel);
+                None
+            }
+        }
+    };
+    let done = || next.load(Ordering::Acquire) >= batch.rows().len() || batch.rows().iter().all(|p| p.over());
     if done() {
+        maybe_drain();
         return Ok(());
     }
     // Nothing left that anyone wants: every row over or cancelled.
@@ -191,27 +220,34 @@ pub(super) fn worker<P>(
             // The slot comes once the connection is held: a worker waiting for the server's pool
             // (two batches on one server) holds none, so it doesn't keep another transfer from
             // starting.
-            let Some(_slot) = slots.acquire_unless(|| redo.is_empty() && held.is_none() && done()) else { return Ok(false) };
+            let Some(_slot) = ticket.acquire_unless(|| redo.is_empty() && held.is_none() && done()) else {
+                maybe_drain();
+                return Ok(false);
+            };
             if !redo.is_empty() {
                 let rows = std::mem::take(&mut redo);
-                for ((_, p), r) in rows.iter().zip(step(c, shared, &rows)) {
+                for ((_, p), r) in rows.iter().zip(step(c, shared, &rows, &|| {})) {
                     if p.stage() != Stage::Skipped {
                         p.end(r);
                     }
                 }
+                maybe_drain();
             }
             let most = c.batches().0.max(1);
             loop {
-                let Some(first) = held.take().or_else(|| batch.next(next)) else { return Ok(false) };
+                let Some(first) = held.take().or_else(|| next_row(next)) else {
+                    maybe_drain();
+                    return Ok(false);
+                };
                 // The system slept since this connection was made: this row and the next go over
-                // a new one.
+                // a new one (`held_count` already includes `first`).
                 if wakes() != since {
                     held = Some(first);
                     return Ok(true);
                 }
                 let mut rows = vec![first];
                 while joins(shared, first.0) && rows.len() < most {
-                    match batch.next(next) {
+                    match next_row(next) {
                         Some(r) if joins(shared, r.0) => rows.push(r),
                         other => {
                             held = other;
@@ -219,7 +255,17 @@ pub(super) fn worker<P>(
                         }
                     }
                 }
-                let results = step(c, shared, &rows);
+                // Drain only after conflict resolution and target-name claiming finish in `step`
+                // (or unconditionally if `step` returned early via skip/cancel/error).
+                let dispatched = std::sync::atomic::AtomicBool::new(false);
+                let on_dispatched = || {
+                    if !dispatched.swap(true, Ordering::AcqRel) {
+                        held_count.fetch_sub(rows.len(), Ordering::AcqRel);
+                        maybe_drain();
+                    }
+                };
+                let results = step(c, shared, &rows, &on_dispatched);
+                on_dispatched();
                 let slept = wakes() != since;
                 let mut broken = false;
                 for ((i, p), r) in rows.iter().zip(results) {
@@ -236,6 +282,7 @@ pub(super) fn worker<P>(
                     broken |= lost && !slept;
                     p.end(r);
                 }
+                maybe_drain();
                 if slept || broken && !c.alive() {
                     return Ok(true);
                 }
@@ -253,8 +300,10 @@ pub(super) fn worker<P>(
                     p.end(Err(e.clone()));
                 }
                 if let Some((_, p)) = held.take() {
+                    held_count.fetch_sub(1, Ordering::AcqRel);
                     p.end(Err(e.clone()));
                 }
+                maybe_drain();
                 return Err(e);
             }
         }
@@ -274,9 +323,14 @@ pub fn download(s: &mut State, from: &Location, items: Vec<Entry>, dst: PathBuf,
     let paths: Vec<String> = items.iter().filter_map(|e| path_of(from, e)).collect();
     let to = End::local(&dst);
     let batch = transfers::queue(&mut s.transfers, s.waker.clone(), Op::Download, items.iter().map(|e| (end(from, Some(&e.name)), to.clone())));
+    let finish_guard = (then == Then::Trash).then(|| {
+        let (batch_done, guard) = transfers::FinishGuard::pair();
+        transfers::track_moving(&mut s.moving, &mut s.moving_version, from, items.iter().map(|e| e.id.clone()), batch.rows(), Some(batch_done));
+        guard
+    });
     let at_once = usize::from(s.settings.downloads);
     s.download_slots.set_limit(at_once);
-    let slots = s.download_slots.clone();
+    let ticket = s.download_slots.register();
     let may_have_more = items.len() > 1 || items.iter().any(|e| e.is_dir);
     let resolver = (then != Then::Open).then(|| crate::actions::make_resolver(s, Op::Download, may_have_more, &batch));
     let src_root = end(from, None).text;
@@ -295,7 +349,7 @@ pub fn download(s: &mut State, from: &Location, items: Vec<Entry>, dst: PathBuf,
         Ok((std::sync::Mutex::new(HashSet::<PathBuf>::new()), paths, std::sync::Mutex::new(HashMap::<usize, (PathBuf, bool)>::new())))
     };
     type Shared = (std::sync::Mutex<HashSet<PathBuf>>, Vec<String>, std::sync::Mutex<HashMap<usize, (PathBuf, bool)>>);
-    let one = move |c: &mut dyn Conn, (claimed, paths, placed): &Shared, i: usize, p: &Progress| {
+    let one = move |c: &mut dyn Conn, (claimed, paths, placed): &Shared, i: usize, p: &Progress, on_dispatched: &dyn Fn()| {
         let e = &items[i];
         let raw_name = ops::windows_name(&e.name);
         let desired = dst.join(&raw_name);
@@ -414,6 +468,7 @@ pub fn download(s: &mut State, from: &Location, items: Vec<Entry>, dst: PathBuf,
             placed.lock().unwrap_or_else(|e| e.into_inner()).insert(i, chosen.clone());
             chosen
         };
+        on_dispatched();
         let mut kept = false;
         let place = if e.is_dir { child_place(&src_root, &e.name) } else { src_root.clone() };
         if let Err(err) = fetch(c, &src_server, &paths[i], e.is_dir, e.modified, &local, created, &place, resolver.as_ref(), &mut kept, p, 0) {
@@ -429,8 +484,13 @@ pub fn download(s: &mut State, from: &Location, items: Vec<Entry>, dst: PathBuf,
             Then::Open => ops::open(&local),
         }
     };
-    let step = move |c: &mut dyn Conn, shared: &Shared, rows: &[(usize, &Progress)]| rows.iter().map(|(i, p)| one(c, shared, *i, p)).collect();
-    transfer(s, server, reload, at_once, slots, batch, prepare, |_, _| false, move |_, i| files[i], step);
+    let step = move |c: &mut dyn Conn, shared: &Shared, rows: &[(usize, &Progress)], on_dispatched: &dyn Fn()| rows.iter().map(|(i, p)| one(c, shared, *i, p, on_dispatched)).collect();
+    let step = move |c: &mut dyn Conn, shared: &Shared, rows: &[(usize, &Progress)], on_dispatched: &dyn Fn()| {
+        let _ = &finish_guard;
+        step(c, shared, rows, on_dispatched)
+    };
+    let is_file = files.clone();
+    transfer(s, server, reload, at_once, ticket, is_file, batch, prepare, |_, _| false, move |_, i| files[i], step);
 }
 
 /// A file or a folder and all it holds, from `path` on the server to `local`, `depth` folders
@@ -570,6 +630,11 @@ pub fn upload(s: &mut State, sources: Vec<PathBuf>, to: &Location, remove: bool,
     }
     let op = if remove { Op::Move } else { Op::Upload };
     let batch = transfers::queue(&mut s.transfers, s.waker.clone(), op, sources.iter().map(|p| (End::local(p), dest.clone())));
+    let finish_guard = remove.then(|| {
+        let (batch_done, guard) = transfers::FinishGuard::pair();
+        transfers::track_local_moving(&mut s.moving, &mut s.moving_version, &sources, batch.rows(), Some(batch_done));
+        guard
+    });
     let colliding = Arc::new(colliding_upload_keys(&sources));
     let source_keys: Arc<HashSet<String>> = Arc::new(
         sources
@@ -579,7 +644,7 @@ pub fn upload(s: &mut State, sources: Vec<PathBuf>, to: &Location, remove: bool,
     );
     let at_once = if colliding.is_empty() { usize::from(s.settings.uploads) } else { 1 };
     s.upload_slots.set_limit(usize::from(s.settings.uploads));
-    let slots = s.upload_slots.clone();
+    let ticket = s.upload_slots.register();
     let may_have_more = sources.len() > 1 || sources.iter().any(|p| p.is_dir());
     let resolver = crate::actions::make_resolver(s, op, may_have_more, &batch);
     let dst_place = dest.text;
@@ -607,7 +672,7 @@ pub fn upload(s: &mut State, sources: Vec<PathBuf>, to: &Location, remove: bool,
     type Taken = std::sync::Mutex<(HashMap<String, Item>, HashSet<String>)>;
     // Where each row went: its target, whether a folder, merged into, replacing a file.
     type Went = std::sync::Mutex<HashMap<usize, (String, bool, bool, bool)>>;
-    let step = move |c: &mut dyn Conn, (state, _, went): &(Taken, Vec<bool>, Went), rows: &[(usize, &Progress)]| {
+    let step = move |c: &mut dyn Conn, (state, _, went): &(Taken, Vec<bool>, Went), rows: &[(usize, &Progress)], on_dispatched: &dyn Fn()| {
         enum Action {
             /// `replace`: the target is a file already on the server that this one overwrites, so
             /// a cancelled or failed send never removes it (it isn't the upload's to remove).
@@ -694,6 +759,9 @@ pub fn upload(s: &mut State, sources: Vec<PathBuf>, to: &Location, remove: bool,
             actions.push(act);
         }
 
+        // All destination names in `rows` are now resolved and claimed; idle slots may spill.
+        on_dispatched();
+
         // Fast batch path when all rows in this group are small files to upload.
         if to_batch.len() == rows.len() && rows.len() > 1 {
             let files: Vec<(String, PathBuf)> = to_batch.iter().map(|(_, t, p, _)| (t.clone(), p.clone())).collect();
@@ -771,8 +839,13 @@ pub fn upload(s: &mut State, sources: Vec<PathBuf>, to: &Location, remove: bool,
     // A file cut short by a sleep is sent again where a second sending replaces the first (a
     // file server's path), not where it would be a second file. A folder isn't: what of it
     // arrived would be taken for conflicts.
+    let is_file = files.clone();
     let again = move |_: &(Taken, Vec<bool>, Went), i: usize| by_path && files[i];
-    transfer(s, &server, reload, at_once, slots, batch, prepare, |(_, small, _): &(_, Vec<bool>, _), i| small[i], again, step);
+    let step = move |c: &mut dyn Conn, shared: &(Taken, Vec<bool>, Went), rows: &[(usize, &Progress)], on_dispatched: &dyn Fn()| {
+        let _ = &finish_guard;
+        step(c, shared, rows, on_dispatched)
+    };
+    transfer(s, &server, reload, at_once, ticket, is_file, batch, prepare, |(_, small, _): &(_, Vec<bool>, _), i| small[i], again, step);
 }
 
 /// Returns lowercased basenames that appear more than once in `sources` (e.g. `A/report.txt`
@@ -1170,7 +1243,12 @@ pub fn duplicate(s: &mut State, loc: &Location, items: Vec<Entry>) {
     let batch = crate::transfers::queue(&mut s.transfers, s.waker.clone(), crate::transfers::Op::Copy, rows);
     let item_pairs: Vec<(String, bool)> = items.into_iter().map(|e| (e.name, e.is_dir)).collect();
     let pool = s.servers.pool.clone();
+    let ticket = s.transfer_lanes.server.register();
     crate::background(s, move |emit| {
+        let Some(_slot) = ticket.acquire_unless(|| batch.all_stopped()) else {
+            emit(Msg::Done { reload: vec![loc_clone], result: batch.summary() });
+            return;
+        };
         let result = with(&pool, &sv, |c| duplicate_on_conn(c, &dir, &item_pairs, &batch));
         if result.is_err() {
             batch.abandon(result.as_ref().err().unwrap());
@@ -1230,7 +1308,11 @@ pub fn move_within(s: &mut State, from: &Location, items: Vec<Entry>, to: &Locat
     let paths: Vec<String> = items.iter().filter_map(|e| path_of(from, e)).collect();
     let batch = transfers::queue(&mut s.transfers, s.waker.clone(), Op::Move, items.iter().map(|e| (end(from, Some(&e.name)), end(to, None))));
     let at = server.clone();
-    undo::server_job(s, &server, reload, |n| tr!("servers.move_items", items = undo::items(n)), move |c, rec| {
+    let (batch_done, finish_guard) = transfers::FinishGuard::pair();
+    transfers::track_moving(&mut s.moving, &mut s.moving_version, from, items.iter().map(|e| e.id.clone()), batch.rows(), Some(batch_done));
+    let ticket = s.transfer_lanes.server.register();
+    undo::server_job_queued(s, &server, ticket, batch, reload, |n| tr!("servers.move_items", items = undo::items(n)), move |c, batch, rec| {
+        let _finish_guard = finish_guard;
         let pinned = pin_all(c, &paths);
         // As many at once as the server takes in a batch (Dropbox's), else one at a time.
         let most = c.batches().0.max(1);

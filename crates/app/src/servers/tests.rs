@@ -105,7 +105,7 @@ fn after_a_sleep_a_worker_takes_a_new_connection_and_sends_a_cut_file_again() {
         logins.fetch_add(1, SeqCst);
         work(&mut Resends(Vec::new()))
     };
-    let step = |_: &mut dyn Conn, _: &(), rows: &[(usize, &Progress)]| -> Vec<Result<(), String>> {
+    let step = |_: &mut dyn Conn, _: &(), rows: &[(usize, &Progress)], _: &dyn Fn()| -> Vec<Result<(), String>> {
         rows.iter()
             .map(|(i, p)| {
                 let login = logins.load(SeqCst);
@@ -130,10 +130,12 @@ fn after_a_sleep_a_worker_takes_a_new_connection_and_sends_a_cut_file_again() {
             })
             .collect()
     };
-    let slots = crate::work::Slots::new(1);
+    let slots = std::sync::Arc::new(crate::work::Slots::new(1));
+    let ticket = slots.register();
     let next = std::sync::atomic::AtomicUsize::new(0);
+    let held_count = std::sync::atomic::AtomicUsize::new(0);
     // Row 2 isn't safe to do twice.
-    worker(&lease, &|| wakes.load(SeqCst), &|_| false, &slots, &batch, &next, &(), &|_, _| false, &|_, i| i != 2, &step).unwrap();
+    worker(&lease, &|| wakes.load(SeqCst), &|_| false, &ticket, &batch, &next, &[], &held_count, &(), &|_, _| false, &|_, i| i != 2, &step).unwrap();
     assert_eq!(*ran.lock().unwrap(), [(0, 1), (1, 2), (1, 3), (2, 3), (3, 4), (4, 4)]);
     let stages: Vec<Stage> = batch.rows().iter().map(|p| p.stage()).collect();
     assert_eq!(stages, [Stage::Done, Stage::Done, Stage::Failed, Stage::Failed, Stage::Done]);
@@ -159,7 +161,7 @@ fn after_a_wake_logging_in_is_tried_again_while_the_network_comes_back() {
             }
             work(&mut Resends(Vec::new()))
         };
-        let step = |_: &mut dyn Conn, _: &(), rows: &[(usize, &Progress)]| -> Vec<Result<(), String>> {
+        let step = |_: &mut dyn Conn, _: &(), rows: &[(usize, &Progress)], _: &dyn Fn()| -> Vec<Result<(), String>> {
             rows.iter()
                 .map(|(i, _)| {
                     if *i == 0 && attempts.load(SeqCst) == 1 {
@@ -178,8 +180,9 @@ fn after_a_wake_logging_in_is_tried_again_while_the_network_comes_back() {
             }
             patient && n <= 5
         };
-        let (slots, next) = (crate::work::Slots::new(1), std::sync::atomic::AtomicUsize::new(0));
-        let done = worker(&lease, &|| wakes.load(SeqCst), &patience, &slots, &batch, &next, &(), &|_, _| false, &|_, _| true, &step);
+        let (slots, next, held_count) = (std::sync::Arc::new(crate::work::Slots::new(1)), std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
+        let ticket = slots.register();
+        let done = worker(&lease, &|| wakes.load(SeqCst), &patience, &ticket, &batch, &next, &[], &held_count, &(), &|_, _| false, &|_, _| true, &step);
         let stages: Vec<Stage> = batch.rows().iter().map(|p| p.stage()).collect();
         if cancel {
             assert_eq!(done, Err("no network".to_string()));
@@ -594,6 +597,122 @@ fn unified_catalog_filters_and_configures_presets() {
     let Some(f2) = &s2.account_form else { panic!() };
     assert_eq!((f2.protocol, f2.host.text.as_str()), (Protocol::Ftps, "ftps://192.168.0.10"));
     assert_eq!(f2.server(&s2).unwrap().0.protocol, Protocol::Ftps);
+}
+
+#[test]
+fn worker_drains_for_idle_slots_on_last_file_but_holds_turn_for_folder() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    let end = || transfers::End::local(Path::new(r"C:\x"));
+    let lease = |work: &mut dyn FnMut(&mut dyn Conn) -> Result<bool, String>| work(&mut Resends(Vec::new()));
+
+    struct Unblock<'a>(&'a (std::sync::Mutex<bool>, std::sync::Condvar));
+    impl Drop for Unblock<'_> {
+        fn drop(&mut self) {
+            *self.0.0.lock().unwrap() = true;
+            self.0.1.notify_all();
+        }
+    }
+
+    // Case 1: 2 files with limit 2 -> turn is held while resolving conflicts, then drained once
+    // `on_dispatched` fires before the last file finishes uploading.
+    let mut list1 = Vec::new();
+    let batch1 = transfers::queue(&mut list1, None, Op::Upload, (0..2).map(|_| (end(), end())));
+    let slots1 = std::sync::Arc::new(crate::work::Slots::new(2));
+    let t1 = slots1.register();
+    let t2 = slots1.register();
+    let t2_got_turn = AtomicBool::new(false);
+    let t2_spilled = AtomicBool::new(false);
+    let release_conflict = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let release_file = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let next1 = AtomicUsize::new(0);
+    let held1 = AtomicUsize::new(0);
+    let is_file1 = [true, true];
+    let started = AtomicUsize::new(0);
+    let step1 = |_: &mut dyn Conn, _: &(), rows: &[(usize, &Progress)], on_dispatched: &dyn Fn()| -> Vec<Result<(), String>> {
+        let n = started.fetch_add(rows.len(), SeqCst) + rows.len();
+        if n == 2 {
+            let (mc, cvc) = &*release_conflict;
+            let mut gc = mc.lock().unwrap();
+            while !*gc {
+                gc = cvc.wait(gc).unwrap();
+            }
+            drop(gc);
+            on_dispatched();
+            let (m, cv) = &*release_file;
+            let mut g = m.lock().unwrap();
+            while !*g {
+                g = cv.wait(g).unwrap();
+            }
+        }
+        rows.iter().map(|_| Ok(())).collect()
+    };
+    std::thread::scope(|scope| {
+        let _unblock_c = Unblock(&release_conflict);
+        let _unblock_f = Unblock(&release_file);
+        let w1 = scope.spawn(|| worker(&lease, &|| 0, &|_| false, &t1, &batch1, &next1, &is_file1, &held1, &(), &|_, _| false, &|_, _| false, &step1));
+        let waiter = scope.spawn(|| {
+            assert!(t2.wait_turn(|| false));
+            t2_got_turn.store(true, SeqCst);
+            if !*release_file.0.lock().unwrap() {
+                t2_spilled.store(true, SeqCst);
+            }
+        });
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while started.load(SeqCst) < 2 && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Still resolving conflict (before `on_dispatched`): batch 2 must wait.
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert!(!t2_got_turn.load(SeqCst), "second batch bypassed conflict resolution");
+        *release_conflict.0.lock().unwrap() = true;
+        release_conflict.1.notify_all();
+        waiter.join().unwrap();
+        assert!(t2_spilled.load(SeqCst), "second batch should get its turn once last file dispatched");
+        *release_file.0.lock().unwrap() = true;
+        release_file.1.notify_all();
+        w1.join().unwrap().unwrap();
+    });
+
+    // Case 2: 1 folder with limit 2 -> turn is held until the folder finishes.
+    let mut list2 = Vec::new();
+    let batch2 = transfers::queue(&mut list2, None, Op::Upload, [(end(), end())]);
+    let slots2 = std::sync::Arc::new(crate::work::Slots::new(2));
+    let f1 = slots2.register();
+    let f2 = slots2.register();
+    let f2_got_turn = AtomicBool::new(false);
+    let release_folder = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let next2 = AtomicUsize::new(0);
+    let held2 = AtomicUsize::new(0);
+    let is_file2 = [false];
+    let entered = AtomicBool::new(false);
+    let step2 = |_: &mut dyn Conn, _: &(), rows: &[(usize, &Progress)], _: &dyn Fn()| -> Vec<Result<(), String>> {
+        entered.store(true, SeqCst);
+        let (m, cv) = &*release_folder;
+        let mut g = m.lock().unwrap();
+        while !*g {
+            g = cv.wait(g).unwrap();
+        }
+        rows.iter().map(|_| Ok(())).collect()
+    };
+    std::thread::scope(|scope| {
+        let _unblock = Unblock(&release_folder);
+        let w1 = scope.spawn(|| worker(&lease, &|| 0, &|_| false, &f1, &batch2, &next2, &is_file2, &held2, &(), &|_, _| false, &|_, _| false, &step2));
+        let waiter = scope.spawn(|| {
+            assert!(f2.wait_turn(|| false));
+            f2_got_turn.store(true, SeqCst);
+        });
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !entered.load(SeqCst) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert!(!f2_got_turn.load(SeqCst), "folder row must hold the turn until it finishes");
+        *release_folder.0.lock().unwrap() = true;
+        release_folder.1.notify_all();
+        w1.join().unwrap().unwrap();
+        waiter.join().unwrap();
+        assert!(f2_got_turn.load(SeqCst));
+    });
 }
 
 #[test]

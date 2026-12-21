@@ -304,6 +304,7 @@ pub(crate) fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed
             }
         }
         Msg::Placed(what) => placed(s, *what, tx),
+        Msg::LeftMany(lefts) => crate::pane::remove_many(s, lefts, tx),
         Msg::Settled(folders) => s.settled.extend(folders),
         Msg::Done { reload, result } => {
             changed_here(s, &reload);
@@ -841,12 +842,18 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     while let Ok(msg) = s.inbox.try_recv() {
         handle_msg(s, msg, now, tx, &mut changed, &mut for_picker);
     }
+    let moving_before = s.moving.len();
+    s.moving.retain(transfers::Moving::is_active);
+    if s.moving.len() != moving_before {
+        s.moving_version += 1;
+        changed = true;
+    }
     // Accounts on screen are asked what changed elsewhere, every few seconds; after the
     // messages, so a listing that just ended is read again here if changes came during it.
     if let Some(at) = power::poll(s, now) {
         tx.wake_at(at);
     }
-    changed |= watch::tick(s, now);
+    changed |= watch::tick(s, now, tx);
     // Scheduled tasks whose time came start, after the messages: a run that just ended frees
     // the way for the next.
     changed |= tasks::tick(s, tx, now);

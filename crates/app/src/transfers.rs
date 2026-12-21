@@ -85,6 +85,144 @@ impl End {
     }
 }
 
+/// Source item queued or running in a Move transfer, dimmed in its source pane until done.
+pub struct Moving {
+    pub from: Location,
+    pub id: String,
+    pub progress: Arc<Progress>,
+    pub batch_done: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl Moving {
+    /// Active while waiting/running, or while already `Done` inside an unfinished batch.
+    /// Failed, cancelled, or skipped rows un-dim immediately.
+    pub fn is_active(&self) -> bool {
+        if !self.progress.over() {
+            return true;
+        }
+        self.progress.stage() == Stage::Done
+            && self.batch_done.as_ref().is_some_and(|d| !d.load(Ordering::Acquire))
+    }
+}
+
+/// Marks a move batch finished on drop (normal exit, error, cancel, or panic).
+pub struct FinishGuard(Arc<std::sync::atomic::AtomicBool>);
+
+impl FinishGuard {
+    pub fn pair() -> (Arc<std::sync::atomic::AtomicBool>, FinishGuard) {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        (flag.clone(), FinishGuard(flag))
+    }
+}
+
+impl Drop for FinishGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Tracks source items queued for a Move transfer so their source pane dims them until done.
+pub fn track_moving(
+    list: &mut Vec<Moving>,
+    version: &mut u64,
+    from: &Location,
+    ids: impl IntoIterator<Item = String>,
+    rows: &[Arc<Progress>],
+    batch_done: Option<Arc<std::sync::atomic::AtomicBool>>,
+) {
+    let mut added = false;
+    for (id, progress) in ids.into_iter().zip(rows.iter()) {
+        if !progress.over() {
+            list.push(Moving {
+                from: from.clone(),
+                id,
+                progress: progress.clone(),
+                batch_done: batch_done.clone(),
+            });
+            added = true;
+        }
+    }
+    if added {
+        *version += 1;
+    }
+}
+
+/// Tracks local source paths queued for a Move transfer by deriving each item's parent folder and name.
+pub fn track_local_moving(
+    list: &mut Vec<Moving>,
+    version: &mut u64,
+    sources: &[PathBuf],
+    rows: &[Arc<Progress>],
+    batch_done: Option<Arc<std::sync::atomic::AtomicBool>>,
+) {
+    let mut added = false;
+    for (path, progress) in sources.iter().zip(rows.iter()) {
+        if progress.over() {
+            continue;
+        }
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else { continue };
+        list.push(Moving {
+            from: Location::Local(parent.to_path_buf()),
+            id: name.to_string_lossy().into_owned(),
+            progress: progress.clone(),
+            batch_done: batch_done.clone(),
+        });
+        added = true;
+    }
+    if added {
+        *version += 1;
+    }
+}
+
+fn drive_folder_ref(loc: &Location) -> Option<(&str, &str)> {
+    let Location::Drive { email, space, path } = loc else { return None };
+    let id = match (path.last(), space) {
+        (_, crate::model::Space::Trash) => return None,
+        (Some((id, _)), _) => id.as_str(),
+        (None, crate::model::Space::MyDrive) => "root",
+        (None, crate::model::Space::Shared { id, .. }) => id.as_str(),
+        (None, _) => return None,
+    };
+    Some((email.as_str(), id))
+}
+
+fn moving_matches_with(from: &Location, pane_loc: &Location, pane_folder: Option<(&str, &str)>) -> bool {
+    if from == pane_loc {
+        return true;
+    }
+    pane_folder.is_some() && drive_folder_ref(from) == pane_folder
+}
+
+/// Entry IDs currently being moved out of `pane_loc`.
+pub fn moving_ids_for(list: &[Moving], pane_loc: &Location) -> std::collections::HashSet<String> {
+    if list.is_empty() {
+        return std::collections::HashSet::new();
+    }
+    let pane_folder = drive_folder_ref(pane_loc);
+    list.iter()
+        .filter(|m| m.is_active() && moving_matches_with(&m.from, pane_loc, pane_folder))
+        .map(|m| m.id.clone())
+        .collect()
+}
+
+/// Whether `pane_loc` currently has any active move leaving it.
+pub fn has_moving_in(list: &[Moving], pane_loc: &Location) -> bool {
+    if list.is_empty() {
+        return false;
+    }
+    let pane_folder = drive_folder_ref(pane_loc);
+    list.iter().any(|m| m.is_active() && moving_matches_with(&m.from, pane_loc, pane_folder))
+}
+
+/// Whether item `id` in `loc` currently has an active move leaving it.
+pub fn is_moving_item(list: &[Moving], loc: &Location, id: &str) -> bool {
+    if list.is_empty() {
+        return false;
+    }
+    let folder = drive_folder_ref(loc);
+    list.iter().any(|m| m.id == id && m.is_active() && moving_matches_with(&m.from, loc, folder))
+}
+
 /// A row of the queue.
 pub struct Transfer {
     pub op: Op,
@@ -345,11 +483,16 @@ impl Batch {
         }
     }
 
+    /// Whether every row in this batch is finished or cancelled.
+    pub fn all_stopped(&self) -> bool {
+        self.rows.iter().all(|p| p.over() || p.cancelled())
+    }
+
     /// For jobs that run several rows at once: the next row, by the counter `at` they share,
     /// begun; cancelled ones are ended and passed over. The caller ends it with its result.
     pub fn next(&self, at: &std::sync::atomic::AtomicUsize) -> Option<(usize, &Progress)> {
         loop {
-            let i = at.fetch_add(1, Ordering::Relaxed);
+            let i = at.fetch_add(1, Ordering::AcqRel);
             let p = self.rows.get(i)?;
             if p.cancelled() || !p.begin() {
                 p.end(Err(CANCELLED.into()));

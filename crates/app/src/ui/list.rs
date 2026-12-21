@@ -400,6 +400,7 @@ struct DetailsStyle {
     rename_look: RenameLook,
     words: Rc<Vec<Vec<u8>>>,
     clips: Rc<Vec<(Location, std::collections::HashSet<String>)>>,
+    moving_ids: Rc<std::collections::HashSet<String>>,
     show_chevrons: bool,
     side_columns: bool,
     kit: Kit,
@@ -463,6 +464,12 @@ fn build_details_item_row(
     let found = parent_loc.finds();
     let clip_match = s.clip.as_ref().filter(|_| clip_has(&st.clips, parent_loc, &e.id));
     let is_cut = clip_match.is_some_and(|c| c.mode == ClipMode::Cut);
+    let is_moving = if depth == 0 {
+        st.moving_ids.contains(&e.id)
+    } else {
+        crate::transfers::is_moving_item(&s.moving, parent_loc, &e.id)
+    };
+    let is_dimmed = is_cut || is_moving;
     let mut r = row()
         .key(row_key(row_id))
         .role("row")
@@ -481,7 +488,7 @@ fn build_details_item_row(
         r.fill(stripe).hover(st.hover)
     };
     let (exp_dy, exp_alpha) = pane.expand.anim.row_transform(i);
-    let base_opacity = if is_cut {
+    let base_opacity = if is_dimmed {
         0.55
     } else {
         super::expand::hidden_opacity(s.settings.show_hidden, e)
@@ -586,6 +593,9 @@ pub(super) fn list(s: &State, k: &Kit, p: usize) -> El {
 
     // Orthogonal Miller Columns mounts directly inside `pane_key(p)` whenever side columns are open.
     if pane.is_miller_split() {
+        if s.views[p].hover_row.get().is_some() {
+            s.views[p].clear_hover();
+        }
         return col()
             .key(pane_key(p))
             .focusable(true)
@@ -665,15 +675,21 @@ pub(super) fn list(s: &State, k: &Kit, p: usize) -> El {
     let marker = k.alpha(k.c.text_accent, 0.28);
     // The items Copiar or Recortar picked up, looked up once here rather than by every row.
     let clips = Rc::new(clip_sets(s));
+    let moving_ids: Rc<std::collections::HashSet<String>> = Rc::new(
+        crate::transfers::moving_ids_for(&s.moving, &pane.loc),
+    );
+    let cut_clip = s.clip.as_ref().is_some_and(|c| c.mode == ClipMode::Cut);
 
     let n = if use_tree_rows { pane.expand.rows.len() } else { pane.entries.len() };
     let show_header = mode == ViewMode::Details;
     let header_h = if show_header { HEADER_H } else { 0.0 };
     let scale = display_scale();
+    let bin_notice = crate::onedrive::bin_notice(s, k, p);
+    let has_bin_notice = bin_notice.is_some();
     let shows_thumbs = mode.shows_thumbnails()
         && n > 0
         && pane.error.is_none()
-        && crate::onedrive::bin_notice(s, k, p).is_none();
+        && !has_bin_notice;
     if !shows_thumbs {
         s.thumbs.demand.clear_pane(p);
     }
@@ -713,6 +729,7 @@ pub(super) fn list(s: &State, k: &Kit, p: usize) -> El {
                 rename_look,
                 words: words.clone(),
                 clips: clips.clone(),
+                moving_ids: moving_ids.clone(),
                 show_chevrons,
                 side_columns: s.settings.side_columns,
                 kit: k.clone(),
@@ -800,6 +817,7 @@ pub(super) fn list(s: &State, k: &Kit, p: usize) -> El {
                 .virtual_fill(rune::VirtualFill::Lazy)
                 .virtual_rows_version((
                     pane.version,
+                    s.moving_version,
                     mode,
                     w.map(f32::to_bits),
                     order,
@@ -833,6 +851,9 @@ pub(super) fn list(s: &State, k: &Kit, p: usize) -> El {
                     .radius(radius)
                     .clip_soft(radius);
                 r = if is_sel { r.fill(selected) } else { r.hover(hover) };
+                if (cut_clip && clip_has(&clips, &pane.loc, &e.id)) || moving_ids.contains(&e.id) {
+                    r = r.opacity(0.55);
+                }
                 if s.active == p && !is_sel && pane.cursor.as_deref() == Some(e.id.as_str()) {
                     r = r.outline(1.0, -1.0, ring);
                 }
@@ -919,7 +940,7 @@ pub(super) fn list(s: &State, k: &Kit, p: usize) -> El {
                     )
                     .virtual_grid_cols(cols)
                     .virtual_fill(rune::VirtualFill::Lazy)
-                    .virtual_rows_version((pane.version, mode, cols, s.settings.show_extensions, s.settings.side_columns, s.renaming.as_ref().map(|(rp, e)| (*rp, e.id.clone())), crate::drop_row_of(s, p, true).map(str::to_string)))
+                    .virtual_rows_version((pane.version, s.moving_version, mode, cols, s.settings.show_extensions, s.settings.side_columns, s.renaming.as_ref().map(|(rp, e)| (*rp, e.id.clone())), crate::drop_row_of(s, p, true).map(str::to_string)))
             }
         }
         // Grid's tiles hold the icon over the name; Cards' the icon left of three lines; Tiles
@@ -962,6 +983,9 @@ pub(super) fn list(s: &State, k: &Kit, p: usize) -> El {
                     .radius(radius)
                     .clip_soft(radius);
                 tile = if is_sel { tile.fill(selected) } else { tile.hover(hover) };
+                if (cut_clip && clip_has(&clips, &pane.loc, &e.id)) || moving_ids.contains(&e.id) {
+                    tile = tile.opacity(0.55);
+                }
                 if s.active == p && !is_sel && pane.cursor.as_deref() == Some(e.id.as_str()) {
                     tile = tile.outline(1.0, -1.0, ring);
                 }
@@ -1020,6 +1044,7 @@ pub(super) fn list(s: &State, k: &Kit, p: usize) -> El {
                 .virtual_fill(rune::VirtualFill::Lazy)
                 .virtual_rows_version((
                     pane.version,
+                    s.moving_version,
                     mode,
                     cols,
                     scale.to_bits(),
@@ -1050,7 +1075,7 @@ pub(super) fn list(s: &State, k: &Kit, p: usize) -> El {
         let sizes = crate::model::size_spans(&msg);
         col().key("notice").w_full().grow(1.0).padding(16.0).child(text(msg).font(k.ty.text_small).color(color).wrap().no_wrap_ranges(sizes))
     };
-    let body = if let Some(consent) = crate::onedrive::bin_notice(s, k, p) {
+    let body = if let Some(consent) = bin_notice {
         consent
     } else if let Some(err) = &pane.error {
         notice(err.clone(), k.c.danger.fg)
@@ -1088,6 +1113,23 @@ pub(super) fn list(s: &State, k: &Kit, p: usize) -> El {
     } else {
         rows
     };
+
+    let show_hover_pill = hover_glides && mode == ViewMode::Details && n > 0 && pane.error.is_none() && !has_bin_notice;
+    let view = &s.views[p];
+    if !show_hover_pill {
+        if view.hover_row.get().is_some() {
+            view.clear_hover();
+        }
+    } else if let Some(i) = view.hover_row.get() {
+        if i >= n
+            || (use_tree_rows
+                && !matches!(pane.expand.rows.get(i), Some(crate::expand::VisibleRow::Item { .. })))
+        {
+            view.clear_hover();
+        } else {
+            view.hover_rect.set([2.0, HEADER_H + i as f32 * row_h, (row_w - 4.0).max(0.0), row_h]);
+        }
+    }
 
     let table = if show_header {
         let col_meta: [(&'static str, &str, SortCol, bool); 4] = [
@@ -1261,7 +1303,7 @@ pub(super) fn list(s: &State, k: &Kit, p: usize) -> El {
         // sits behind the rows and slides smoothly from row to row without leaving a trail.
         // Where it goes and how much it shows are live values the pointer sets: crossing rows
         // moves it without running the view.
-        let hover_pill = (hover_glides && n > 0 && pane.error.is_none()).then(|| {
+        let hover_pill = show_hover_pill.then(|| {
             let curve = crate::anim::hover_curve();
             let view = &s.views[p];
             el().key("hover-pill")
@@ -1319,12 +1361,14 @@ pub(super) fn list(s: &State, k: &Kit, p: usize) -> El {
         // Track hovered row for the gliding hover highlight; returns live_only when the row
         // doesn't change so pointer motion inside a row triggers zero view rebuilds.
         .on_pointer_move_local(move |s: &mut State, ev: rune::PointerEvent, tx: &mut Tx| {
-            if !s.settings.hover_animated() || s.panes[p].shown_mode() != ViewMode::Details {
-                tx.live_only();
-                return;
-            }
             tx.live_only();
             let view = &s.views[p];
+            if !s.settings.hover_animated() || s.panes[p].shown_mode() != ViewMode::Details || s.panes[p].error.is_some() {
+                if view.hover_row.get().is_some() {
+                    view.clear_hover();
+                }
+                return;
+            }
             let scroll = view.scroll.get();
             let content_x = ev.x + scroll.x;
             let content_y = ev.y + scroll.y - HEADER_H;
@@ -1350,11 +1394,17 @@ pub(super) fn list(s: &State, k: &Kit, p: usize) -> El {
                 });
             match row {
                 Some(i) => {
-                    view.hover_rect.set([2.0, HEADER_H + i as f32 * rh, (row_w - 4.0).max(0.0), rh]);
+                    let rect = [2.0, HEADER_H + i as f32 * rh, (row_w - 4.0).max(0.0), rh];
+                    if view.hover_row.replace(Some(i)).is_none() {
+                        view.hover_rect.snap(rect);
+                    } else {
+                        view.hover_rect.set(rect);
+                    }
                     view.hover_alpha.set(1.0);
                 }
                 // It fades where it was.
                 None => {
+                    view.hover_row.set(None);
                     view.hover_alpha.set(0.0);
                 }
             }
@@ -1362,6 +1412,7 @@ pub(super) fn list(s: &State, k: &Kit, p: usize) -> El {
         .on_hover_change(move |s: &mut State, inside: bool, tx: &mut Tx| {
             tx.live_only();
             if !inside {
+                s.views[p].hover_row.set(None);
                 s.views[p].hover_alpha.set(0.0);
             }
         })

@@ -942,10 +942,12 @@ fn snapshotted_drive_drag_survives_miller_spring_load_truncation() {
 
     // Dropping the snapshotted drag onto pane 1 (Dest) must copy Alpha/notes.txt, NEVER Beta/notes.txt!
     drive_drag_ended(&mut s, 0, snap, dragout::Ended::InApp { at: (900.0, 300.0), copy: false });
+    assert!(!s.transfers.is_empty(), "drag drop must start a transfer");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !dest.join("notes.txt").exists() && std::time::Instant::now() < deadline {
+    while !s.transfers.iter().all(|t| t.progress.over()) && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    assert!(s.transfers.iter().all(|t| t.progress.over()), "transfer did not finish in time");
     assert_eq!(
         std::fs::read(dest.join("notes.txt")).unwrap(),
         b"FROM_ALPHA",

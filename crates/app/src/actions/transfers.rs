@@ -282,6 +282,9 @@ pub(crate) fn transfer_to(s: &mut State, mut mode: ClipMode, from: Location, ite
     }
     let reload = vec![to.clone(), from.clone()];
     let op = if mode == ClipMode::Cut { Op::Move } else { Op::Copy };
+    let before = s.transfers.len();
+    let mut found_entries: Option<Vec<(End, String)>> = (mode == ClipMode::Cut && matches!(from, Location::Found(_)))
+        .then(|| items.iter().filter_map(|e| from.local_path(e).map(|p| (End::local(&p), e.id.clone()))).collect());
     match (&from, &to) {
         (Location::Local(_) | Location::Found(_), Location::Local(dst)) => {
             let sources = items.iter().filter_map(|e| from.local_path(e)).collect();
@@ -326,6 +329,20 @@ pub(crate) fn transfer_to(s: &mut State, mut mode: ClipMode, from: Location, ite
         }
         _ => {}
     }
+    if let Some(ref mut entries) = found_entries
+        && s.transfers.len() > before
+    {
+        let mut matched_ids = Vec::new();
+        let mut matched_rows = Vec::new();
+        for t in &s.transfers[before..] {
+            if let Some(pos) = entries.iter().position(|(end, _)| *end == t.from) {
+                let (_, id) = entries.swap_remove(pos);
+                matched_ids.push(id);
+                matched_rows.push(t.progress.clone());
+            }
+        }
+        crate::transfers::track_moving(&mut s.moving, &mut s.moving_version, &from, matched_ids, &matched_rows, None);
+    }
     if kept_here {
         s.status = t!("encrypted.copying_not_moving_it_holds").into();
     }
@@ -347,13 +364,26 @@ impl Turn {
         (0..n).map(|mine| Turn { over: over.clone(), mine }).collect()
     }
 
-    /// Waits until every job before this one is over (it ran, failed, or never started).
-    pub(crate) fn wait(&self) {
+    /// Whether this job is the first in its turn group (needs no prior job to finish).
+    pub(crate) fn is_first(&self) -> bool {
+        self.mine == 0
+    }
+
+    /// Waits until every job before this one is over (it ran, failed, or never started),
+    /// returning `false` if `stop` becomes `true` while waiting.
+    pub(crate) fn wait_unless(&self, stop: impl Fn() -> bool) -> bool {
         let (over, changed) = &*self.over;
         let mut done = over.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         while !done[..self.mine].iter().all(|&d| d) {
-            done = changed.wait(done).unwrap_or_else(std::sync::PoisonError::into_inner);
+            if stop() {
+                return false;
+            }
+            done = changed
+                .wait_timeout(done, std::time::Duration::from_millis(100))
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
         }
+        true
     }
 }
 
@@ -440,16 +470,30 @@ pub(super) fn drive_within(s: &mut State, mode: ClipMode, from: &Location, items
     // searched again at the end, where they may or may not still match.
     let folders: Vec<Location> = std::iter::once(to.clone()).chain(left_from.clone()).collect();
     let settle = teller(s);
+    let finish_guard = (mode == ClipMode::Cut).then(|| {
+        let (batch_done, guard) = crate::transfers::FinishGuard::pair();
+        crate::transfers::track_moving(&mut s.moving, &mut s.moving_version, &from, items.iter().map(|e| e.id.clone()), batch.rows(), Some(batch_done));
+        guard
+    });
+    let early_ticket = turn.is_first().then(|| s.transfer_lanes.drive.register());
+    let lane = s.transfer_lanes.drive.clone();
     undo::drive_job(s, &email, reload, move |n| transfer_words(op, n), move |d, rec| {
+        let _finish_guard = finish_guard;
         // Held until the job is over, which lets the next one go.
         let turn = turn;
-        turn.wait();
+        if !turn.wait_unless(|| batch.all_stopped()) {
+            return batch.summary();
+        }
+        let ticket = early_ticket.unwrap_or_else(|| lane.register());
+        let Some(_slot) = ticket.acquire_unless(|| batch.all_stopped()) else {
+            return batch.summary();
+        };
         // Whether the panes took every change as it happened: a folder merged into another, or
         // an item that failed partway, leaves them to be read again at the end.
         let all_told = std::sync::atomic::AtomicBool::new(true);
         let arrived = |f: DriveFile| place(None, Some(f));
-        let moved = |left: Option<Location>, id: &str, f: DriveFile| place(left.map(|l| (l, id.to_string())), Some(f));
         let replaced = |id: &str| place(Some((folders[0].clone(), id.to_string())), None);
+        let mut left_done: Vec<(Location, String)> = Vec::new();
         let mut existing: std::collections::HashMap<String, DriveFile> = std::collections::HashMap::new();
         let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
         if src != dst {
@@ -502,12 +546,20 @@ pub(super) fn drive_within(s: &mut State, mode: ClipMode, from: &Location, items
                     ClipMode::Cut => {
                         let there = d.move_to(&e.id, &src, &dst)?;
                         rec.add([Step::DriveMove { email: who.clone(), id: e.id.clone(), name: e.name.clone(), from: dst.clone(), to: src.clone() }]);
-                        moved(left.clone(), &e.id, there);
+                        arrived(there);
+                        if let Some(l) = left.clone() {
+                            left_done.push((l, e.id.clone()));
+                        }
                         Ok(())
                     }
                 };
             };
             if file.is_dir && ex.is_dir {
+                // Flush already-moved items before blocking on a folder merge so they aren't left
+                // actionable by ID in the source pane during the pause.
+                if !left_done.is_empty() {
+                    settle(Msg::LeftMany(std::mem::take(&mut left_done)));
+                }
                 // What a merge changes is inside the folders: the panes read them at the end.
                 all_told.store(false, Ordering::Relaxed);
                 let res = resolver.as_ref().expect("resolver when src != dst");
@@ -529,6 +581,11 @@ pub(super) fn drive_within(s: &mut State, mode: ClipMode, from: &Location, items
                 email: who.clone(),
                 file: ex.clone(),
             });
+            // Flush already-moved items before blocking on a conflict dialog so they aren't left
+            // actionable by ID in the source pane while the user decides.
+            if !left_done.is_empty() {
+                settle(Msg::LeftMany(std::mem::take(&mut left_done)));
+            }
             let decision = res.resolve_with_refs(
                 conflict::FileInfo::entry(e, src_place.clone()),
                 conflict::FileInfo::drive(&ex, dst_place.clone()),
@@ -551,7 +608,10 @@ pub(super) fn drive_within(s: &mut State, mode: ClipMode, from: &Location, items
                         ClipMode::Cut => {
                             let there = d.move_to(&e.id, &src, &dst)?;
                             rec.add([Step::DriveMove { email: who.clone(), id: e.id.clone(), name: e.name.clone(), from: dst.clone(), to: src.clone() }]);
-                            moved(left.clone(), &e.id, there);
+                            arrived(there);
+                            if let Some(l) = left.clone() {
+                                left_done.push((l, e.id.clone()));
+                            }
                         }
                     }
                     d.trash(&ex.id)?;
@@ -568,7 +628,10 @@ pub(super) fn drive_within(s: &mut State, mode: ClipMode, from: &Location, items
                             d.move_to(&e.id, &src, &dst)?;
                             let there = d.rename(&e.id, &free)?;
                             rec.add([Step::DriveMove { email: who.clone(), id: e.id.clone(), name: free, from: dst.clone(), to: src.clone() }]);
-                            moved(left.clone(), &e.id, there);
+                            arrived(there);
+                            if let Some(l) = left.clone() {
+                                left_done.push((l, e.id.clone()));
+                            }
                             Ok(())
                         }
                     }
@@ -582,9 +645,13 @@ pub(super) fn drive_within(s: &mut State, mode: ClipMode, from: &Location, items
             }
             result
         });
+        if !left_done.is_empty() {
+            settle(Msg::LeftMany(left_done));
+        }
         if all_told.load(Ordering::Relaxed) {
             settle(Msg::Settled(folders));
         }
+        drop(_finish_guard);
         done
     });
 }
@@ -647,7 +714,17 @@ pub fn local_transfer(
     // which would have to delete them for good.
     let recyclable = undo::has_recycle_bin(&dst);
     let max_threads = s.local_transfers_cap;
+    let finish_guard = (op == Op::Move).then(|| {
+        let (batch_done, guard) = crate::transfers::FinishGuard::pair();
+        crate::transfers::track_local_moving(&mut s.moving, &mut s.moving_version, &sources, batch.rows(), Some(batch_done));
+        guard
+    });
+    let ticket = s.transfer_lanes.local.register();
     undo::local_job(s, reload, move |n| transfer_words(op, n), move |rec| {
+        let _finish_guard = finish_guard;
+        let Some(_slot) = ticket.acquire_unless(|| batch.all_stopped()) else {
+            return batch.summary();
+        };
         let move_item = op == Op::Move;
         let n = ops::copy_threads_capped(move_item, &sources, &dst, max_threads);
         // What Desfazer keeps of a row that went.
@@ -890,12 +967,18 @@ pub fn upload(s: &mut State, sources: Vec<PathBuf>, to: &Location, remove: bool,
     let batch = crate::transfers::queue(&mut s.transfers, s.waker.clone(), op, sources.iter().map(|p| (End::local(p), dest.clone())));
     let at_once = s.settings.uploads.into();
     s.upload_slots.set_limit(at_once);
-    let slots = s.upload_slots.clone();
+    let ticket = s.upload_slots.register();
     let may_have_more = sources.len() > 1 || sources.iter().any(|p| p.is_dir());
     let resolver = make_resolver(s, op, may_have_more, &batch);
     let dst_place = dest.text;
+    let finish_guard = remove.then(|| {
+        let (batch_done, guard) = crate::transfers::FinishGuard::pair();
+        crate::transfers::track_local_moving(&mut s.moving, &mut s.moving_version, &sources, batch.rows(), Some(batch_done));
+        guard
+    });
     drive_job(s, &email.clone(), reload, move |d| {
-        crate::uploads::run_with_conflict(d, &email, &batch, &sources, &parent, &dst_place, initial_existing, remove, at_once, &slots, Some(&resolver))
+        let _finish_guard = finish_guard;
+        crate::uploads::run_with_conflict(d, &email, &batch, &sources, &parent, &dst_place, initial_existing, remove, at_once, &ticket, Some(&resolver))
     });
 }
 
@@ -1081,22 +1164,32 @@ fn download_batch(
     let to = End::local(&dst);
     let (at_once, segmented) = (s.settings.downloads.into(), s.settings.segmented_downloads);
     s.download_slots.set_limit(at_once);
-    let slots = s.download_slots.clone();
     // Desfazer sends what arrived to the Recycle Bin (not where there's none), and after
     // Recortar takes the originals out of the Drive trash. Abrir isn't kept.
     let recyclable = undo::has_recycle_bin(&dst);
     let op = if then == Then::Trash { Op::Move } else { Op::Copy };
     let src_root = End::drive(from, None).text;
+    let early_ticket = turn.as_ref().is_none_or(Turn::is_first).then(|| s.download_slots.register());
+    let download_slots = s.download_slots.clone();
     let batch = crate::transfers::queue(&mut s.transfers, s.waker.clone(), op, group.iter().map(|e| (End::drive_item(from, e), to.clone())));
     let files: Vec<DriveFile> = group.iter().map(drive_file).collect();
     let may_have_more = group.len() > 1 || group.iter().any(|e| e.is_dir);
     let resolver = (then != Then::Open).then(|| make_resolver(s, Op::Download, may_have_more, &batch));
     let who = email.clone();
+    let finish_guard = (then == Then::Trash).then(|| {
+        let (batch_done, guard) = crate::transfers::FinishGuard::pair();
+        crate::transfers::track_moving(&mut s.moving, &mut s.moving_version, from, group.iter().map(|e| e.id.clone()), batch.rows(), Some(batch_done));
+        guard
+    });
     undo::drive_job(s, &email, reload, move |n| transfer_words(op, n), move |d, rec| {
+        let _finish_guard = finish_guard;
         let _turn = turn;
-        if let Some(t) = &_turn {
-            t.wait();
+        if let Some(t) = &_turn
+            && !t.wait_unless(|| batch.all_stopped())
+        {
+            return batch.summary();
         }
+        let ticket = early_ticket.unwrap_or_else(|| download_slots.register());
         let finish = |i: usize, path: &std::path::Path, created: bool, kept: bool| {
             let f = &files[i];
             let arrived = (created && recyclable).then(|| Step::Recycle { path: path.to_path_buf() });
@@ -1119,7 +1212,7 @@ fn download_batch(
                 Then::Open => ops::open(path),
             }
         };
-        crate::downloads::run(d, &who, &batch, &files, &dst, &src_root, at_once, segmented, &slots, resolver.as_ref(), &finish)
+        crate::downloads::run(d, &who, &batch, &files, &dst, &src_root, at_once, segmented, &ticket, resolver.as_ref(), &finish)
     });
 }
 
