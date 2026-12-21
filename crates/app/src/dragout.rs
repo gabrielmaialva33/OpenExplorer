@@ -14,9 +14,11 @@
 //! the app is told where, and whether Ctrl was held, and moves or copies into the pane there
 //! through the queue.
 //!
-//! Over this app's own window the pointer is the app's to choose ([`Pointing`]): Rune's drop
-//! target takes no drag without files on disk, so Windows would show "can't drop" all over the
-//! window, where the drop does land. Over other apps it's the system's, as their targets say.
+//! Over this app's own window the pointer is the app's to choose ([`Pointing`]): the data object
+//! withholds its virtual-file formats while `DoDragDrop` is over this process's windows so Rune's
+//! OLE drop target ignores the drag instead of synchronously streaming cloud files into
+//! `%TEMP%\rune-drops` on the UI thread, and the drop lands through [`Ended::InApp`]. Over other
+//! apps the formats are served as usual and the pointer is the system's, as their targets say.
 //! The app hears where the drag goes over its window that way too, to scroll what's under it.
 
 use std::collections::{HashMap, HashSet};
@@ -171,16 +173,29 @@ fn run() {
     (p.done)(ended);
 }
 
+struct ClearOnDrop(Arc<AtomicBool>);
+
+impl Drop for ClearOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 fn session(p: &Pending, pointing: Option<Pointing>) -> Option<Ended> {
     // SAFETY: the UI thread is an OLE apartment already (the window takes drops); again is a
     // no-op. The objects made here are released when they drop.
     unsafe {
         let _ = OleInitialize(None);
-        let data: IDataObject = Data::new(p.source.clone()).into();
+        let in_drag = Arc::new(AtomicBool::new(true));
+        let guard = ClearOnDrop(in_drag.clone());
+        let data: IDataObject = Data::new_with(p.source.clone(), in_drag.clone(), over_own_process).into();
         let (escaped, ctrl) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
-        let source: IDropSource = Source { escaped: escaped.clone(), ctrl: ctrl.clone(), hwnd: p.hwnd, pointing }.into();
+        let source: IDropSource = Source { escaped: escaped.clone(), ctrl: ctrl.clone(), in_drag, hwnd: p.hwnd, pointing }.into();
         let mut effect = DROPEFFECT_NONE;
         let result = DoDragDrop(&data, &source, DROPEFFECT_COPY, &mut effect);
+        // After `DoDragDrop` returns, Explorer may still pull virtual files asynchronously even
+        // if the cursor moves back over this app's window.
+        drop(guard);
         if escaped.load(Ordering::Relaxed) {
             return Some(Ended::Cancelled);
         }
@@ -188,6 +203,25 @@ fn session(p: &Pending, pointing: Option<Pointing>) -> Option<Ended> {
             return Some(Ended::InApp { at, copy: ctrl.load(Ordering::Relaxed) });
         }
         Some(if result == DRAGDROP_S_DROP && effect != DROPEFFECT_NONE { Ended::Outside } else { Ended::Cancelled })
+    }
+}
+
+/// Whether the pointer is currently over any window owned by this process.
+fn over_own_process() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowThreadProcessId, WindowFromPoint};
+    let mut at = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+    // SAFETY: plain queries about the pointer and the window under it; `at` and `pid` are live.
+    unsafe {
+        if GetCursorPos(&mut at) == 0 {
+            return false;
+        }
+        let target = WindowFromPoint(at);
+        if target.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(target, &mut pid);
+        pid == std::process::id()
     }
 }
 
@@ -326,6 +360,7 @@ unsafe fn red(base: windows_sys::Win32::UI::WindowsAndMessaging::HCURSOR) -> Opt
 struct Source {
     escaped: Arc<AtomicBool>,
     ctrl: Arc<AtomicBool>,
+    in_drag: Arc<AtomicBool>,
     hwnd: isize,
     pointing: Option<Pointing>,
 }
@@ -338,6 +373,11 @@ impl IDropSource_Impl for Source_Impl {
         }
         self.ctrl.store(keys.0 & MK_CONTROL.0 != 0 && keys.0 & MK_SHIFT.0 == 0, Ordering::Relaxed);
         if keys.0 & MK_LBUTTON.0 == 0 {
+            if !over_own_process() {
+                // Releasing over another app ends suppression before its `IDropTarget::Drop`
+                // runs, so moving the cursor back over Open Explorer mid-transfer won't break it.
+                self.in_drag.store(false, Ordering::Release);
+            }
             return DRAGDROP_S_DROP;
         }
         S_OK
@@ -414,12 +454,25 @@ struct Data {
     extra: Mutex<Vec<(u16, Vec<u8>)>>,
     asynchronous: AtomicBool,
     busy: AtomicBool,
+    /// `true` while `DoDragDrop` is running so our own drop target doesn't pull virtual files.
+    in_drag: Arc<AtomicBool>,
+    /// Whether the pointer is currently over a window owned by this process.
+    over_self: fn() -> bool,
 }
 
 impl Data {
+    #[cfg(test)]
     fn new(source: Arc<dyn Files>) -> Data {
+        Data::new_with(source, Arc::new(AtomicBool::new(false)), over_own_process)
+    }
+
+    fn new_with(source: Arc<dyn Files>, in_drag: Arc<AtomicBool>, over_self: fn() -> bool) -> Data {
         let listing = Listing::start(source.clone());
-        Data { source, listing, ahead: Arc::new(Ahead::default()), extra: Mutex::new(Vec::new()), asynchronous: AtomicBool::new(true), busy: AtomicBool::new(false) }
+        Data { source, listing, ahead: Arc::new(Ahead::default()), extra: Mutex::new(Vec::new()), asynchronous: AtomicBool::new(true), busy: AtomicBool::new(false), in_drag, over_self }
+    }
+
+    fn suppressed(&self) -> bool {
+        self.in_drag.load(Ordering::Acquire) && !self.busy.load(Ordering::Acquire) && (self.over_self)()
     }
 
     fn listing(&self) -> Result<Arc<Vec<Virtual>>, String> {
@@ -720,6 +773,9 @@ impl IDataObject_Impl for Data_Impl {
         // SAFETY: the caller's format.
         let fmt = unsafe { &*fmt };
         if fmt.cfFormat == descriptor_format() {
+            if self.suppressed() {
+                return Err(DV_E_FORMATETC.into());
+            }
             if fmt.tymed & TYMED_HGLOBAL.0 as u32 == 0 {
                 return Err(DV_E_TYMED.into());
             }
@@ -727,6 +783,9 @@ impl IDataObject_Impl for Data_Impl {
             return global_medium(&descriptor_bytes(&items));
         }
         if fmt.cfFormat == contents_format() {
+            if self.suppressed() {
+                return Err(DV_E_FORMATETC.into());
+            }
             if fmt.tymed & TYMED_ISTREAM.0 as u32 == 0 {
                 return Err(DV_E_TYMED.into());
             }
@@ -754,7 +813,11 @@ impl IDataObject_Impl for Data_Impl {
     fn QueryGetData(&self, fmt: *const FORMATETC) -> HRESULT {
         // SAFETY: the caller's format.
         let fmt = unsafe { &*fmt };
-        let known = fmt.cfFormat == descriptor_format() || fmt.cfFormat == contents_format() || self.extra.lock().unwrap().iter().any(|(f, _)| *f == fmt.cfFormat);
+        let virtual_fmt = fmt.cfFormat == descriptor_format() || fmt.cfFormat == contents_format();
+        if virtual_fmt && self.suppressed() {
+            return DV_E_FORMATETC;
+        }
+        let known = virtual_fmt || self.extra.lock().unwrap().iter().any(|(f, _)| *f == fmt.cfFormat);
         if known { S_OK } else { DV_E_FORMATETC }
     }
 
@@ -829,16 +892,16 @@ impl IDataObjectAsyncCapability_Impl for Data_Impl {
     }
 
     fn StartOperation(&self, _: Ref<IBindCtx>) -> windows::core::Result<()> {
-        self.busy.store(true, Ordering::Relaxed);
+        self.busy.store(true, Ordering::Release);
         Ok(())
     }
 
     fn InOperation(&self) -> windows::core::Result<BOOL> {
-        Ok(self.busy.load(Ordering::Relaxed).into())
+        Ok(self.busy.load(Ordering::Acquire).into())
     }
 
     fn EndOperation(&self, _: HRESULT, _: Ref<IBindCtx>, _: u32) -> windows::core::Result<()> {
-        self.busy.store(false, Ordering::Relaxed);
+        self.busy.store(false, Ordering::Release);
         Ok(())
     }
 }
@@ -1077,6 +1140,148 @@ mod tests {
         assert_ne!({ photo.dwFlags } & FD_FILESIZE.0 as u32, 0);
         // An export's size isn't known: the target reads the stream to its end.
         assert_eq!({ doc.dwFlags } & FD_FILESIZE.0 as u32, 0);
+    }
+
+    struct GatedFiles {
+        gate: Arc<(Mutex<bool>, Condvar)>,
+        opened: Arc<AtomicBool>,
+        payload: Vec<u8>,
+    }
+
+    impl Files for GatedFiles {
+        fn list(&self, stop: &AtomicBool) -> Result<Vec<Virtual>, String> {
+            let (lock, cvar) = &*self.gate;
+            let mut open = lock.lock().unwrap();
+            while !*open && !stop.load(Ordering::Relaxed) {
+                open = cvar.wait(open).unwrap();
+            }
+            if stop.load(Ordering::Relaxed) {
+                return Err(CANCELLED.into());
+            }
+            Ok(vec![Virtual { path: "clip.mp4".into(), file: Some(file("clip.mp4", Some(self.payload.len() as u64), "video/mp4")) }])
+        }
+
+        fn open(&self, _: &File, from: u64) -> Result<Box<dyn Read + Send>, String> {
+            self.opened.store(true, Ordering::Relaxed);
+            let start = (from as usize).min(self.payload.len());
+            Ok(Box::new(std::io::Cursor::new(self.payload[start..].to_vec())))
+        }
+    }
+
+    unsafe fn read_all_stream(data: &IDataObject, lindex: i32) -> Vec<u8> {
+        let fmt = FORMATETC { cfFormat: contents_format(), ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex, tymed: TYMED_ISTREAM.0 as u32 };
+        // SAFETY: caller ensures `data` is a live `IDataObject` whose `lindex` is a file.
+        unsafe {
+            let mut medium = data.GetData(&fmt).expect("stream medium");
+            let stream = (*medium.u.pstm).clone().expect("IStream");
+            let mut out = Vec::new();
+            let mut buf = [0u8; 64];
+            loop {
+                let mut got = 0u32;
+                let hr = stream.Read(buf.as_mut_ptr().cast(), buf.len() as u32, Some(&mut got));
+                assert!(hr.is_ok(), "stream read failed: {hr:?}");
+                if got == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..got as usize]);
+            }
+            drop(stream);
+            ReleaseStgMedium(&mut medium);
+            out
+        }
+    }
+
+    #[test]
+    fn virtual_formats_are_hidden_while_dragging_over_our_own_window() {
+        let payload = b"virtual bytes".to_vec();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let opened = Arc::new(AtomicBool::new(false));
+        let source = Arc::new(GatedFiles { gate: gate.clone(), opened: opened.clone(), payload: payload.clone() });
+        let fmt = |cf: u16, tymed: u32, lindex: i32| FORMATETC { cfFormat: cf, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex, tymed };
+        let desc_fmt = fmt(descriptor_format(), TYMED_HGLOBAL.0 as u32, -1);
+        let cont_fmt = fmt(contents_format(), TYMED_ISTREAM.0 as u32, 0);
+        let extra_cf = format(windows::core::w!("OpenExplorer::TestExtra"));
+        let extra_fmt = fmt(extra_cf, TYMED_HGLOBAL.0 as u32, -1);
+
+        struct ReleaseGate(Arc<(Mutex<bool>, Condvar)>);
+        impl Drop for ReleaseGate {
+            fn drop(&mut self) {
+                let (lock, cvar) = &*self.0;
+                *lock.lock().unwrap() = true;
+                cvar.notify_all();
+            }
+        }
+        let release_gate = Some(ReleaseGate(gate.clone()));
+
+        // 1. Active drag over our own window: virtual formats rejected immediately without
+        //    waiting on `list()` or calling `open()`, while extra formats still work.
+        let in_drag = Arc::new(AtomicBool::new(true));
+        let own: IDataObject = Data::new_with(source.clone(), in_drag.clone(), || true).into();
+        // SAFETY: COM calls on our own live `IDataObject`; media are released before leaving.
+        unsafe {
+            assert_eq!(own.QueryGetData(&desc_fmt), DV_E_FORMATETC);
+            assert_eq!(own.QueryGetData(&cont_fmt), DV_E_FORMATETC);
+            assert_eq!(own.GetData(&desc_fmt).err().expect("descriptor must be rejected").code(), DV_E_FORMATETC);
+            assert_eq!(own.GetData(&cont_fmt).err().expect("contents must be rejected").code(), DV_E_FORMATETC);
+            assert!(!opened.load(Ordering::Relaxed));
+
+            let extra_bytes = b"drag-image";
+            let extra_medium = global_medium(extra_bytes).unwrap();
+            own.SetData(&extra_fmt, &extra_medium, true).unwrap();
+            assert_eq!(own.QueryGetData(&extra_fmt), S_OK);
+            let mut got = own.GetData(&extra_fmt).unwrap();
+            let h = got.u.hGlobal;
+            let read_extra = std::slice::from_raw_parts(GlobalLock(h).cast::<u8>(), extra_bytes.len()).to_vec();
+            let _ = GlobalUnlock(h);
+            ReleaseStgMedium(&mut got);
+            assert_eq!(read_extra, extra_bytes);
+        }
+
+        // Release the listing gate so subsequent checks (and thread cleanup) can complete.
+        drop(release_gate);
+
+        // 2. Active drag over another app: virtual formats are served and stream bytes.
+        let outside: IDataObject = Data::new_with(source.clone(), Arc::new(AtomicBool::new(true)), || false).into();
+        // SAFETY: COM calls on our own live `IDataObject`; media are released before leaving.
+        unsafe {
+            assert_eq!(outside.QueryGetData(&desc_fmt), S_OK);
+            assert_eq!(outside.QueryGetData(&cont_fmt), S_OK);
+            let mut desc = outside.GetData(&desc_fmt).unwrap();
+            ReleaseStgMedium(&mut desc);
+            assert_eq!(read_all_stream(&outside, 0), payload);
+        }
+
+        // 3. After `StartOperation` (async external transfer started before `DoDragDrop`
+        //    returns), virtual formats stay available even while `in_drag` and over our window.
+        let async_cap: IDataObjectAsyncCapability = windows::core::Interface::cast(&own).unwrap();
+        // SAFETY: COM calls on our own live `IDataObject`; media are released before leaving.
+        unsafe {
+            async_cap.StartOperation(None).unwrap();
+            assert_eq!(own.QueryGetData(&desc_fmt), S_OK);
+            assert_eq!(own.QueryGetData(&cont_fmt), S_OK);
+            let mut desc = own.GetData(&desc_fmt).unwrap();
+            ReleaseStgMedium(&mut desc);
+            assert_eq!(read_all_stream(&own, 0), payload);
+            assert!(opened.load(Ordering::Relaxed));
+            async_cap.EndOperation(S_OK, None, 0).unwrap();
+            // Still inside `DoDragDrop` and no longer in async operation: suppressed again.
+            assert_eq!(own.QueryGetData(&desc_fmt), DV_E_FORMATETC);
+            assert_eq!(own.QueryGetData(&cont_fmt), DV_E_FORMATETC);
+        }
+
+        // 4. After `DoDragDrop` returns (`in_drag` cleared), Explorer can still pull even if the
+        //    pointer is back over our own window.
+        in_drag.store(false, Ordering::Release);
+        opened.store(false, Ordering::Relaxed);
+        // SAFETY: COM calls on our own live `IDataObject`; media are released before leaving.
+        unsafe {
+            assert_eq!(own.QueryGetData(&desc_fmt), S_OK);
+            assert_eq!(own.QueryGetData(&cont_fmt), S_OK);
+            let mut desc = own.GetData(&desc_fmt).unwrap();
+            ReleaseStgMedium(&mut desc);
+            assert_eq!(read_all_stream(&own, 0), payload);
+            assert!(opened.load(Ordering::Relaxed));
+        }
     }
 
     /// What Explorer does after a drop, against the first connected account: asks the data
