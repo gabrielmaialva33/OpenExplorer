@@ -184,22 +184,23 @@ pub fn arrived(s: &mut State, email: String, result: Result<Fetched, String>, no
     wake_in(s, EVERY);
     if resync {
         for p in 0..crate::layout::MAX_PANES {
-            let mut reloaded = false;
+            let mut skip_miller_active = false;
             if shows(&s.panes[p], &email) && tracks_changes(&s.panes[p]) {
                 if crate::transfers::has_moving_in(&s.moving, &s.panes[p].loc) {
                     let loc = s.panes[p].loc.clone();
                     if let Some(w) = s.watch.get_mut(&email) {
                         w.redo[p] = Some(loc);
                     }
+                    skip_miller_active = true;
                 } else {
                     crate::scroll_anchor::capture_for_refresh_with_sync(s, p, false, tx);
                     crate::load(s, p);
-                    reloaded = true;
+                    skip_miller_active = true;
                 }
             }
             crate::expand::reload_drive_changes(s, tx, p, &email, None);
             if s.panes[p].is_miller_split() {
-                crate::miller::reload_drive_changes(s, tx, p, &email, None, reloaded);
+                crate::miller::reload_drive_changes(s, tx, p, &email, None, skip_miller_active);
             }
         }
     }
@@ -208,7 +209,7 @@ pub fn arrived(s: &mut State, email: String, result: Result<Fetched, String>, no
     }
     openexplorer_gdrive::log(&format!("mudanças de {email}: {} itens", changes.len()));
     for p in 0..crate::layout::MAX_PANES {
-        let mut reloaded_active = false;
+        let mut skip_miller_active = false;
         if shows(&s.panes[p], &email) && tracks_changes(&s.panes[p]) {
             if s.panes[p].loading {
                 let loc = s.panes[p].loc.clone();
@@ -221,14 +222,15 @@ pub fn arrived(s: &mut State, email: String, result: Result<Fetched, String>, no
                     if let Some(w) = s.watch.get_mut(&email) {
                         w.redo[p] = Some(loc);
                     }
+                    skip_miller_active = true;
                 } else {
                     crate::scroll_anchor::capture_for_refresh_with_sync(s, p, false, tx);
                     crate::load(s, p);
-                    reloaded_active = true;
+                    skip_miller_active = true;
                 }
             }
         }
-        reload_nested_drive_changes(s, tx, p, &email, &changes, root.as_deref(), reloaded_active);
+        reload_nested_drive_changes(s, tx, p, &email, &changes, root.as_deref(), skip_miller_active);
     }
     crate::tree::drive_changed(s, &email, &changes, root.as_deref());
 }
