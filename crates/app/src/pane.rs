@@ -1292,6 +1292,7 @@ pub(crate) fn switch(s: &mut State, p: usize, loc: Location) {
     // A keyboard glide or a sort's reorder from the folder left doesn't carry into the next one.
     s.kbd_sel[p].stop();
     s.row_reorder[p].clear();
+    s.views[p].clear_hover();
     s.panes[p].go(loc);
     if p != layout::PICKER_PANE {
         s.plugins.apply_saved_view(&mut s.panes[p]);

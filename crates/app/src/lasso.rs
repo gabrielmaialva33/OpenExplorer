@@ -148,6 +148,7 @@ pub struct Viewport {
     pub columns_stale: Rc<Cell<bool>>,
     /// Details' hover highlight, where it is and how much it shows: moved without running the
     /// view, the pointer crossing rows costs a frame and no more.
+    pub hover_row: Cell<Option<usize>>,
     pub hover_rect: rune::Live<[f32; 4]>,
     pub hover_alpha: rune::Live<f32>,
     /// List's columns turned the wheel sideways: where the last notch set out from and headed,
@@ -164,10 +165,20 @@ impl Default for Viewport {
             flow: Default::default(),
             columns: Default::default(),
             columns_stale: Default::default(),
+            hover_row: Cell::new(None),
             hover_rect: rune::Live::new([0.0; 4]),
             hover_alpha: rune::Live::new(0.0),
             wheel_x: None,
         }
+    }
+}
+
+impl Viewport {
+    /// Hides the Details gliding hover highlight immediately so a folder/tab change or a
+    /// shrinking list never leaves a ghost highlight on a row that no longer exists.
+    pub fn clear_hover(&self) {
+        self.hover_row.set(None);
+        self.hover_alpha.snap(0.0);
     }
 }
 
@@ -311,6 +322,7 @@ pub fn drag(s: &mut State, p: usize, d: &mut Drag, tx: &mut Tx) {
 pub fn press(s: &mut State, p: usize, at: [f32; 2], ctrl: bool) -> bool {
     s.active = p;
     s.kbd_sel[p].stop();
+    s.views[p].clear_hover();
     s.lasso_fade = None;
     let mode = s.panes[p].shown_mode();
     if mode != crate::model::ViewMode::Details {

@@ -329,6 +329,7 @@ fn reset_transient(s: &mut State, p: usize) {
     s.address[p] = None;
     s.search_scope_menu = None;
     s.tabs[p].picker.filter_open = false;
+    s.views[p].clear_hover();
     s.live[p].fetch_add(1, Ordering::Relaxed);
 }
 
@@ -836,6 +837,7 @@ pub fn repoint(s: &mut State, from: &Location, to: Option<&Location>) {
             if s.renaming.as_ref().is_some_and(|(rp, _)| *rp == p) {
                 s.renaming = None;
             }
+            s.views[p].clear_hover();
             s.panes[p].go(loc);
             if p != crate::layout::PICKER_PANE {
                 s.plugins.apply_saved_view(&mut s.panes[p]);

@@ -362,10 +362,12 @@ pub(super) fn list(s: &State, k: &Kit, p: usize) -> El {
     let show_header = mode == ViewMode::Details;
     let header_h = if show_header { HEADER_H } else { 0.0 };
     let scale = display_scale();
+    let bin_notice = crate::onedrive::bin_notice(s, k, p);
+    let has_bin_notice = bin_notice.is_some();
     let shows_thumbs = mode.shows_thumbnails()
         && n > 0
         && pane.error.is_none()
-        && crate::onedrive::bin_notice(s, k, p).is_none();
+        && !has_bin_notice;
     if !shows_thumbs {
         s.thumbs.demand.clear_pane(p);
     }
@@ -682,7 +684,7 @@ pub(super) fn list(s: &State, k: &Kit, p: usize) -> El {
         let sizes = crate::model::size_spans(&msg);
         col().key("notice").w_full().grow(1.0).padding(16.0).child(text(msg).font(k.ty.text_small).color(color).wrap().no_wrap_ranges(sizes))
     };
-    let body = if let Some(consent) = crate::onedrive::bin_notice(s, k, p) {
+    let body = if let Some(consent) = bin_notice {
         consent
     } else if let Some(err) = &pane.error {
         notice(err.clone(), k.c.danger.fg)
@@ -720,6 +722,20 @@ pub(super) fn list(s: &State, k: &Kit, p: usize) -> El {
     } else {
         rows
     };
+
+    let show_hover_pill = hover_glides && mode == ViewMode::Details && n > 0 && pane.error.is_none() && !has_bin_notice;
+    let view = &s.views[p];
+    if !show_hover_pill {
+        if view.hover_row.get().is_some() {
+            view.clear_hover();
+        }
+    } else if let Some(i) = view.hover_row.get() {
+        if i >= n {
+            view.clear_hover();
+        } else {
+            view.hover_rect.set([2.0, HEADER_H + i as f32 * row_h, (total - 4.0).max(0.0), row_h]);
+        }
+    }
 
     let table = if show_header {
         let col_meta: [(&'static str, &str, SortCol, bool); 4] = [
@@ -888,7 +904,7 @@ pub(super) fn list(s: &State, k: &Kit, p: usize) -> El {
         // sits behind the rows and slides smoothly from row to row without leaving a trail.
         // Where it goes and how much it shows are live values the pointer sets: crossing rows
         // moves it without running the view.
-        let hover_pill = (hover_glides && n > 0 && pane.error.is_none()).then(|| {
+        let hover_pill = show_hover_pill.then(|| {
             let curve = crate::anim::hover_curve();
             let view = &s.views[p];
             el().key("hover-pill")
@@ -946,12 +962,14 @@ pub(super) fn list(s: &State, k: &Kit, p: usize) -> El {
         // Track hovered row for the gliding hover highlight; returns live_only when the row
         // doesn't change so pointer motion inside a row triggers zero view rebuilds.
         .on_pointer_move_local(move |s: &mut State, ev: rune::PointerEvent, tx: &mut Tx| {
-            if !s.settings.hover_animated() || s.panes[p].shown_mode() != ViewMode::Details {
-                tx.live_only();
-                return;
-            }
             tx.live_only();
             let view = &s.views[p];
+            if !s.settings.hover_animated() || s.panes[p].shown_mode() != ViewMode::Details || s.panes[p].error.is_some() {
+                if view.hover_row.get().is_some() {
+                    view.clear_hover();
+                }
+                return;
+            }
             let scroll = view.scroll.get();
             let content_x = ev.x + scroll.x;
             let content_y = ev.y + scroll.y - HEADER_H;
@@ -962,11 +980,17 @@ pub(super) fn list(s: &State, k: &Kit, p: usize) -> El {
                 .filter(|&i| i < s.panes[p].entries.len());
             match row {
                 Some(i) => {
-                    view.hover_rect.set([2.0, HEADER_H + i as f32 * rh, (total_w - 4.0).max(0.0), rh]);
+                    let rect = [2.0, HEADER_H + i as f32 * rh, (total_w - 4.0).max(0.0), rh];
+                    if view.hover_row.replace(Some(i)).is_none() {
+                        view.hover_rect.snap(rect);
+                    } else {
+                        view.hover_rect.set(rect);
+                    }
                     view.hover_alpha.set(1.0);
                 }
                 // It fades where it was.
                 None => {
+                    view.hover_row.set(None);
                     view.hover_alpha.set(0.0);
                 }
             }
@@ -974,6 +998,7 @@ pub(super) fn list(s: &State, k: &Kit, p: usize) -> El {
         .on_hover_change(move |s: &mut State, inside: bool, tx: &mut Tx| {
             tx.live_only();
             if !inside {
+                s.views[p].hover_row.set(None);
                 s.views[p].hover_alpha.set(0.0);
             }
         })

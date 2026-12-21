@@ -265,6 +265,122 @@ fn the_hover_highlight_follows_the_pointer() {
     assert!(pill(&rt).expect("still there").1 < 0.01);
 }
 
+#[test]
+fn hover_highlight_clears_when_entering_a_shorter_folder() {
+    let dir = std::env::temp_dir().join(format!("oe-hover-short-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        std::fs::write(dir.join(name), b"x").expect("write temp file");
+    }
+
+    let mut s = init();
+    s.panes[0].set_entries(Ok(entries(0, 50)));
+    let mut rt = rune::Runtime::new(s, ui::view, (1600.0, 1000.0), rune::Env::new(false, 1.0));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    let mut rect = [0.0; 4];
+    rt.update(|s, _| rect = s.views[0].rect);
+    let pill = |rt: &rune::Runtime<State>| rt.elements().into_iter().find(|e| e.key.as_deref() == Some("hover-pill")).map(|e| (e.rect, e.opacity));
+
+    rt.pointer_move(rect[0] + 60.0, rect[1] + lasso::HEADER_H + 10.5 * ROW_H);
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    let (at, shown) = pill(&rt).expect("hover pill visible on row 10");
+    assert!((at[1] - (rect[1] + lasso::HEADER_H + 10.0 * ROW_H)).abs() < 1.0, "on row 10: {at:?} in {rect:?}");
+    assert!(shown > 0.99, "{shown}");
+
+    let target = model::Location::Local(dir.clone());
+    rt.update(|s, _| switch(s, 0, target));
+    rt.frame(1.0 / 60.0);
+    let (_, after_switch) = pill(&rt).expect("hover pill present for 3-entry folder");
+    assert!(after_switch < 0.01, "expected cleared opacity after switch, got {after_switch}");
+
+    // Moving the pointer in empty space where row 10 used to be keeps the pill hidden.
+    rt.pointer_move(rect[0] + 60.0, rect[1] + lasso::HEADER_H + 10.5 * ROW_H);
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+    let (_, in_empty) = pill(&rt).expect("hover pill still present");
+    assert!(in_empty < 0.01, "expected cleared opacity over empty space, got {in_empty}");
+
+    // Re-entering a valid row snaps straight to row 1 instead of gliding from row 10.
+    rt.pointer_move(rect[0] + 60.0, rect[1] + lasso::HEADER_H + 1.5 * ROW_H);
+    rt.frame(1.0 / 60.0);
+    let (landed, _) = pill(&rt).expect("hover pill present on row 1");
+    assert!((landed[1] - (rect[1] + lasso::HEADER_H + 1.0 * ROW_H)).abs() < 1.0, "expected snap to row 1, got {landed:?} in {rect:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hover_highlight_clears_when_entries_shrink_below_hovered_row() {
+    let mut s = init();
+    s.panes[0].set_entries(Ok(entries(0, 20)));
+    let mut rt = rune::Runtime::new(s, ui::view, (1600.0, 1000.0), rune::Env::new(false, 1.0));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    let mut rect = [0.0; 4];
+    rt.update(|s, _| rect = s.views[0].rect);
+    let pill = |rt: &rune::Runtime<State>| rt.elements().into_iter().find(|e| e.key.as_deref() == Some("hover-pill")).map(|e| (e.rect, e.opacity));
+
+    rt.pointer_move(rect[0] + 60.0, rect[1] + lasso::HEADER_H + 10.5 * ROW_H);
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(pill(&rt).expect("hover pill visible").1 > 0.99);
+
+    rt.update(|s, _| s.panes[0].set_entries(Ok(entries(0, 3))));
+    rt.frame(1.0 / 60.0);
+    let (_, after_shrink) = pill(&rt).expect("hover pill present for 3 entries");
+    assert!(after_shrink < 0.01, "expected cleared opacity after shrink, got {after_shrink}");
+}
+
+#[test]
+fn hover_highlight_clears_on_tab_switch() {
+    let dir = std::env::temp_dir().join(format!("oe-hover-tab-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    // Use more entries than hovered row 10 so only `tabs::reset_transient`'s clear can pass.
+    for i in 0..15 {
+        std::fs::write(dir.join(format!("f{i:02}.txt")), b"x").expect("write temp file");
+    }
+
+    let mut s = init();
+    s.panes[0].set_entries(Ok(entries(0, 20)));
+    let mut rt = rune::Runtime::new(s, ui::view, (1600.0, 1000.0), rune::Env::new(false, 1.0));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    let second = model::Location::Local(dir.clone());
+    rt.update(|s, _| {
+        tabs::open_new_tab(s, 0, second);
+        tabs::select_tab(s, 0, 0);
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    let mut rect = [0.0; 4];
+    rt.update(|s, _| rect = s.views[0].rect);
+    let pill = |rt: &rune::Runtime<State>| rt.elements().into_iter().find(|e| e.key.as_deref() == Some("hover-pill")).map(|e| (e.rect, e.opacity));
+
+    rt.pointer_move(rect[0] + 60.0, rect[1] + lasso::HEADER_H + 10.5 * ROW_H);
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(pill(&rt).expect("hover pill visible").1 > 0.99);
+
+    rt.update(|s, _| tabs::select_tab(s, 0, 1));
+    rt.frame(1.0 / 60.0);
+    let (_, after_tab) = pill(&rt).expect("hover pill present on tab 1");
+    assert!(after_tab < 0.01, "expected cleared opacity on tab switch, got {after_tab}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// List builds the columns in sight; scrolled sideways, the view builds the ones it reaches.
 #[test]
 fn list_builds_the_columns_it_scrolls_to() {
