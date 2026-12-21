@@ -12,10 +12,10 @@ snap-tooling = ["rune/devtools"]
 # `jxl` and `exr` are pure Rust; `avif` and `heif` use OS-native / runtime codecs (`ImageIO`
 # on macOS, `dav1d`/`libheif`/WIC on Windows & Linux). Explicit slim feature set drops
 # `devtools`, `headless`, `hunspell`, `spellcheck`, `jspi`, `web-browser`, `web-video`,
-# `metal-wgsl-compiler`, `wgsl-compiler`, and `embedded-mono`, while keeping `animated`,
-# `desktop-shell`, `layer-effects`, `uber-shaders`, `virtual-list`, `text-edit`,
-# `retained-paint`, `partial-damage`, `svg-text`, and `native-file-dialog`.
-rune = { workspace = true, default-features = false, features = ["accessibility", "animated", "avif", "bmp", "cpu-boot", "dbus", "desktop-shell", "embedded-sans", "exr", "gif", "heif", "icc", "ico", "jpeg", "json", "jxl", "layer-effects", "macos-media", "macos-standard-menus", "media", "metal-backend", "native-file-dialog", "partial-damage", "pdf-preview", "png", "retained-paint", "svg", "svg-raster", "svg-text", "text-edit", "uber-shaders", "virtual-list", "webp", "windows-media", "x11"] }
+# `metal-wgsl-compiler`, `wgsl-compiler`, and `embedded-mono`, while keeping `aat`, `animated`,
+# `autohint`, `desktop-shell`, `layer-effects`, `tt-hinting`, `uber-shaders`, `virtual-list`,
+# `text-edit`, `retained-paint`, `partial-damage`, `svg-text`, and `native-file-dialog`.
+rune = { workspace = true, default-features = false, features = ["aat", "accessibility", "animated", "autohint", "avif", "bmp", "cpu-boot", "dbus", "desktop-shell", "embedded-sans", "exr", "gif", "heif", "icc", "ico", "jpeg", "json", "jxl", "layer-effects", "macos-media", "macos-standard-menus", "media", "metal-backend", "native-file-dialog", "partial-damage", "pdf-preview", "png", "retained-paint", "svg", "svg-raster", "svg-text", "text-edit", "tt-hinting", "uber-shaders", "virtual-list", "webp", "windows-media", "x11"] }
 # `syntax`, `markdown`, `mermaid`, `code-editor` and `menu` without unused `studio` widgets:
 # the release notes in the update window, syntax highlighting, Markdown files (with Mermaid
 # diagrams) in the preview, menus, and the Batch Rename PascalScript editor.

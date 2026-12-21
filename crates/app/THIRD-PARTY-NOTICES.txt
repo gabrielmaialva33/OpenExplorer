@@ -1,7 +1,7 @@
 Open Explorer uses the following open-source software. Their licenses follow.
 
 ==============================================================================
-Packages (621)
+Packages (620)
 ==============================================================================
 
 ab_glyph_rasterizer 0.1.10  (Apache-2.0)
@@ -763,8 +763,6 @@ rune-a11y 0.0.1  (MIT)
 rune-alloc 0.1.0  (MIT)
     https://github.com/anomalyco/rune
 rune-avif-parse 0.1.0  (MIT)
-    https://github.com/anomalyco/rune
-rune-brotli 0.1.0  (MIT)
     https://github.com/anomalyco/rune
 rune-codecs 0.1.0  (MIT)
     https://github.com/anomalyco/rune
@@ -1888,12 +1886,6 @@ roxmltree 0.21.2:
 The MIT License (MIT)
 Copyright (c) 2018 Yevhenii Reizner
 
-rune-brotli 0.1.0:
-The MIT License (MIT)
-Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors.
-Copyright 2013 Google Inc. All Rights Reserved.
-Copyright (c) 2016 Dropbox, Inc.
-
 rustls 0.23.46:
 Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com>
 
@@ -2968,11 +2960,42 @@ Portions of ICU4X may have been adapted from ICU4C and/or ICU4J.
 ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 
 ------------------------------------------------------------------------------
+Used by: aho-corasick 1.1.5, byteorder 1.5.0, byteorder-lite 0.1.0, jiff 0.2.46,
+  jiff 1.0.0, jiff-core 0.1.8, jiff-core 1.0.0, jiff-static 0.2.46, jiff-static
+  1.0.0, jiff-tzdb 0.1.10, jiff-tzdb-platform 0.1.3, memchr 2.8.3
+------------------------------------------------------------------------------
+
+This is free and unencumbered software released into the public domain.
+
+Anyone is free to copy, modify, publish, use, compile, sell, or
+distribute this software, either in source code form or as a compiled
+binary, for any purpose, commercial or non-commercial, and by any
+means.
+
+In jurisdictions that recognize copyright laws, the author or authors
+of this software dedicate any and all copyright interest in the
+software to the public domain. We make this dedication for the benefit
+of the public at large and to the detriment of our heirs and
+successors. We intend this dedication to be an overt act of
+relinquishment in perpetuity of all present and future rights to this
+software under copyright law.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES OR
+OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+OTHER DEALINGS IN THE SOFTWARE.
+
+For more information, please refer to <http://unlicense.org/>
+
+------------------------------------------------------------------------------
 Shared by the packages below. Each one's own lines (title, copyright) are copied
   from its file; the common text follows.
 
 alloc-no-stdlib 2.0.4, alloc-stdlib 0.2.4 (from alloc-no-stdlib 2.0.4), brotli
-  8.0.4, brotli-decompressor 5.0.3, rune-brotli 0.1.0:
+  8.0.4, brotli-decompressor 5.0.3:
 Copyright (c) 2016 Dropbox, Inc.
 All rights reserved.
 
@@ -3006,37 +3029,6 @@ Redistribution and use in source and binary forms, with or without modification,
 3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
 
 THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-
-------------------------------------------------------------------------------
-Used by: aho-corasick 1.1.5, byteorder 1.5.0, byteorder-lite 0.1.0, jiff 0.2.46,
-  jiff 1.0.0, jiff-core 0.1.8, jiff-core 1.0.0, jiff-static 0.2.46, jiff-static
-  1.0.0, jiff-tzdb 0.1.10, jiff-tzdb-platform 0.1.3, memchr 2.8.3
-------------------------------------------------------------------------------
-
-This is free and unencumbered software released into the public domain.
-
-Anyone is free to copy, modify, publish, use, compile, sell, or
-distribute this software, either in source code form or as a compiled
-binary, for any purpose, commercial or non-commercial, and by any
-means.
-
-In jurisdictions that recognize copyright laws, the author or authors
-of this software dedicate any and all copyright interest in the
-software to the public domain. We make this dedication for the benefit
-of the public at large and to the detriment of our heirs and
-successors. We intend this dedication to be an overt act of
-relinquishment in perpetuity of all present and future rights to this
-software under copyright law.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
-IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES OR
-OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
-ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
-OTHER DEALINGS IN THE SOFTWARE.
-
-For more information, please refer to <http://unlicense.org/>
 
 ------------------------------------------------------------------------------
 Used by: aho-corasick 1.1.5, byteorder 1.5.0, jiff 0.2.46, jiff 1.0.0, jiff-core
