@@ -14,33 +14,49 @@ pub fn remember_search(s: &mut State, p: usize) {
 
 pub fn open(s: &mut State, p: usize, _: &mut Tx) {
     remember_search(s, p);
-    let items = selected(s, p);
-    let [item] = items.as_slice() else {
-        if !items.is_empty() {
-            s.status = t!("actions.select_just_one_item_to").into();
-        }
+    let groups = selected_groups(s, p);
+    let total: usize = groups.iter().map(|(_, items)| items.len()).sum();
+    if total == 0 {
         return;
-    };
-    if item.is_dir {
-        return open_entry(s, p, &item.id);
     }
-    open_file(s, p, item);
+    if total != 1 {
+        s.status = t!("actions.select_just_one_item_to").into();
+        return;
+    }
+    let (parent_loc, mut items) = groups.into_iter().next().unwrap();
+    let item = items.remove(0);
+    if item.is_dir {
+        if parent_loc == s.panes[p].loc {
+            return open_entry(s, p, &item.id);
+        }
+        let target = crate::folder_in(&parent_loc, &item);
+        return crate::navigate(s, p, target);
+    }
+    open_file_in(s, p, &parent_loc, &item);
 }
 
 /// "Open with…" (`Act::OpenWith`): validates selected local files and opens the OS application
 /// picker, then launches the chosen application via [`crate::open_with::launch_with_app`].
 pub fn open_with(s: &mut State, p: usize, tx: &mut Tx) {
     remember_search(s, p);
-    let items = selected(s, p);
-    let loc = &s.panes[p].loc;
-    let files = match crate::open_with::validate_local_files(loc, &items) {
-        Ok(paths) => paths,
-        Err(crate::open_with::OpenWithError::EmptySelection) => return,
-        Err(_) => {
-            s.status = t!("open_with.only_local_files").into();
-            return;
+    let groups = selected_groups(s, p);
+    if groups.is_empty() {
+        return;
+    }
+    let mut files = Vec::new();
+    for (loc, items) in &groups {
+        match crate::open_with::validate_local_files(loc, items) {
+            Ok(paths) => files.extend(paths),
+            Err(crate::open_with::OpenWithError::EmptySelection) => {}
+            Err(_) => {
+                s.status = t!("open_with.only_local_files").into();
+                return;
+            }
         }
-    };
+    }
+    if files.is_empty() {
+        return;
+    }
     let opts = crate::open_with::app_picker_options_with(t!("open_with.choose_application"));
     tx.open_file(opts, move |s: &mut State, result: rune::FileDialogResult, tx: &mut Tx| {
         match result {
@@ -60,7 +76,12 @@ pub fn open_with(s: &mut State, p: usize, tx: &mut Tx) {
 /// Google's own formats opens in the browser instead, where editing it changes the original.
 pub fn open_file(s: &mut State, p: usize, item: &Entry) {
     let loc = s.panes[p].loc.clone();
-    match &loc {
+    open_file_in(s, p, &loc, item);
+}
+
+/// [`open_file`] for a file whose parent folder is `loc` (e.g. inside an expanded subfolder).
+pub fn open_file_in(s: &mut State, p: usize, loc: &Location, item: &Entry) {
+    match loc {
         Location::Local(_) | Location::Found(_) => {
             if let Some(path) = loc.local_path(item)
                 && let Err(e) = ops::open(&path)
@@ -92,10 +113,18 @@ pub fn open_file(s: &mut State, p: usize, item: &Entry) {
             }
             // An older copy goes, so the new one takes its name.
             let _ = std::fs::remove_file(&ready);
-            download(s, &loc, vec![item.clone()], dir, Then::Open, Vec::new());
+            download(s, loc, vec![item.clone()], dir, Then::Open, Vec::new());
         }
-        Location::Server { .. } => crate::servers::open_file(s, p, item),
-        Location::Computer | Location::Mock(_) => not_here(s, p),
+        Location::Server { .. } => {
+            if s.panes[p].loc == *loc {
+                crate::servers::open_file(s, p, item);
+            } else {
+                let prev = std::mem::replace(&mut s.panes[p].loc, loc.clone());
+                crate::servers::open_file(s, p, item);
+                s.panes[p].loc = prev;
+            }
+        }
+        Location::Computer | Location::Mock(_) => s.status = why_not(loc),
     }
 }
 

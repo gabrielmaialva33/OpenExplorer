@@ -207,7 +207,7 @@ pub(super) fn pane_drop_hover(s: &mut State, p: usize, over: bool, tx: &Tx) {
 }
 
 /// How wide the view popover is, and its sides.
-const VIEW_POPOVER_W: f32 = 360.0;
+const VIEW_POPOVER_W: f32 = 404.0;
 const VIEW_POPOVER_PAD: f32 = 12.0;
 /// The diameter of the knob of a Regular `rune_kit::Slider`: its centre runs from half of it in
 /// from the left end to half of it in from the right, which is where the stops' icons sit.
@@ -218,6 +218,14 @@ const SLIDER_KNOB: f32 = 18.0;
 /// True when the list has to be laid out again.
 pub(crate) fn fit_view(s: &mut State, p: usize) -> bool {
     let r = s.views[p].rect;
+    if r[2] > 0.0 {
+        s.panes[p].miller.viewport_w = r[2];
+    }
+    if s.panes[p].is_miller_split() {
+        let rh = s.zoom[p].row_height().max(1.0);
+        s.page_rows[p] = ((r[3] - 12.0) / rh).floor().max(1.0) as usize;
+        return false;
+    }
     let mode = s.panes[p].shown_mode();
     if mode.is_tiled() {
         let (tile_w, tile_h, _) = mode.tile_metrics();
@@ -262,8 +270,13 @@ fn view_popover(s: &State, k: &Kit, p: usize) -> El {
     // keep their own.
     let cards = if matches!(mode, ViewMode::Cards(_)) { mode } else { ViewMode::Cards(ViewMode::GRID_DEFAULT) };
     let grid = if mode.is_grid() { mode } else { ViewMode::Grid(ViewMode::GRID_DEFAULT) };
-    let mut tiles = row().w_full().gap(8.0);
-    for (name, choice) in [("Details", ViewMode::Details), ("List", ViewMode::List), ("Cards", cards), ("Grid", grid)] {
+    let mut tiles = row().w_full().gap(6.0);
+    for (name, choice) in [
+        ("Details", ViewMode::Details),
+        ("List", ViewMode::List),
+        ("Cards", cards),
+        ("Grid", grid),
+    ] {
         let chosen = std::mem::discriminant(&mode) == std::mem::discriminant(&choice);
         let pick = move |s: &mut State| crate::set_view_mode(s, p, choice);
         tiles = tiles.child(choice_tile(k, format!("vm-tile-{p}-{name}"), choice.icon(), choice.label(), chosen, pick));
@@ -331,12 +344,26 @@ fn view_popover(s: &State, k: &Kit, p: usize) -> El {
             .child(text(words).font(k.ty.text_small).color(k.c.text_base).truncate().min_w(0.0).grow(1.0))
             .child(opt_switch(k, format!("sw-vm-{key}-{p}"), words, on, toggle))
     };
+    let switch_row_tx = |key: &str, words: &'static str, on: bool, toggle: fn(&mut State, &mut Tx)| {
+        row()
+            .key(format!("vm-{key}-{p}"))
+            .w_full()
+            .py(2.0)
+            .gap(12.0)
+            .center_y()
+            .cursor(Cursor::Pointer)
+            .on_press(toggle)
+            .child(text(words).font(k.ty.text_small).color(k.c.text_base).truncate().min_w(0.0).grow(1.0))
+            .child(primitives::opt_switch_tx(k, format!("sw-vm-{key}-{p}"), words, on, toggle))
+    };
     let switches = col()
         .w_full()
         .gap(6.0)
         .child(switch_row("hidden", t!("ui.view_hidden_items"), s.settings.show_hidden, toggle_show_hidden))
         .child(switch_row("extensions", t!("ui.view_file_extensions"), s.settings.show_extensions, toggle_show_extensions))
-        .child(switch_row("adaptive", t!("ui.view_adaptive_layout"), s.settings.adaptive_layout, toggle_adaptive_layout));
+        .child(switch_row("adaptive", t!("ui.view_adaptive_layout"), s.settings.adaptive_layout, toggle_adaptive_layout))
+        .child(switch_row("expandable", t!("ui.view_expandable_folders"), s.settings.expandable_folders, crate::pane::toggle_expandable_folders))
+        .child(switch_row_tx("side-columns", t!("ui.view_side_columns"), s.settings.side_columns, crate::pane::toggle_side_columns));
     body = body.child(line()).child(switches);
     popup_surface(k, body)
 }
@@ -373,7 +400,7 @@ pub(crate) fn choice_tile(k: &Kit, key: String, glyph: &'static rune::Icon, word
         .w(0.0)
         .grow(1.0)
         .h(64.0)
-        .px(6.0)
+        .px(4.0)
         .gap(6.0)
         .center()
         .radius(7.0)
@@ -809,9 +836,14 @@ fn path_bar(s: &State, k: &Kit, p: usize) -> El {
         return bar.key("address").border(1.0, k.c.border_strong).child(field);
     }
     let mut path = bar.key("crumbs").clip_soft(8.0).on_secondary_press(move |s: &mut State, at: rune::PointerPress, _: &mut Tx| s.address_menu = Some((p, at)));
-    let steps = crumbs(&s.panes[p].loc);
+    let crumb_loc = if s.panes[p].is_miller_split() {
+        s.panes[p].miller.breadcrumb_loc(&s.panes[p].loc).clone()
+    } else {
+        s.panes[p].loc.clone()
+    };
+    let steps = crumbs(&crumb_loc);
     let last = steps.len().saturating_sub(1);
-    let lock = crate::encrypted::lock_step(&s.panes[p].loc);
+    let lock = crate::encrypted::lock_step(&crumb_loc);
     // The steps before the folder shown keep their names and, when the bar is short, are cut
     // from the left, as in Explorer: the nearest folders stay in sight. The folder shown keeps
     // its name up to a width. Squeezing every step alike left a deep path (macOS' /var/folders/…)
@@ -833,7 +865,12 @@ fn path_bar(s: &State, k: &Kit, p: usize) -> El {
             .radius(k.radius.sm)
             .hover(k.c.hover)
             .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut State| navigate(s, p, to.clone()))
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                if s.panes[p].is_miller_split() && crate::miller::focus_breadcrumb(s, tx, p, &to) {
+                    return;
+                }
+                navigate(s, p, to.clone());
+            })
                 // An encrypted folder's step, by a padlock.
                 .children((lock == Some(i)).then(|| row().pr(4.0).child(icon(k.glyph.lock, 12.0).color(k.c.icon_muted))))
                 .child(

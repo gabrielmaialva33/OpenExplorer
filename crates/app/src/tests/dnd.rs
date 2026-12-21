@@ -417,13 +417,14 @@ fn a_drive_drag_lands_where_the_map_says() {
         #[cfg(windows)]
         {
             // Two folders on disk aren't one place to it (see `actions::moves_in_place`): copies.
-            scene.rt.update(|s, _| drive_drag_ended(s, 0, vec!["outra.txt".into()], dragout::Ended::InApp { at: sub, copy: false }));
+            let groups = scene.read(|s| crate::dnd::dragged_groups_for(s, 0, &["outra.txt".into()]));
+            scene.rt.update(|s, _| drive_drag_ended(s, 0, groups.clone(), dragout::Ended::InApp { at: sub, copy: false }));
             assert!(scene.transfer_ends_well(), "{mode:?}: the copy into sub ends well");
-            scene.rt.update(|s, _| drive_drag_ended(s, 0, vec!["outra.txt".into()], dragout::Ended::InApp { at: b_row, copy: false }));
+            scene.rt.update(|s, _| drive_drag_ended(s, 0, groups.clone(), dragout::Ended::InApp { at: b_row, copy: false }));
             assert!(scene.transfer_ends_well(), "{mode:?}: the copy into b ends well");
             assert!(a.join("sub").join("outra.txt").exists() && b.join("outra.txt").exists() && a.join("outra.txt").exists(), "{mode:?}: copied");
             let before = scene.read(|s| s.transfers.len());
-            scene.rt.update(|s, _| drive_drag_ended(s, 0, vec!["outra.txt".into()], dragout::Ended::InApp { at: computer, copy: false }));
+            scene.rt.update(|s, _| drive_drag_ended(s, 0, groups, dragout::Ended::InApp { at: computer, copy: false }));
             assert_eq!(scene.read(|s| (s.transfers.len(), s.status.clone())).0, before, "{mode:?}: nothing on Este Computador");
         }
     }
@@ -524,7 +525,8 @@ fn the_wheel_scrolls_under_a_drive_drag() {
     assert!(scene.read(|s| s.autoscroll.is_none()), "off the window");
     scene.read(|s| s.outbox.send(Msg::DriveDragAt { at: Some(at) }).unwrap());
     scene.frames();
-    scene.rt.update(|s, _| drive_drag_ended(s, 0, ids.clone(), dragout::Ended::Cancelled));
+    let groups = scene.read(|s| crate::dnd::dragged_groups_for(s, 0, &ids));
+    scene.rt.update(|s, _| drive_drag_ended(s, 0, groups, dragout::Ended::Cancelled));
     assert!(scene.read(|s| s.autoscroll.is_none()), "ended");
 }
 
@@ -535,7 +537,13 @@ fn a_drive_drag_map_follows_what_the_panes_show() {
     let mut scene = DropScene::new("drive-map-live", 0);
     let a = scene.a.clone();
     scene.rt.update(|s, _| {
-        *s.drive_map.borrow_mut() = Some(DriveMap { from: 0, ids: vec!["nota.txt".into()], shown: shown_key(s), map: drop_map(s, 0, &["nota.txt".into()]) });
+        let groups = crate::dnd::dragged_groups_for(s, 0, &["nota.txt".into()]);
+        *s.drive_map.borrow_mut() = Some(DriveMap {
+            from: 0,
+            groups: groups.clone(),
+            shown: shown_key(s),
+            map: crate::dnd::drop_map_for_groups(s, 0, &groups),
+        });
     });
     std::fs::create_dir_all(a.join("nova")).unwrap();
     scene.rt.update(|s, _| load(s, 0));
@@ -636,21 +644,23 @@ fn a_drive_drag_lands_in_the_pane_under_it() {
     };
 
     // One pane shown: the right one's old place takes nothing.
-    drive_drag_ended(&mut s, 0, vec!["nota.txt".into()], over_right(false));
+    let g0 = crate::dnd::dragged_groups_for(&s, 0, &["nota.txt".into()]);
+    drive_drag_ended(&mut s, 0, g0.clone(), over_right(false));
     assert!(s.transfers.is_empty() && a.join("nota.txt").exists());
 
     // Nor a pane on the "+" picker, nor a drag in Procurar pasta's window.
     s.settings.pane_layout = settings::PaneLayout::Two;
     tabs::open_picker(&mut s, 1);
-    drive_drag_ended(&mut s, 0, vec!["nota.txt".into()], over_right(false));
+    drive_drag_ended(&mut s, 0, g0.clone(), over_right(false));
     tabs::cancel_picker(&mut s, 1);
     s.panes[PICKER_PANE] = Pane::new(Location::Local(a.clone()));
     s.panes[PICKER_PANE].load_now(&s.mock, s.settings.show_hidden);
-    drive_drag_ended(&mut s, PICKER_PANE, vec!["nota.txt".into()], over_right(false));
+    let g_picker = crate::dnd::dragged_groups_for(&s, PICKER_PANE, &["nota.txt".into()]);
+    drive_drag_ended(&mut s, PICKER_PANE, g_picker, over_right(false));
     assert!(s.transfers.is_empty() && a.join("nota.txt").exists());
     assert_eq!(s.panes[1].loc, Location::Local(b.clone()), "back from the picker");
 
-    drive_drag_ended(&mut s, 0, vec!["nota.txt".into()], over_right(false));
+    drive_drag_ended(&mut s, 0, g0, over_right(false));
     assert!(ended_well(&s), "the copy ends well");
     assert!(b.join("nota.txt").exists() && a.join("nota.txt").exists(), "copied");
     assert_eq!(s.active, 1);
@@ -707,4 +717,296 @@ fn a_dragged_folder_doesnt_go_into_itself() {
     assert!(into_itself(&s, 0, &ids, &at(&["Casa", "Fotos", "2024"])));
     assert!(!into_itself(&s, 0, &ids, &at(&["Casa", "Fotos antigas"])));
     assert!(!into_itself(&s, 0, &ids, &at(&["Casa"])));
+}
+
+#[test]
+fn miller_columns_same_pane_cross_column_drag_plans_and_guards() {
+    let root = std::env::temp_dir().join(format!("openexplorer-miller-dnd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir_a = root.join("A");
+    let dir_b = dir_a.join("B");
+    let target = root.join("Target");
+    std::fs::create_dir_all(&dir_b).unwrap();
+    std::fs::create_dir_all(&target).unwrap();
+    let deep_file = dir_b.join("deep.txt");
+    std::fs::write(&deep_file, b"payload").unwrap();
+
+    let mut s = init();
+    s.panes[0] = Pane::new(Location::Local(root.clone()));
+    s.panes[0].load_now(&s.mock, false);
+
+    let mut tx = Tx::default();
+    assert!(miller::open_side_column_from_unsplit(&mut s, &mut tx, 0, "A"));
+    miller::click_row(&mut s, &mut tx, 0, 1, "B", false, false);
+    miller::click_row(&mut s, &mut tx, 0, 2, "deep.txt", false, false);
+    assert_eq!(s.panes[0].miller.active_col, 2);
+    assert_eq!(s.panes[0].loc, Location::Local(dir_b.clone()));
+
+    let files = paths_for(&s, 0, &["deep.txt".into()], false);
+    assert_eq!(files, vec![deep_file.clone()]);
+    s.last_drag = Some((0, files.clone()));
+
+    let all_ops = rune::DragOperations::COPY.with(rune::DragOperation::Move);
+    let plain = Mods::default();
+    let ctrl = Mods { ctrl: true, ..Mods::default() };
+
+    // Same-pane drop onto col 0 folder `Target` moves on same disk; Ctrl copies.
+    assert_eq!(crate::dnd::drop_plan_to(&s, &Location::Local(target.clone()), &files, plain, all_ops), DropPlan::Move);
+    assert_eq!(crate::dnd::drop_plan_to(&s, &Location::Local(target.clone()), &files, ctrl, all_ops), DropPlan::Copy);
+    // Same-pane drop onto col 1 body (`A`) also moves.
+    assert_eq!(crate::dnd::drop_plan_to(&s, &Location::Local(dir_a.clone()), &files, plain, all_ops), DropPlan::Move);
+    // Dropping back onto its exact parent folder `A/B` is refused.
+    assert_eq!(drop_plan(&s, 0, &files, plain, all_ops), DropPlan::Refuse(None));
+
+    // Dragging folder `A` into its own descendant `A/B` is refused by `into_itself`.
+    miller::click_row(&mut s, &mut tx, 0, 0, "A", false, false);
+    let ids = std::collections::HashSet::from(["A"]);
+    assert!(into_itself(&s, 0, &ids, &Location::Local(dir_b.clone())));
+    assert!(!into_itself(&s, 0, &ids, &Location::Local(target.clone())));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn expanded_details_cross_depth_drag_and_multi_parent_groups() {
+    let root = std::env::temp_dir().join(format!("openexplorer-expand-dnd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let alpha = root.join("Alpha");
+    let beta = root.join("Beta");
+    std::fs::create_dir_all(&alpha).unwrap();
+    std::fs::create_dir_all(&beta).unwrap();
+    let a_file = alpha.join("a.txt");
+    let b_file = beta.join("b.txt");
+    let r_file = root.join("root.txt");
+    std::fs::write(&a_file, b"a").unwrap();
+    std::fs::write(&b_file, b"b").unwrap();
+    std::fs::write(&r_file, b"r").unwrap();
+
+    let mut s = init();
+    s.settings.expandable_folders = true;
+    s.panes[0] = Pane::new(Location::Local(root.clone()));
+    s.panes[0].load_now(&s.mock, false);
+    expand::rebuild_pane(&mut s, 0);
+
+    let mut tx = Tx::default();
+    expand::expand_node(&mut s, &mut tx, 0, "Alpha");
+    expand::expand_node(&mut s, &mut tx, 0, "Beta");
+
+    let a_key = expand::child_key("Alpha", "a.txt");
+    let b_key = expand::child_key("Beta", "b.txt");
+
+    // Dragging nested `Alpha/a.txt` onto pane 0 root (`root`) or sibling `Beta` moves on same disk.
+    let single_paths = paths_for(&s, 0, std::slice::from_ref(&a_key), false);
+    assert_eq!(single_paths, vec![a_file.clone()]);
+    s.last_drag = Some((0, single_paths.clone()));
+
+    let all_ops = rune::DragOperations::COPY.with(rune::DragOperation::Move);
+    let plain = Mods::default();
+    let ctrl = Mods { ctrl: true, ..Mods::default() };
+    assert_eq!(drop_plan(&s, 0, &single_paths, plain, all_ops), DropPlan::Move);
+    assert_eq!(drop_plan(&s, 0, &single_paths, ctrl, all_ops), DropPlan::Copy);
+    assert_eq!(crate::dnd::drop_plan_to(&s, &Location::Local(beta.clone()), &single_paths, plain, all_ops), DropPlan::Move);
+
+    // Dropping `Alpha` into itself is refused.
+    let alpha_set = std::collections::HashSet::from(["Alpha"]);
+    assert!(into_itself(&s, 0, &alpha_set, &Location::Local(alpha.clone())));
+    assert!(!into_itself(&s, 0, &alpha_set, &Location::Local(beta.clone())));
+
+    // Multi-parent selection across root + Alpha + Beta produces 3 grouped (Location, Vec<Entry>).
+    s.panes[0].selected = ["root.txt".into(), a_key.clone(), b_key.clone()].into();
+    let groups = actions::selected_groups(&s, 0);
+    assert_eq!(groups.len(), 3);
+    assert_eq!(groups[0].0, Location::Local(alpha.clone()));
+    assert_eq!(groups[0].1[0].name, "a.txt");
+    assert_eq!(groups[1].0, Location::Local(beta.clone()));
+    assert_eq!(groups[1].1[0].name, "b.txt");
+    assert_eq!(groups[2].0, Location::Local(root.clone()));
+    assert_eq!(groups[2].1[0].name, "root.txt");
+
+    let multi_ids = vec![a_key, b_key, "root.txt".into()];
+    let multi_paths = paths_for(&s, 0, &multi_ids, false);
+    assert_eq!(multi_paths.len(), 3);
+    assert!(multi_paths.contains(&a_file) && multi_paths.contains(&b_file) && multi_paths.contains(&r_file));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn miller_spring_key_roundtrip_inactive_col_drag_and_scrolled_hit_test() {
+    // 1. format/parse_miller_spring_key roundtrip (including colons inside entry IDs).
+    let formatted = crate::dnd::format_miller_spring_key(2, "dir:with:colon");
+    assert_eq!(formatted, "m:2:dir:with:colon");
+    assert_eq!(crate::dnd::parse_miller_spring_key(&formatted), Some((2, "dir:with:colon")));
+    assert_eq!(crate::dnd::parse_miller_spring_key("plain-id"), None);
+
+    // 2. Inactive Miller column drag & drop target (dragging from col 0 while col 1 is active,
+    //    and dropping onto col 0 while col 1 is active).
+    let root = std::env::temp_dir().join(format!("oe-miller-col-dnd-{}", std::process::id()));
+    let alpha = root.join("Alpha");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&alpha).unwrap();
+    let r_file = root.join("root.txt");
+    let a_file = alpha.join("a.txt");
+    std::fs::write(&r_file, b"root").unwrap();
+    std::fs::write(&a_file, b"alpha").unwrap();
+
+    let mut s = init();
+    s.panes[0] = Pane::new(Location::Local(root.clone()));
+    s.panes[0].load_now(&s.mock, false);
+    let mut tx = Tx::default();
+    assert!(miller::open_side_column_from_unsplit(&mut s, &mut tx, 0, "Alpha"));
+    miller::click_row(&mut s, &mut tx, 0, 1, "a.txt", false, false);
+    assert_eq!(s.panes[0].miller.active_col, 1);
+
+    // Dragging `root.txt` from inactive col 0 while col 1 is active succeeds (does not fail or use col 1).
+    let dragged = crate::dnd::drag_item_in_col(&s, 0, 0, "root.txt");
+    assert!(dragged.is_some(), "inactive col 0 drag_item_in_col must resolve col 0 file");
+
+    // Dropping `Alpha/a.txt` onto inactive col 0 body targets `root` (not active col 1 `Alpha`).
+    s.last_drag = Some((0, vec![a_file.clone()]));
+    let all_ops = rune::DragOperations::COPY.with(rune::DragOperation::Move);
+    crate::dnd::miller_col_dropped(&mut s, 0, 0, std::slice::from_ref(&a_file), Mods::default(), all_ops, None);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !root.join("a.txt").exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(root.join("a.txt").exists(), "dropping onto inactive col 0 moves file into col 0's folder");
+    assert!(!a_file.exists(), "same-disk move removed original from Alpha");
+
+    // 3. Vertically scrolled Miller column hit-test in `drop_map` honors `col.scroll_y`.
+    let scroll_root = root.join("scroll");
+    for i in 0..20 {
+        std::fs::create_dir_all(scroll_root.join(format!("Dir{i:02}"))).unwrap();
+    }
+    s.panes[0] = Pane::new(Location::Local(scroll_root.clone()));
+    s.panes[0].load_now(&s.mock, false);
+    assert!(miller::open_side_column_from_unsplit(&mut s, &mut tx, 0, "Dir00"));
+    s.views[0].rect = [0.0, 100.0, 600.0, 400.0];
+    s.pane_rects[0] = [0.0, 100.0, 600.0, 400.0];
+    let rh = s.zoom[0].row_height();
+    s.panes[0].miller.cols[0].scroll_y.set(10.0 * rh);
+
+    let map = drop_map(&s, 0, &["Dir00".into()]);
+    // Pointer at top visible row (`y = 100 + 4 + 11 = 115`) must hit `Dir10`, not `Dir00`.
+    let hit = map.at((40.0, 115.0), false);
+    assert_eq!(
+        hit,
+        Landing::Into { pane: 0, to: Location::Local(scroll_root.join("Dir10")), moves: false },
+        "scrolled Miller drop_map must add col.scroll_y to hit-test"
+    );
+    // Resetting scroll_y back to 1 row shifts the exact same screen coordinate to `Dir01`.
+    s.panes[0].miller.cols[0].scroll_y.set(rh);
+    assert_eq!(
+        map.at((40.0, 115.0), false),
+        Landing::Into { pane: 0, to: Location::Local(scroll_root.join("Dir01")), moves: false },
+        "live col.scroll_y update shifts hit-test target"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(windows)]
+#[test]
+fn snapshotted_drive_drag_survives_miller_spring_load_truncation() {
+    let root = std::env::temp_dir().join(format!("oe-miller-snap-drag-{}", std::process::id()));
+    let alpha = root.join("Alpha");
+    let beta = root.join("Beta");
+    let dest = root.join("Dest");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&alpha).unwrap();
+    std::fs::create_dir_all(&beta).unwrap();
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::write(alpha.join("notes.txt"), b"FROM_ALPHA").unwrap();
+    std::fs::write(beta.join("notes.txt"), b"FROM_BETA").unwrap();
+
+    let mut s = init();
+    s.settings.pane_layout = settings::PaneLayout::Two;
+    s.panes[0] = Pane::new(Location::Local(root.clone()));
+    s.panes[0].load_now(&s.mock, false);
+    s.panes[1] = Pane::new(Location::Local(dest.clone()));
+    s.panes[1].load_now(&s.mock, false);
+    s.pane_rects[0] = [0.0, 0.0, 600.0, 600.0];
+    s.pane_rects[1] = [600.0, 0.0, 600.0, 600.0];
+
+    let mut tx = Tx::default();
+    // Open cols[1] = Alpha and snapshot dragging Alpha/notes.txt.
+    assert!(miller::open_side_column_from_unsplit(&mut s, &mut tx, 0, "Alpha"));
+    let snap = crate::dnd::dragged_groups_for_col(&s, 0, 1, &["notes.txt".into()]);
+    assert_eq!(snap.len(), 1);
+    assert_eq!(snap[0].0, Location::Local(alpha.clone()));
+
+    // Spring-load sibling Beta in col 0 mid-drag: cols[1] is replaced by Beta (which ALSO has notes.txt!).
+    let beta_entry = s.panes[0].miller.cols[0].entry("Beta").unwrap().clone();
+    miller::open_folder_at(&mut s, &mut tx, 0, 0, &beta_entry, false);
+    assert_eq!(s.panes[0].miller.cols[1].loc, Location::Local(beta.clone()));
+
+    // Dropping the snapshotted drag onto pane 1 (Dest) must copy Alpha/notes.txt, NEVER Beta/notes.txt!
+    drive_drag_ended(&mut s, 0, snap, dragout::Ended::InApp { at: (900.0, 300.0), copy: false });
+    assert!(!s.transfers.is_empty(), "drag drop must start a transfer");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !s.transfers.iter().all(|t| t.progress.over()) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(s.transfers.iter().all(|t| t.progress.over()), "transfer did not finish in time");
+    assert_eq!(
+        std::fs::read(dest.join("notes.txt")).unwrap(),
+        b"FROM_ALPHA",
+        "snapshotted drag must carry Alpha/notes.txt even after spring-load replaced col 1 with Beta"
+    );
+    assert_eq!(std::fs::read(beta.join("notes.txt")).unwrap(), b"FROM_BETA");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn miller_drop_map_over_divider_and_preview_does_not_fall_through_to_unsplit_list() {
+    let root = std::env::temp_dir().join(format!("oe-miller-drop-divider-{}", std::process::id()));
+    let alpha = root.join("Alpha");
+    let phantom = alpha.join("PhantomDir");
+    let dest_src = root.join("Src");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&phantom).unwrap();
+    std::fs::create_dir_all(&dest_src).unwrap();
+    let alpha_file = alpha.join("leaf.txt");
+    let src_file = dest_src.join("carry.txt");
+    std::fs::write(&alpha_file, b"leaf").unwrap();
+    std::fs::write(&src_file, b"carry").unwrap();
+
+    let mut s = init();
+    s.settings.pane_layout = settings::PaneLayout::Two;
+    s.show_tree = [false; MAX_PANES];
+    s.panes[0] = Pane::new(Location::Local(root.clone()));
+    s.panes[0].load_now(&s.mock, false);
+    s.panes[1] = Pane::new(Location::Local(dest_src.clone()));
+    s.panes[1].load_now(&s.mock, false);
+
+    // Seed stale pre-split unsplit list geometry covering the entire pane 0 rect so a ghost
+    // fallthrough would hit `PhantomDir` at row 0.
+    let pane0_rect = [0.0, 100.0, 800.0, 400.0];
+    s.pane_rects[0] = pane0_rect;
+    s.views[0].rect = pane0_rect;
+    s.views[0].flow.set(crate::lasso::Flow { step: [0.0, 22.0], item: [0.0, 22.0], ..Default::default() });
+    s.edges[0].list.set_rect_for_test(pane0_rect);
+    s.pane_rects[1] = [800.0, 100.0, 400.0, 400.0];
+
+    let mut tx = Tx::default();
+    assert!(miller::open_side_column_from_unsplit(&mut s, &mut tx, 0, "Alpha"));
+    // Focus col 1 (`Alpha`) and select `leaf.txt` — col 1 still fills the remaining width with no resize.
+    miller::click_row(&mut s, &mut tx, 0, 1, "leaf.txt", false, false);
+
+    let map = drop_map(&s, 1, &["carry.txt".into()]);
+    // Pointer over the 5pt divider between col 0 (`0..220`) and col 1 (`225..`) at row 0 y=110.
+    assert_eq!(
+        map.at((222.0, 110.0), false),
+        Landing::Into { pane: 0, to: Location::Local(alpha.clone()), moves: false },
+        "drop over Miller divider must land on active pane folder, never ghost unsplit list"
+    );
+    // Pointer over empty space below rows in col 1 (`x = 750`, `y = 300`) lands in Alpha.
+    assert_eq!(
+        map.at((750.0, 300.0), false),
+        Landing::Into { pane: 0, to: Location::Local(alpha.clone()), moves: false },
+        "drop over full-fill Miller column must land on that column's folder"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
 }

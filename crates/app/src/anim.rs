@@ -36,6 +36,124 @@ pub const WIGGLE_PERIOD: f64 = 0.360;
 /// How long the wiggle runs after a pick-up: three swings past the longest start delay. It
 /// then rests, so a copy left picked up doesn't keep the window redrawing.
 pub const WIGGLE_TOTAL: f64 = 3.0 * WIGGLE_PERIOD + 0.120;
+/// SharedAxis transition duration for Miller columns (260 ms, matching Explorer GPU mod).
+pub const MILLER_TRANSITION_SECS: f32 = 0.26;
+/// Slightly quicker exit curve for closing Miller columns (220 ms).
+pub const MILLER_EXIT_SECS: f32 = 0.22;
+/// Inline Details folder expand/collapse glide duration (180 ms, Material 3 Emphasized).
+pub const EXPAND_ANIM_SECS: f64 = 0.180;
+
+/// 37-stop monotonic piecewise approximation of the 2-segment Material 3 Emphasized cubic Bézier
+/// (`M 0,0 C 0.05,0, 0.133333,0.06, 0.166666,0.4 C 0.208333,0.82, 0.25,1, 1,1`) for Rune's
+/// native 240 Hz GPU compositor (`Easing::Piecewise`).
+pub const M3_EMPHASIZED_STOPS: [[f32; 2]; 37] = [
+    [0.000000, 0.000000],
+    [0.020000, 0.003194],
+    [0.040000, 0.013001],
+    [0.060000, 0.030212],
+    [0.080000, 0.056254],
+    [0.100000, 0.093480],
+    [0.120000, 0.145953],
+    [0.140000, 0.221619],
+    [0.155000, 0.304506],
+    [0.166666, 0.400000],
+    [0.180000, 0.519818],
+    [0.195000, 0.612463],
+    [0.210000, 0.674490],
+    [0.225000, 0.719313],
+    [0.240000, 0.753776],
+    [0.260000, 0.789538],
+    [0.280000, 0.817622],
+    [0.300000, 0.840469],
+    [0.325000, 0.863811],
+    [0.350000, 0.882935],
+    [0.380000, 0.901805],
+    [0.410000, 0.917338],
+    [0.440000, 0.930316],
+    [0.480000, 0.944555],
+    [0.520000, 0.956075],
+    [0.560000, 0.965473],
+    [0.600000, 0.973172],
+    [0.650000, 0.980870],
+    [0.700000, 0.986838],
+    [0.750000, 0.991400],
+    [0.800000, 0.994801],
+    [0.850000, 0.997228],
+    [0.900000, 0.998829],
+    [0.940000, 0.999594],
+    [0.970000, 0.999901],
+    [0.990000, 0.999989],
+    [1.000000, 1.000000],
+];
+
+/// Material 3 Emphasized proportional GPU compositor curve (`Blend::Proportional`, `Velocity::Zero`,
+/// zero overshoot on mid-flight reversals).
+pub fn m3_emphasized_anim(duration: f32) -> Anim {
+    Curve::tween_proportional(duration, Easing::Piecewise(&M3_EMPHASIZED_STOPS))
+}
+
+/// [`m3_emphasized_anim`] when `enabled`, else [`Anim::INSTANT`].
+pub fn m3_emphasized_anim_if(enabled: bool, duration: f32) -> Anim {
+    if enabled { m3_emphasized_anim(duration) } else { Anim::INSTANT }
+}
+
+/// Non-overlapping Material 3 SharedAxis GPU compositor transition (`dx`, `dy` points of travel,
+/// zero springs). Outgoing fades `1 -> 0` over the first 35% of exit (`p: 1.0 -> 0.65`) and
+/// incoming fades `0 -> 1` over the final 65% of entry (`p: 0.35 -> 1.0`).
+pub fn shared_axis_transition(dx: f32, dy: f32) -> rune::Transition {
+    rune::Transition {
+        insertion: rune::Effect {
+            opacity: 0.0,
+            offset: rune::Vec2::new(dx, dy),
+            offset_fraction: rune::Vec2::ZERO,
+            opacity_window: (0.35, 1.0),
+            ..rune::Effect::IDENTITY
+        },
+        removal: rune::Effect {
+            opacity: 0.0,
+            offset: rune::Vec2::new(-dx, -dy),
+            offset_fraction: rune::Vec2::ZERO,
+            opacity_window: (0.65, 1.0),
+            ..rune::Effect::IDENTITY
+        },
+        pop_layout: true,
+        springs: rune::SpringPair::NONE,
+    }
+}
+
+#[inline]
+fn cubic_bezier_1d(u: f32, p0: f32, p1: f32, p2: f32, p3: f32) -> f32 {
+    let iu = 1.0 - u;
+    iu * iu * iu * p0 + 3.0 * iu * iu * u * p1 + 3.0 * iu * u * u * p2 + u * u * u * p3
+}
+
+/// Exact 2-segment Material 3 Emphasized cubic Bézier solver
+/// (`M 0,0 C 0.05,0, 0.133333,0.06, 0.166666,0.4 C 0.208333,0.82, 0.25,1, 1,1`)
+/// using 24-step bisection on `x(u) = t`.
+pub fn m3_emphasized(t: f32) -> f32 {
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let (xs, ys) = if t < 0.166666 {
+        ([0.0_f32, 0.05, 0.133333, 0.166666], [0.0_f32, 0.0, 0.06, 0.4])
+    } else {
+        ([0.166666_f32, 0.208333, 0.25, 1.0], [0.4_f32, 0.82, 1.0, 1.0])
+    };
+    let mut lo = 0.0_f32;
+    let mut hi = 1.0_f32;
+    for _ in 0..24 {
+        let mid = 0.5 * (lo + hi);
+        if cubic_bezier_1d(mid, xs[0], xs[1], xs[2], xs[3]) < t {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    cubic_bezier_1d(0.5 * (lo + hi), ys[0], ys[1], ys[2], ys[3]).clamp(0.0, 1.0)
+}
 
 /// Standard cubic ease-out: `1 - (1 - t)^3`.
 #[inline]
@@ -45,9 +163,14 @@ pub fn ease_out_cubic(t: f32) -> f32 {
     1.0 - inv * inv * inv
 }
 
+/// Ease-out cubic compositor tween (`(0.215, 0.61, 0.355, 1.0)`), zero spring.
+pub fn ease_out_curve(secs: f32) -> Anim {
+    Anim::new(Curve::tween(secs, Easing::cubic(0.215, 0.61, 0.355, 1.0)))
+}
+
 /// 80 ms ease-out cubic curve for the gliding hover highlight and hover fades.
 pub fn hover_curve() -> Anim {
-    Anim::new(Curve::tween(HOVER_DURATION, Easing::cubic(0.215, 0.61, 0.355, 1.0)))
+    ease_out_curve(HOVER_DURATION)
 }
 
 /// Crisp, non-bouncy spring for selection highlights and tree chevron rotation.
@@ -370,6 +493,144 @@ impl RowReorder {
     }
 }
 
+/// Deterministic scalar tween evaluated on the Material 3 Emphasized curve (zero spring).
+#[derive(Clone, Copy, Debug)]
+pub struct ScalarTween {
+    pub from: f32,
+    pub to: f32,
+    pub started_at: f64,
+    pub duration: f64,
+}
+
+impl ScalarTween {
+    pub fn new(from: f32, to: f32, started_at: f64, duration: f64) -> Self {
+        Self { from, to, started_at, duration: duration.max(1e-6) }
+    }
+
+    #[inline]
+    pub fn progress(&self, now: f64) -> f32 {
+        let t = ((now - self.started_at).max(0.0) / self.duration).clamp(0.0, 1.0) as f32;
+        m3_emphasized(t)
+    }
+
+    #[inline]
+    pub fn value(&self, now: f64) -> f32 {
+        if self.done(now) || (self.to - self.from).abs() < 0.05 {
+            self.to
+        } else {
+            self.from + (self.to - self.from) * self.progress(now)
+        }
+    }
+
+    #[inline]
+    pub fn done(&self, now: f64) -> bool {
+        (self.to - self.from).abs() < 0.05 || (now - self.started_at) >= self.duration
+    }
+}
+
+/// Native-refresh horizontal scroll tween for Miller columns (cancelled on manual scroll).
+#[derive(Clone, Copy, Debug)]
+pub struct ScrollTween {
+    pub tween: ScalarTween,
+    pub last_applied_x: Option<f32>,
+}
+
+impl ScrollTween {
+    pub fn new(from_x: f32, to_x: f32, now: f64, duration: f64) -> Self {
+        Self {
+            tween: ScalarTween::new(from_x, to_x, now, duration),
+            last_applied_x: None,
+        }
+    }
+}
+
+/// Native-refresh glide for Details inline folder expansion & collapse (180 ms M3 Emphasized).
+#[derive(Clone, Debug, Default)]
+pub struct ExpandAnim {
+    child_start: usize,
+    child_end: usize,
+    below_shift: f32,
+    started: f64,
+    progress: f32,
+    active: bool,
+}
+
+impl ExpandAnim {
+    /// Starts an expand reveal for rows `[child_start..child_end)` and shifts rows at `>= child_end`.
+    pub fn start_expand(&mut self, child_start: usize, child_end: usize, row_h: f32, now: f64) {
+        let inserted = child_end.saturating_sub(child_start);
+        if inserted == 0 {
+            self.clear();
+            return;
+        }
+        self.child_start = child_start;
+        self.child_end = child_end;
+        self.below_shift = -(inserted as f32 * row_h).min(30.0);
+        self.started = now;
+        self.progress = 0.0;
+        self.active = true;
+    }
+
+    /// Starts a collapse glide shifting rows at `>= after_parent` upward from `+shift -> 0`.
+    pub fn start_collapse(&mut self, after_parent: usize, removed: usize, row_h: f32, now: f64) {
+        if removed == 0 {
+            self.clear();
+            return;
+        }
+        self.child_start = after_parent;
+        self.child_end = after_parent;
+        self.below_shift = (removed as f32 * row_h).min(30.0);
+        self.started = now;
+        self.progress = 0.0;
+        self.active = true;
+    }
+
+    pub fn clear(&mut self) {
+        self.active = false;
+        self.progress = 1.0;
+    }
+
+    pub fn tick(&mut self, now: f64) -> bool {
+        if !self.active {
+            return false;
+        }
+        let t = ((now - self.started).max(0.0) / EXPAND_ANIM_SECS).clamp(0.0, 1.0) as f32;
+        self.progress = m3_emphasized(t);
+        if t >= 1.0 {
+            self.active = false;
+            self.progress = 1.0;
+        }
+        true
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Key for `virtual_rows_version` so virtualized rows repaint cleanly each animation frame.
+    #[inline]
+    pub fn version_key(&self) -> u32 {
+        if self.active { self.progress.to_bits() | 1 } else { 0 }
+    }
+
+    /// Returns `(offset_y, opacity_mul)` for flat Details row `row_idx`.
+    #[inline]
+    pub fn row_transform(&self, row_idx: usize) -> (f32, f32) {
+        if !self.active {
+            return (0.0, 1.0);
+        }
+        let rem = 1.0 - self.progress;
+        if row_idx >= self.child_start && row_idx < self.child_end {
+            (-14.0 * rem, self.progress)
+        } else if row_idx >= self.child_end {
+            (self.below_shift * rem, 1.0)
+        } else {
+            (0.0, 1.0)
+        }
+    }
+}
+
 /// Active header column drag-to-reorder state.
 #[derive(Clone, Copy, Debug)]
 pub struct ColDrag {
@@ -391,6 +652,73 @@ mod tests {
         assert_eq!(ease_out_cubic(1.0), 1.0);
         let mid = ease_out_cubic(0.5);
         assert!(mid > 0.5 && mid < 1.0);
+    }
+
+    #[test]
+    fn m3_emphasized_endpoints_knee_and_strict_monotonicity() {
+        assert_eq!(m3_emphasized(0.0), 0.0);
+        assert_eq!(m3_emphasized(1.0), 1.0);
+        assert!((m3_emphasized(0.166666) - 0.4).abs() < 1e-3, "knee at 0.166666 should be ~0.4");
+        let mut prev = 0.0_f32;
+        for i in 1..=100 {
+            let t = i as f32 / 100.0;
+            let y = m3_emphasized(t);
+            assert!(y > prev, "strictly monotonic at t={t}: {y} <= {prev}");
+            prev = y;
+        }
+    }
+
+    #[test]
+    fn m3_emphasized_stops_and_shared_axis_transition_contract() {
+        assert_eq!(M3_EMPHASIZED_STOPS.len(), 37);
+        assert_eq!(M3_EMPHASIZED_STOPS[0], [0.0, 0.0]);
+        assert_eq!(M3_EMPHASIZED_STOPS[M3_EMPHASIZED_STOPS.len() - 1], [1.0, 1.0]);
+        for i in 1..M3_EMPHASIZED_STOPS.len() {
+            let [px, py] = M3_EMPHASIZED_STOPS[i - 1];
+            let [x, y] = M3_EMPHASIZED_STOPS[i];
+            assert!(x > px, "x must be strictly increasing at stop {i}: {x} <= {px}");
+            assert!(y > py, "y must be strictly increasing at stop {i}: {y} <= {py}");
+            let exact = m3_emphasized(x);
+            assert!((y - exact).abs() < 1e-3, "stop {i} ({x}, {y}) drifted from exact {exact}");
+        }
+
+        assert_eq!(m3_emphasized_anim_if(false, MILLER_TRANSITION_SECS), Anim::INSTANT);
+        assert_ne!(m3_emphasized_anim_if(true, MILLER_TRANSITION_SECS), Anim::INSTANT);
+
+        let tr = shared_axis_transition(30.0, -12.0);
+        assert_eq!(tr.insertion.opacity, 0.0);
+        assert_eq!(tr.insertion.offset, rune::Vec2::new(30.0, -12.0));
+        assert_eq!(tr.insertion.offset_fraction, rune::Vec2::ZERO);
+        assert_eq!(tr.insertion.opacity_window, (0.35, 1.0));
+        assert_eq!(tr.removal.opacity, 0.0);
+        assert_eq!(tr.removal.offset, rune::Vec2::new(-30.0, 12.0));
+        assert_eq!(tr.removal.offset_fraction, rune::Vec2::ZERO);
+        assert_eq!(tr.removal.opacity_window, (0.65, 1.0));
+        assert!(tr.pop_layout);
+        assert_eq!(tr.springs, rune::SpringPair::NONE);
+    }
+
+    #[test]
+    fn expand_anim_progresses_and_settles() {
+        let mut ea = ExpandAnim::default();
+        ea.start_expand(2, 5, 22.0, 1.0);
+        assert!(ea.is_active());
+        assert_ne!(ea.version_key(), 0);
+        let (dy0, op0) = ea.row_transform(3);
+        assert!((dy0 - (-14.0)).abs() < 1e-3);
+        assert_eq!(op0, 0.0);
+        let (below0, bop0) = ea.row_transform(5);
+        assert!((below0 - (-30.0)).abs() < 1e-3);
+        assert_eq!(bop0, 1.0);
+        assert!(ea.tick(1.09));
+        let (dym, opm) = ea.row_transform(3);
+        assert!(dym > -14.0 && dym < 0.0);
+        assert!(opm > 0.0 && opm < 1.0);
+        assert!(ea.tick(1.20));
+        assert!(!ea.is_active());
+        assert_eq!(ea.version_key(), 0);
+        assert_eq!(ea.row_transform(3), (0.0, 1.0));
+        assert_eq!(ea.row_transform(5), (0.0, 1.0));
     }
 
     #[test]

@@ -127,6 +127,7 @@ acts! {
         RemoveRecentFile,
         ClearRecentFiles,
         OpenInNewTab,
+        OpenInSideColumn,
         Duplicate,
         OpenInTerminal,
         RevealInOs,
@@ -183,6 +184,7 @@ impl Act {
             Act::RemoveRecentFile => t!("actions.remove_from_recent"),
             Act::ClearRecentFiles => t!("actions.clear_recent"),
             Act::OpenInNewTab => t!("actions.open_in_new_tab"),
+            Act::OpenInSideColumn => t!("actions.open_in_side_column"),
             Act::Duplicate => t!("actions.duplicate"),
             Act::OpenInTerminal => t!("actions.open_in_terminal"),
             Act::RevealInOs => t!("actions.reveal_in_os"),
@@ -217,8 +219,12 @@ pub enum AccountTarget {
 pub enum Dialog {
     /// `loc` is the folder the items are in: the pane's, or a tree folder's parent.
     Delete { pane: usize, loc: Location, items: Vec<Entry> },
+    /// Delete confirmation spanning multiple expanded parent folders in Details view.
+    DeleteMulti { pane: usize, groups: Vec<(Location, Vec<Entry>)> },
     /// Excluir permanentemente, from Lixeira.
     Purge { loc: Location, items: Vec<Entry> },
+    /// Permanent delete confirmation spanning multiple expanded parent folders in Details view.
+    PurgeMulti { groups: Vec<(Location, Vec<Entry>)> },
     /// Esvaziar lixeira of an account.
     EmptyTrash { email: String },
     /// Remover conta / servidor da Central de Contas.
@@ -398,6 +404,103 @@ pub fn quit_anyway(s: &mut State, tx: &mut Tx) {
 pub fn selected(s: &State, p: usize) -> Vec<Entry> {
     let pane = &s.panes[p];
     pane.entries.iter().filter(|e| pane.selected.contains(&e.id)).cloned().collect()
+}
+
+/// Selected items grouped by their parent [`Location`].
+/// In expanded Details view, delegates to [`crate::expand::selected_groups`]; otherwise returns a
+/// single `(pane.loc, selected)` group (which already reflects the active column in Miller mode).
+pub(crate) fn selected_groups(s: &State, p: usize) -> Vec<(Location, Vec<Entry>)> {
+    let pane = &s.panes[p];
+    if !pane.is_miller_split()
+        && pane.shown_mode() == crate::model::ViewMode::Details
+        && s.settings.expandable_folders
+        && pane.expand.has_expanded()
+    {
+        return crate::expand::selected_groups(pane);
+    }
+    let items = selected(s, p);
+    if items.is_empty() {
+        Vec::new()
+    } else {
+        vec![(pane.loc.clone(), items)]
+    }
+}
+
+/// Selected items paired with their row key and parent [`Location`].
+pub(crate) fn selected_with_keys(s: &State, p: usize) -> Vec<(String, Location, Entry)> {
+    let pane = &s.panes[p];
+    if !pane.is_miller_split()
+        && pane.shown_mode() == crate::model::ViewMode::Details
+        && s.settings.expandable_folders
+        && pane.expand.has_expanded()
+        && !pane.expand.rows.is_empty()
+    {
+        return pane
+            .expand
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                crate::expand::VisibleRow::Item { key, parent_loc, entry, .. }
+                    if pane.selected.contains(key) =>
+                {
+                    Some((key.clone(), parent_loc.clone(), entry.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+    }
+    pane.entries
+        .iter()
+        .filter(|e| pane.selected.contains(&e.id))
+        .map(|e| (e.id.clone(), pane.loc.clone(), e.clone()))
+        .collect()
+}
+
+/// Resolves the selection when an action requires all selected items to share one parent folder.
+/// Returns `Ok(None)` when nothing is selected, `Ok(Some((loc, items)))` for a single parent, or
+/// `Err(())` when items span multiple folders.
+pub(crate) fn selected_single_group(s: &State, p: usize) -> Result<Option<(Location, Vec<Entry>)>, ()> {
+    let mut groups = selected_groups(s, p);
+    match groups.len() {
+        0 => Ok(None),
+        1 => Ok(groups.pop()),
+        _ => Err(()),
+    }
+}
+
+/// Expands the single selected folder row in Details view when inline expansion is enabled.
+pub fn expand_selected(s: &mut State, p: usize, tx: &mut Tx) {
+    if !s.settings.expandable_folders
+        || s.panes[p].is_miller_split()
+        || s.panes[p].shown_mode() != crate::model::ViewMode::Details
+    {
+        return;
+    }
+    if s.panes[p].expand.rows.is_empty() && !s.panes[p].entries.is_empty() {
+        crate::expand::rebuild_pane(s, p);
+    }
+    let items = selected_with_keys(s, p);
+    if let [(key, _, entry)] = items.as_slice()
+        && entry.is_dir
+    {
+        crate::expand::expand_node(s, tx, p, key);
+    }
+}
+
+/// Collapses the single selected folder row in Details view when inline expansion is enabled.
+pub fn collapse_selected(s: &mut State, p: usize) {
+    if !s.settings.expandable_folders
+        || s.panes[p].is_miller_split()
+        || s.panes[p].shown_mode() != crate::model::ViewMode::Details
+    {
+        return;
+    }
+    let items = selected_with_keys(s, p);
+    if let [(key, _, entry)] = items.as_slice()
+        && entry.is_dir
+    {
+        crate::expand::collapse_node(s, p, key);
+    }
 }
 
 pub fn confirm_remove_account(s: &mut State) {

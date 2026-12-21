@@ -12,7 +12,7 @@ use openexplorer_remote::Server;
 use rune::{El, Tx};
 use rune_kit::{Button, ButtonVariant, Kit};
 
-use crate::actions::{Dialog, selected};
+use crate::actions::{Dialog, selected_single_group};
 use crate::model::{Entry, Location};
 use crate::servers::{folder, path_of};
 use crate::undo::{self, Step};
@@ -328,9 +328,11 @@ pub fn purge(s: &mut State, loc: &Location, items: Vec<Entry>, gone: crate::encr
 /// Restaurar in the Rubbish Bin: each item goes back to the folder it was in (or Cloud Drive's
 /// top when that's gone).
 pub fn restore(s: &mut State, p: usize) {
-    let loc = s.panes[p].loc.clone();
-    let items = selected(s, p);
+    let Ok(Some((loc, items))) = selected_single_group(s, p) else { return };
     let (Some((server, _)), false) = (at(&loc), items.is_empty()) else { return };
+    if !in_bin(&loc) {
+        return;
+    }
     let server = server.clone();
     let reload = panes_on(s, &server.id);
     let n = items.len();
@@ -377,20 +379,21 @@ pub struct MakeLink {
 }
 
 fn one_item(s: &mut State, p: usize) -> Option<(Server, String, Entry)> {
-    let loc = s.panes[p].loc.clone();
-    let items = selected(s, p);
-    let (Some((server, _)), [item]) = (at(&loc), items.as_slice()) else {
-        if items.len() > 1 {
+    let (loc, item) = match selected_single_group(s, p) {
+        Ok(Some((loc, mut items))) if items.len() == 1 => (loc, items.pop().unwrap()),
+        Ok(None) => return None,
+        _ => {
             s.status = t!("common.select_just_one_item").into();
+            return None;
         }
-        return None;
     };
+    let (server, _) = at(&loc)?;
     if in_bin(&loc) {
         s.status = t!("mega.restore_the_item_from_the").into();
         return None;
     }
-    let path = path_of(&loc, item)?;
-    Some((server.clone(), path, item.clone()))
+    let path = path_of(&loc, &item)?;
+    Some((server.clone(), path, item))
 }
 
 /// Copiar link: the item's link to the clipboard; with none yet, asks before making one.

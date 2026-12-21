@@ -93,7 +93,7 @@ pub fn list_has_keys(s: &State, p: usize, focused: Option<&str>) -> bool {
     s.renaming.is_none()
         && !s.search[p].focused
         && s.address[p].as_ref().is_none_or(|a| !a.focused)
-        && focused.is_none_or(|f| f == pane_key(p) || f.starts_with("r:"))
+        && focused.is_none_or(|f| f == pane_key(p) || f.starts_with("r:") || f.starts_with("mcol-"))
 }
 
 /// Whether focus is currently on a control inside pane `p` other than the file list or folder
@@ -104,7 +104,7 @@ pub fn pane_control_focused(s: &State, p: usize, focused: Option<&str>) -> bool 
         return true;
     }
     let Some(key) = focused else { return false };
-    key != pane_key(p) && !key.starts_with("r:") && key != crate::ui::tree_key(p)
+    key != pane_key(p) && !key.starts_with("r:") && !key.starts_with("mcol-") && key != crate::ui::tree_key(p)
 }
 
 /// How `Tab` or `Shift+Tab` inside an Explore pane should move focus.

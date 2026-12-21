@@ -160,43 +160,16 @@ pub(crate) fn dialog(s: &State, k: &Kit, window: Option<[f32; 2]>, backdrop: boo
     let Some(d) = &s.dialog else { return };
     match d {
         Dialog::Delete { loc, items, .. } => {
-            let local = loc.is_local();
-            let title = match items.as_slice() {
-                [one] => tr!("ui.delete_shown", shown = shown(&one.name)),
-                many => tn!("ui.delete_items", many.len(), number = ui_count(many.len())),
-            };
-            let where_to: Cow<str> = if local {
-                t!("ui.the_items_go_to_the").into()
-            } else if let Some(note) = crate::accounts::delete_note(s, loc) {
-                note
-            } else {
-                t!("ui.the_items_go_to_the_google_drive")
-                .into()
-            };
-            // The explanation goes in the body, where it wraps; the dialog's own description
-            // line doesn't, and would run under the close button.
-            confirm_delete(k, "delete", &title, &where_to, Some(item_list(s, k, loc, items)), t!("common.delete"), actions::delete, true, layer);
+            render_delete_dialog(s, k, std::slice::from_ref(&(loc.clone(), items.clone())), layer);
+        }
+        Dialog::DeleteMulti { groups, .. } => {
+            render_delete_dialog(s, k, groups, layer);
         }
         Dialog::Purge { loc, items, .. } => {
-            let title = match items.as_slice() {
-                [one] => tr!("ui.permanently_delete_shown", shown = shown(&one.name)),
-                many => tn!("ui.delete_items_for_good", many.len(), number = ui_count(many.len())),
-            };
-            let remote = items.iter().filter_map(|e| loc.local_path(e)).any(|path| crate::network::is_remote(&path));
-            let note: Cow<str> = if loc.is_local() && !remote && s.settings.skip_recycle_bin {
-                t!("ui.permanent_deletion_is_on_in")
-                .into()
-            } else if loc.is_local() {
-                t!("ui.theres_no_recycle_bin_here").into()
-            } else if let Some(note) = crate::accounts::purge_note(loc) {
-                note.into()
-            } else if let Location::Server { server, .. } = loc {
-                tr!("ui.servers_have_no_trash_the", name = server.name)
-                .into()
-            } else {
-                t!("ui.the_items_will_be_deleted").into()
-            };
-            confirm_delete(k, "purge", &title, &note, Some(item_list(s, k, loc, items)), t!("ui.delete_permanently"), actions::purge, false, layer);
+            render_purge_dialog(s, k, std::slice::from_ref(&(loc.clone(), items.clone())), layer);
+        }
+        Dialog::PurgeMulti { groups } => {
+            render_purge_dialog(s, k, groups, layer);
         }
         Dialog::EmptyTrash { email } if email.starts_with("mega:") => {
             let note = tr!("ui.mega_empty_bin_note", account = email.trim_start_matches("mega:"));
@@ -593,11 +566,60 @@ fn conflict_dialog(k: &Kit, prompt: &conflict::Prompt, layer: &mut Vec<El>) {
     page_dialog(k, "conflict", modal_title, 540.0, dialog_head(k, modal_title, cancel), content, foot, cancel, layer);
 }
 
+fn render_delete_dialog(s: &State, k: &Kit, groups: &[(Location, Vec<crate::model::Entry>)], layer: &mut Vec<El>) {
+    let flat: Vec<(&Location, &crate::model::Entry)> = groups
+        .iter()
+        .flat_map(|(loc, items)| items.iter().map(move |e| (loc, e)))
+        .collect();
+    let title = match flat.as_slice() {
+        [(_, one)] => tr!("ui.delete_shown", shown = shown(&one.name)),
+        many => tn!("ui.delete_items", many.len(), number = ui_count(many.len())),
+    };
+    let where_to: Cow<str> = if let Some(note) = groups.iter().find_map(|(loc, _)| crate::accounts::delete_note(s, loc)) {
+        note
+    } else if groups.first().is_some_and(|(loc, _)| loc.is_local()) {
+        t!("ui.the_items_go_to_the").into()
+    } else {
+        t!("ui.the_items_go_to_the_google_drive").into()
+    };
+    // The explanation goes in the body, where it wraps; the dialog's own description
+    // line doesn't, and would run under the close button.
+    confirm_delete(k, "delete", &title, &where_to, Some(item_list_pairs(s, k, &flat)), t!("common.delete"), actions::delete, true, layer);
+}
+
+fn render_purge_dialog(s: &State, k: &Kit, groups: &[(Location, Vec<crate::model::Entry>)], layer: &mut Vec<El>) {
+    let flat: Vec<(&Location, &crate::model::Entry)> = groups
+        .iter()
+        .flat_map(|(loc, items)| items.iter().map(move |e| (loc, e)))
+        .collect();
+    let title = match flat.as_slice() {
+        [(_, one)] => tr!("ui.permanently_delete_shown", shown = shown(&one.name)),
+        many => tn!("ui.delete_items_for_good", many.len(), number = ui_count(many.len())),
+    };
+    let any_remote = flat.iter().filter_map(|(loc, e)| loc.local_path(e)).any(|path| crate::network::is_remote(&path));
+    let any_local = groups.iter().any(|(loc, _)| loc.is_local());
+    let note: Cow<str> = if let Some(note) = groups.iter().find_map(|(loc, _)| crate::accounts::purge_note(loc)) {
+        note.into()
+    } else if any_local && !any_remote && s.settings.skip_recycle_bin {
+        t!("ui.permanent_deletion_is_on_in").into()
+    } else if any_local {
+        t!("ui.theres_no_recycle_bin_here").into()
+    } else if let Some(name) = groups.iter().find_map(|(loc, _)| match loc {
+        Location::Server { server, .. } => Some(server.name.as_str()),
+        _ => None,
+    }) {
+        tr!("ui.servers_have_no_trash_the", name = name).into()
+    } else {
+        t!("ui.the_items_will_be_deleted").into()
+    };
+    confirm_delete(k, "purge", &title, &note, Some(item_list_pairs(s, k, &flat)), t!("ui.delete_permanently"), actions::purge, false, layer);
+}
+
 /// The first few items a dialog acts on, in a card, one to a row with its size, and "e mais
 /// N itens" for the rest.
-fn item_list(s: &State, k: &Kit, loc: &Location, items: &[crate::model::Entry]) -> El {
+fn item_list_pairs(s: &State, k: &Kit, items: &[(&Location, &crate::model::Entry)]) -> El {
     let mut list = opt_card(k, "items");
-    for (i, e) in items.iter().take(4).enumerate() {
+    for (i, (loc, e)) in items.iter().take(4).enumerate() {
         if i > 0 {
             list = list.child(opt_divider(k));
         }

@@ -324,7 +324,10 @@ pub fn tab_header(s: &State, loc: &Location) -> (Option<IconKey>, &'static Icon,
 /// before switching tabs on pane `p`.
 fn reset_transient(s: &mut State, p: usize) {
     if s.renaming.as_ref().is_some_and(|(rp, _)| *rp == p) {
-        s.renaming = None;
+        crate::actions::cancel_rename(s);
+    }
+    if s.spring_load.as_ref().is_some_and(|sl| sl.pane == p) {
+        s.spring_load = None;
     }
     s.address[p] = None;
     s.search_scope_menu = None;
@@ -438,6 +441,14 @@ fn bring_in(s: &mut State, p: usize, idx: usize) {
         crate::list(s, p, false);
     } else {
         crate::adapt(s, p);
+    }
+    let mut dummy_tx = rune::Tx::default();
+    let dirty_exp = crate::expand::reload_dirty_nodes(s, &mut dummy_tx, p);
+    let dirty_mil = crate::miller::reload_dirty_cols(s, &mut dummy_tx, p);
+    if (dirty_exp || dirty_mil)
+        && let Some(w) = &s.waker
+    {
+        w();
     }
     crate::tree::follow(s, p);
 }
@@ -557,7 +568,9 @@ pub fn step_tab(s: &mut State, p: usize, by: isize) {
 pub fn close_tab(s: &mut State, p: usize, idx: usize) {
     s.active = p;
     let Some(slot) = take_tab(s, p, idx) else { return };
-    let Some(pane) = slot.pane else { return };
+    let Some(mut pane) = slot.pane else { return };
+    pane.expand.clear();
+    pane.miller.clear();
     s.closed_tabs.push(ClosedTab { loc: pane.loc, name: slot.name, at: idx });
     if s.closed_tabs.len() > CLOSED_KEPT {
         s.closed_tabs.remove(0);
@@ -744,12 +757,16 @@ pub fn close_active_tab(s: &mut State, p: usize) {
 
 /// Cleans up inactive tabs whose location or history references a removed account or server.
 pub fn purge_locations(s: &mut State, gone: impl Fn(&Location) -> bool, fallback: &Location) {
+    let show_hidden = s.settings.show_hidden;
+    let enabled = s.settings.expandable_folders;
     for p in 0..crate::layout::MAX_PANES {
         for slot in &mut s.tabs[p].items {
             if let Some(pane) = &mut slot.pane {
                 pane.back.retain(|l| !gone(l));
                 pane.forward.retain(|l| !gone(l));
-                if gone(&pane.loc) {
+                crate::expand::purge_matching_locations(pane, &gone, show_hidden, enabled);
+                let miller_root_gone = crate::miller::purge_matching_locations(pane, &gone);
+                if gone(&pane.loc) || miller_root_gone {
                     pane.go(fallback.clone());
                     if p != crate::layout::PICKER_PANE {
                         s.plugins.apply_saved_view(pane);
@@ -835,7 +852,7 @@ pub fn repoint(s: &mut State, from: &Location, to: Option<&Location>) {
             && let Some(loc) = moved(&s.panes[p].loc, from, to)
         {
             if s.renaming.as_ref().is_some_and(|(rp, _)| *rp == p) {
-                s.renaming = None;
+                crate::actions::cancel_rename(s);
             }
             s.views[p].clear_hover();
             s.panes[p].go(loc);

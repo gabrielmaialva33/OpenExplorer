@@ -454,6 +454,10 @@ pub struct Pane {
     /// Stable unique identifier for this pane/tab instance's scroll scope.
     #[cfg_attr(not(test), allow(dead_code))]
     pub scroll_scope_id: u64,
+    /// Inline expandable folder tree state for Details view.
+    pub expand: crate::expand::ExpandState,
+    /// Miller columns cascading panel state for Columns view.
+    pub miller: crate::miller::MillerState,
 }
 
 /// How a pane orders entries: folders first, as in Explorer, then by the column (`by`), ties
@@ -486,6 +490,24 @@ fn by_column(col: SortCol, a: &Entry, b: &Entry) -> Ordering {
     }
 }
 
+/// Sorts `entries` for `loc` by `sort` (folders first, then column, ties by natural name).
+pub fn sort_entries(loc: &Location, sort: (SortCol, bool), entries: &mut Vec<Entry>) {
+    let (col, asc) = sort;
+    if col == SortCol::Name && *loc == Location::Computer {
+        // The disks by letter, as Explorer has them: "AltMount (\\server) (X:)" after
+        // "Disco Local (W:)".
+        entries.sort_by(|a, b| order(asc, a, b, rune_kit::natural_cmp(&a.id, &b.id)));
+    } else if col == SortCol::Kind {
+        // The label is built once per entry rather than twice per comparison.
+        let found = loc.finds();
+        let mut keyed: Vec<(String, Entry)> = std::mem::take(entries).into_iter().map(|e| (kind_key(found, &e), e)).collect();
+        keyed.sort_by(|(ka, a), (kb, b)| order(asc, a, b, ka.cmp(kb)));
+        *entries = keyed.into_iter().map(|(_, e)| e).collect();
+    } else {
+        entries.sort_by(|a, b| order(asc, a, b, by_column(col, a, b)));
+    }
+}
+
 impl Pane {
     /// Whether this pane is currently showing a plugin's custom view for its local folder.
     pub fn has_active_plugin_view(&self) -> bool {
@@ -498,6 +520,13 @@ impl Pane {
     /// free space, as Explorer shows them; any other folder as the pane's chosen mode.
     pub fn shown_mode(&self) -> ViewMode {
         if self.loc == Location::Computer { ViewMode::Tiles } else { self.view_mode }
+    }
+
+    /// Whether side-by-side Miller columns are currently open on this pane (`cols.len() >= 2`).
+    /// Orthogonal to [`Self::view_mode`]: closing the split restores full-width rendering in
+    /// `self.view_mode`.
+    pub fn is_miller_split(&self) -> bool {
+        self.miller.is_split()
     }
 
     pub fn new(loc: Location) -> Pane {
@@ -528,6 +557,8 @@ impl Pane {
             scroll_fallback_xy: [0.0, 0.0],
             pending_scroll_restore: false,
             scroll_scope_id: NEXT_SCROLL_SCOPE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            expand: Default::default(),
+            miller: Default::default(),
         }
     }
 
@@ -556,6 +587,8 @@ impl Pane {
         self.scroll_anchors.clear();
         self.scroll_fallback_xy = [0.0, 0.0];
         self.pending_scroll_restore = false;
+        self.expand.clear();
+        self.miller.clear();
     }
 
     /// Lists a local or simulated folder in place. Drive folders, and the network's, load in the
@@ -671,20 +704,7 @@ impl Pane {
     }
 
     pub fn sort_entries(&mut self) {
-        let (col, asc) = self.sort;
-        if col == SortCol::Name && self.loc == Location::Computer {
-            // The disks by letter, as Explorer has them: "AltMount (\\server) (X:)" after
-            // "Disco Local (W:)".
-            self.entries.sort_by(|a, b| order(asc, a, b, rune_kit::natural_cmp(&a.id, &b.id)));
-        } else if col == SortCol::Kind {
-            // The label is built once per entry rather than twice per comparison.
-            let found = self.loc.finds();
-            let mut keyed: Vec<(String, Entry)> = std::mem::take(&mut self.entries).into_iter().map(|e| (kind_key(found, &e), e)).collect();
-            keyed.sort_by(|(ka, a), (kb, b)| order(asc, a, b, ka.cmp(kb)));
-            self.entries = keyed.into_iter().map(|(_, e)| e).collect();
-        } else {
-            self.entries.sort_by(|a, b| order(asc, a, b, by_column(col, a, b)));
-        }
+        sort_entries(&self.loc, self.sort, &mut self.entries);
         self.version += 1;
     }
 

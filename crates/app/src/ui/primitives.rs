@@ -395,6 +395,11 @@ pub(crate) fn opt_switch_row(
 /// The switch of an Opções row, keyed `key`: an accent track with the knob on the right when on,
 /// a grey one with it on the left when off. The rule editor's rows use it too.
 pub(crate) fn opt_switch(k: &Kit, key: String, title: &str, on: bool, toggle: impl Fn(&mut State) + 'static) -> El {
+    opt_switch_tx(k, key, title, on, move |s, _| toggle(s))
+}
+
+/// [`opt_switch`] variant whose toggle callback also receives [`Tx`].
+pub(crate) fn opt_switch_tx(k: &Kit, key: String, title: &str, on: bool, toggle: impl Fn(&mut State, &mut Tx) + 'static) -> El {
     // Custom high-contrast toggle switch so the OFF track stands out clearly on the cards in
     // both light and dark themes.
     let track_bg = if on { k.c.text_accent } else { k.alpha(k.c.text_base, if k.dark { 0.22 } else { 0.16 }) };
@@ -858,7 +863,7 @@ pub(super) fn grid_tile_artwork(
     shows_thumbs: bool,
 ) -> El {
     if shows_thumbs
-        && let Some((path, _)) = crate::thumbnails::local_thumb_target(loc, e, s.previews.heif_unavailable)
+        && let Some((path, _)) = crate::thumbnails::local_thumb_target(loc, e, s.previews.missing_codecs())
     {
         let key = crate::thumbnails::key_for(e, path, thumb_px);
         if let crate::thumbnails::ThumbLookup::Ready(art) = s.thumbs.lookup(&key) {

@@ -475,6 +475,12 @@ pub struct Settings {
     /// given any in Grid when it holds mostly pictures and videos, Details otherwise. Off by
     /// default: a pane keeps one layout everywhere.
     pub adaptive_layout: bool,
+    /// Allow inline tree expansion of folders in Details view. On by default.
+    #[serde(default = "yes")]
+    pub expandable_folders: bool,
+    /// Allow opening folders in side-by-side Miller columns (`>` button, `Alt+→`, context menu). On by default.
+    #[serde(default = "yes")]
+    pub side_columns: bool,
     /// Remove finished transfers from the queue automatically once done. Off by default; kept
     /// under `auto_clear_completed` in JSON so older settings files with `clear_completed: true`
     /// adopt the new default instead of keeping finished rows hidden.
@@ -577,6 +583,8 @@ impl Default for Settings {
             show_hidden: false,
             show_extensions: true,
             adaptive_layout: false,
+            expandable_folders: true,
+            side_columns: true,
             clear_completed: false,
             skip_recycle_bin: false,
             window: None,

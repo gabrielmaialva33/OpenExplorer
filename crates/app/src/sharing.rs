@@ -9,7 +9,7 @@ use openexplorer_i18n::{t, tr};
 use rune::{Cursor, El, Tx, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, Kit};
 
-use crate::actions::{Dialog, selected};
+use crate::actions::{Dialog, selected_single_group};
 use crate::model::{Entry, Location, Space};
 use crate::ui::{Dropdown, OptChoice, opt_card, opt_divider, opt_group};
 use crate::{Msg, State, drive_task};
@@ -72,15 +72,15 @@ pub struct LinkAnswer {
 
 /// The account and item sharing acts on: one item selected in a Drive folder.
 fn target(s: &mut State, p: usize) -> Option<(String, Entry)> {
-    let items = selected(s, p);
-    let loc = &s.panes[p].loc;
-    let [item] = items.as_slice() else {
-        if items.len() > 1 {
+    let (loc, item) = match selected_single_group(s, p) {
+        Ok(Some((loc, mut items))) if items.len() == 1 => (loc, items.pop().unwrap()),
+        Ok(None) => return None,
+        _ => {
             s.status = t!("sharing.select_just_one_item_to").into();
+            return None;
         }
-        return None;
     };
-    match loc {
+    match &loc {
         Location::Drive { email, space, path } => match space {
             Space::SharedDrives if path.is_empty() => {
                 s.status = t!("sharing.shared_drives_are_shared_on").into();
@@ -90,9 +90,12 @@ fn target(s: &mut State, p: usize) -> Option<(String, Entry)> {
                 s.status = t!("sharing.restore_the_item_from_the").into();
                 None
             }
-            _ => Some((email.clone(), item.clone())),
+            _ => Some((email.clone(), item)),
         },
-        Location::DriveSearch(_) => crate::actions::item_account(loc, item).map(|e| (e.to_string(), item.clone())),
+        Location::DriveSearch(_) => {
+            let email = crate::actions::item_account(&loc, &item).map(str::to_string);
+            email.map(|e| (e, item))
+        }
         _ => None,
     }
 }

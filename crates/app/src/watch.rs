@@ -81,6 +81,16 @@ pub fn catch_up(s: &mut State, at: f64) {
     for w in s.watch.values_mut().filter(|w| !w.busy) {
         w.next = at;
     }
+    for p in 0..crate::layout::MAX_PANES {
+        s.panes[p].expand.clear_cache();
+        s.panes[p].miller.clear_cache();
+        for slot in &mut s.tabs[p].items {
+            if let Some(pane) = &mut slot.pane {
+                pane.expand.clear_cache();
+                pane.miller.clear_cache();
+            }
+        }
+    }
 }
 
 /// Asks each account a pane shows what changed, once its time has come, and reads again the
@@ -174,6 +184,7 @@ pub fn arrived(s: &mut State, email: String, result: Result<Fetched, String>, no
     wake_in(s, EVERY);
     if resync {
         for p in 0..crate::layout::MAX_PANES {
+            let mut reloaded = false;
             if shows(&s.panes[p], &email) && tracks_changes(&s.panes[p]) {
                 if crate::transfers::has_moving_in(&s.moving, &s.panes[p].loc) {
                     let loc = s.panes[p].loc.clone();
@@ -183,7 +194,12 @@ pub fn arrived(s: &mut State, email: String, result: Result<Fetched, String>, no
                 } else {
                     crate::scroll_anchor::capture_for_refresh_with_sync(s, p, false, tx);
                     crate::load(s, p);
+                    reloaded = true;
                 }
+            }
+            crate::expand::reload_drive_changes(s, tx, p, &email, None);
+            if s.panes[p].is_miller_split() {
+                crate::miller::reload_drive_changes(s, tx, p, &email, None, reloaded);
             }
         }
     }
@@ -192,27 +208,88 @@ pub fn arrived(s: &mut State, email: String, result: Result<Fetched, String>, no
     }
     openexplorer_gdrive::log(&format!("mudanças de {email}: {} itens", changes.len()));
     for p in 0..crate::layout::MAX_PANES {
-        if !shows(&s.panes[p], &email) || !tracks_changes(&s.panes[p]) {
-            continue;
-        }
-        if s.panes[p].loading {
-            let loc = s.panes[p].loc.clone();
-            if let Some(w) = s.watch.get_mut(&email) {
-                w.redo[p] = Some(loc);
-            }
-        } else if stale(&s.panes[p], &changes, root.as_deref()) {
-            if crate::transfers::has_moving_in(&s.moving, &s.panes[p].loc) {
+        let mut reloaded_active = false;
+        if shows(&s.panes[p], &email) && tracks_changes(&s.panes[p]) {
+            if s.panes[p].loading {
                 let loc = s.panes[p].loc.clone();
                 if let Some(w) = s.watch.get_mut(&email) {
                     w.redo[p] = Some(loc);
                 }
-            } else {
-                crate::scroll_anchor::capture_for_refresh_with_sync(s, p, false, tx);
-                crate::load(s, p);
+            } else if stale(&s.panes[p], &changes, root.as_deref()) {
+                if crate::transfers::has_moving_in(&s.moving, &s.panes[p].loc) {
+                    let loc = s.panes[p].loc.clone();
+                    if let Some(w) = s.watch.get_mut(&email) {
+                        w.redo[p] = Some(loc);
+                    }
+                } else {
+                    crate::scroll_anchor::capture_for_refresh_with_sync(s, p, false, tx);
+                    crate::load(s, p);
+                    reloaded_active = true;
+                }
             }
         }
+        reload_nested_drive_changes(s, tx, p, &email, &changes, root.as_deref(), reloaded_active);
     }
     crate::tree::drive_changed(s, &email, &changes, root.as_deref());
+}
+
+fn reload_nested_drive_changes(
+    s: &mut State,
+    tx: &mut rune::Tx,
+    p: usize,
+    email: &str,
+    changes: &[Change],
+    root: Option<&str>,
+    reloaded_active: bool,
+) {
+    // Evict changed Drive folders from caches even if currently collapsed/closed.
+    s.panes[p].expand.cache.retain(|(loc, entries, _)| {
+        !(matches!(loc, Location::Drive { email: e, .. } if e == email) && loc_stale(loc, entries, changes, root))
+    });
+    s.panes[p].miller.cache.retain(|(loc, entries, _)| {
+        !(matches!(loc, Location::Drive { email: e, .. } if e == email) && loc_stale(loc, entries, changes, root))
+    });
+
+    if s.panes[p].expand.has_expanded() {
+        let stale_locs: Vec<Location> = s.panes[p]
+            .expand
+            .nodes
+            .values()
+            .filter_map(|state| match state {
+                crate::expand::ChildState::Ready { loc, entries, .. }
+                    if matches!(loc, Location::Drive { email: e, .. } if e == email)
+                        && loc_stale(loc, entries, changes, root) =>
+                {
+                    Some(loc.clone())
+                }
+                crate::expand::ChildState::Loading { loc, .. }
+                    if matches!(loc, Location::Drive { email: e, .. } if e == email)
+                        && loc_stale(loc, &[], changes, root) =>
+                {
+                    Some(loc.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        if !stale_locs.is_empty() {
+            crate::expand::reload_drive_changes(s, tx, p, email, Some(&stale_locs));
+        }
+    }
+    if s.panes[p].is_miller_split() {
+        let stale_locs: Vec<Location> = s.panes[p]
+            .miller
+            .cols
+            .iter()
+            .filter(|col| {
+                matches!(&col.loc, Location::Drive { email: e, .. } if e == email)
+                    && loc_stale(&col.loc, &col.entries, changes, root)
+            })
+            .map(|col| col.loc.clone())
+            .collect();
+        if !stale_locs.is_empty() {
+            crate::miller::reload_drive_changes(s, tx, p, email, Some(&stale_locs), reloaded_active);
+        }
+    }
 }
 
 /// Where `email`'s change log was last read up to, if it was: no later than now, so a listing
@@ -333,9 +410,13 @@ fn tracks_changes(pane: &Pane) -> bool {
 /// Whether `changes` make what `pane` shows (a place in their account's Drive) differ from a
 /// fresh listing.
 fn stale(pane: &Pane, changes: &[Change], root: Option<&str>) -> bool {
-    let Location::Drive { space, path, .. } = &pane.loc else { return false };
+    loc_stale(&pane.loc, &pane.entries, changes, root)
+}
+
+fn loc_stale(loc: &Location, entries: &[Entry], changes: &[Change], root: Option<&str>) -> bool {
+    let Location::Drive { space, path, .. } = loc else { return false };
     // Looked up by id once: a folder can hold tens of thousands, and a backlog of changes as many.
-    let shown: HashMap<&str, &Entry> = pane.entries.iter().map(|e| (e.id.as_str(), e)).collect();
+    let shown: HashMap<&str, &Entry> = entries.iter().map(|e| (e.id.as_str(), e)).collect();
     let folder = path.last().map(|(id, _)| id.as_str());
     match (space, folder) {
         (Space::SharedDrives, _) => changes.iter().any(|c| c.drive),

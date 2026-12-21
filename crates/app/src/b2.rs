@@ -15,7 +15,7 @@ use openexplorer_remote::{Protocol, Server};
 use rune::{El, ScrollSpec, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Kit};
 
-use crate::actions::{Dialog, selected};
+use crate::actions::{Dialog, selected_groups, selected_single_group};
 use crate::model::{Entry, Location};
 use crate::servers::{Address, Form, folder, path_of};
 use crate::undo::{Rec, Step};
@@ -145,6 +145,11 @@ fn sized(s: &mut State, key_id: &str) {
         fill(&mut entries, &account, &dir);
         if entries != s.panes[p].entries {
             s.panes[p].set_entries(Ok(entries));
+            if s.panes[p].is_miller_split() {
+                crate::miller::sync_root_listed(&mut s.panes[p]);
+            } else if s.panes[p].shown_mode() == crate::model::ViewMode::Details {
+                crate::expand::rebuild_pane(s, p);
+            }
         }
     }
 }
@@ -308,8 +313,19 @@ fn same(s: &mut State, pane: usize, request: u64) {
     let p = &mut s.panes[pane];
     p.loading = false;
     p.prune_selection();
+    let mut miller_redo = false;
+    if p.is_miller_split() {
+        miller_redo = crate::miller::sync_root_listed(p);
+    } else if p.shown_mode() == crate::model::ViewMode::Details {
+        crate::expand::rebuild_pane(s, pane);
+    }
     crate::drop_stale_rename(s, pane);
     crate::adapt(s, pane);
+    if miller_redo {
+        let loc = s.panes[pane].loc.clone();
+        s.panes[pane].miller.evict_cache(&loc);
+        crate::load(s, pane);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -462,6 +478,11 @@ fn polled(s: &mut State, pane: usize, request: u64, loc: Location, result: Resul
         fill(&mut shown, &account, &server.path(path));
     }
     s.panes[pane].set_entries(Ok(shown));
+    if s.panes[pane].is_miller_split() {
+        crate::miller::sync_root_listed(&mut s.panes[pane]);
+    } else if s.panes[pane].shown_mode() == crate::model::ViewMode::Details {
+        crate::expand::rebuild_pane(s, pane);
+    }
     crate::drop_stale_rename(s, pane);
 }
 
@@ -659,9 +680,15 @@ fn hide_each(paths: &[(String, bool)], hide: impl Fn(&str, bool) -> Result<i64, 
 
 /// Excluir todas as versões, from the menu: asks first.
 pub fn ask_purge(s: &mut State, p: usize, _: &mut Tx) {
-    let items = selected(s, p);
-    if !items.is_empty() && at(&s.panes[p].loc).is_some() && !items_fixed(&s.panes[p].loc) {
-        s.dialog = Some(Dialog::Purge { loc: s.panes[p].loc.clone(), items });
+    let groups = selected_groups(s, p);
+    if groups.is_empty() || !groups.iter().all(|(loc, _)| at(loc).is_some() && !items_fixed(loc)) {
+        return;
+    }
+    if groups.len() == 1 {
+        let (loc, items) = groups.into_iter().next().unwrap();
+        s.dialog = Some(Dialog::Purge { loc, items });
+    } else {
+        s.dialog = Some(Dialog::PurgeMulti { groups });
     }
 }
 
@@ -761,8 +788,14 @@ pub fn menu_bucket(s: &State, p: usize) -> Option<(Server, String)> {
     let (server, path) = at(&s.panes[p].loc)?;
     match path.first() {
         Some(bucket) => Some((server.clone(), bucket.clone())),
-        None => match selected(s, p).as_slice() {
-            [one] if one.is_dir => Some((server.clone(), one.name.clone())),
+        None => match selected_single_group(s, p) {
+            Ok(Some((loc, items))) => match at(&loc) {
+                Some((sv, pth)) if !pth.is_empty() => Some((sv.clone(), pth[0].clone())),
+                _ => match items.as_slice() {
+                    [one] if one.is_dir => Some((server.clone(), one.name.clone())),
+                    _ => None,
+                },
+            },
             _ => None,
         },
     }

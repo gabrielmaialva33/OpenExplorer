@@ -9,16 +9,17 @@ edition.workspace = true
 snap-tooling = ["rune/devtools"]
 
 [dependencies]
-# `avif`, `jxl`, `exr` and `heif`: the image preview opens AVIF, JPEG XL, OpenEXR (pure Rust)
-# and HEIF/HEIC (system libheif loaded at runtime) photos. Explicit slim feature set drops
+# `jxl` and `exr` are pure Rust; `avif` and `heif` use OS-native / runtime codecs (`ImageIO`
+# on macOS, `dav1d`/`libheif`/WIC on Windows & Linux). Explicit slim feature set drops
 # `devtools`, `headless`, `hunspell`, `spellcheck`, `jspi`, `web-browser`, `web-video`,
-# `metal-wgsl-compiler`, `wgsl-compiler`, and `embedded-mono`, while keeping `desktop-shell`,
-# `text-edit`, `retained-paint`, `partial-damage`, `svg-text`, and `native-file-dialog`.
-rune = { workspace = true, default-features = false, features = ["accessibility", "avif", "bmp", "cpu-boot", "dbus", "desktop-shell", "embedded-sans", "exr", "gif", "heif", "icc", "ico", "jpeg", "json", "jxl", "macos-media", "macos-standard-menus", "media", "metal-backend", "native-file-dialog", "partial-damage", "pdf-preview", "png", "retained-paint", "svg", "svg-raster", "svg-text", "text-edit", "wayland-csd-frame", "wayland-csd-title", "webp", "windows-media", "x11"] }
-# `syntax`, `markdown`, `mermaid` and `code-editor` without unused `studio` widgets: the release
-# notes in the update window, syntax highlighting, Markdown files (with Mermaid diagrams) in the
-# preview, and the Batch Rename PascalScript editor.
-rune-kit = { workspace = true, default-features = false, features = ["syntax", "markdown", "mermaid", "code-editor"] }
+# `metal-wgsl-compiler`, `wgsl-compiler`, and `embedded-mono`, while keeping `animated`,
+# `desktop-shell`, `layer-effects`, `uber-shaders`, `virtual-list`, `text-edit`,
+# `retained-paint`, `partial-damage`, `svg-text`, and `native-file-dialog`.
+rune = { workspace = true, default-features = false, features = ["accessibility", "animated", "avif", "bmp", "cpu-boot", "dbus", "desktop-shell", "embedded-sans", "exr", "gif", "heif", "icc", "ico", "jpeg", "json", "jxl", "layer-effects", "macos-media", "macos-standard-menus", "media", "metal-backend", "native-file-dialog", "partial-damage", "pdf-preview", "png", "retained-paint", "svg", "svg-raster", "svg-text", "text-edit", "uber-shaders", "virtual-list", "webp", "windows-media", "x11"] }
+# `syntax`, `markdown`, `mermaid`, `code-editor` and `menu` without unused `studio` widgets:
+# the release notes in the update window, syntax highlighting, Markdown files (with Mermaid
+# diagrams) in the preview, menus, and the Batch Rename PascalScript editor.
+rune-kit = { workspace = true, default-features = false, features = ["syntax", "markdown", "mermaid", "code-editor", "menu"] }
 # Plugins: sandboxed JavaScript/TypeScript scripts (`plugins.rs`).
 rune-psychoscript = { workspace = true }
 # Desktop notifications (`notify_badge.rs`).
@@ -63,8 +64,7 @@ zune-jpeg = "0.5"
 # PDFs in the preview (`preview_pdf.rs`), drawn in Rust on every platform, with the standard
 # fonts and character maps built in for PDFs that don't embed them.
 hayro = "0.9"
-# The system's fonts for Chinese, Japanese and Korean text a PDF doesn't embed fonts for: the
-# fontique Rune's text uses, with its features, so Cargo.lock gains no package.
+# System fonts for Chinese, Japanese and Korean text a PDF doesn't embed fonts for.
 fontique = { version = "0.12", default-features = false, features = ["std", "system", "fontconfig-dlopen"] }
 # Whether such a font has the characters (its cmap): the version hayro's skrifa reads fonts with.
 read-fonts = { version = "0.46.0", default-features = false, features = ["std"] }
@@ -88,8 +88,8 @@ openexplorer-seafile = { path = "../seafile", features = ["fake"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# Finder's icons (`sysicons/macos.rs`): NSWorkspace, drawn through NSBitmapImageRep. The versions
-# Rune and arboard use; UTType is for `iconForContentType`.
+# Finder's icons (`sysicons/macos.rs`): NSWorkspace, drawn through NSBitmapImageRep (matching
+# arboard's `objc2` version); UTType is for `iconForContentType`.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL", "NSGeometry", "objc2-core-foundation"] }
@@ -99,7 +99,7 @@ objc2-uniform-type-identifiers = { version = "0.3", default-features = false, fe
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_UI_Controls", "Win32_System_Registry", "Win32_NetworkManagement_WNet", "Win32_NetworkManagement_NetManagement", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_System_IO", "Win32_System_Ioctl"] }
 # COM objects for dragging Drive files out as virtual files (`dragout.rs`), plus Windows native
-# preview handlers (`win_preview.rs`); the version Rune uses.
+# preview handlers (`win_preview.rs`).
 windows-core = "0.62"
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_DirectComposition", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
 # Native per-user Windows installer (`win-install`).

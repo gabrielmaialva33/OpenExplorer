@@ -68,6 +68,11 @@ impl Watch {
         self.rect.get()[3]
     }
 
+    #[cfg(test)]
+    pub fn set_rect_for_test(&self, rect: [f32; 4]) {
+        self.rect.set(rect);
+    }
+
     /// Has the scroll viewport `scroll` report where it draws and how far it scrolled here.
     pub fn on(&self, scroll: El) -> El {
         let pos = self.pos.clone();

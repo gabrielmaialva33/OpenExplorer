@@ -214,6 +214,15 @@ pub fn has_moving_in(list: &[Moving], pane_loc: &Location) -> bool {
     list.iter().any(|m| m.is_active() && moving_matches_with(&m.from, pane_loc, pane_folder))
 }
 
+/// Whether item `id` in `loc` currently has an active move leaving it.
+pub fn is_moving_item(list: &[Moving], loc: &Location, id: &str) -> bool {
+    if list.is_empty() {
+        return false;
+    }
+    let folder = drive_folder_ref(loc);
+    list.iter().any(|m| m.id == id && m.is_active() && moving_matches_with(&m.from, loc, folder))
+}
+
 /// A row of the queue.
 pub struct Transfer {
     pub op: Op,

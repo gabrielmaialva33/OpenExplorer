@@ -28,10 +28,29 @@ fn change_settings(s: &mut State, f: impl FnOnce(&mut crate::settings::Settings)
 
 fn reload_hidden_views(s: &mut State) {
     crate::tree::refresh_hidden(s);
+    let mut dummy_tx = Tx::default();
     for p in 0..layout::MAX_PANES {
-        if matches!(s.panes[p].loc, Location::Local(_) | Location::Server { .. } | Location::Found(_)) {
+        s.panes[p].expand.clear_cache();
+        s.panes[p].miller.clear_cache();
+        for slot in &mut s.tabs[p].items {
+            if let Some(pane) = &mut slot.pane {
+                pane.expand.clear_cache();
+                pane.miller.clear_cache();
+            }
+        }
+        let reloaded = matches!(s.panes[p].loc, Location::Local(_) | Location::Server { .. } | Location::Found(_));
+        if reloaded {
             load(s, p);
         }
+        if s.panes[p].expand.has_expanded() {
+            crate::expand::reload_all_expanded(s, &mut dummy_tx, p);
+        }
+        if s.panes[p].is_miller_split() {
+            crate::miller::reload_all_cols(s, &mut dummy_tx, p, reloaded);
+        }
+    }
+    if let Some(w) = &s.waker {
+        w();
     }
 }
 

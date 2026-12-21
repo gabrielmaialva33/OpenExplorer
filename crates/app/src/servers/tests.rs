@@ -714,3 +714,41 @@ fn worker_drains_for_idle_slots_on_last_file_but_holds_turn_for_folder() {
         assert!(f2_got_turn.load(SeqCst));
     });
 }
+
+#[test]
+fn colliding_upload_keys_detects_case_folded_duplicate_basenames() {
+    let sources = vec![
+        PathBuf::from("A/report.txt"),
+        PathBuf::from("B/REPORT.txt"),
+        PathBuf::from("A/unique.txt"),
+        PathBuf::from("C/Sub"),
+        PathBuf::from("D/sub"),
+    ];
+    let colliding = super::transfers::colliding_upload_keys(&sources);
+    assert!(colliding.contains("report.txt"), "case-folded duplicate file detected");
+    assert!(colliding.contains("sub"), "case-folded duplicate folder detected");
+    assert!(!colliding.contains("unique.txt"), "unique file stays on parallel fast path");
+}
+
+#[test]
+fn free_name_avoiding_skips_numbered_basenames_reserved_by_other_sources() {
+    let sources = [
+        PathBuf::from("A/report.txt"),
+        PathBuf::from("B/report.txt"),
+        PathBuf::from("C/report (2).txt"),
+    ];
+    let reserved: std::collections::HashSet<String> = sources
+        .iter()
+        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+        .collect();
+    let mut taken: std::collections::HashSet<String> = ["report.txt".to_string()].into();
+
+    // KeepBoth for B/report.txt must skip "report (2).txt" (which C/report (2).txt will upload to).
+    let chosen = super::transfers::free_name_avoiding("report.txt", false, &taken, &reserved);
+    assert_eq!(chosen, "report (3).txt");
+    taken.insert(chosen.to_lowercase());
+
+    // C/report (2).txt is not in `taken`, so it keeps its original name cleanly.
+    let c_name = super::transfers::free_name_avoiding("report (2).txt", false, &taken, &reserved);
+    assert_eq!(c_name, "report (2).txt");
+}

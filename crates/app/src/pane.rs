@@ -219,12 +219,16 @@ pub(crate) fn disconnect(s: &mut State, email: &str) {
     s.tree.forget(email);
     s.watch.remove(email);
     s.accounts.retain(|a| a.email != email);
+    let show_hidden = s.settings.show_hidden;
+    let enabled = s.settings.expandable_folders;
     for p in 0..MAX_PANES {
         let gone = |l: &Location| matches!(l, Location::Drive { email: e, .. } if e == email);
         s.panes[p].back.retain(|l| !gone(l));
         s.panes[p].forward.retain(|l| !gone(l));
+        crate::expand::purge_matching_locations(&mut s.panes[p], gone, show_hidden, enabled);
+        let miller_root_gone = crate::miller::purge_matching_locations_live(s, p, gone);
         if !s.tabs[p].is_picker() {
-            if matches!(&s.panes[p].loc, Location::Drive { email: e, .. } if e == email) {
+            if miller_root_gone || matches!(&s.panes[p].loc, Location::Drive { email: e, .. } if e == email) {
                 switch(s, p, Location::Mock(Vec::new()));
             } else if matches!(&s.panes[p].loc, Location::DriveSearch(_)) {
                 if s.accounts.is_empty() {
@@ -234,6 +238,10 @@ pub(crate) fn disconnect(s: &mut State, email: &str) {
                 }
             }
         }
+    }
+    s.clip_extra.retain(|(l, _)| !matches!(l, Location::Drive { email: e, .. } if e == email));
+    if s.accounts.is_empty() {
+        s.clip_extra.retain(|(l, _)| !matches!(l, Location::DriveSearch(_)));
     }
     tabs::purge_locations(s, |l| matches!(l, Location::Drive { email: e, .. } if e == email), &Location::Mock(Vec::new()));
     if s.accounts.is_empty() {
@@ -328,7 +336,7 @@ pub(crate) fn set_pane_layout(s: &mut State, layout: settings::PaneLayout) {
         }
     }
     if s.renaming.as_ref().is_some_and(|(p, _)| *p >= count) {
-        s.renaming = None;
+        actions::cancel_rename(s);
     }
     if s.lasso.as_ref().is_some_and(|l| l.pane >= count) {
         s.lasso = None;
@@ -383,9 +391,24 @@ pub(crate) fn set_view_mode(s: &mut State, p: usize, mode: model::ViewMode) {
     sync_plugin_roots(s);
 }
 
-/// Pane `p` shows its items as `mode`.
+/// Pane `p` shows its items as `mode`. If side-by-side Miller columns are open, closes the split
+/// cleanly so the pane returns to full-width rendering in `mode`.
 pub(crate) fn apply_view_mode(s: &mut State, p: usize, mode: model::ViewMode) {
+    let prev = s.panes[p].view_mode;
+    if prev != mode && s.renaming.as_ref().is_some_and(|(rp, _)| *rp == p) {
+        actions::cancel_rename(s);
+    }
+    if s.panes[p].is_miller_split() {
+        crate::miller::close_split(s, p, None);
+    }
+    if prev == model::ViewMode::Details && mode != model::ViewMode::Details {
+        s.panes[p].expand.clear();
+        s.panes[p].prune_selection();
+    }
     s.panes[p].view_mode = mode;
+    if mode == model::ViewMode::Details {
+        crate::expand::rebuild_pane(s, p);
+    }
     // Page Up and Page Down move by the new layout's page at once, not the old one's until the
     // window is resized (a laid-out viewport only reports a change of its own size).
     let [_, _, w, h] = s.views[p].rect;
@@ -394,6 +417,57 @@ pub(crate) fn apply_view_mode(s: &mut State, p: usize, mode: model::ViewMode) {
     }
     if s.lasso.as_ref().is_some_and(|l| l.pane == p) {
         s.lasso = None;
+    }
+}
+
+/// Toggles inline expandable folders in Details view, persisting the preference and rebuilding
+/// every pane's visible tree rows.
+pub(crate) fn toggle_expandable_folders(s: &mut State) {
+    s.settings.expandable_folders = !s.settings.expandable_folders;
+    s.settings.save();
+    if !s.settings.expandable_folders
+        && s.renaming_key.as_deref().is_some_and(crate::expand::is_nested_key)
+    {
+        actions::cancel_rename(s);
+    }
+    for p in 0..MAX_PANES {
+        if !s.settings.expandable_folders {
+            s.panes[p].expand.clear();
+            s.panes[p].prune_selection();
+            for slot in &mut s.tabs[p].items {
+                if let Some(pane) = &mut slot.pane {
+                    pane.expand.clear();
+                    pane.prune_selection();
+                }
+            }
+        }
+        crate::expand::rebuild_pane(s, p);
+        s.panes[p].version += 1;
+    }
+}
+
+/// Toggles side-by-side Miller columns, persisting the preference and closing any open splits
+/// across all active and stashed panes when turned off.
+pub(crate) fn toggle_side_columns(s: &mut State, tx: &mut Tx) {
+    s.settings.side_columns = !s.settings.side_columns;
+    s.settings.save();
+    for p in 0..MAX_PANES {
+        if !s.settings.side_columns {
+            if s.panes[p].is_miller_split() {
+                crate::miller::close_split(s, p, Some(tx));
+            }
+            for slot in &mut s.tabs[p].items {
+                if let Some(pane) = &mut slot.pane
+                    && pane.is_miller_split()
+                {
+                    let (_, reload_root, _) = crate::miller::close_split_pane(pane);
+                    if reload_root {
+                        pane.loading = true;
+                    }
+                }
+            }
+        }
+        s.panes[p].version += 1;
     }
 }
 
@@ -462,7 +536,11 @@ pub(crate) fn adapt(s: &mut State, p: usize) {
     let mode = s.layouts.get(&key).unwrap_or_else(|| layouts::guess(&pane.entries));
     s.panes[p].adapted = Some(s.panes[p].moves);
     if s.panes[p].view_mode != mode {
-        apply_view_mode(s, p, mode);
+        if s.panes[p].is_miller_split() {
+            s.panes[p].view_mode = mode;
+        } else {
+            apply_view_mode(s, p, mode);
+        }
     }
 }
 
@@ -515,7 +593,12 @@ pub(crate) fn load(s: &mut State, p: usize) {
 /// read again.
 pub(crate) fn local_changed(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let shown = 0..s.settings.pane_layout.count();
-    if !shown.clone().any(|p| s.panes[p].folder_time.is_some()) {
+    let any_local = shown.clone().any(|p| {
+        s.panes[p].folder_time.is_some()
+            || s.panes[p].expand.has_tracked_local()
+            || (s.panes[p].is_miller_split() && s.panes[p].miller.has_tracked_local())
+    });
+    if !any_local {
         return false;
     }
     if now < s.local_check_at {
@@ -526,22 +609,25 @@ pub(crate) fn local_changed(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     tx.wake_at(s.local_check_at);
     let mut changed = false;
     for p in shown {
+        if s.tabs[p].is_picker() {
+            continue;
+        }
+        if s.panes[p].is_miller_split() {
+            changed |= crate::miller::refresh_local_if_changed(s, p);
+            continue;
+        }
         let pane = &s.panes[p];
-        let (Location::Local(dir), Some((read, time))) = (&pane.loc, &pane.folder_time) else { continue };
-        if read != dir || pane.loading || s.tabs[p].is_picker() {
-            continue;
+        if let (Location::Local(dir), Some((read, time))) = (&pane.loc, &pane.folder_time)
+            && read == dir
+            && !pane.loading
+            && model::folder_time(dir) != *time
+            && !crate::transfers::has_moving_in(&s.moving, &pane.loc)
+        {
+            scroll_anchor::capture_for_refresh(s, p, tx);
+            load(s, p);
+            changed = true;
         }
-        // Different, not newer: a folder put back from a copy can carry an older time. A folder
-        // gone reads as no time, listed once (showing the error) and then left alone.
-        if model::folder_time(dir) == *time {
-            continue;
-        }
-        if crate::transfers::has_moving_in(&s.moving, &pane.loc) {
-            continue;
-        }
-        scroll_anchor::capture_for_refresh(s, p, tx);
-        load(s, p);
-        changed = true;
+        changed |= crate::expand::refresh_local_if_changed(s, p);
     }
     changed
 }
@@ -577,7 +663,19 @@ pub(crate) fn refresh(s: &mut State, p: usize) {
     }
     dropbox::forget_shown(s, p);
     onedrive::forget_shown(s, p);
+    s.panes[p].expand.clear_cache();
+    s.panes[p].miller.clear_cache();
     load(s, p);
+    let mut dummy_tx = Tx::default();
+    if s.panes[p].expand.has_expanded() {
+        crate::expand::reload_all_expanded(s, &mut dummy_tx, p);
+    }
+    if s.panes[p].is_miller_split() {
+        crate::miller::reload_all_cols(s, &mut dummy_tx, p, true);
+    }
+    if let Some(w) = &s.waker {
+        w();
+    }
 }
 /// Starts shared-drive name discovery alongside a Drive search when not cached yet.
 fn init_shared_drives_discovery(
@@ -724,6 +822,8 @@ pub(crate) fn placed(s: &mut State, what: actions::Placed, tx: &mut Tx) {
     // The panes where what left was selected, or had the keyboard: a renamed server item
     // arrives under another id in the same pane, and keeps both.
     let mut held: Vec<(usize, bool, bool)> = Vec::new();
+    let left_info = what.left.as_ref().map(|(l, id)| (l.clone(), id.clone()));
+    let arrived_info = what.arrived.as_ref().map(|(l, e)| (l.clone(), e.clone()));
     let left_at = what.left.as_ref().map(|(loc, _)| places_showing(s, loc));
     let arrived_at = what.arrived.as_ref().map(|(loc, _)| places_showing(s, loc));
     let left_id = what.left.as_ref().map(|(_, id)| id.as_str());
@@ -750,6 +850,9 @@ pub(crate) fn placed(s: &mut State, what: actions::Placed, tx: &mut Tx) {
             pane.entries.retain(|e| e.id != id);
             pane.version += 1;
             pane.prune_selection();
+            if pane.shown_mode() == model::ViewMode::Details {
+                crate::expand::rebuild_pane(s, p);
+            }
         }
         keep_placed(s, &loc, &at, |entries| entries.retain(|e| e.id != id));
         if was_dir {
@@ -769,6 +872,9 @@ pub(crate) fn placed(s: &mut State, what: actions::Placed, tx: &mut Tx) {
                     pane.cursor = Some(entry.id.clone());
                 }
             }
+            if pane.shown_mode() == model::ViewMode::Details {
+                crate::expand::rebuild_pane(s, p);
+            }
         }
         keep_placed(s, &loc, &at, |entries| {
             entries.retain(|e| e.id != entry.id);
@@ -776,6 +882,14 @@ pub(crate) fn placed(s: &mut State, what: actions::Placed, tx: &mut Tx) {
         });
         if entry.is_dir {
             folders.push(loc);
+        }
+    }
+    let left_ref = left_info.as_ref().map(|(l, id)| (l, id.as_str()));
+    let arrived_ref = arrived_info.as_ref().map(|(l, e)| (l, e));
+    for p in 0..MAX_PANES {
+        let _ = crate::expand::apply_placed(s, p, left_ref, arrived_ref);
+        if s.panes[p].is_miller_split() {
+            let _ = crate::miller::apply_placed(s, p, left_ref, arrived_ref);
         }
     }
     for (p, anchor) in anchors {
@@ -828,12 +942,24 @@ pub(crate) fn remove_many(s: &mut State, lefts: Vec<(Location, String)>, tx: &mu
         pane.entries.retain(|e| !removed.contains(&e.id));
         pane.version += 1;
         pane.prune_selection();
+        if pane.shown_mode() == model::ViewMode::Details {
+            crate::expand::rebuild_pane(s, p);
+        }
         if let Some(a) = anchor {
             scroll_anchor::restore_sync(s, p, a, tx);
         }
     }
     for (loc, at, ids) in loc_panes {
         keep_placed(s, &loc, &at, |entries| entries.retain(|e| !ids.contains(&e.id)));
+        for id in &ids {
+            let left_ref = Some((&loc, id.as_str()));
+            for p in 0..MAX_PANES {
+                let _ = crate::expand::apply_placed(s, p, left_ref, None);
+                if s.panes[p].is_miller_split() {
+                    let _ = crate::miller::apply_placed(s, p, left_ref, None);
+                }
+            }
+        }
     }
     for loc in folders {
         tree::reread(s, &loc);
@@ -973,6 +1099,9 @@ pub(crate) fn list(s: &mut State, p: usize, fresh: bool) {
     // Every load gets a new number, so a Drive answer for a folder left since is dropped,
     // whatever the pane shows now.
     let request = s.live[p].fetch_add(1, Ordering::Relaxed) + 1;
+    if s.panes[p].is_miller_split() {
+        crate::miller::cancel_active_col_load(&mut s.panes[p]);
+    }
     s.drive_search_warnings[p].clear();
     if s.panes[p].loc == Location::Computer {
         let entries = computer_entries(s);
@@ -1135,6 +1264,11 @@ pub(crate) fn list(s: &mut State, p: usize, fresh: bool) {
         let show_hidden = s.settings.show_hidden;
         let State { panes, mock, .. } = s;
         panes[p].load_now(mock, show_hidden);
+        if s.panes[p].is_miller_split() {
+            crate::miller::sync_root_listed(&mut s.panes[p]);
+        } else if s.panes[p].shown_mode() == model::ViewMode::Details {
+            crate::expand::rebuild_pane(s, p);
+        }
         drop_stale_rename(s, p);
         adapt(s, p);
         return;
@@ -1287,7 +1421,10 @@ pub(crate) fn switch(s: &mut State, p: usize, loc: Location) {
         _ => model::DriveSearchScope::Here,
     };
     if s.renaming.as_ref().is_some_and(|(rp, _)| *rp == p) {
-        s.renaming = None;
+        actions::cancel_rename(s);
+    }
+    if s.spring_load.as_ref().is_some_and(|sl| sl.pane == p) {
+        s.spring_load = None;
     }
     // A keyboard glide or a sort's reorder from the folder left doesn't carry into the next one.
     s.kbd_sel[p].stop();
@@ -1305,12 +1442,29 @@ pub(crate) fn switch(s: &mut State, p: usize, loc: Location) {
 /// Ends a rename whose item a reload took out of pane `p` (deleted or moved by another
 /// operation): its field is gone, and the pane's keys would otherwise stay with it.
 pub(crate) fn drop_stale_rename(s: &mut State, p: usize) {
-    if let Some((rp, item)) = &s.renaming
-        && *rp == p
-        && s.panes[p].entry(&item.id).is_none()
-        && !s.panes[p].loading
+    let Some((rp, item)) = &s.renaming else {
+        return;
+    };
+    if *rp != p || s.panes[p].loading {
+        return;
+    }
+    let pane = &s.panes[p];
+    let alive = if let Some(rk) = s.renaming_key.as_deref()
+        && crate::expand::is_nested_key(rk)
     {
-        s.renaming = None;
+        pane.shown_mode() == model::ViewMode::Details
+            && pane.expand.has_expanded()
+            && pane.expand.row_by_key(rk).is_some()
+    } else if pane.is_miller_split() {
+        pane.miller
+            .cols
+            .get(pane.miller.active_col)
+            .is_some_and(|c| s.renaming_loc.as_ref().is_none_or(|rl| *rl == c.loc) && c.entry(&item.id).is_some())
+    } else {
+        s.renaming_loc.as_ref().is_none_or(|rl| *rl == pane.loc) && pane.entry(&item.id).is_some()
+    };
+    if !alive {
+        actions::cancel_rename(s);
     }
 }
 
@@ -1469,28 +1623,54 @@ pub(crate) fn browser_key_in_window(s: &mut State, key: &Key, tx: &Tx) -> bool {
 
 pub(crate) fn open(s: &mut State, p: usize, id: &str) {
     actions::remember_search(s, p);
-    let pane = &mut s.panes[p];
-    let Some(e) = pane.entry(id).cloned() else { return };
+    let expanded = s.panes[p].shown_mode() == model::ViewMode::Details
+        && s.settings.expandable_folders
+        && s.panes[p].expand.has_expanded();
+    let (parent_loc, e) = if expanded {
+        let Some(found) = s.panes[p].expand.parent_and_entry_of(&s.panes[p], id) else { return };
+        found
+    } else {
+        let pane = &s.panes[p];
+        let Some(e) = pane.entry(id).cloned() else { return };
+        (pane.loc.clone(), e)
+    };
     if !e.is_dir {
-        let loc = pane.loc.clone();
-        actions::record_recent_entry(s, &loc, &e);
-        return actions::open_file(s, p, &e);
+        actions::record_recent_entry(s, &parent_loc, &e);
+        if parent_loc == s.panes[p].loc {
+            return actions::open_file(s, p, &e);
+        }
+        let saved = std::mem::replace(&mut s.panes[p].loc, parent_loc);
+        actions::open_file(s, p, &e);
+        s.panes[p].loc = saved;
+        return;
     }
-    if actions::found_folder(&pane.loc, &e).is_some() {
+    if actions::found_folder(&parent_loc, &e).is_some() {
         return actions::open_found_folder(s, p, &e);
     }
-    let loc = folder_in(&pane.loc, &e);
+    let loc = folder_in(&parent_loc, &e);
     navigate(s, p, loc);
 }
 
 /// A middle click on item `id` of pane `p`: a folder opens in a new tab behind the one in view,
 /// as in Explorer; a file, nothing. Procurar pasta has no tabs.
 pub(crate) fn open_behind(s: &mut State, p: usize, id: &str) {
-    let Some(e) = s.panes[p].entry(id) else { return };
-    if p == PICKER_PANE || !e.is_dir {
+    if p == PICKER_PANE {
         return;
     }
-    let loc = encrypted::opened(s, folder_in(&s.panes[p].loc, e));
+    let (parent_loc, e) = if s.panes[p].shown_mode() == model::ViewMode::Details
+        && s.settings.expandable_folders
+        && s.panes[p].expand.has_expanded()
+    {
+        let Some(found) = s.panes[p].expand.parent_and_entry_of(&s.panes[p], id) else { return };
+        found
+    } else {
+        let Some(e) = s.panes[p].entry(id).cloned() else { return };
+        (s.panes[p].loc.clone(), e)
+    };
+    if !e.is_dir {
+        return;
+    }
+    let loc = encrypted::opened(s, folder_in(&parent_loc, &e));
     tabs::open_tab_behind(s, p, loc);
 }
 
@@ -1538,6 +1718,7 @@ pub(crate) fn go_up(s: &mut State, p: usize) {
         pane.selected = [id.clone()].into();
         pane.cursor = Some(id.clone());
         pane.anchor = Some(id);
+        sync_selection_after_nav(s, p);
         return;
     }
     // From the top of an encrypted folder up to the folder it's kept in, landing on it.
@@ -1547,6 +1728,7 @@ pub(crate) fn go_up(s: &mut State, p: usize) {
         pane.selected = [name.clone()].into();
         pane.cursor = Some(name.clone());
         pane.anchor = Some(name);
+        sync_selection_after_nav(s, p);
         return;
     }
     // The folder we come out of, to land on it.
@@ -1586,6 +1768,15 @@ pub(crate) fn go_up(s: &mut State, p: usize) {
         pane.selected = [id.clone()].into();
         pane.cursor = Some(id.clone());
         pane.anchor = Some(id);
+        sync_selection_after_nav(s, p);
+    }
+}
+
+fn sync_selection_after_nav(s: &mut State, p: usize) {
+    if s.panes[p].is_miller_split() {
+        crate::miller::sync_root_listed(&mut s.panes[p]);
+    } else if s.panes[p].shown_mode() == model::ViewMode::Details {
+        crate::expand::rebuild_pane(s, p);
     }
 }
 
@@ -1603,18 +1794,37 @@ pub(crate) fn click(s: &mut State, p: usize, id: &str, mods: Mods) {
     }
     s.active = p;
     s.kbd_sel[p].stop();
+    let expanded = s.panes[p].shown_mode() == model::ViewMode::Details
+        && s.settings.expandable_folders
+        && s.panes[p].expand.has_expanded();
     let pane = &mut s.panes[p];
+    pane.expand.clear_hidden_selection();
     if mods.cmd {
         if !pane.selected.remove(id) {
             pane.selected.insert(id.to_string());
         }
         pane.anchor = Some(id.to_string());
     } else if mods.shift && pane.anchor.is_some() {
-        let a = pane.anchor.as_deref().and_then(|a| pane.index_of(a));
-        let b = pane.index_of(id);
-        if let (Some(a), Some(b)) = (a, b) {
-            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-            pane.selected = pane.entries[lo..=hi].iter().map(|e| e.id.clone()).collect();
+        if expanded {
+            let a = pane.anchor.as_deref().and_then(|a| pane.expand.index_of_key(a));
+            let b = pane.expand.index_of_key(id);
+            if let (Some(a), Some(b)) = (a, b) {
+                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                pane.selected = pane.expand.rows[lo..=hi]
+                    .iter()
+                    .filter_map(|r| match r {
+                        crate::expand::VisibleRow::Item { key, .. } => Some(key.clone()),
+                        crate::expand::VisibleRow::Note { .. } => None,
+                    })
+                    .collect();
+            }
+        } else {
+            let a = pane.anchor.as_deref().and_then(|a| pane.index_of(a));
+            let b = pane.index_of(id);
+            if let (Some(a), Some(b)) = (a, b) {
+                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                pane.selected = pane.entries[lo..=hi].iter().map(|e| e.id.clone()).collect();
+            }
         }
     } else {
         pane.selected = [id.to_string()].into();
@@ -1667,9 +1877,21 @@ pub(crate) fn set_sort_exact(s: &mut State, p: usize, col: SortCol, asc: bool) {
     } else {
         (HashMap::new(), 0, 0)
     };
-    let pane = &mut s.panes[p];
-    pane.sort = (col, asc);
-    pane.sort_entries();
+    let (is_split, shown_mode) = {
+        let pane = &mut s.panes[p];
+        pane.sort = (col, asc);
+        pane.sort_entries();
+        (pane.is_miller_split(), pane.shown_mode())
+    };
+    if is_split {
+        let pane = &mut s.panes[p];
+        let sort = pane.sort;
+        pane.miller.resort_all(sort);
+        crate::miller::sync_to_pane(pane);
+    } else if shown_mode == model::ViewMode::Details {
+        crate::expand::rebuild_pane(s, p);
+    }
+    let pane = &s.panes[p];
     if animate && !old_indices.is_empty() {
         let end = vis_end.min(pane.entries.len());
         let mut deltas = HashMap::new();
