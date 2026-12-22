@@ -61,14 +61,15 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 [Files]
 Source: "{#SourceExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#LauncherExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\crates\app\assets\icon.png"; DestDir: "{app}"; Flags: ignoreversion
 
 [Registry]
 ; Put the app folder on the machine PATH so terminals find openexplorer-cli. Never delete this value on uninstall.
 Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Control\Session Manager\Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Check: NeedsAddPath(ExpandConstant('{app}'))
 
 [Icons]
-Name: "{autoprograms}\Open Explorer"; Filename: "{app}\openexplorer.exe"
-Name: "{autodesktop}\Open Explorer"; Filename: "{app}\openexplorer.exe"; Tasks: desktopicon
+Name: "{autoprograms}\Open Explorer"; Filename: "{app}\openexplorer.exe"; AppUserModelID: "io.github.openexplorer"
+Name: "{autodesktop}\Open Explorer"; Filename: "{app}\openexplorer.exe"; AppUserModelID: "io.github.openexplorer"; Tasks: desktopicon
 
 [Run]
 ; An update brings the search service, a copy of the app, up to the new version.

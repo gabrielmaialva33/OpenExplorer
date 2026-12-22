@@ -1157,6 +1157,7 @@ fn main() {
 
     let aux = windows::attach_aux_windows(&mut main_app, &initial);
     let main_handle = main_app.handle();
+    notify_badge::init(main_handle.clone());
     main_app
         .init(move || {
             let mut s = init();
@@ -1165,7 +1166,6 @@ fn main() {
             s.rule_editor_aux.win = Some(aux.rule_editor);
             s.picker_aux.win = Some(aux.picker);
             s.main_win = Some(main_handle.clone());
-            notify_badge::init(main_handle.clone());
             // The first copy's tray icon is the app's (see `NEW_WINDOW_AT`).
             s.tray = if new_window() { None } else { tray::start(main_handle.clone()) };
             // No tray came: nothing could bring a hidden window back.
