@@ -2,6 +2,7 @@
 //! syncs, and scheduled tasks.
 
 use std::collections::HashSet;
+#[cfg(any(windows, test))]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -16,6 +17,8 @@ pub const LONG_COPY_SECS: f64 = 10.0;
 
 const APP_ID: &str = "io.github.openexplorer";
 const APP_NAME: &str = "Open Explorer";
+#[cfg(any(windows, test))]
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
 /// Snapshot of active background work driving the taskbar/Dock badge and progress bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -291,10 +294,12 @@ impl Tracker {
 }
 
 /// Looks for a bundled toast icon file next to the current executable on Windows.
+#[cfg(any(windows, test))]
 fn windows_icon_near(exe_dir: &Path) -> Option<PathBuf> {
     [
         exe_dir.join("icon.png"),
         exe_dir.join("icon.ico"),
+        exe_dir.join("notification-icon.png"),
         exe_dir.join("assets").join("icon.png"),
         exe_dir.join("assets").join("icon.ico"),
     ]
@@ -302,14 +307,39 @@ fn windows_icon_near(exe_dir: &Path) -> Option<PathBuf> {
     .find(|p| p.is_file())
 }
 
+/// Ensures the embedded app PNG exists at `dir/icon.png` so Windows `IconUri` always resolves.
+#[cfg(any(windows, test))]
+fn ensure_local_icon(dir: &Path, bytes: &[u8]) -> Option<PathBuf> {
+    let dest = dir.join("icon.png");
+    if std::fs::read(&dest).ok().as_deref() == Some(bytes) {
+        return Some(dest);
+    }
+    std::fs::create_dir_all(dir).ok()?;
+    match std::fs::write(&dest, bytes) {
+        Ok(()) => Some(dest),
+        Err(_) => dest.is_file().then_some(dest),
+    }
+}
+
+/// Picks a bundled icon next to the executable, or materializes the embedded PNG into `fallback_dir`.
+#[cfg(any(windows, test))]
+fn resolve_windows_icon(exe_dir: Option<&Path>, fallback_dir: &Path, bytes: &[u8]) -> Option<PathBuf> {
+    exe_dir
+        .and_then(windows_icon_near)
+        .or_else(|| ensure_local_icon(fallback_dir, bytes))
+}
+
 fn build_identity() -> rune_notify::Identity {
-    let mut identity = rune_notify::Identity::new(APP_ID, APP_NAME).icon_name("openexplorer");
-    if cfg!(windows)
-        && let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-        && let Some(icon) = windows_icon_near(dir)
+    let identity = rune_notify::Identity::new(APP_ID, APP_NAME).icon_name("openexplorer");
+    #[cfg(windows)]
     {
-        identity = identity.icon(icon);
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf));
+        let fallback_dir = openexplorer_gdrive::local_dir();
+        if let Some(icon) = resolve_windows_icon(exe_dir.as_deref(), &fallback_dir, APP_ICON_PNG) {
+            return identity.icon(icon);
+        }
     }
     identity
 }
@@ -621,6 +651,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(windows_icon_near(&dir), None);
 
+        let notif_png = dir.join("notification-icon.png");
+        std::fs::write(&notif_png, b"notif").unwrap();
+        assert_eq!(windows_icon_near(&dir).as_deref(), Some(Path::new(&notif_png)));
+
         let ico = dir.join("icon.ico");
         std::fs::write(&ico, b"ico").unwrap();
         assert_eq!(windows_icon_near(&dir).as_deref(), Some(Path::new(&ico)));
@@ -630,5 +664,42 @@ mod tests {
         assert_eq!(windows_icon_near(&dir).as_deref(), Some(Path::new(&png)));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_windows_icon_materializes_embedded_png_when_no_bundled_icon_exists() {
+        let base = std::env::temp_dir().join(format!("oe-notify-icon-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let exe_dir = base.join("exe");
+        let fallback_dir = base.join("local");
+        let fresh_fallback = base.join("fresh");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+
+        let expected_fallback = fallback_dir.join("icon.png");
+
+        // 1. Empty exe_dir writes embedded PNG to fallback_dir/icon.png.
+        let resolved = resolve_windows_icon(Some(&exe_dir), &fallback_dir, APP_ICON_PNG);
+        assert_eq!(resolved.as_deref(), Some(expected_fallback.as_path()));
+        assert_eq!(std::fs::read(&expected_fallback).unwrap().as_slice(), APP_ICON_PNG);
+
+        // 2. Second call returns the same path and preserves exact bytes.
+        let resolved_again = resolve_windows_icon(Some(&exe_dir), &fallback_dir, APP_ICON_PNG);
+        assert_eq!(resolved_again.as_deref(), Some(expected_fallback.as_path()));
+        assert_eq!(std::fs::read(&expected_fallback).unwrap().as_slice(), APP_ICON_PNG);
+
+        // 3. Stale/wrong bytes at fallback_dir/icon.png are overwritten with APP_ICON_PNG.
+        std::fs::write(&expected_fallback, b"stale").unwrap();
+        let refreshed = resolve_windows_icon(Some(&exe_dir), &fallback_dir, APP_ICON_PNG);
+        assert_eq!(refreshed.as_deref(), Some(expected_fallback.as_path()));
+        assert_eq!(std::fs::read(&expected_fallback).unwrap().as_slice(), APP_ICON_PNG);
+
+        // 4. When exe_dir contains icon.png, it wins without creating fresh_fallback/icon.png.
+        let bundled = exe_dir.join("icon.png");
+        std::fs::write(&bundled, b"bundled").unwrap();
+        let from_exe = resolve_windows_icon(Some(&exe_dir), &fresh_fallback, APP_ICON_PNG);
+        assert_eq!(from_exe.as_deref(), Some(bundled.as_path()));
+        assert!(!fresh_fallback.join("icon.png").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
