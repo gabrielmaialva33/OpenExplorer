@@ -2,6 +2,34 @@
 
 [Português](CHANGELOG.pt-BR.md)
 
+## 1.0.0-rc.3 - 2026-12-22
+
+Open Explorer 1.0.0-rc.3 adds expandable folders in Details view and on-demand Side columns, a redesigned navigation sidebar with drag-to-reorder and a floating Customize sidebar panel, live Windows 11 translucent backgrounds without restarting, and smoother scrolling and animations.
+
+### Expandable folders and Side columns
+
+- Expand and collapse folders inline in Details view using the folder arrows, clickable indent lines, or the `Right` and `Left` arrow keys, including selection across multiple folders, drag and drop, cloud and server folders, and encrypted folder unlock (controlled by Expandable folders in the Layout panel).
+- Open any folder into an adjacent column from Details, List, Cards or Grid via the `>` button on the right edge of a folder, Open in side column in the right-click menu, or `Alt+Right` (controlled by Side columns in the Layout panel). Drag dividers to resize a column (`Alt`-drag to resize all columns, double-click to auto-fit) and press `Esc` or `Left` to close back to the main list.
+
+### Navigation sidebar
+
+- The left sidebar now organizes pinned and quick-access folders under Places, local drives under Storage, and cloud accounts and servers in a collapsible Clouds & Servers section above This PC and Network, with Recent files collapsed by default and smooth expand and collapse animations.
+- Reorder items in Places and sidebar sections directly by dragging them on the sidebar (`Esc` cancels), or open the new floating, draggable Customize sidebar panel to show, hide and reorder sections, toggle Local drive space bars, Cloud account space bars and Group cloud accounts independently, or click Reset to default without blocking the sidebar.
+
+### Appearance, speed and transfers
+
+- Turning on Windows 11 translucent background (Mica, Mica Alt or Acrylic) in Options › Experimental now applies immediately without restarting Open Explorer, matching the active Light or Dark theme and keeping taskbar progress intact.
+- List zoom, keyboard selection, sort reordering, lasso fade and edge autoscroll now run at your monitor's native refresh rate (such as 144 Hz or 240 Hz), and updated graphics and scrolling engines bring smoother GPU-accelerated scrolling across previews, sidebars and file lists, lower CPU and GPU memory use while idle or minimized, and crisp vector window bars and Back/Forward side mouse buttons on Linux (Wayland).
+- Queued transfers now run in first-in, first-out order per operation type, keeping moving items dimmed in place until their batch finishes so rows stay steady under the cursor while moving files.
+- When a Windows or Linux system lacks an AVIF codec, Open Explorer remembers that for the session and falls back cleanly (using Windows thumbnails for local files) instead of showing read errors or repeatedly downloading cloud AVIF files.
+
+### Fixes
+
+- Dragging cloud items between panes inside Open Explorer on Windows could freeze the interface. Dragging between panes now completes smoothly without freezing.
+- Moving items out of Google Drive search results (or trashed subfolders) caused the list to reload and flash. Search results now stay steady after moves.
+- In Details view, the gliding hover highlight could stay stuck or slide from an old row after switching folders or tabs, starting a lasso selection, or shrinking the list. It now clears cleanly and snaps to the hovered row on re-entry.
+- Tooltips could stay visible after clicking a control, and on macOS `Ctrl+Tab` / `Ctrl+Shift+Tab`, window live resizing, and Save As file extensions could misbehave. Tooltips now dismiss on click and those macOS interactions work cleanly.
+
 ## 1.0.0-rc.2 - 2026-12-16
 
 Open Explorer 1.0.0-rc.2 adds native Seafile support, a customizable context menu with Pinned folders, Recent files and archive actions, image rotation and zoom in previews and comparisons, and a faster, smaller engine.

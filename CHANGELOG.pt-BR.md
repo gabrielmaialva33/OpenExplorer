@@ -2,6 +2,34 @@
 
 [English](CHANGELOG.md)
 
+## 1.0.0-rc.3 - 2026-12-22
+
+O Open Explorer 1.0.0-rc.3 traz pastas expansíveis no modo Detalhes e Colunas laterais sob demanda, uma barra lateral de navegação redesenhada com reordenação por arrastar e painel flutuante Personalizar barra lateral, fundo translúcido do Windows 11 sem precisar reiniciar, além de rolagem e animações mais fluidas.
+
+### Pastas expansíveis e Colunas laterais
+
+- Expanda e recolha pastas direto dentro da lista no modo Detalhes usando as setas das pastas, as linhas verticais de recuo clicáveis ou as teclas `Direita` e `Esquerda`, com suporte a seleção entre várias pastas, arrastar e soltar, pastas em nuvens ou servidores e desbloqueio de pastas criptografadas (controlado por Pastas expansíveis no painel Layout).
+- Abra qualquer pasta em uma coluna ao lado a partir de Detalhes, Lista, Cartões ou Grade pelo botão `>` na borda direita da pasta, por Abrir em coluna ao lado no menu de contexto ou por `Alt+Direita` (controlado por Colunas laterais no painel Layout). Arraste as divisórias para redimensionar uma coluna (`Alt`+arrastar para redimensionar todas, clique duplo para ajustar automaticamente) e aperte `Esc` ou `Esquerda` para voltar à lista principal.
+
+### Barra lateral de navegação
+
+- A barra lateral esquerda agora organiza pastas fixadas e de acesso rápido em Locais, discos locais em Armazenamento e contas na nuvem e servidores em uma seção recolhível Nuvens e Servidores acima de Este Computador e Rede, com Arquivos recentes recolhido por padrão e animações suaves ao abrir e fechar grupos.
+- Reordene itens de Locais e seções da barra lateral arrastando-os diretamente na própria barra (`Esc` cancela), ou abra o novo painel flutuante e arrastável Personalizar barra lateral para mostrar, ocultar e reordenar seções, ligar ou desligar separadamente Barras de espaço nos discos locais, Barras de espaço nas contas na nuvem e Agrupar contas na nuvem, ou clicar em Restaurar padrão sem bloquear o uso da barra lateral.
+
+### Aparência, velocidade e transferências
+
+- Ativar Fundo translúcido do Windows 11 (Mica, Mica Alt ou Acrílico) em Opções › Experimental agora passa a valer na hora, sem precisar reiniciar o Open Explorer, acompanhando o tema Claro ou Escuro ativo e preservando o progresso na barra de tarefas.
+- O zoom da lista, a seleção pelo teclado, a reordenação ao ordenar, o esmaecimento da seleção por laço e a auto-rolagem nas bordas agora rodam na taxa de atualização nativa do monitor (como 144 Hz ou 240 Hz), e a atualização dos motores gráficos e de rolagem traz rolagem acelerada pela placa de vídeo mais suave em prévias, barras laterais e listas, menor uso de processador e memória gráfica em espera ou minimizado, além de barras de janela vetoriais nítidas e botões laterais Voltar/Avançar do mouse no Linux (Wayland).
+- Transferências na fila agora rodam por ordem de chegada em cada tipo de operação, mantendo os itens em movimento esmaecidos no lugar até o lote terminar para que a lista fique firme sob o cursor enquanto arquivos são movidos.
+- Quando um sistema Windows ou Linux não tiver codec AVIF instalado, o Open Explorer lembra disso durante a sessão e faz a queda limpa (usando miniaturas do Windows para arquivos locais) em vez de mostrar erros de leitura ou baixar arquivos AVIF da nuvem repetidamente.
+
+### Correções
+
+- Arrastar itens da nuvem entre painéis dentro do Open Explorer no Windows podia travar a interface. O arraste entre painéis agora funciona sem travamentos.
+- Mover itens a partir de resultados de busca do Google Drive (ou subpastas da lixeira) fazia a lista recarregar e piscar. Os resultados de busca agora permanecem estáveis após mover arquivos.
+- No modo Detalhes, o destaque deslizante ao passar o mouse podia ficar preso ou deslizar de uma linha antiga ao trocar de pasta ou aba, iniciar uma seleção por laço ou quando a lista diminuía. Agora ele limpa corretamente e acompanha a linha sob o cursor ao entrar novamente.
+- Dicas flutuantes podiam permanecer visíveis após clicar em um controle, e no macOS o `Ctrl+Tab` / `Ctrl+Shift+Tab`, o redimensionamento ao vivo da janela e a extensão ao usar Salvar como podiam falhar. Agora as dicas somem no clique e essas interações no macOS funcionam corretamente.
+
 ## 1.0.0-rc.2 - 2026-12-16
 
 O Open Explorer 1.0.0-rc.2 traz suporte nativo ao Seafile, um menu de contexto personalizável com pastas Fixadas, arquivos Recentes e ações de arquivos compactados, rotação e zoom em prévias e comparações de imagem, além de um motor mais rápido e mais leve.

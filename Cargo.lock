@@ -2999,7 +2999,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "openexplorer"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "arboard",
  "chrono",
@@ -3052,7 +3052,7 @@ dependencies = [
 
 [[package]]
 name = "openexplorer-b2"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "base64 0.22.1",
  "keyring",
@@ -3066,14 +3066,14 @@ dependencies = [
 
 [[package]]
 name = "openexplorer-cli"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "openexplorer-cloud"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "aes-gcm",
  "getrandom 0.3.4",
@@ -3083,7 +3083,7 @@ dependencies = [
 
 [[package]]
 name = "openexplorer-dropbox"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.3.4",
@@ -3099,7 +3099,7 @@ dependencies = [
 
 [[package]]
 name = "openexplorer-gdrive"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -3117,7 +3117,7 @@ dependencies = [
 
 [[package]]
 name = "openexplorer-i18n"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "rune-i18n",
  "serde_json",
@@ -3125,7 +3125,7 @@ dependencies = [
 
 [[package]]
 name = "openexplorer-index"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "libc",
  "memchr",
@@ -3139,7 +3139,7 @@ dependencies = [
 
 [[package]]
 name = "openexplorer-mega"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",
@@ -3159,7 +3159,7 @@ dependencies = [
 
 [[package]]
 name = "openexplorer-onedrive"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -3176,7 +3176,7 @@ dependencies = [
 
 [[package]]
 name = "openexplorer-remote"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "aes 0.9.4",
  "base64 0.22.1",
@@ -3210,7 +3210,7 @@ dependencies = [
 
 [[package]]
 name = "openexplorer-seafile"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "keyring",
  "openexplorer-cloud",
@@ -3224,7 +3224,7 @@ dependencies = [
 
 [[package]]
 name = "openexplorer-telegram"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "chrono",
  "getrandom 0.3.4",
