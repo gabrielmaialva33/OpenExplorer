@@ -976,6 +976,9 @@ fn main() {
         _ => {}
     }
     rune::set_labels(rune_labels);
+    // Must match the bundle `id` in Cargo.toml, which names the packages' desktop entry.
+    #[cfg(target_os = "linux")]
+    rune::set_app_id("io.github.openexplorer.desktop");
     if !rune::is_headless() {
         // Linux: fontconfig's font list is built on a thread of its own now, not the first
         // time a name needs a font the app doesn't carry (Chinese, an emoji), which held the
