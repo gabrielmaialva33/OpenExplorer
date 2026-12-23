@@ -3438,6 +3438,31 @@ fn open_with_handles_uri_args_parsing_and_refusals() {
     assert!(err.contains(&*t!("open_with.only_local_files")), "{err}");
 }
 
+/// The program really starts, with every file, and one that can't start is an error.
+#[cfg(unix)]
+#[test]
+fn open_with_starts_the_program_or_fails() {
+    let tmp = TempDir::new("cli-open-with-start");
+    let [from, to] = ["a b.txt", "-c.txt"].map(|n| tmp.path().join(n));
+    std::fs::write(&from, b"opened").unwrap();
+    std::fs::write(&to, b"").unwrap();
+    let [from_arg, to_arg] = [&from, &to].map(|p| p.display().to_string());
+
+    let mut s = clean_state();
+    let (code, _, err) = run_on(&mut s, &["open-with", "cp", &from_arg, &to_arg]);
+    assert_eq!(code, EXIT_OK, "{err}");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::fs::read(&to).unwrap() != b"opened" && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(std::fs::read(&to).unwrap(), b"opened");
+
+    // A text file isn't a program.
+    let (code, _, err) = run_on(&mut s, &["open-with", &from_arg, &to_arg]);
+    assert_eq!(code, EXIT_ERR);
+    assert!(err.contains(&from_arg), "{err}");
+}
+
 #[test]
 fn touch_creates_empty_files_and_refuses_existing() {
     let tmp = TempDir::new("cli-touch");
