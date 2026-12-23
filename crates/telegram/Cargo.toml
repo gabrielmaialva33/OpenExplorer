@@ -2,6 +2,7 @@
 name = "openexplorer-telegram"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 # Telegram through its user API (MTProto) with grammers, the one maintained MTProto client in Rust
 # (MIT/Apache-2.0). Unlike the other cloud crates, these versions weren't in Cargo.lock before

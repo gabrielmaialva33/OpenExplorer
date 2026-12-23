@@ -2,6 +2,7 @@
 name = "openexplorer-mega"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 # Our own client for MEGA's JSON API (`g.api.mega.co.nz/cs`), not the `mega` crate nor the
 # official C++ SDK: see the crate docs in `src/lib.rs`. Every version here is one Cargo.lock

@@ -2,6 +2,7 @@
 name = "openexplorer-i18n"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [features]
 # Starts in Portuguese, so tests read the Portuguese words. Every crate turns it on in its

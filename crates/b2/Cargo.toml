@@ -2,6 +2,7 @@
 name = "openexplorer-b2"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 # Our own blocking client of B2's native API (v4), not an S3 crate nor an SDK: see the crate
 # docs in `src/lib.rs`. Every version here is one Cargo.lock already had, so the build stays

@@ -29,8 +29,8 @@ Read `AGENTS.md` at the worktree's root first.
 4. A comment that tells history (a date, "it used to…") instead of what the code does: keep the
    fact.
 
-⚠️ The READMEs never mention a license or call the project open source. A file an open pull
-request is changing (`gh pr list`, `gh pr diff <n> --name-only`) waits.
+⚠️ Open Explorer is under GPL-3.0-or-later (`LICENSE`); both READMEs say so in their License
+section. A file an open pull request is changing (`gh pr list`, `gh pr diff <n> --name-only`) waits.
 
 Files are CRLF: edit with the editor tool or Python with `newline=''`, never `sed -i`.
 

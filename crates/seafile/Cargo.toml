@@ -2,6 +2,7 @@
 name = "openexplorer-seafile"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 # Our own blocking client of Seafile's REST API (v2/v2.1) over ureq, reusing only dependency
 # versions Cargo.lock already had.

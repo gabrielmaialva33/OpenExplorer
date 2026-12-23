@@ -2,6 +2,7 @@
 name = "openexplorer"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [features]
 # Enables Rune's `--snap` / `--scene` / `--settle` headless tooling in debug builds (`tools/snap.ps1`).

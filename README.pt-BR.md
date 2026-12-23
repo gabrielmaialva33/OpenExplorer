@@ -7,11 +7,12 @@
 [![Versão mais recente](https://img.shields.io/github/v/release/orezraey/OpenExplorer?style=flat-square&label=Vers%C3%A3o)](https://github.com/orezraey/OpenExplorer/releases/latest)
 ![Windows, Linux, macOS](https://img.shields.io/badge/Plataformas-Windows%20%7C%20Linux%20%7C%20macOS-0078d4?style=flat-square)
 ![Rust](https://img.shields.io/badge/Rust-b7410e?style=flat-square&logo=rust&logoColor=white)
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square)](LICENSE)
 
 Gerenciador de arquivos de até quatro painéis, com Google Drive, OneDrive, Dropbox, MEGA,
 Backblaze B2, Telegram, Seafile, SFTP, FTP e WebDAV integrados. Escrito em Rust.
 
-[Recursos](#recursos) • [Instalação](#instalação) • [Velocidade](#velocidade-contra-o-air-explorer) • [Adicionar contas](#adicionar-contas) • [Linha de comando](#linha-de-comando) • [Compilar](#compilar)
+[Recursos](#recursos) • [Instalação](#instalação) • [Velocidade](#velocidade-contra-o-air-explorer) • [Adicionar contas](#adicionar-contas) • [Linha de comando](#linha-de-comando) • [Compilar](#compilar) • [Licença](#licença)
 
 [English](README.md)
 
@@ -425,3 +426,9 @@ cargo test --workspace
 
 O framework de interface, [Rune](https://github.com/anomalyco/rune), vem da branch `dev`,
 fixado no `Cargo.lock`.
+
+## Licença
+
+O Open Explorer é software livre, sob a [Licença Pública Geral GNU, versão 3](LICENSE) ou
+qualquer versão posterior. Você pode usá-lo, compartilhá-lo, modificá-lo e vendê-lo. Quem
+distribuir uma versão modificada tem de publicar o código dela sob a mesma licença.

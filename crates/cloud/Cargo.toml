@@ -2,6 +2,7 @@
 name = "openexplorer-cloud"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 # What the cloud account crates (MEGA, Dropbox, B2, OneDrive) share: their sealed caches on disk,
 # running work on several items at once, reading a part of a file to send. Every version here is

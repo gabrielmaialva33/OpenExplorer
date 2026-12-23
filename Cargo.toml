@@ -5,6 +5,7 @@ members = ["crates/app", "crates/b2", "crates/cli-launcher", "crates/cloud", "cr
 [workspace.package]
 version = "1.0.0-rc.3"
 edition = "2024"
+license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
 # Rune has no releases: `dev` is its only branch and is never rewritten. Cargo.lock pins the

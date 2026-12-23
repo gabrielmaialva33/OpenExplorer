@@ -2,6 +2,7 @@
 name = "openexplorer-onedrive"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 # Our own client of Microsoft Graph's OneDrive API, blocking on ureq: Microsoft publishes no
 # Graph SDK (nor MSAL) for Rust; see the crate docs in `src/lib.rs`. Every version here is one
