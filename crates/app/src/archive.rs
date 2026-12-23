@@ -403,6 +403,28 @@ pub fn auto_detected_kind(detected: &[DetectedExtractor]) -> ArchiveExtractor {
     ArchiveExtractor::System
 }
 
+fn auto_kind_for(detected: &[DetectedExtractor], archive: &Path) -> ArchiveExtractor {
+    tar_before_7zip(auto_detected_kind(detected), detected, archive)
+}
+
+/// 7-Zip unpacks only the outer layer of a `.tar.gz`, leaving a `.tar`.
+fn tar_before_7zip(kind: ArchiveExtractor, detected: &[DetectedExtractor], archive: &Path) -> ArchiveExtractor {
+    if cfg!(not(windows))
+        && kind == ArchiveExtractor::SevenZip
+        && detected.iter().any(|d| d.kind == ArchiveExtractor::System)
+        && is_tarball(archive)
+        && find_in_path(&["tar", "bsdtar"]).is_some()
+    {
+        return ArchiveExtractor::System;
+    }
+    kind
+}
+
+fn is_tarball(archive: &Path) -> bool {
+    let name = archive.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+    COMPOUND_SUFFIXES.iter().chain(&[".tar", ".tgz", ".tbz", ".tbz2", ".txz", ".tzst"]).any(|s| name.ends_with(s))
+}
+
 /// Returns a short UI label for what `Auto` resolves to (e.g. `"HatchZip"` or `"System"`).
 pub fn auto_detected_label(detected: &[DetectedExtractor]) -> &'static str {
     auto_detected_kind(detected).display_name()
@@ -554,7 +576,7 @@ pub fn build_gui_extract_command(
             if detected.is_empty() {
                 return Err(ExtractConfigError::NoExtractorFound);
             }
-            auto_detected_kind(detected)
+            auto_kind_for(detected, archive)
         }
         other => other,
     };
@@ -1075,6 +1097,12 @@ pub fn extract_cli(
             .find_map(|k| detected.iter().find(|d| d.kind == k && d.cli_path.is_some()))
         })
         .ok_or_else(|| ExtractConfigError::NoExtractorFound.to_message())?;
+    let selected_cli = if settings.archive_extractor == ArchiveExtractor::Auto {
+        let kind = tar_before_7zip(selected_cli.kind, &detected, archive);
+        detected.iter().find(|d| d.kind == kind).unwrap_or(selected_cli)
+    } else {
+        selected_cli
+    };
 
     let tc = build_preset_command(
         selected_cli,
@@ -1379,6 +1407,21 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn auto_opens_tarballs_with_tar_even_with_7zip_installed() {
+        let found = |kind, path: &str| DetectedExtractor { kind, gui_path: None, cli_path: Some(PathBuf::from(path)) };
+        let sz = found(ArchiveExtractor::SevenZip, "/usr/bin/7z");
+        let both = [sz.clone(), found(ArchiveExtractor::System, "/usr/bin/tar")];
+        for name in ["/d/a.tar.gz", "/d/a.TGZ", "/d/a.tar.xz", "/d/a.tar.zst", "/d/a.tar.lzma", "/d/a.tar"] {
+            assert_eq!(auto_kind_for(&both, Path::new(name)), ArchiveExtractor::System, "{name}");
+        }
+        for name in ["/d/a.zip", "/d/a.7z", "/d/a.rar", "/d/a.gz", "/d/a.zip.001"] {
+            assert_eq!(auto_kind_for(&both, Path::new(name)), ArchiveExtractor::SevenZip, "{name}");
+        }
+        assert_eq!(auto_kind_for(&[sz], Path::new("/d/a.tar.gz")), ArchiveExtractor::SevenZip);
     }
 
     #[test]
