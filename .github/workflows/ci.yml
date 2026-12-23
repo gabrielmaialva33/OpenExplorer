@@ -1,5 +1,5 @@
 # Runs clippy and the workspace tests on Windows, Linux and macOS for pull requests, pushes to
-# main, and manual runs (optionally against a PR ref such as refs/pull/134/merge).
+# main, and manual runs (optionally merging a PR onto the latest main).
 
 name: CI
 
@@ -12,14 +12,14 @@ on:
     paths-ignore: ["**.md", ".claude/**", ".agents/**", "bench/**"]
   workflow_dispatch:
     inputs:
-      ref:
-        description: "Git ref to check out (e.g. refs/pull/134/merge). Leave empty for this branch."
+      pr:
+        description: "Pull request number to merge onto main and test (leave empty to test this branch)."
         required: false
         default: ""
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || inputs.ref || github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event.pull_request.number || (inputs.pr != '' && format('pr-{0}', inputs.pr)) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -48,8 +48,23 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref || '' }}
+
+      - name: Merge PR onto main
+        if: inputs.pr != ''
+        env:
+          PR_NUMBER: ${{ inputs.pr }}
+        run: |
+          if [[ ! "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid PR number: $PR_NUMBER"
+            exit 1
+          fi
+          if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
+            git fetch --unshallow
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin "refs/pull/$PR_NUMBER/head"
+          git merge --no-edit FETCH_HEAD
 
       - name: Rust
         run: |
