@@ -511,12 +511,13 @@ fn there(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
 
-/// Same path, as the system compares them: Windows and macOS ignore case.
+/// Same path, as the system compares them: Windows ignores case.
+#[cfg(any(windows, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 fn same_path(a: &Path, b: &Path) -> bool {
     if crate::ops::IGNORES_CASE { a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase() } else { a == b }
 }
 
-/// What two paths share when they are the [`same_path`], to keep many of them in a set.
+/// What two paths share when they are the same path, to keep many of them in a set.
 fn path_key(path: &Path) -> PathBuf {
     if crate::ops::IGNORES_CASE { PathBuf::from(path.to_string_lossy().to_lowercase()) } else { path.to_path_buf() }
 }
