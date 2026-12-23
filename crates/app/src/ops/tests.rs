@@ -1332,12 +1332,10 @@ fn reveal_command_builders_format_platform_args_without_quotes() {
     assert_eq!(mac.program, "open");
     assert_eq!(mac.args, vec![std::ffi::OsString::from("-R"), item.as_os_str().to_os_string()]);
 
-    let (dbus, xdg) = linux_reveal_commands(Path::new("/tmp/My Docs/report final.pdf"));
+    let dbus = linux_reveal_command(Path::new("/tmp/My Docs/report final.pdf"));
     assert_eq!(dbus.program, "dbus-send");
     assert!(dbus.args.iter().any(|a| a == "org.freedesktop.FileManager1.ShowItems"));
     assert!(dbus.args.iter().any(|a| a == "array:string:file:///tmp/My%20Docs/report%20final.pdf"));
-    assert_eq!(xdg.program, "xdg-open");
-    assert_eq!(xdg.args, vec![std::ffi::OsString::from("/tmp/My Docs")]);
 }
 
 #[cfg(not(windows))]
@@ -1358,4 +1356,31 @@ fn an_opener_that_fails_is_told_and_no_opener_is_left_behind() {
     assert!(run("exit 3"));
     assert!(!run("exit 0"));
     assert!(!run("sleep 5.5; exit 1"));
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn a_slow_file_manager_doesnt_hold_the_caller() {
+    let d = scratch("slow-reveal");
+    let (go, answered) = (d.join("go"), d.join("answered"));
+    let ask = CommandSpec {
+        program: "sh".into(),
+        args: vec![
+            "-c".into(),
+            "for _ in $(seq 200); do [ -e \"$0\" ] && break; sleep 0.05; done; touch \"$1\"".into(),
+            go.clone().into(),
+            answered.clone().into(),
+        ],
+        current_dir: None,
+        new_console: false,
+    };
+    ask_to_reveal(ask, d.clone());
+    assert!(!answered.exists(), "waited for the answer");
+    std::fs::write(&go, b"").unwrap();
+    let until = Instant::now() + std::time::Duration::from_secs(20);
+    while !answered.exists() && Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(answered.exists(), "never asked");
+    let _ = std::fs::remove_dir_all(d);
 }
