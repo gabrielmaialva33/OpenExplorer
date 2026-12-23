@@ -128,7 +128,7 @@ fn disk_tile(s: &State, k: &Kit, p: usize, e: &crate::model::Entry) -> El {
     let mut tile = row()
         .key(row_key(&e.id))
         .role("row")
-        .label(shown(&e.name))
+        .label(e.name.clone())
         .focus_selected(is_sel)
         .w(tile_w)
         .h(tile_h)
@@ -141,11 +141,12 @@ fn disk_tile(s: &State, k: &Kit, p: usize, e: &crate::model::Entry) -> El {
     if s.active == p && !is_sel && pane.cursor.as_deref() == Some(e.id.as_str()) {
         tile = tile.outline(1.0, -1.0, k.c.border_focus);
     }
+    // Not `shown`: the `/` in "Local Disk (/)" is a path.
     let mut about = col()
         .grow(1.0)
         .min_w(0.0)
         .gap(4.0)
-        .child(text(shown(&e.name)).font(k.ty.text_small).color(k.c.text_base).truncate().min_w(0.0))
+        .child(text(e.name.clone()).font(k.ty.text_small).color(k.c.text_base).truncate().min_w(0.0))
         .child(capacity_bar(k, space.map(|sp| sp.used()), TILE_BAR_H));
     if let Some(words) = words {
         about = about.child(text(words).font(k.ty.text_xsmall).color(k.c.text_muted).truncate().min_w(0.0));

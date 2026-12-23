@@ -152,7 +152,7 @@ pub(super) fn transfers(s: &State, k: &Kit) -> El {
         top = top.child(chip("queue-failed", Some(Tone::Red), tr!("ui.queue_failed", number = thousands(failed))));
     }
     if done > 0 {
-        top = top.child(chip("queue-done", Some(Tone::Blue), tr!("ui.queue_done", number = thousands(done))));
+        top = top.child(chip("queue-done", Some(Tone::Blue), tn!("ui.queue_done", done, number = thousands(done))));
     }
     let any_over = s.transfers.iter().any(|t| t.progress.over());
     let any_live = s.transfers.iter().any(|t| !t.progress.over());
