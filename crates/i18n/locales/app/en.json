@@ -1327,6 +1327,7 @@
   "ops.stem_copy_number_ext": "{{stem}} - Copy ({{number}}){{ext}}",
   "ops.that_name_isnt_allowed": "That name isn't allowed.",
   "ops.the_name_cant_contain_the": "The name can't contain the character {{character}}.",
+  "ops.the_system_couldnt_open_name": "The system couldn't open {{name}}.",
   "ops.theres_already_an_item_named": "There's already an item named \"{{name}}\" here.",
   "ops.theres_already_an_item_named_name_here": "There's already an item named \"{{name}}\" here.",
   "ops.theres_already_an_item_named_trim_here": "There's already an item named \"{{trim}}\" here.",

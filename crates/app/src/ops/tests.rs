@@ -1339,3 +1339,23 @@ fn reveal_command_builders_format_platform_args_without_quotes() {
     assert_eq!(xdg.program, "xdg-open");
     assert_eq!(xdg.args, vec![std::ffi::OsString::from("/tmp/My Docs")]);
 }
+
+#[cfg(not(windows))]
+#[test]
+fn an_opener_that_fails_is_told_and_no_opener_is_left_behind() {
+    let run = |script: &str| {
+        let child = std::process::Command::new("sh").args(["-c", script]).spawn().unwrap();
+        let pid = child.id().to_string();
+        let (tell, told) = std::sync::mpsc::channel();
+        watch_opener(child, move || tell.send(()).unwrap());
+        // The sender goes with the thread, so this answers once the opener was waited for.
+        let failed = told.recv_timeout(std::time::Duration::from_secs(20));
+        assert_ne!(failed, Err(std::sync::mpsc::RecvTimeoutError::Timeout), "{script}: never waited for");
+        let left = std::process::Command::new("ps").args(["-p", &pid]).output().unwrap().status.success();
+        assert!(!left, "{script}: process {pid} is still there");
+        failed.is_ok()
+    };
+    assert!(run("exit 3"));
+    assert!(!run("exit 0"));
+    assert!(!run("sleep 5.5; exit 1"));
+}
