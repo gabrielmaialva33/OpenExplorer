@@ -51,6 +51,22 @@ pub struct ToolCommand {
     pub tool_name: String,
 }
 
+impl ToolCommand {
+    /// The console 7-Zip or NanaZip, whose `-aos` skips names already taken and still reports success.
+    fn is_console_7zip(&self) -> bool {
+        !self.is_gui
+            && self
+                .program
+                .file_stem()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| ["7z", "7zz", "7za", "NanaZipC"].iter().any(|z| n.eq_ignore_ascii_case(z)))
+    }
+
+    pub fn needs_preflight(&self) -> bool {
+        self.is_system || self.is_console_7zip()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExtractConfigError {
     NoExtractorFound,
@@ -403,6 +419,31 @@ pub fn auto_detected_kind(detected: &[DetectedExtractor]) -> ArchiveExtractor {
     ArchiveExtractor::System
 }
 
+fn auto_kind_for(detected: &[DetectedExtractor], archive: &Path) -> ArchiveExtractor {
+    tar_before_7zip(auto_detected_kind(detected), detected, archive)
+}
+
+/// 7-Zip and NanaZip unpack only the outer layer of a `.tar.gz`, leaving a `.tar`.
+fn tar_before_7zip(kind: ArchiveExtractor, detected: &[DetectedExtractor], archive: &Path) -> ArchiveExtractor {
+    let has_tar = if cfg!(windows) {
+        detected.iter().any(|d| d.kind == ArchiveExtractor::System && d.cli_path.is_some())
+    } else {
+        detected.iter().any(|d| d.kind == ArchiveExtractor::System) && find_in_path(&["tar", "bsdtar"]).is_some()
+    };
+    if matches!(kind, ArchiveExtractor::SevenZip | ArchiveExtractor::NanaZip)
+        && has_tar
+        && is_tarball(archive)
+    {
+        return ArchiveExtractor::System;
+    }
+    kind
+}
+
+fn is_tarball(archive: &Path) -> bool {
+    let name = archive.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+    COMPOUND_SUFFIXES.iter().chain(&[".tar", ".tgz", ".tbz", ".tbz2", ".txz", ".tzst"]).any(|s| name.ends_with(s))
+}
+
 /// Returns a short UI label for what `Auto` resolves to (e.g. `"HatchZip"` or `"System"`).
 pub fn auto_detected_label(detected: &[DetectedExtractor]) -> &'static str {
     auto_detected_kind(detected).display_name()
@@ -554,7 +595,7 @@ pub fn build_gui_extract_command(
             if detected.is_empty() {
                 return Err(ExtractConfigError::NoExtractorFound);
             }
-            auto_detected_kind(detected)
+            auto_kind_for(detected, archive)
         }
         other => other,
     };
@@ -941,8 +982,8 @@ fn cleanup_empty_dir(created: bool, dir: &Path) {
 }
 
 /// Validates archive entry paths and ensures `--here` never overwrites or leaves partial files
-/// when running system `tar` / `unzip` tools (which skip silently instead of failing atomically).
-pub fn preflight_system_extract(
+/// when running `tar`, `unzip` or the console 7-Zip (which skip silently instead of failing atomically).
+pub fn preflight_extract(
     tc: &ToolCommand,
     archive: &Path,
     dest_dir: &Path,
@@ -957,7 +998,10 @@ pub fn preflight_system_extract(
     let is_unzip = prog_name == "unzip" || prog_name == "unzip.exe";
     let mut list_cmd = Command::new(&tc.program);
     apply_no_window(&mut list_cmd);
-    if is_unzip {
+    let is_7zip = tc.is_console_7zip();
+    if is_7zip {
+        list_cmd.args(["l", "-slt", "-ba", "-sccUTF-8"]).arg(archive);
+    } else if is_unzip {
         list_cmd.args(["-Z1"]).arg(archive);
     } else {
         list_cmd.args(["-tf"]).arg(archive);
@@ -984,9 +1028,25 @@ pub fn preflight_system_extract(
             code = code
         ));
     }
-    let listing = String::from_utf8_lossy(&out.stdout);
+    let mut listing = String::from_utf8_lossy(&out.stdout).into_owned();
+    // A lone `.xz`, `.bz2` or `.zst` carries no name: 7-Zip names the file after the archive, and
+    // `a.txz` becomes `a.tar`.
+    if is_7zip
+        && !listing.lines().any(|l| l.starts_with("Path = "))
+        && let Some(stem) = archive.file_stem().and_then(|n| n.to_str())
+    {
+        let short_tarball = archive
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| ["tgz", "tbz", "tbz2", "txz", "tzst"].iter().any(|t| e.eq_ignore_ascii_case(t)));
+        listing = format!("Path = {stem}{}", if short_tarball { ".tar" } else { "" });
+    }
     for raw_line in listing.lines() {
-        let entry = raw_line.trim_end_matches('\r');
+        let mut entry = raw_line.trim_end_matches('\r');
+        if is_7zip {
+            let Some(path) = entry.strip_prefix("Path = ") else { continue };
+            entry = path;
+        }
         if entry.is_empty() {
             continue;
         }
@@ -1075,6 +1135,12 @@ pub fn extract_cli(
             .find_map(|k| detected.iter().find(|d| d.kind == k && d.cli_path.is_some()))
         })
         .ok_or_else(|| ExtractConfigError::NoExtractorFound.to_message())?;
+    let selected_cli = if settings.archive_extractor == ArchiveExtractor::Auto {
+        let kind = tar_before_7zip(selected_cli.kind, &detected, archive);
+        detected.iter().find(|d| d.kind == kind).unwrap_or(selected_cli)
+    } else {
+        selected_cli
+    };
 
     let tc = build_preset_command(
         selected_cli,
@@ -1086,8 +1152,8 @@ pub fn extract_cli(
     )
     .map_err(|e| e.to_message())?;
 
-    if selected_cli.kind == ArchiveExtractor::System {
-        preflight_system_extract(&tc, archive, &target_dir, to_folder.is_none())?;
+    if tc.needs_preflight() {
+        preflight_extract(&tc, archive, &target_dir, to_folder.is_none())?;
     }
 
     run_tool_command(&tc)
@@ -1378,6 +1444,58 @@ mod tests {
             ExtractConfigError::CustomMissing
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_opens_tarballs_with_tar_even_with_7zip_installed() {
+        let found = |kind, path: &str| DetectedExtractor { kind, gui_path: None, cli_path: Some(PathBuf::from(path)) };
+        let sz = found(ArchiveExtractor::SevenZip, "/usr/bin/7z");
+        let sys = found(ArchiveExtractor::System, "/usr/bin/tar");
+        let both = [sz.clone(), sys.clone()];
+        for name in ["/d/a.tar.gz", "/d/a.TGZ", "/d/a.tar.xz", "/d/a.tar.zst", "/d/a.tar.lzma", "/d/a.tar"] {
+            assert_eq!(auto_kind_for(&both, Path::new(name)), ArchiveExtractor::System, "{name}");
+        }
+        for name in ["/d/a.zip", "/d/a.7z", "/d/a.rar", "/d/a.gz", "/d/a.zip.001"] {
+            assert_eq!(auto_kind_for(&both, Path::new(name)), ArchiveExtractor::SevenZip, "{name}");
+        }
+        assert_eq!(auto_kind_for(&[sz], Path::new("/d/a.tar.gz")), ArchiveExtractor::SevenZip);
+        let nz = found(ArchiveExtractor::NanaZip, "/usr/bin/NanaZipC");
+        let nz_both = [nz, sys];
+        assert_eq!(auto_kind_for(&nz_both, Path::new("/d/a.tar.gz")), ArchiveExtractor::System);
+        assert_eq!(auto_kind_for(&nz_both, Path::new("/d/a.zip")), ArchiveExtractor::NanaZip);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn preflight_reads_names_from_7zip() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("oe-7z-preflight-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ação.txt"), b"old").unwrap();
+        let tool = dir.join("7z");
+        let check_archive = |archive: &str, names: &str, collisions: bool| {
+            std::fs::write(&tool, format!("#!/bin/sh\nprintf '{names}'\n")).unwrap();
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let entry = DetectedExtractor { kind: ArchiveExtractor::SevenZip, gui_path: None, cli_path: Some(tool.clone()) };
+            let archive = dir.join(archive);
+            let tc = build_preset_command(&entry, &archive, &dir, &dir, false, true).unwrap();
+            assert!(tc.needs_preflight());
+            preflight_extract(&tc, &archive, &dir, collisions)
+        };
+        let check = |names: &str, collisions: bool| check_archive("a.zip", names, collisions);
+        assert!(check("Path = new.txt\\nSize = 1\\n", true).is_ok());
+        assert!(check("Path = new.txt\\nSize = 1\\n\\nPath = ação.txt\\n", true).is_err());
+        assert!(check("Path = ação.txt\\n", false).is_ok());
+        assert!(check("Path = ../out.txt\\n", false).is_err());
+        // No name listed: the file is named after the archive (`a.zip` here).
+        assert!(check("Size = 6\\n", true).is_ok());
+        std::fs::write(dir.join("a"), b"old").unwrap();
+        assert!(check("Size = 6\\n", true).is_err());
+        assert!(check_archive("a.txz", "Size = 6\\n", true).is_ok());
+        std::fs::write(dir.join("a.tar"), b"old").unwrap();
+        assert!(check_archive("a.txz", "Size = 6\\n", true).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

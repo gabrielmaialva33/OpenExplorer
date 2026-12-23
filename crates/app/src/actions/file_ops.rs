@@ -164,8 +164,8 @@ pub(super) fn extract_selected(s: &mut State, p: usize, to_folder: bool) {
                 to_folder,
             )
             .map_err(|e| e.to_message())?;
-            if cmd.is_system {
-                crate::archive::preflight_system_extract(
+            if cmd.needs_preflight() {
+                crate::archive::preflight_extract(
                     &cmd,
                     &archive_path,
                     &cmd.dest_dir,
