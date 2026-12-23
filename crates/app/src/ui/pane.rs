@@ -1274,7 +1274,8 @@ fn found_bar(s: &State, k: &Kit, p: usize, f: &crate::model::Found) -> El {
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
         .child(text(said).font(k.ty.text_xsmall).color(k.c.text_muted).truncate().shrink().min_w(0.0))
         .child(el().grow(1.0));
-    if info.is_some_and(|i| i.service != Service::Running) {
+    // There's no search service for macOS.
+    if !cfg!(target_os = "macos") && info.is_some_and(|i| i.service != Service::Running) {
         let label = if s.installing_finder { t!("ui.installing") } else { t!("ui.install_the_search_service") };
         bar = bar.child(link("install-finder", label.into(), |s, _| actions::install_finder(s)));
     }

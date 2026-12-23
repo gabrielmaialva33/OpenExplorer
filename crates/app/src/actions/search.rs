@@ -183,7 +183,7 @@ pub fn install_finder(s: &mut State) {
         return;
     }
     s.installing_finder = true;
-    s.status = t!("actions.installing_the_search_service_windows").into();
+    s.status = if cfg!(windows) { t!("actions.installing_the_search_service_windows") } else { t!("ui.installing") }.into();
     let reload: Vec<Location> = s.panes.iter().map(|p| p.loc.clone()).filter(|l| matches!(l, Location::Found(_))).collect();
     crate::background(s, move |emit| emit(crate::Msg::Installed { reload, result: crate::finder::install() }));
 }

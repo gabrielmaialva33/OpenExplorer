@@ -547,6 +547,9 @@ fn options_search_finds_the_sections_that_hold_it() {
     assert_eq!(ui::found_tabs(&t!("ui.third_party_licenses").to_uppercase()), vec![General], "Sobre's Licenças de terceiros");
     assert_eq!(ui::found_tabs("Ctrl+C"), vec![Animations]);
     assert!(ui::found_tabs("xyzzy").is_empty());
+    let on_windows = |tab| if cfg!(windows) { vec![tab] } else { Vec::new() };
+    assert_eq!(ui::found_tabs(t!("ui.windows_11_translucent_background")), on_windows(Experimental));
+    assert_eq!(ui::found_tabs(t!("ui.open_minimized_in_the_tray")), on_windows(General));
     assert_eq!(ui::fold("Ação Rápida Ç"), "acao rapida c");
 }
 
@@ -952,6 +955,20 @@ fn runtime_mica_switches_live_without_restart() {
     windows::MICA_OFF_AT.with(|t| t.set(None));
 }
 
+#[cfg(not(windows))]
+#[test]
+fn the_windows_background_isnt_offered_elsewhere() {
+    let mut s = init();
+    s.settings.mica = true;
+    let view = settings::OptionsView::open(settings::OptionsTab::Experimental, &s.settings);
+    s.dialog = Some(actions::Dialog::Options(Box::new(view)));
+    let mut rt = rune::Runtime::new(s, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("opt-acrylic").is_some());
+    assert!(rt.find("opt-mica").is_none() && rt.find("row-material").is_none());
+}
+
+#[cfg(windows)]
 #[test]
 fn options_experimental_mica_badges_and_no_restart_button() {
     crate::MICA_SEEN.store(false, Ordering::Relaxed);

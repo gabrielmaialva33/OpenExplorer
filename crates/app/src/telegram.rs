@@ -561,7 +561,7 @@ pub fn form(k: &Kit, f: &Form, banner: El, eye: El, layer: &mut Vec<El>) -> (El,
     };
     inner = inner.child(acct_lock(
         k,
-        t!("telegram.the_session_is_kept_in_windows"),
+        t!("telegram.the_session_is_kept_in_the"),
     ));
     if let Some(e) = &f.error {
         inner = inner.child(text(e.clone()).key("error").font(k.ty.text_small).color(k.c.danger.fg).wrap().w_full().min_w(0.0));

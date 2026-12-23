@@ -681,7 +681,7 @@ pub(super) fn options_dialog(s: &State, k: &Kit, opt: &crate::settings::OptionsV
                 .child(divider())
                 .child(control_row("row-font", font_title, font_desc, font_menu))
                 .child(divider())
-                .child(control_row("row-language", t!("ui.language"), t!("ui.automatic_follows_windows_language"), language));
+                .child(control_row("row-language", t!("ui.language"), t!("ui.automatic_follows_the_systems_language"), language));
 
             // Ao iniciar e fechar: opening at login, and the tray. The tray rows show on Windows
             // only (see `tray::close_to_tray`): only the first row elsewhere.
@@ -1195,18 +1195,24 @@ pub(super) fn options_dialog(s: &State, k: &Kit, opt: &crate::settings::OptionsV
             let render_title = t!("ui.text_sharpness_and_rendering");
             let render_menu = opt_dropdown(k, "render", render_title, menu_open("render"), renders, &mut menus);
             let exp_card = card_box("card-experimental")
-                .child(control_row("row-render", render_title, render_desc, render_menu))
-                .child(divider())
-                .child(switch_row(
-                    "opt-mica",
-                    t!("ui.windows_11_translucent_background"),
-                    &mica_desc,
-                    mica_badge,
-                    st.mica,
-                    |s| change_settings(s, |c| c.mica = !c.mica),
-                ))
-                .child(if st.mica { divider() } else { el() })
-                .child(if st.mica { material_row } else { el() })
+                .child(control_row("row-render", render_title, render_desc, render_menu));
+            let exp_card = if cfg!(windows) {
+                exp_card
+                    .child(divider())
+                    .child(switch_row(
+                        "opt-mica",
+                        t!("ui.windows_11_translucent_background"),
+                        &mica_desc,
+                        mica_badge,
+                        st.mica,
+                        |s| change_settings(s, |c| c.mica = !c.mica),
+                    ))
+                    .child(if st.mica { divider() } else { el() })
+                    .child(if st.mica { material_row } else { el() })
+            } else {
+                exp_card
+            };
+            let exp_card = exp_card
                 .child(divider())
                 .child(switch_row(
                     "opt-search-marker",
@@ -1225,8 +1231,7 @@ pub(super) fn options_dialog(s: &State, k: &Kit, opt: &crate::settings::OptionsV
                     st.explorer_mode,
                     |s| change_settings(s, |c| c.explorer_mode = !c.explorer_mode),
                 ));
-            // Off Windows, where the translucent background above is Windows 11's: the system's
-            // own material behind the window. On Windows that background's Acrylic effect is it.
+            // On Windows, Acrylic is one of the effects above.
             let exp_card = if cfg!(windows) {
                 exp_card
             } else {
@@ -1549,7 +1554,7 @@ pub(crate) fn fold(s: &str) -> String {
 /// looks through besides the section's own name.
 fn tab_terms(tab: crate::settings::OptionsTab) -> Vec<&'static str> {
     use crate::settings::OptionsTab;
-    match tab {
+    let mut terms = match tab {
         OptionsTab::General => vec![
             t!("ui.appearance"),
             t!("ui.app_theme"),
@@ -1557,8 +1562,6 @@ fn tab_terms(tab: crate::settings::OptionsTab) -> Vec<&'static str> {
             t!("ui.language"),
             t!("ui.on_start_and_close"),
             t!("ui.open_with_the_system"),
-            t!("ui.open_minimized_in_the_tray"),
-            t!("ui.closing_the_window_keeps_the"),
             t!("ui.files"),
             t!("ui.show_hidden_files"),
             t!("ui.dont_move_local_files_to"),
@@ -1624,6 +1627,7 @@ fn tab_terms(tab: crate::settings::OptionsTab) -> Vec<&'static str> {
             t!("ui.backblaze_b2_listings"),
             t!("ui.onedrive_accounts"),
             t!("ui.telegram_accounts"),
+            t!("ui.seafile_accounts"),
         ],
         OptionsTab::Plugins => vec![
             t!("plugins.installed_tab"),
@@ -1637,14 +1641,17 @@ fn tab_terms(tab: crate::settings::OptionsTab) -> Vec<&'static str> {
         OptionsTab::Logs => vec![t!("ui.filter_log")],
         OptionsTab::Experimental => vec![
             t!("ui.text_sharpness_and_rendering"),
-            t!("ui.windows_11_translucent_background"),
-            t!("ui.effect"),
             t!("ui.highlighter_on_search_results"),
             t!("ui.file_explorer_mode"),
-            t!("ui.acrylic_background"),
-            t!("ui.resize_without_lag"),
         ],
+    };
+    match tab {
+        OptionsTab::General if cfg!(windows) => terms.extend([t!("ui.open_minimized_in_the_tray"), t!("ui.closing_the_window_keeps_the")]),
+        OptionsTab::Experimental if cfg!(windows) => terms.extend([t!("ui.windows_11_translucent_background"), t!("ui.effect"), t!("ui.resize_without_lag")]),
+        OptionsTab::Experimental => terms.push(t!("ui.acrylic_background")),
+        _ => {}
     }
+    terms
 }
 
 /// Opções › Cache: what each cache takes, and Limpar cache with its confirmation and what it
@@ -1711,9 +1718,13 @@ fn cache_page(k: &Kit, page: &crate::caches::Page) -> El {
         .child(line("cache-mega", t!("ui.mega_accounts"), openexplorer_mega::cache::dir().map_or_else(String::new, |d| d.display().to_string()), usage.map(|u| u.mega)))
         .child(divider())
         .child(line("cache-dropbox", t!("ui.dropbox_accounts"), openexplorer_dropbox::cache::dir().map_or_else(String::new, |d| d.display().to_string()), usage.map(|u| u.dropbox)))
+        .child(divider())
         .child(line("cache-b2", t!("ui.backblaze_b2_listings"), openexplorer_b2::cache::dir().map_or_else(String::new, |d| d.display().to_string()), usage.map(|u| u.b2)))
+        .child(divider())
         .child(line("cache-onedrive", t!("ui.onedrive_accounts"), openexplorer_onedrive::cache::dir().map_or_else(String::new, |d| d.display().to_string()), usage.map(|u| u.onedrive)))
+        .child(divider())
         .child(line("cache-telegram", t!("ui.telegram_accounts"), openexplorer_telegram::cache::dir().map_or_else(String::new, |d| d.display().to_string()), usage.map(|u| u.telegram)))
+        .child(divider())
         .child(line("cache-seafile", t!("ui.seafile_accounts"), openexplorer_seafile::cache::dir().map_or_else(String::new, |d| d.display().to_string()), usage.map(|u| u.seafile)))
         .child(divider())
         .child(actions);
@@ -1734,7 +1745,7 @@ fn cache_page(k: &Kit, page: &crate::caches::Page) -> El {
             .fill(k.alpha(k.c.warning.fg, if k.dark { 0.10 } else { 0.07 }))
             .child(text(t!("ui.clear_the_cache")).font(k.ty.text_small_medium).color(k.c.text_base))
             .child(
-                text(t!("ui.google_drive_folders_and_mega"))
+                text(t!("ui.cloud_folders_and_accounts_will"))
                 .font(k.ty.caption())
                 .color(k.c.text_muted)
                 .wrap()
