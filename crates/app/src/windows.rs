@@ -784,6 +784,14 @@ pub(crate) fn setup(s: &mut State, waker: Waker) {
     });
     s.posters.start(rune::ImageCache::new(combined.clone()));
     s.waker = Some(combined.clone());
+    #[cfg(not(windows))]
+    {
+        let (out, wake) = (s.outbox.clone(), combined.clone());
+        crate::ops::on_open_failed(move |e| {
+            let _ = out.send(Msg::Done { reload: Vec::new(), result: Err(e) });
+            wake();
+        });
+    }
     if !rune::is_headless() || s.plugins.has_pending_dir() {
         let plugin_images = std::rc::Rc::new(rune::ImageCache::new(combined.clone()));
         s.plugins.start_with_default(

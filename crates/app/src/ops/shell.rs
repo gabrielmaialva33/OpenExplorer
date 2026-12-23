@@ -11,8 +11,42 @@ pub(crate) struct CommandSpec {
     pub new_console: bool,
 }
 
+/// The program that opens an item as a double click in the system's file manager does.
+#[cfg(not(windows))]
+pub(super) const OPENER: &str = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+
+/// An opener that fails later than this had opened the item: on some desktops `xdg-open` lasts as
+/// long as the program it started, and ends with that program's exit code.
+#[cfg(not(windows))]
+const OPENER_FAILS_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(not(windows))]
+type Tell = Box<dyn Fn(String) + Send>;
+
+/// Who hears that an item [`open`] started to open didn't.
+#[cfg(not(windows))]
+pub(super) static OPEN_FAILED: Mutex<Option<Tell>> = Mutex::new(None);
+
+#[cfg(not(windows))]
+pub fn on_open_failed(tell: impl Fn(String) + Send + 'static) {
+    *OPEN_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(tell));
+}
+
+/// Waits for `child` on a thread, so it doesn't stay as a zombie, and calls `failed` if it fails
+/// soon after it started.
+#[cfg(not(windows))]
+pub(super) fn watch_opener(mut child: std::process::Child, failed: impl FnOnce() + Send + 'static) {
+    let started = Instant::now();
+    std::thread::spawn(move || {
+        if child.wait().is_ok_and(|status| !status.success()) && started.elapsed() < OPENER_FAILS_WITHIN {
+            failed();
+        }
+    });
+}
+
 impl CommandSpec {
-    fn spawn(&self) -> std::io::Result<std::process::Child> {
+    /// Starts the program without waiting for it.
+    fn start(&self) -> std::io::Result<()> {
         let mut cmd = std::process::Command::new(&self.program);
         cmd.args(&self.args);
         if let Some(dir) = &self.current_dir {
@@ -24,7 +58,10 @@ impl CommandSpec {
             const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
             cmd.creation_flags(CREATE_NEW_CONSOLE);
         }
-        cmd.spawn()
+        let _child = cmd.spawn()?;
+        #[cfg(not(windows))]
+        watch_opener(_child, || {});
+        Ok(())
     }
 }
 
@@ -123,8 +160,8 @@ pub fn open_in_terminal(dir: &Path) -> Result<(), String> {
     };
     let mut last_err = None;
     for spec in specs {
-        match spec.spawn() {
-            Ok(_) => return Ok(()),
+        match spec.start() {
+            Ok(()) => return Ok(()),
             Err(e) => last_err = Some(e),
         }
     }
@@ -215,15 +252,13 @@ pub fn reveal_in_os(path: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
         windows_reveal_command(path)
-            .spawn()
-            .map(|_| ())
+            .start()
             .map_err(|e| tr!("common.couldnt_open_local_error", local = path.display(), error = e))
     }
     #[cfg(target_os = "macos")]
     {
         macos_reveal_command(path)
-            .spawn()
-            .map(|_| ())
+            .start()
             .map_err(|e| tr!("common.couldnt_open_local_error", local = path.display(), error = e))
     }
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -234,8 +269,7 @@ pub fn reveal_in_os(path: &Path) -> Result<(), String> {
         if cmd.output().is_ok_and(|out| out.status.success()) {
             return Ok(());
         }
-        xdg.spawn()
-            .map(|_| ())
+        xdg.start()
             .map_err(|e| tr!("common.couldnt_open_local_error", local = path.display(), error = e))
     }
 }
@@ -247,27 +281,15 @@ pub fn open_folder_in_os(dir: &Path) -> Result<(), String> {
         return Err(t!("actions.these_are_the_computers_shared").into());
     }
     #[cfg(windows)]
-    let spec = CommandSpec {
+    let started = CommandSpec {
         program: "explorer.exe".into(),
         args: vec![dir.as_os_str().to_os_string()],
         current_dir: None,
         new_console: false,
-    };
-    #[cfg(target_os = "macos")]
-    let spec = CommandSpec {
-        program: "open".into(),
-        args: vec![dir.as_os_str().to_os_string()],
-        current_dir: None,
-        new_console: false,
-    };
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let spec = CommandSpec {
-        program: "xdg-open".into(),
-        args: vec![dir.as_os_str().to_os_string()],
-        current_dir: None,
-        new_console: false,
-    };
-    spec.spawn()
-        .map(|_| ())
+    }
+    .start();
+    #[cfg(not(windows))]
+    let started = open(dir);
+    started
         .map_err(|e| tr!("common.couldnt_open_local_error", local = dir.display(), error = e))
 }
