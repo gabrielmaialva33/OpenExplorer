@@ -57,7 +57,8 @@ impl SidebarSection {
             SidebarSection::Recent => t!("sidebar.recent_files"),
             SidebarSection::Storage => t!("sidebar.storage"),
             SidebarSection::Clouds => t!("sidebar.cloud_accounts"),
-            SidebarSection::System => t!("sidebar.this_pc_and_network"),
+            SidebarSection::System if cfg!(windows) => t!("sidebar.this_pc_and_network"),
+            SidebarSection::System => t!("common.this_pc"),
             SidebarSection::Tests => t!("tree.tests"),
             SidebarSection::Unknown => "",
         }
