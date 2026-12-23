@@ -51,6 +51,22 @@ pub struct ToolCommand {
     pub tool_name: String,
 }
 
+impl ToolCommand {
+    /// The console 7-Zip, whose `-aos` skips names already taken and still reports success.
+    fn is_console_7zip(&self) -> bool {
+        !self.is_gui
+            && self
+                .program
+                .file_stem()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| ["7z", "7zz", "7za"].iter().any(|z| n.eq_ignore_ascii_case(z)))
+    }
+
+    pub fn needs_preflight(&self) -> bool {
+        self.is_system || self.is_console_7zip()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExtractConfigError {
     NoExtractorFound,
@@ -963,8 +979,8 @@ fn cleanup_empty_dir(created: bool, dir: &Path) {
 }
 
 /// Validates archive entry paths and ensures `--here` never overwrites or leaves partial files
-/// when running system `tar` / `unzip` tools (which skip silently instead of failing atomically).
-pub fn preflight_system_extract(
+/// when running `tar`, `unzip` or the console 7-Zip (which skip silently instead of failing atomically).
+pub fn preflight_extract(
     tc: &ToolCommand,
     archive: &Path,
     dest_dir: &Path,
@@ -979,7 +995,10 @@ pub fn preflight_system_extract(
     let is_unzip = prog_name == "unzip" || prog_name == "unzip.exe";
     let mut list_cmd = Command::new(&tc.program);
     apply_no_window(&mut list_cmd);
-    if is_unzip {
+    let is_7zip = tc.is_console_7zip();
+    if is_7zip {
+        list_cmd.args(["l", "-slt", "-ba", "-sccUTF-8"]).arg(archive);
+    } else if is_unzip {
         list_cmd.args(["-Z1"]).arg(archive);
     } else {
         list_cmd.args(["-tf"]).arg(archive);
@@ -1006,9 +1025,20 @@ pub fn preflight_system_extract(
             code = code
         ));
     }
-    let listing = String::from_utf8_lossy(&out.stdout);
+    let mut listing = String::from_utf8_lossy(&out.stdout).into_owned();
+    // A lone `.xz`, `.bz2` or `.zst` carries no name: 7-Zip names the file after the archive.
+    if is_7zip
+        && !listing.lines().any(|l| l.starts_with("Path = "))
+        && let Some(stem) = archive.file_stem().and_then(|n| n.to_str())
+    {
+        listing = format!("Path = {stem}");
+    }
     for raw_line in listing.lines() {
-        let entry = raw_line.trim_end_matches('\r');
+        let mut entry = raw_line.trim_end_matches('\r');
+        if is_7zip {
+            let Some(path) = entry.strip_prefix("Path = ") else { continue };
+            entry = path;
+        }
         if entry.is_empty() {
             continue;
         }
@@ -1114,8 +1144,8 @@ pub fn extract_cli(
     )
     .map_err(|e| e.to_message())?;
 
-    if selected_cli.kind == ArchiveExtractor::System {
-        preflight_system_extract(&tc, archive, &target_dir, to_folder.is_none())?;
+    if tc.needs_preflight() {
+        preflight_extract(&tc, archive, &target_dir, to_folder.is_none())?;
     }
 
     run_tool_command(&tc)
@@ -1422,6 +1452,35 @@ mod tests {
             assert_eq!(auto_kind_for(&both, Path::new(name)), ArchiveExtractor::SevenZip, "{name}");
         }
         assert_eq!(auto_kind_for(&[sz], Path::new("/d/a.tar.gz")), ArchiveExtractor::SevenZip);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn preflight_reads_names_from_7zip() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("oe-7z-preflight-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ação.txt"), b"old").unwrap();
+        let tool = dir.join("7z");
+        let check = |names: &str, collisions: bool| {
+            std::fs::write(&tool, format!("#!/bin/sh\nprintf '{names}'\n")).unwrap();
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let entry = DetectedExtractor { kind: ArchiveExtractor::SevenZip, gui_path: None, cli_path: Some(tool.clone()) };
+            let archive = dir.join("a.zip");
+            let tc = build_preset_command(&entry, &archive, &dir, &dir, false, true).unwrap();
+            assert!(tc.needs_preflight());
+            preflight_extract(&tc, &archive, &dir, collisions)
+        };
+        assert!(check("Path = new.txt\\nSize = 1\\n", true).is_ok());
+        assert!(check("Path = new.txt\\nSize = 1\\n\\nPath = ação.txt\\n", true).is_err());
+        assert!(check("Path = ação.txt\\n", false).is_ok());
+        assert!(check("Path = ../out.txt\\n", false).is_err());
+        // No name listed: the file is named after the archive (`a.zip` here).
+        assert!(check("Size = 6\\n", true).is_ok());
+        std::fs::write(dir.join("a"), b"old").unwrap();
+        assert!(check("Size = 6\\n", true).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
