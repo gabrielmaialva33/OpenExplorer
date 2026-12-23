@@ -11,7 +11,6 @@ pub(crate) struct CommandSpec {
     pub new_console: bool,
 }
 
-/// The program that opens an item as a double click in the system's file manager does.
 #[cfg(not(windows))]
 pub(super) const OPENER: &str = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
 
@@ -23,7 +22,6 @@ const OPENER_FAILS_WITHIN: std::time::Duration = std::time::Duration::from_secs(
 #[cfg(not(windows))]
 type Tell = Box<dyn Fn(String) + Send>;
 
-/// Who hears that an item [`open`] started to open didn't.
 #[cfg(not(windows))]
 pub(super) static OPEN_FAILED: Mutex<Option<Tell>> = Mutex::new(None);
 
@@ -32,8 +30,7 @@ pub fn on_open_failed(tell: impl Fn(String) + Send + 'static) {
     *OPEN_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(tell));
 }
 
-/// Waits for `child` on a thread, so it doesn't stay as a zombie, and calls `failed` if it fails
-/// soon after it started.
+/// Waits for `child` on a thread, so it doesn't stay as a zombie.
 #[cfg(not(windows))]
 pub(super) fn watch_opener(mut child: std::process::Child, failed: impl FnOnce() + Send + 'static) {
     let started = Instant::now();
@@ -45,7 +42,6 @@ pub(super) fn watch_opener(mut child: std::process::Child, failed: impl FnOnce()
 }
 
 impl CommandSpec {
-    /// Starts the program without waiting for it.
     fn start(&self) -> std::io::Result<()> {
         let mut cmd = std::process::Command::new(&self.program);
         cmd.args(&self.args);

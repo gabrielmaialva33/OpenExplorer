@@ -1340,7 +1340,6 @@ fn reveal_command_builders_format_platform_args_without_quotes() {
     assert_eq!(xdg.args, vec![std::ffi::OsString::from("/tmp/My Docs")]);
 }
 
-/// An opener that fails at once is told, one that opens isn't, and neither stays as a zombie.
 #[cfg(not(windows))]
 #[test]
 fn an_opener_that_fails_is_told_and_no_opener_is_left_behind() {
@@ -1358,6 +1357,5 @@ fn an_opener_that_fails_is_told_and_no_opener_is_left_behind() {
     };
     assert!(run("exit 3"));
     assert!(!run("exit 0"));
-    // The program it opened ran for a while before it ended with an error.
     assert!(!run("sleep 5.5; exit 1"));
 }

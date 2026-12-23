@@ -43,9 +43,8 @@ pub fn invalid_name(name: &str) -> Option<String> {
     None
 }
 
-/// Opens a file, a folder or a web address with the program the system associates with it. Off
-/// Windows the system's opener is another program: when it starts and then fails, the reason goes
-/// to [`on_open_failed`].
+/// Opens a file, a folder or a web address with the program the system associates with it. On
+/// Linux and macOS a failure after the launch goes to `on_open_failed`.
 pub fn open(path: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -62,7 +61,7 @@ pub fn open(path: &Path) -> Result<(), String> {
     #[cfg(not(windows))]
     {
         let child = std::process::Command::new(OPENER).arg(path).spawn().map_err(|e| format!("{OPENER}: {e}"))?;
-        // The notice has one line: an item goes by its name, a web address (not absolute) whole.
+        // A path is too long for the notice; a web address, which isn't absolute, stays whole.
         let name = path.file_name().filter(|_| path.is_absolute()).unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
         watch_opener(child, move || {
             if let Some(tell) = &*OPEN_FAILED.lock().unwrap_or_else(|e| e.into_inner()) {
