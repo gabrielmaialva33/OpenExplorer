@@ -423,13 +423,16 @@ fn auto_kind_for(detected: &[DetectedExtractor], archive: &Path) -> ArchiveExtra
     tar_before_7zip(auto_detected_kind(detected), detected, archive)
 }
 
-/// 7-Zip unpacks only the outer layer of a `.tar.gz`, leaving a `.tar`.
+/// 7-Zip and NanaZip unpack only the outer layer of a `.tar.gz`, leaving a `.tar`.
 fn tar_before_7zip(kind: ArchiveExtractor, detected: &[DetectedExtractor], archive: &Path) -> ArchiveExtractor {
-    if cfg!(not(windows))
-        && kind == ArchiveExtractor::SevenZip
-        && detected.iter().any(|d| d.kind == ArchiveExtractor::System)
+    let has_tar = if cfg!(windows) {
+        detected.iter().any(|d| d.kind == ArchiveExtractor::System && d.cli_path.is_some())
+    } else {
+        detected.iter().any(|d| d.kind == ArchiveExtractor::System) && find_in_path(&["tar", "bsdtar"]).is_some()
+    };
+    if matches!(kind, ArchiveExtractor::SevenZip | ArchiveExtractor::NanaZip)
+        && has_tar
         && is_tarball(archive)
-        && find_in_path(&["tar", "bsdtar"]).is_some()
     {
         return ArchiveExtractor::System;
     }
@@ -1445,11 +1448,11 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(windows))]
     fn auto_opens_tarballs_with_tar_even_with_7zip_installed() {
         let found = |kind, path: &str| DetectedExtractor { kind, gui_path: None, cli_path: Some(PathBuf::from(path)) };
         let sz = found(ArchiveExtractor::SevenZip, "/usr/bin/7z");
-        let both = [sz.clone(), found(ArchiveExtractor::System, "/usr/bin/tar")];
+        let sys = found(ArchiveExtractor::System, "/usr/bin/tar");
+        let both = [sz.clone(), sys.clone()];
         for name in ["/d/a.tar.gz", "/d/a.TGZ", "/d/a.tar.xz", "/d/a.tar.zst", "/d/a.tar.lzma", "/d/a.tar"] {
             assert_eq!(auto_kind_for(&both, Path::new(name)), ArchiveExtractor::System, "{name}");
         }
@@ -1457,6 +1460,10 @@ mod tests {
             assert_eq!(auto_kind_for(&both, Path::new(name)), ArchiveExtractor::SevenZip, "{name}");
         }
         assert_eq!(auto_kind_for(&[sz], Path::new("/d/a.tar.gz")), ArchiveExtractor::SevenZip);
+        let nz = found(ArchiveExtractor::NanaZip, "/usr/bin/NanaZipC");
+        let nz_both = [nz, sys];
+        assert_eq!(auto_kind_for(&nz_both, Path::new("/d/a.tar.gz")), ArchiveExtractor::System);
+        assert_eq!(auto_kind_for(&nz_both, Path::new("/d/a.zip")), ArchiveExtractor::NanaZip);
     }
 
     #[test]
