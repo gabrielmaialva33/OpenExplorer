@@ -12,8 +12,9 @@ fn main() {
     use std::process::Command;
 
     // Keep the Job Object handle open for the process lifetime: if this launcher is ended,
-    // Windows closes the handle and kills the spawned `openexplorer.exe` too.
-    let _job = attach_kill_on_close_job();
+    // Windows closes the handle and kills the spawned `openexplorer.exe` too. Not for `open-with`:
+    // the job would also end the program it opened.
+    let _job = std::env::args_os().nth(1).is_none_or(|command| command != "open-with").then(attach_kill_on_close_job);
     wait_for_the_child_on_ctrl_c();
 
     let exe = match std::env::current_exe() {

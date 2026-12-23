@@ -3438,7 +3438,6 @@ fn open_with_handles_uri_args_parsing_and_refusals() {
     assert!(err.contains(&*t!("open_with.only_local_files")), "{err}");
 }
 
-/// The program really starts, with every file, and one that can't start is an error.
 #[cfg(unix)]
 #[test]
 fn open_with_starts_the_program_or_fails() {
@@ -3457,7 +3456,6 @@ fn open_with_starts_the_program_or_fails() {
     }
     assert_eq!(std::fs::read(&to).unwrap(), b"opened");
 
-    // A text file isn't a program.
     let (code, _, err) = run_on(&mut s, &["open-with", &from_arg, &to_arg]);
     assert_eq!(code, EXIT_ERR);
     assert!(err.contains(&from_arg), "{err}");
