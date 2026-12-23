@@ -270,7 +270,8 @@ pub fn reveal_in_os(path: &Path) -> Result<(), String> {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        ask_to_reveal(linux_reveal_command(path), path.parent().unwrap_or(path).to_path_buf());
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(path);
+        ask_to_reveal(linux_reveal_command(path), parent.to_path_buf());
         Ok(())
     }
 }
