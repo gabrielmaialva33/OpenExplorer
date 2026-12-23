@@ -1363,7 +1363,10 @@ pub fn lines(s: &State, p: usize) -> Vec<Line> {
                     w.out.push(Line::Divider { key: "div:system".into() });
                 }
                 w.node(computer_node(), 0);
-                w.node(network_node(), 0);
+                // Only Windows' network can be searched (`network::computers`).
+                if cfg!(windows) {
+                    w.node(network_node(), 0);
+                }
                 if !s.places.wsl.is_empty() {
                     w.node(linux_node(), 0);
                 }
@@ -1974,7 +1977,7 @@ mod tests {
         }
         let keys: Vec<String> = lines(&s, 0).iter().map(Line::key).collect();
         assert_eq!(keys.len(), keys.iter().collect::<HashSet<_>>().len(), "{keys:#?}");
-        assert_eq!(keys.iter().filter(|k| k.starts_with("note:")).count(), 2);
+        assert_eq!(keys.iter().filter(|k| k.starts_with("note:")).count(), if cfg!(windows) { 2 } else { 1 });
 
         s.tree.kids.insert(NodeId::Drive("a@b".into(), "root".into()), Kids::Ready(Vec::new()));
         s.tree.open[1].insert(NodeId::Account("a@b".into()));
@@ -1998,10 +2001,11 @@ mod tests {
         let places = set_positions(&all);
         let at = |key: &str| all.iter().position(|l| l.key() == key).unwrap_or_else(|| panic!("no row {key}"));
         let place = |key: &str| places[at(key)];
-        // Under System divider: Este Computador (1 of 3), Rede (2 of 3), Linux (3 of 3).
-        assert_eq!(place(&NodeId::Computer.key()), Some((1, Some(3))));
-        assert_eq!(place(&NodeId::Network.key()), Some((2, Some(3))));
-        assert_eq!(place(&NodeId::Linux.key()), Some((3, Some(3))));
+        // Under System divider: Este Computador, Rede (on Windows only), Linux.
+        let count = if cfg!(windows) { 3 } else { 2 };
+        assert_eq!(place(&NodeId::Computer.key()), Some((1, Some(count))));
+        assert_eq!(place(&NodeId::Linux.key()), Some((count, Some(count))));
+        assert_eq!(all.iter().any(|l| l.key() == NodeId::Network.key()), cfg!(windows));
         assert_eq!(place(&disco.id.key()), Some((1, Some(1))));
         assert_eq!(place(&dados.id.key()), Some((1, Some(1))));
         for (line, place) in all.iter().zip(&places) {
@@ -2181,8 +2185,8 @@ mod tests {
         assert_eq!(typed(&mut s, "r", 30.3), "Drive simulado", "“dr” spelled out");
         assert!(typing(&s, 0, 30.5), "Space types while a name is being spelled");
         assert!(!typing(&s, 0, 32.0));
-        assert_eq!(typed(&mut s, "r", 32.0), "Rede", "a pause starts a new name");
-        assert_eq!(typed(&mut s, "x", 40.0), "Rede", "no match stays");
+        assert_eq!(typed(&mut s, "a", 32.0), "Área de Trabalho", "a pause starts a new name");
+        assert_eq!(typed(&mut s, "x", 40.0), "Área de Trabalho", "no match stays");
         assert_eq!(typed(&mut s, "ESTE", 50.0), "Este Computador");
     }
 
