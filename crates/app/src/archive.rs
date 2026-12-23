@@ -52,14 +52,14 @@ pub struct ToolCommand {
 }
 
 impl ToolCommand {
-    /// The console 7-Zip, whose `-aos` skips names already taken and still reports success.
+    /// The console 7-Zip or NanaZip, whose `-aos` skips names already taken and still reports success.
     fn is_console_7zip(&self) -> bool {
         !self.is_gui
             && self
                 .program
                 .file_stem()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| ["7z", "7zz", "7za"].iter().any(|z| n.eq_ignore_ascii_case(z)))
+                .is_some_and(|n| ["7z", "7zz", "7za", "NanaZipC"].iter().any(|z| n.eq_ignore_ascii_case(z)))
     }
 
     pub fn needs_preflight(&self) -> bool {
@@ -1026,12 +1026,17 @@ pub fn preflight_extract(
         ));
     }
     let mut listing = String::from_utf8_lossy(&out.stdout).into_owned();
-    // A lone `.xz`, `.bz2` or `.zst` carries no name: 7-Zip names the file after the archive.
+    // A lone `.xz`, `.bz2` or `.zst` carries no name: 7-Zip names the file after the archive, and
+    // `a.txz` becomes `a.tar`.
     if is_7zip
         && !listing.lines().any(|l| l.starts_with("Path = "))
         && let Some(stem) = archive.file_stem().and_then(|n| n.to_str())
     {
-        listing = format!("Path = {stem}");
+        let short_tarball = archive
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| ["tgz", "tbz", "tbz2", "txz", "tzst"].iter().any(|t| e.eq_ignore_ascii_case(t)));
+        listing = format!("Path = {stem}{}", if short_tarball { ".tar" } else { "" });
     }
     for raw_line in listing.lines() {
         let mut entry = raw_line.trim_end_matches('\r');
@@ -1463,15 +1468,16 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("ação.txt"), b"old").unwrap();
         let tool = dir.join("7z");
-        let check = |names: &str, collisions: bool| {
+        let check_archive = |archive: &str, names: &str, collisions: bool| {
             std::fs::write(&tool, format!("#!/bin/sh\nprintf '{names}'\n")).unwrap();
             std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
             let entry = DetectedExtractor { kind: ArchiveExtractor::SevenZip, gui_path: None, cli_path: Some(tool.clone()) };
-            let archive = dir.join("a.zip");
+            let archive = dir.join(archive);
             let tc = build_preset_command(&entry, &archive, &dir, &dir, false, true).unwrap();
             assert!(tc.needs_preflight());
             preflight_extract(&tc, &archive, &dir, collisions)
         };
+        let check = |names: &str, collisions: bool| check_archive("a.zip", names, collisions);
         assert!(check("Path = new.txt\\nSize = 1\\n", true).is_ok());
         assert!(check("Path = new.txt\\nSize = 1\\n\\nPath = ação.txt\\n", true).is_err());
         assert!(check("Path = ação.txt\\n", false).is_ok());
@@ -1480,6 +1486,9 @@ mod tests {
         assert!(check("Size = 6\\n", true).is_ok());
         std::fs::write(dir.join("a"), b"old").unwrap();
         assert!(check("Size = 6\\n", true).is_err());
+        assert!(check_archive("a.txz", "Size = 6\\n", true).is_ok());
+        std::fs::write(dir.join("a.tar"), b"old").unwrap();
+        assert!(check_archive("a.txz", "Size = 6\\n", true).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
