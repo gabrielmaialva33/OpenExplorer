@@ -1556,12 +1556,16 @@ mod tests {
         assert!(!into_itself(&s, 0, &file_ids, &crypt_dest), "non-dir file is not into_itself");
 
         if ops::IGNORES_CASE {
-            let root = PathBuf::from(r"C:\Projects");
+            let (root, sub, sibling) = if cfg!(windows) {
+                (PathBuf::from(r"C:\Projects"), PathBuf::from(r"c:\projects\alpha\sub"), PathBuf::from(r"c:\projects\alphabet"))
+            } else {
+                (PathBuf::from("/Projects"), PathBuf::from("/projects/alpha/sub"), PathBuf::from("/projects/alphabet"))
+            };
             s.panes[0].loc = Location::Local(root);
             s.panes[0].entries = vec![mk_entry("Alpha", true)];
             let ids: std::collections::HashSet<&str> = ["Alpha"].into();
-            assert!(into_itself(&s, 0, &ids, &Location::Local(PathBuf::from(r"c:\projects\alpha\sub"))));
-            assert!(!into_itself(&s, 0, &ids, &Location::Local(PathBuf::from(r"c:\projects\alphabet"))));
+            assert!(into_itself(&s, 0, &ids, &Location::Local(sub)));
+            assert!(!into_itself(&s, 0, &ids, &Location::Local(sibling)));
         }
     }
 }
