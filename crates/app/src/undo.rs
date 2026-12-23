@@ -512,6 +512,7 @@ fn there(path: &Path) -> bool {
 }
 
 /// Same path, as the system compares them: Windows and macOS ignore case.
+#[cfg(not(target_os = "macos"))]
 fn same_path(a: &Path, b: &Path) -> bool {
     if crate::ops::IGNORES_CASE { a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase() } else { a == b }
 }
