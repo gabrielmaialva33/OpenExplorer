@@ -23,11 +23,18 @@ const OPENER_FAILS_WITHIN: std::time::Duration = std::time::Duration::from_secs(
 type Tell = Box<dyn Fn(String) + Send>;
 
 #[cfg(not(windows))]
-pub(super) static OPEN_FAILED: Mutex<Option<Tell>> = Mutex::new(None);
+static OPEN_FAILED: Mutex<Option<Tell>> = Mutex::new(None);
 
 #[cfg(not(windows))]
 pub fn on_open_failed(tell: impl Fn(String) + Send + 'static) {
     *OPEN_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(tell));
+}
+
+#[cfg(not(windows))]
+pub(super) fn tell_open_failed(why: String) {
+    if let Some(tell) = &*OPEN_FAILED.lock().unwrap_or_else(|e| e.into_inner()) {
+        tell(why);
+    }
 }
 
 /// Waits for `child` on a thread, so it doesn't stay as a zombie.
@@ -214,8 +221,8 @@ fn file_uri(path: &Path) -> String {
 
 #[cfg(any(all(unix, not(target_os = "macos")), test))]
 #[allow(dead_code)]
-pub(crate) fn linux_reveal_commands(path: &Path) -> (CommandSpec, CommandSpec) {
-    let dbus = CommandSpec {
+pub(crate) fn linux_reveal_command(path: &Path) -> CommandSpec {
+    CommandSpec {
         program: "dbus-send".into(),
         args: vec![
             "--session".into(),
@@ -228,15 +235,19 @@ pub(crate) fn linux_reveal_commands(path: &Path) -> (CommandSpec, CommandSpec) {
         ],
         current_dir: None,
         new_console: false,
-    };
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(path);
-    let xdg = CommandSpec {
-        program: "xdg-open".into(),
-        args: vec![parent.as_os_str().to_os_string()],
-        current_dir: None,
-        new_console: false,
-    };
-    (dbus, xdg)
+    }
+}
+
+/// Opens `folder` if `ask` fails. On a thread: a file manager that is starting or busy can take
+/// `dbus-send`'s whole 25 seconds to answer.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(super) fn ask_to_reveal(ask: CommandSpec, folder: PathBuf) {
+    std::thread::spawn(move || {
+        let shown = std::process::Command::new(&ask.program).args(&ask.args).output().is_ok_and(|out| out.status.success());
+        if !shown && let Err(e) = open(&folder) {
+            tell_open_failed(tr!("common.couldnt_open_local_error", local = folder.display(), error = e));
+        }
+    });
 }
 
 /// Reveals `path` inside the system's native file manager (Explorer, Finder, or Linux FileManager1 / xdg-open).
@@ -259,14 +270,9 @@ pub fn reveal_in_os(path: &Path) -> Result<(), String> {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let (dbus, xdg) = linux_reveal_commands(path);
-        let mut cmd = std::process::Command::new(&dbus.program);
-        cmd.args(&dbus.args);
-        if cmd.output().is_ok_and(|out| out.status.success()) {
-            return Ok(());
-        }
-        xdg.start()
-            .map_err(|e| tr!("common.couldnt_open_local_error", local = path.display(), error = e))
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(path);
+        ask_to_reveal(linux_reveal_command(path), parent.to_path_buf());
+        Ok(())
     }
 }
 

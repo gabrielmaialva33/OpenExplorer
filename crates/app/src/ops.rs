@@ -63,11 +63,7 @@ pub fn open(path: &Path) -> Result<(), String> {
         let child = std::process::Command::new(OPENER).arg(path).spawn().map_err(|e| format!("{OPENER}: {e}"))?;
         // A path is too long for the notice; a web address, which isn't absolute, stays whole.
         let name = path.file_name().filter(|_| path.is_absolute()).unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
-        watch_opener(child, move || {
-            if let Some(tell) = &*OPEN_FAILED.lock().unwrap_or_else(|e| e.into_inner()) {
-                tell(tr!("ops.the_system_couldnt_open_name", name));
-            }
-        });
+        watch_opener(child, move || tell_open_failed(tr!("ops.the_system_couldnt_open_name", name)));
         Ok(())
     }
 }
