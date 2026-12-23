@@ -1,6 +1,6 @@
 //! Cross-platform "Open with..." helper: validates selected local files, configures the OS
 //! application picker dialog, resolves `.desktop` `Exec=` commands on Linux, and dispatches
-//! launches through [`rune::Tx::open_paths_with`] or [`rune::open_paths_with`].
+//! launches through [`rune::Tx::open_paths_with`], or directly for the command line.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -144,13 +144,29 @@ pub fn launch_with_app(tx: &mut Tx, app: PathBuf, files: Vec<PathBuf>) -> Result
     tx.open_paths_with(resolved, files).map_err(|e| OpenWithError::LaunchFailed(e.to_string()))
 }
 
-/// Validates and launches `files` in `app` directly (for CLI callers without a [`Tx`]).
+/// Starts `app` with `files` and returns once it started, for the command line: Rune's launcher
+/// only queues the request, and the process would end before the queue is read.
 pub fn launch_with_app_blocking(app: &Path, files: &[PathBuf]) -> Result<(), String> {
     if files.is_empty() {
         return Err(OpenWithError::EmptySelection.to_string());
     }
     let resolved = resolve_chosen_application(app).map_err(|e| e.to_string())?;
-    rune::open_paths_with(resolved, files.iter().map(PathBuf::as_path)).map_err(|e| e.to_string())
+    let files = files.iter().map(std::path::absolute).collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    let failed = |e: String| tr!("common.couldnt_open_local_error", local = resolved.display(), error = e);
+    // A macOS application is a folder, which only `open` can start.
+    if cfg!(target_os = "macos") && resolved.is_dir() {
+        let out = std::process::Command::new("open").arg("-a").arg(&resolved).args(files).output().map_err(|e| failed(e.to_string()))?;
+        return if out.status.success() { Ok(()) } else { Err(failed(String::from_utf8_lossy(&out.stderr).trim().into())) };
+    }
+    let quiet = std::process::Stdio::null;
+    std::process::Command::new(&resolved)
+        .args(files)
+        .stdin(quiet())
+        .stdout(quiet())
+        .stderr(quiet())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| failed(e.to_string()))
 }
 
 /// Extracts the executable token from a freedesktop `.desktop` file's `[Desktop Entry]` `Exec=`
