@@ -946,7 +946,12 @@ fn msg_bookmark_status_new_file_done_and_silent_tree_drop_map() {
             res: Ok(()),
         })
         .unwrap();
+    // The listing fails at once on a computer with no Google setup, and its answer would end the
+    // loading within this same poll: it goes to a channel nobody reads.
+    let (unread, _unread_inbox) = std::sync::mpsc::channel();
+    let outbox = std::mem::replace(&mut s.outbox, unread);
     poll(&mut s, 0.1, &mut tx);
+    s.outbox = outbox;
     assert!(s.panes[0].loading, "NewFileDone must start reload so bring_into_view does not drop reveal");
     assert_eq!(s.panes[0].reveal, Some(("f-new".into(), "hello.txt".into())));
 

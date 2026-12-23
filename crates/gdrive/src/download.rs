@@ -857,14 +857,14 @@ mod tests {
         assert_eq!(last, size);
         assert_eq!(std::fs::read(&to).unwrap(), data);
         let asked = asked.lock().unwrap().clone();
-        // Four segments, then the cut one again from where it broke off.
+        // Four segments, and the cut one again from where it broke off, maybe before the others asked.
         let step = size.div_ceil(4);
         for i in 0..4 {
             assert!(asked.contains(&(i * step, ((i + 1) * step).min(size))), "{asked:?}");
         }
         assert_eq!(asked.len(), 5, "{asked:?}");
-        let resumed = asked[4];
-        assert!(!resumed.0.is_multiple_of(step) && resumed.1 == ((resumed.0 / step + 1) * step).min(size), "{asked:?}");
+        let resumed = asked.iter().find(|(a, _)| !a.is_multiple_of(step));
+        assert!(resumed.is_some_and(|&(a, b)| b == ((a / step + 1) * step).min(size)), "{asked:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -890,7 +890,7 @@ mod tests {
                     // The first segment's first answer trickles; the client may hang up on it.
                     for chunk in part.chunks(if a == 0 { 8 * 1024 } else { part.len() }) {
                         if a == 0 {
-                            std::thread::sleep(Duration::from_millis(5));
+                            std::thread::sleep(Duration::from_millis(50));
                         }
                         if w.write_all(chunk).is_err() {
                             return;
@@ -916,8 +916,8 @@ mod tests {
         let asked = asked.lock().unwrap().clone();
         let step = size.div_ceil(4);
         assert!(asked.iter().any(|&(a, _)| a > 0 && a < step), "the slow first segment was taken over: {asked:?}");
-        // Alone, the first segment trickles for over half a second (128 chunks, 5 ms each).
-        assert!(started.elapsed() < Duration::from_millis(400), "{:?}", started.elapsed());
+        // Alone, the first segment trickles for over 6 s (128 chunks, 50 ms each).
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
         let _ = std::fs::remove_dir_all(dir);
     }
 
