@@ -807,6 +807,9 @@ fn a_drive_batch_rename_shows_each_name_as_google_answers() {
         s.outbox.send(crate::Msg::Done { reload: vec![loc.clone()], result: Ok(String::new()) }).unwrap();
         crate::poll(s, 0.0, &mut Tx::default());
     };
+    // Check the request counter instead of `loading`: without an account, the listing error can
+    // arrive during the same `poll()` and clear `loading` right away.
+    let reads = |s: &State| s.live[0].load(std::sync::atomic::Ordering::Relaxed);
 
     let (tell, rec) = (actions::teller(&s), undo::Rec::default());
     let pairs = vec![(file("a.txt"), "z.txt".to_string()), (file("b.txt"), "y.txt".to_string())];
@@ -823,8 +826,9 @@ fn a_drive_batch_rename_shows_each_name_as_google_answers() {
     crate::poll(&mut s, 0.0, &mut Tx::default());
     assert_eq!(names(&s), ["c.txt", "y.txt", "z.txt"]);
     assert_eq!(s.panes[0].selected, ["a.txt".to_string()].into(), "still selected under its new name");
+    let before = reads(&s);
     done(&mut s);
-    assert!(!s.panes[0].loading, "every item went: not read again");
+    assert_eq!(reads(&s), before, "every item went: not read again");
 
     // The second item fails: the first shows at once all the same, and the end reads the
     // folder again.
@@ -833,8 +837,9 @@ fn a_drive_batch_rename_shows_each_name_as_google_answers() {
     assert!(result.is_err());
     crate::poll(&mut s, 0.0, &mut Tx::default());
     assert_eq!(names(&s), ["x.txt", "y.txt", "z.txt"]);
+    let before = reads(&s);
     done(&mut s);
-    assert!(s.panes[0].loading, "read again");
+    assert_eq!(reads(&s), before + 1, "read again");
 
     // In search results the item keeps where it was found, and the search runs again.
     let found = Location::DriveSearch(Box::new(crate::model::DriveSearch { text: "nota".into() }));
@@ -870,6 +875,7 @@ fn a_server_batch_rename_shows_each_name_as_the_server_answers() {
         s.outbox.send(crate::Msg::Done { reload: vec![loc.clone()], result: Ok(String::new()) }).unwrap();
         crate::poll(s, 0.0, &mut Tx::default());
     };
+    let reads = |s: &State| s.live[0].load(std::sync::atomic::Ordering::Relaxed);
 
     let (tell, rec) = (actions::teller(&s), undo::Rec::default());
     let mut asked = 0;
@@ -886,8 +892,9 @@ fn a_server_batch_rename_shows_each_name_as_the_server_answers() {
     crate::poll(&mut s, 0.0, &mut Tx::default());
     assert_eq!(names(&s), ["c.txt", "y.txt", "z.txt"]);
     assert_eq!((&s.panes[0].selected, s.panes[0].cursor.as_deref()), (&["z.txt".to_string()].into(), Some("z.txt")));
+    let before = reads(&s);
     done(&mut s);
-    assert!(!s.panes[0].loading, "every item went: not read again");
+    assert_eq!(reads(&s), before, "every item went: not read again");
 
     // Two in one request, as Dropbox takes them; the second fails, the first shows.
     let result = rename_on_server(moves(&[("c.txt", "x.txt"), ("y.txt", "z.txt")]), &loc, &server, &rec, &tell, 2, |req| {
@@ -897,8 +904,9 @@ fn a_server_batch_rename_shows_each_name_as_the_server_answers() {
     assert!(result.is_err());
     crate::poll(&mut s, 0.0, &mut Tx::default());
     assert_eq!(names(&s), ["x.txt", "y.txt", "z.txt"]);
+    let before = reads(&s);
     done(&mut s);
-    assert!(s.panes[0].loading, "read again");
+    assert_eq!(reads(&s), before + 1, "read again");
 
     // In a search's results the id is the path from where the search began.
     let found = Location::Server { server: Box::new(server), path: Vec::new(), find: Some("n".into()) };
