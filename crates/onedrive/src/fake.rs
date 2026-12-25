@@ -87,6 +87,20 @@ pub struct State {
     /// Download URL generation; `/dl/` requests carrying an older `g` fail with `dl_expired_status`.
     pub dl_gen: u64,
     pub dl_expired_status: Option<u16>,
+    /// When true, the first `/dl/` request bumps `dl_gen` and returns `dl_expired_status` (403).
+    pub dl_expire_first: bool,
+    /// When true, `/dl/` ignores `Range` and returns `200` with the whole body.
+    pub dl_ignore_range: bool,
+    /// When set, the first `/dl/` request starting at byte 0 pauses before answering.
+    pub dl_stall_first_zero: Option<std::time::Duration>,
+    /// When true, `/dl/` flips one byte in the body so its QuickXorHash mismatches.
+    pub dl_corrupt_body: bool,
+    /// Whether any `/dl/` request carried an `Authorization` header.
+    pub dl_saw_auth: bool,
+    /// Number of `/dl/` requests received.
+    pub dl_requests: usize,
+    /// Number of Graph `GET` item metadata requests.
+    pub item_gets: usize,
 }
 
 /// A recycle bin item of the work account's site.
@@ -370,6 +384,15 @@ fn serve(mut conn: TcpStream, state: &Mutex<State>, count: &Count, base: &str) {
             None => {}
         }
     }
+    let stall = if req.path.starts_with("/dl/") {
+        let is_zero = req.headers.get("range").is_some_and(|r| r.starts_with("bytes=0-"));
+        if is_zero { state.lock().unwrap().dl_stall_first_zero.take() } else { None }
+    } else {
+        None
+    };
+    if let Some(d) = stall {
+        std::thread::sleep(d);
+    }
     let resp = answer(&req, state, base);
     count.requests.fetch_add(1, Ordering::SeqCst);
     count.bytes.fetch_add(resp.body.len(), Ordering::SeqCst);
@@ -467,13 +490,36 @@ fn route(req: &Req, st: &mut State, base: &str) -> Resp {
         return Resp::json(200, json!({ "responses": out }));
     }
     if let Some(id) = p.strip_prefix("/dl/") {
+        st.dl_requests += 1;
+        if req.headers.contains_key("authorization") {
+            st.dl_saw_auth = true;
+        }
+        if st.dl_expire_first {
+            st.dl_expire_first = false;
+            st.dl_gen += 1;
+            return Resp { status: st.dl_expired_status.unwrap_or(403), headers: Vec::new(), body: Vec::new() };
+        }
         if req.query.get("g").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) < st.dl_gen {
             return Resp { status: st.dl_expired_status.unwrap_or(403), headers: Vec::new(), body: Vec::new() };
         }
         let Some(it) = st.items.get(id).filter(|i| !i.deleted) else { return Resp::error(404, "itemNotFound") };
-        let (from, to_excl) = parse_range(req.headers.get("range").map(String::as_str), it.data.len());
-        let status = if req.headers.contains_key("range") { 206 } else { 200 };
-        return Resp { status, headers: Vec::new(), body: it.data[from..to_excl].to_vec() };
+        let range_hdr = if st.dl_ignore_range { None } else { req.headers.get("range").map(String::as_str) };
+        let (from, to_excl) = parse_range(range_hdr, it.data.len());
+        let mut body = it.data[from..to_excl].to_vec();
+        if st.dl_corrupt_body && from == 0 && !body.is_empty() {
+            body[0] ^= 0xff;
+        }
+        let (status, headers) = if range_hdr.is_some() {
+            let hdrs = if from < to_excl {
+                vec![("Content-Range".into(), format!("bytes {from}-{}/{}", to_excl - 1, it.data.len()))]
+            } else {
+                Vec::new()
+            };
+            (206, hdrs)
+        } else {
+            (200, Vec::new())
+        };
+        return Resp { status, headers, body };
     }
     if let Some(n) = p.strip_prefix("/monitor/") {
         let id = st.monitors.get(&n.parse().unwrap()).cloned().unwrap();
@@ -524,18 +570,23 @@ fn route(req: &Req, st: &mut State, base: &str) -> Resp {
     }
     let alive = |st: &State, id: &str| st.items.get(id).is_some_and(|i| !i.deleted);
     match (req.method.as_str(), tail) {
-        ("GET", "") => match target.filter(|t| alive(st, t)) {
-            Some(t) => {
-                let mut v = st.json(&st.items[&t], full, base);
-                // A work account's library and site, as SharePoint has them.
-                if st.business && t == ROOT && req.query.get("$select").is_some_and(|s| s.contains("sharepointIds")) {
-                    v["webUrl"] = format!("{base}{SITE}/Documents").into();
-                    v["sharepointIds"] = json!({ "siteUrl": format!("{base}{SITE}"), "listId": "L1" });
-                }
-                Resp::json(200, v)
+        ("GET", "") => {
+            if full {
+                st.item_gets += 1;
             }
-            None => Resp::error(404, "itemNotFound"),
-        },
+            match target.filter(|t| alive(st, t)) {
+                Some(t) => {
+                    let mut v = st.json(&st.items[&t], full, base);
+                    // A work account's library and site, as SharePoint has them.
+                    if st.business && t == ROOT && req.query.get("$select").is_some_and(|s| s.contains("sharepointIds")) {
+                        v["webUrl"] = format!("{base}{SITE}/Documents").into();
+                        v["sharepointIds"] = json!({ "siteUrl": format!("{base}{SITE}"), "listId": "L1" });
+                    }
+                    Resp::json(200, v)
+                }
+                None => Resp::error(404, "itemNotFound"),
+            }
+        }
         ("GET", "/children") => {
             let Some(t) = target.filter(|t| alive(st, t)) else { return Resp::error(404, "itemNotFound") };
             let top: usize = req.query.get("$top").and_then(|t| t.parse().ok()).unwrap_or(200);
