@@ -1,10 +1,12 @@
 //! WebDAV, over ureq: PROPFIND lists, GET and PUT move the files, MKCOL, MOVE and DELETE do the
 //! rest.
 
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use base64::Engine;
+use openexplorer_cloud::segmented;
 use openexplorer_i18n::{t, tr};
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 use quick_xml::Reader;
@@ -29,6 +31,9 @@ pub struct Dav {
 const SEGMENT: &AsciiSet = &CONTROLS.add(b' ').add(b'"').add(b'#').add(b'%').add(b'<').add(b'>').add(b'?').add(b'`').add(b'{').add(b'}').add(b'/').add(b'[').add(b']').add(b'^').add(b'|').add(b'\\');
 
 const PROPS: &str = r#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>"#;
+
+/// Sentinel returned from `open_range` when the server ignored `Range` and answered `200 OK`.
+const NO_RANGE_SENTINEL: &str = "\x00oe-dav-no-range";
 
 fn method(name: &str) -> Method {
     Method::from_bytes(name.as_bytes()).expect("a valid method name")
@@ -85,8 +90,8 @@ impl Dav {
     }
 
     /// Sends a request with a body that can be sent again: a redirect to the same server (a
-    /// folder's address without its `/`) is followed once.
-    fn call(&self, name: &str, url: &str, headers: &[(&str, String)], body: &str) -> Result<Response<ureq::Body>> {
+    /// folder's address without its `/`) is followed once. Returns the final resolved URL too.
+    fn call_url(&self, name: &str, url: &str, headers: &[(&str, String)], body: &str) -> Result<(String, Response<ureq::Body>)> {
         let mut url = url.to_string();
         for _ in 0..2 {
             let mut r = self.request(name, &url);
@@ -98,41 +103,28 @@ impl Dav {
             if matches!(res.status().as_u16(), 301 | 302 | 307 | 308)
                 && let Some(to) = res.headers().get("location").and_then(|v| v.to_str().ok())
             {
-                url = if to.starts_with('/') { format!("{}{to}", self.origin) } else { to.to_string() };
-                if !url.strip_prefix(&self.origin).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) {
+                let Some(next) = same_origin_redirect(&self.origin, to) else {
                     break;
-                }
+                };
+                url = next;
                 continue;
             }
-            return Ok(res);
+            return Ok((url, res));
         }
         Err(tr!("remote.host_redirected_to_another_address", host = self.host))
     }
 
+    fn call(&self, name: &str, url: &str, headers: &[(&str, String)], body: &str) -> Result<Response<ureq::Body>> {
+        self.call_url(name, url, headers, body).map(|(_, res)| res)
+    }
+
     fn failed(&self, e: ureq::Error) -> String {
-        match e {
-            ureq::Error::Io(e) => crate::unreachable(&self.host, &e),
-            ureq::Error::HostNotFound => tr!("remote.couldnt_find_the_server_host", host = self.host),
-            ureq::Error::ConnectionFailed => tr!("remote.host_refused_the_connection_the", host = self.host),
-            ureq::Error::Timeout(_) => tr!("remote.host_didnt_answer_in_time", host = self.host),
-            ureq::Error::Tls(m) => tr!("remote.tls_error_with_host_message", host = self.host, message = m),
-            ureq::Error::Rustls(e) => tr!("remote.tls_error_with_host_error", host = self.host, error = e),
-            e => tr!("remote.error_with_host_error", host = self.host, error = e),
-        }
+        failed_host(&self.host, e)
     }
 
     /// The message for an answer that isn't a success.
     fn refused(&self, status: u16) -> String {
-        match status {
-            401 => tr!("remote.host_refused_the_user_name", host = self.host),
-            403 => t!("remote.the_server_denied_permission").into(),
-            404 | 409 => t!("remote.it_doesnt_exist_on_the").into(),
-            405 => t!("remote.the_server_doesnt_allow_that").into(),
-            412 => t!("remote.theres_already_an_item_with").into(),
-            423 => t!("remote.the_item_is_locked_on").into(),
-            507 => t!("remote.the_server_is_out_of").into(),
-            s => tr!("remote.the_server_answered_status", status = s),
-        }
+        refused_host(&self.host, status)
     }
 
     fn propfind(&self, path: &str, depth: &str, dir: bool) -> Result<Option<Vec<(String, Item)>>> {
@@ -232,6 +224,39 @@ pub(crate) fn parse_multistatus(text: &str) -> Vec<(String, Item)> {
     out
 }
 
+fn same_origin_redirect(origin: &str, location: &str) -> Option<String> {
+    if location.starts_with("//") {
+        return None;
+    }
+    let next = if location.starts_with('/') { format!("{origin}{location}") } else { location.to_string() };
+    next.strip_prefix(origin).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')).then_some(next)
+}
+
+fn failed_host(host: &str, e: ureq::Error) -> String {
+    match e {
+        ureq::Error::Io(e) => crate::unreachable(host, &e),
+        ureq::Error::HostNotFound => tr!("remote.couldnt_find_the_server_host", host),
+        ureq::Error::ConnectionFailed => tr!("remote.host_refused_the_connection_the", host),
+        ureq::Error::Timeout(_) => tr!("remote.host_didnt_answer_in_time", host),
+        ureq::Error::Tls(m) => tr!("remote.tls_error_with_host_message", host, message = m),
+        ureq::Error::Rustls(e) => tr!("remote.tls_error_with_host_error", host, error = e),
+        e => tr!("remote.error_with_host_error", host, error = e),
+    }
+}
+
+fn refused_host(host: &str, status: u16) -> String {
+    match status {
+        401 => tr!("remote.host_refused_the_user_name", host),
+        403 => t!("remote.the_server_denied_permission").into(),
+        404 | 409 => t!("remote.it_doesnt_exist_on_the").into(),
+        405 => t!("remote.the_server_doesnt_allow_that").into(),
+        412 => t!("remote.theres_already_an_item_with").into(),
+        423 => t!("remote.the_item_is_locked_on").into(),
+        507 => t!("remote.the_server_is_out_of").into(),
+        s => tr!("remote.the_server_answered_status", status = s),
+    }
+}
+
 /// Whether two server paths name the same place, whatever their final `/`.
 fn same(a: &str, b: &str) -> bool {
     a.trim_end_matches('/') == b.trim_end_matches('/')
@@ -302,6 +327,10 @@ impl Conn for Dav {
         let mut body = res.into_body();
         let mut reader = body.as_reader();
         pump(&mut reader, out, progress).map(|_| ())
+    }
+
+    fn download_file(&mut self, path: &str, file: &std::fs::File, segmented: bool, progress: Progress) -> Result<()> {
+        self.download_file_with(path, file, segmented, segmented::SEGMENT_MIN, segmented::Config::default_with(CANCELLED), progress)
     }
 
     fn read_range(&mut self, path: &str, _session: u64, start: u64, end: u64, keep_going: &dyn Fn() -> bool) -> Result<Vec<u8>> {
@@ -405,6 +434,105 @@ fn same_second(a: SystemTime, b: SystemTime) -> bool {
 }
 
 impl Dav {
+    fn download_file_with(
+        &mut self,
+        path: &str,
+        file: &std::fs::File,
+        segmented: bool,
+        min_size: u64,
+        cfg: segmented::Config,
+        progress: Progress,
+    ) -> Result<()> {
+        if !segmented {
+            let mut out = file;
+            return self.download(path, &mut out, progress);
+        }
+        let probe = match self.call_url("HEAD", &self.url(path, false), &[], "") {
+            Ok((resolved_url, res)) if res.status().as_u16() == 200 => {
+                let no_ranges = res
+                    .headers()
+                    .get("accept-ranges")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("none"));
+                let len = res
+                    .headers()
+                    .get("content-length")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.trim().parse::<u64>().ok());
+                if no_ranges { None } else { len.filter(|&sz| sz >= min_size).map(|sz| (resolved_url, sz)) }
+            }
+            _ => None,
+        };
+        let Some((resolved_url, size)) = probe else {
+            let mut out = file;
+            return self.download(path, &mut out, progress);
+        };
+
+        let agent = self.agent.clone();
+        let origin = self.origin.clone();
+        let host = self.host.clone();
+        let auth = self.auth.clone();
+        let open_range: Arc<dyn Fn(u64, u64, Duration) -> segmented::RangeOpen + Send + Sync> = Arc::new(move |from, until, stall| {
+            let mut url = resolved_url.clone();
+            for _ in 0..2 {
+                let mut req = agent
+                    .get(&url)
+                    .header("Accept-Encoding", "identity")
+                    .header("Range", &format!("bytes={from}-{}", until - 1));
+                if let Some(a) = &auth {
+                    req = req.header("Authorization", a);
+                }
+                let res = req
+                    .config()
+                    .timeout_recv_response(Some(stall.saturating_mul(3)))
+                    .timeout_per_read(Some(stall))
+                    .build()
+                    .call();
+                let res = match res {
+                    Ok(r) => r,
+                    Err(e) => return segmented::RangeOpen::Retry { reason: failed_host(&host, e), wait: None },
+                };
+                let status = res.status().as_u16();
+                if matches!(status, 301 | 302 | 307 | 308)
+                    && let Some(to) = res.headers().get("location").and_then(|v| v.to_str().ok())
+                {
+                    let Some(next) = same_origin_redirect(&origin, to) else {
+                        return segmented::RangeOpen::Fatal(tr!("remote.host_redirected_to_another_address", host = host));
+                    };
+                    url = next;
+                    continue;
+                }
+                return match status {
+                    206 => segmented::RangeOpen::Stream(Box::new(res.into_body().into_reader())),
+                    200 => segmented::RangeOpen::Fatal(NO_RANGE_SENTINEL.into()),
+                    429 | 503 => {
+                        let wait = res
+                            .headers()
+                            .get("retry-after")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.trim().parse::<u64>().ok())
+                            .map(|s| Duration::from_secs(s).min(Duration::from_secs(120)));
+                        segmented::RangeOpen::Retry { reason: refused_host(&host, status), wait }
+                    }
+                    408 | 500 | 502 | 504 => segmented::RangeOpen::Retry { reason: refused_host(&host, status), wait: None },
+                    _ => segmented::RangeOpen::Fatal(refused_host(&host, status)),
+                };
+            }
+            segmented::RangeOpen::Fatal(tr!("remote.host_redirected_to_another_address", host = host))
+        });
+
+        match segmented::download_file(file, size, cfg, open_range, &mut *progress, Arc::new(|_| {})) {
+            Ok(()) => Ok(()),
+            Err(e) if e == NO_RANGE_SENTINEL => {
+                file.set_len(0).map_err(|err| tr!("common.couldnt_write_the_file_error", error = err))?;
+                let mut out = file;
+                out.seek(SeekFrom::Start(0)).map_err(|err| tr!("common.couldnt_write_the_file_error", error = err))?;
+                self.download(path, &mut out, progress)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// PUT of `len` bytes of `src` at `path`, with the modification time `modified` for a server
     /// that takes one.
     fn put(&mut self, path: &str, src: &mut dyn Read, len: u64, modified: Option<SystemTime>, progress: Progress) -> Result<()> {
@@ -553,5 +681,175 @@ mod tests {
         assert_eq!(dav.read_range("/clip.mp4", 1, 0, 200, &|| true).unwrap(), &payload[0..200]);
         assert_eq!(dav.read_range("/clip.mp4", 1, 0, 100, &|| false).unwrap_err(), CANCELLED);
         fake.join().unwrap();
+    }
+
+    struct TestDavServer {
+        port: u16,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        ranges: Arc<std::sync::Mutex<Vec<String>>>,
+        handle: std::thread::JoinHandle<()>,
+    }
+
+    impl TestDavServer {
+        fn stop(self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+            self.handle.join().unwrap();
+        }
+    }
+
+    fn spawn_dav_server(
+        payload: Vec<u8>,
+        accept_ranges: Option<&'static str>,
+        include_len: bool,
+        ignore_range: bool,
+    ) -> TestDavServer {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let ranges = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ranges_srv = Arc::clone(&ranges);
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_srv.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut sock) = stream else { continue };
+                let payload = payload.clone();
+                let ranges_srv = Arc::clone(&ranges_srv);
+                std::thread::spawn(move || {
+                    let mut r = BufReader::new(sock.try_clone().unwrap());
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let method = line.split_whitespace().next().unwrap_or("");
+                    let mut range = None;
+                    loop {
+                        let mut h = String::new();
+                        if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = h.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("range")
+                        {
+                            range = Some(v.trim().to_string());
+                        }
+                    }
+                    if method == "HEAD" {
+                        let mut head = "HTTP/1.1 200 OK\r\nConnection: close\r\n".to_string();
+                        if include_len {
+                            head.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+                        }
+                        if let Some(ar) = accept_ranges {
+                            head.push_str(&format!("Accept-Ranges: {ar}\r\n"));
+                        }
+                        head.push_str("\r\n");
+                        let _ = sock.write_all(head.as_bytes());
+                        return;
+                    }
+                    if let Some(rg) = &range {
+                        ranges_srv.lock().unwrap().push(rg.clone());
+                    }
+                    let total = payload.len();
+                    if !ignore_range
+                        && let Some(spec) = range.as_deref().and_then(|s| s.strip_prefix("bytes="))
+                    {
+                        let (a, b) = spec.split_once('-').unwrap_or((spec, ""));
+                        let s: usize = a.parse().unwrap_or(0);
+                        let e: usize = if b.is_empty() { total - 1 } else { b.parse().unwrap_or(total - 1).min(total - 1) };
+                        let slice = &payload[s..=e];
+                        let head = format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {s}-{e}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", slice.len());
+                        let _ = sock.write_all(head.as_bytes());
+                        let _ = sock.write_all(slice);
+                    } else {
+                        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n");
+                        let _ = sock.write_all(head.as_bytes());
+                        let _ = sock.write_all(&payload);
+                    }
+                });
+            }
+        });
+        TestDavServer { port, stop, ranges, handle }
+    }
+
+    fn test_dav(port: u16) -> Dav {
+        Dav {
+            agent: Agent::config_builder().http_status_as_error(false).max_redirects(0).build().into(),
+            origin: format!("http://127.0.0.1:{port}"),
+            host: "127.0.0.1".into(),
+            auth: None,
+            keeps_dates: None,
+        }
+    }
+
+    fn temp_dav_file(tag: &str) -> (std::path::PathBuf, std::fs::File) {
+        let path = std::env::temp_dir().join(format!("oe-dav-seg-{tag}-{}-{:?}.bin", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_file(&path);
+        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
+        (path, file)
+    }
+
+    #[test]
+    fn download_file_segmented_and_fallbacks() {
+        let payload: Vec<u8> = (0..512 * 1024 + 97).map(|i| ((i * 19 + 3) % 251) as u8).collect();
+        let cfg = segmented::Config {
+            pieces: 4,
+            split: segmented::Split { ask: 0.02, after: 0.02, min: 32 * 1024, stall: Duration::from_millis(200) },
+            retries: 2,
+            cancelled: CANCELLED,
+        };
+
+        // 1. 206 segmented download writes exact bytes.
+        let srv = spawn_dav_server(payload.clone(), Some("bytes"), true, false);
+        let mut dav = test_dav(srv.port);
+        let (p, f) = temp_dav_file("206");
+        dav.download_file_with("/big.bin", &f, true, 64 * 1024, cfg, &mut |_| true).unwrap();
+        drop(f);
+        assert_eq!(std::fs::read(&p).unwrap(), payload);
+        assert!(srv.ranges.lock().unwrap().len() >= 4);
+        let _ = std::fs::remove_file(&p);
+        // Cancel returns CANCELLED promptly.
+        let (p, f) = temp_dav_file("cancel");
+        assert_eq!(dav.download_file_with("/big.bin", &f, true, 64 * 1024, cfg, &mut |_| false).unwrap_err(), CANCELLED);
+        drop(f);
+        let _ = std::fs::remove_file(&p);
+        srv.stop();
+
+        // 2. HTTP 200 ignoring Range falls back cleanly with exact bytes.
+        let srv = spawn_dav_server(payload.clone(), Some("bytes"), true, true);
+        let mut dav = test_dav(srv.port);
+        let (p, f) = temp_dav_file("200");
+        dav.download_file_with("/big.bin", &f, true, 64 * 1024, cfg, &mut |_| true).unwrap();
+        drop(f);
+        assert_eq!(std::fs::read(&p).unwrap(), payload);
+        let _ = std::fs::remove_file(&p);
+        srv.stop();
+
+        // 3. Accept-Ranges: none falls back cleanly without sending Range.
+        let srv = spawn_dav_server(payload.clone(), Some("none"), true, false);
+        let mut dav = test_dav(srv.port);
+        let (p, f) = temp_dav_file("none");
+        dav.download_file_with("/big.bin", &f, true, 64 * 1024, cfg, &mut |_| true).unwrap();
+        drop(f);
+        assert_eq!(std::fs::read(&p).unwrap(), payload);
+        assert!(srv.ranges.lock().unwrap().is_empty());
+        let _ = std::fs::remove_file(&p);
+        srv.stop();
+
+        // 4. Missing Content-Length falls back cleanly without sending Range.
+        let srv = spawn_dav_server(payload.clone(), Some("bytes"), false, false);
+        let mut dav = test_dav(srv.port);
+        let (p, f) = temp_dav_file("nolen");
+        dav.download_file_with("/big.bin", &f, true, 64 * 1024, cfg, &mut |_| true).unwrap();
+        drop(f);
+        assert_eq!(std::fs::read(&p).unwrap(), payload);
+        assert!(srv.ranges.lock().unwrap().is_empty());
+        let _ = std::fs::remove_file(&p);
+        srv.stop();
     }
 }

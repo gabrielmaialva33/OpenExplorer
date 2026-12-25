@@ -12,6 +12,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use percent_encoding::percent_decode_str;
 use serde_json::{Value, json};
@@ -147,6 +148,12 @@ struct State {
     cut_download_at: Option<usize>,
     /// Ignore `Range` header on `seafhttp/files` and send `200 OK` from byte 0.
     ignore_range: bool,
+    /// Advertise `Accept-Ranges: none` on `HEAD /seafhttp/files/...`.
+    no_accept_ranges: bool,
+    /// Sleep once before answering the first ranged `GET /seafhttp/files/...` (simulates stalled segment).
+    stall_first_range: Option<Duration>,
+    /// Count of `HEAD` requests seen on `seafhttp/files`.
+    download_heads: usize,
     /// Expire the first download token after its first request so client must refresh link.
     expire_download_after_first: bool,
     /// Override the URL returned by `/upload-link/` (for cross-origin secret-leak test).
@@ -183,6 +190,9 @@ impl Default for State {
             throttled: 0,
             cut_download_at: None,
             ignore_range: false,
+            no_accept_ranges: false,
+            stall_first_range: None,
+            download_heads: 0,
             expire_download_after_first: false,
             upload_link_override: None,
             download_ranges: Vec::new(),
@@ -275,6 +285,25 @@ impl Fake {
 
     pub fn set_ignore_range(&self, on: bool) {
         self.state.lock().unwrap().ignore_range = on;
+    }
+
+    pub fn set_no_accept_ranges(&self, on: bool) {
+        self.state.lock().unwrap().no_accept_ranges = on;
+    }
+
+    pub fn stall_first_range(&self, delay: Duration) {
+        self.state.lock().unwrap().stall_first_range = Some(delay);
+    }
+
+    pub fn download_heads(&self) -> usize {
+        self.state.lock().unwrap().download_heads
+    }
+
+    pub fn clear_download_records(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.download_ranges.clear();
+        st.download_saw_auth = false;
+        st.download_heads = 0;
     }
 
     pub fn set_expire_download_after_first(&self, on: bool) {
@@ -489,7 +518,7 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<Mutex<State>>, base: &str) {
         handle_auth_token(&mut stream, &req, state);
         return;
     }
-    if req.method == "GET" && req.path.starts_with("/seafhttp/files/") {
+    if matches!(req.method.as_str(), "GET" | "HEAD") && req.path.starts_with("/seafhttp/files/") {
         handle_seafhttp_download(&mut stream, &req, state);
         return;
     }
@@ -937,12 +966,15 @@ fn handle_download_link(stream: &mut TcpStream, repo_id: &str, req: &HttpReq, st
 fn handle_seafhttp_download(stream: &mut TcpStream, req: &HttpReq, state: &Arc<Mutex<State>>) {
     let rest = req.path.trim_start_matches("/seafhttp/files/");
     let tok = rest.split('/').next().unwrap_or("");
-    let (data, cut_at, ignore_range) = {
+    let is_head = req.method == "HEAD";
+    let (data, cut_at, ignore_range, no_accept_ranges, stall_for) = {
         let mut st = state.lock().unwrap();
         if req.headers.contains_key("authorization") {
             st.download_saw_auth = true;
         }
-        if let Some(range) = req.headers.get("range") {
+        if is_head {
+            st.download_heads += 1;
+        } else if let Some(range) = req.headers.get("range") {
             st.download_ranges.push(range.clone());
         }
         if st.throttle_header > 0 {
@@ -956,14 +988,16 @@ fn handle_seafhttp_download(stream: &mut TcpStream, req: &HttpReq, state: &Arc<M
             send_resp(stream, 404, "Not Found", &[], b"bad token");
             return;
         };
-        if dt.used && !dt.reuse {
+        if !is_head && dt.used && !dt.reuse {
             send_resp(stream, 400, "Bad Request", &[], b"token already used (reuse=1 required)");
             return;
         }
-        dt.used = true;
+        if !is_head {
+            dt.used = true;
+        }
         let repo_id = dt.repo_id.clone();
         let inner = dt.inner.clone();
-        if st.expire_download_after_first {
+        if !is_head && st.expire_download_after_first {
             st.expire_download_after_first = false;
             st.download_tokens.remove(tok);
         }
@@ -971,12 +1005,26 @@ fn handle_seafhttp_download(stream: &mut TcpStream, req: &HttpReq, state: &Arc<M
             send_resp(stream, 404, "Not Found", &[], b"missing file");
             return;
         };
-        let cut = st.cut_download_at.take();
+        let cut = if is_head { None } else { st.cut_download_at.take() };
+        let stall = if !is_head && req.headers.contains_key("range") { st.stall_first_range.take() } else { None };
         let ignore_range = st.ignore_range;
-        (data, cut, ignore_range)
+        let no_accept_ranges = st.no_accept_ranges;
+        (data, cut, ignore_range, no_accept_ranges, stall)
     };
 
     let total = data.len();
+    if is_head {
+        let ranges = if no_accept_ranges { "none" } else { "bytes" };
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: {ranges}\r\nConnection: close\r\n\r\n");
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.flush();
+        return;
+    }
+
+    if let Some(delay) = stall_for {
+        std::thread::sleep(delay);
+    }
+
     let (status, reason, start, end) = if !ignore_range
         && let Some(r) = req.headers.get("range").and_then(|s| s.strip_prefix("bytes="))
     {
@@ -987,6 +1035,13 @@ fn handle_seafhttp_download(stream: &mut TcpStream, req: &HttpReq, state: &Arc<M
     } else {
         (200, "OK", 0, total.saturating_sub(1))
     };
+
+    if status == 206 && (start >= total || start > end) {
+        let head = format!("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.flush();
+        return;
+    }
 
     let slice = if start >= total { &[][..] } else { &data[start..=end] };
     let mut head = format!("HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n", slice.len());

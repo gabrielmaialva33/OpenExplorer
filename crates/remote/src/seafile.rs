@@ -70,6 +70,10 @@ impl Conn for Seafile {
         self.account.download(path, out, &mut onward(progress)).map_err(same_cancel)
     }
 
+    fn download_file(&mut self, path: &str, file: &std::fs::File, segmented: bool, progress: Progress) -> Result<()> {
+        self.account.download_file(path, file, segmented, &mut onward(progress)).map_err(same_cancel)
+    }
+
     fn upload(&mut self, path: &str, src: &mut dyn Read, len: u64, progress: Progress) -> Result<()> {
         self.account.upload(path, src, len, &mut onward(progress)).map_err(same_cancel)
     }

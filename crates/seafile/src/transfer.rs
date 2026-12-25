@@ -12,8 +12,10 @@
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use openexplorer_cloud::segmented;
 use openexplorer_i18n::{t, tr};
 use url::Url;
 
@@ -23,6 +25,12 @@ use crate::{CANCELLED, Progress, Result};
 
 /// Default chunk size for sequential `Content-Range` uploads (16 MiB).
 pub const CHUNK_SIZE: u64 = 16 * 1024 * 1024;
+
+/// Sentinel returned from `open_range` when the server ignored `Range` and answered `200 OK`.
+const NO_RANGE_SENTINEL: &str = "\x00oe-seafile-no-range";
+
+/// Maximum download link refreshes during a single segmented transfer.
+const MAX_LINK_REFRESHES: u32 = 2;
 
 static BOUNDARY_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -76,6 +84,48 @@ fn parse_content_range_total(header: &str) -> Option<u64> {
     total.trim().parse().ok()
 }
 
+fn fetch_download_link_raw(
+    agent: &ureq::Agent,
+    base_url: &str,
+    auth: &str,
+    endpoint: &str,
+    repo_name: &str,
+    name: &str,
+    stall: Duration,
+) -> Result<String> {
+    let url = if endpoint.starts_with('/') { format!("{base_url}{endpoint}") } else { format!("{base_url}/{endpoint}") };
+    let mut resp = agent
+        .get(&url)
+        .header("Authorization", auth)
+        .header("Accept", "application/json")
+        .config()
+        .timeout_recv_response(Some(stall.saturating_mul(3)))
+        .timeout_per_read(Some(stall))
+        .build()
+        .call()
+        .map_err(|e| Fail::Network(e.to_string()).text())?;
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        let fail = failure(&mut resp);
+        return Err(match fail {
+            Fail::Locked => tr!("seafile.library_is_locked", name = repo_name),
+            Fail::Status { status: 404, .. } => tr!("seafile.name_is_no_longer_on", name),
+            other => other.text(),
+        });
+    }
+    let body = resp.body_mut().read_to_string().map_err(|e| Fail::Network(e.to_string()).text())?;
+    let v: serde_json::Value = serde_json::from_str(&body).map_err(|_| t!("seafile.unexpected_answer").to_string())?;
+    let dl_url = v.as_str().map(str::to_string).ok_or_else(|| t!("seafile.unexpected_answer").to_string())?;
+    let _ = validate_and_same_origin(base_url, &dl_url)?;
+    Ok(dl_url)
+}
+
+struct LinkState {
+    generation: u64,
+    url: String,
+    refreshes: u32,
+}
+
 impl Account {
     fn fetch_download_link(&self, repo: &crate::account::Library, inner: &str) -> Result<String> {
         let endpoint = format!("/api2/repos/{}/file/?p={}&reuse=1", encode_param(&repo.id), encode_path_param(inner));
@@ -99,7 +149,171 @@ impl Account {
         let spot = Spot::of(path).ok_or_else(|| t!("seafile.not_a_file").to_string())?;
         let (_, name) = spot.split_parent().ok_or_else(|| t!("seafile.not_a_file").to_string())?;
         let repo = self.resolve_repo(&spot.lib)?;
-        let mut url = self.fetch_download_link(&repo, &spot.inner)?;
+        let url = self.fetch_download_link(&repo, &spot.inner)?;
+        self.download_from_url(&repo, &spot.inner, &name, url, out, progress)
+    }
+
+    /// Downloads the file at `path` into `file`, using parallel range segments for large files
+    /// when `segmented` is true and the server supports byte ranges.
+    pub fn download_file(&self, path: &str, file: &std::fs::File, segmented: bool, progress: Progress) -> Result<()> {
+        self.download_file_with(path, file, segmented, segmented::SEGMENT_MIN, segmented::Config::default_with(CANCELLED), progress)
+    }
+
+    pub(crate) fn download_file_with(
+        &self,
+        path: &str,
+        file: &std::fs::File,
+        segmented: bool,
+        min_size: u64,
+        cfg: segmented::Config,
+        progress: Progress,
+    ) -> Result<()> {
+        if !segmented {
+            let mut out = file;
+            return self.download(path, &mut out, progress);
+        }
+        let spot = Spot::of(path).ok_or_else(|| t!("seafile.not_a_file").to_string())?;
+        let (_, name) = spot.split_parent().ok_or_else(|| t!("seafile.not_a_file").to_string())?;
+        let repo = self.resolve_repo(&spot.lib)?;
+        let url = self.fetch_download_link(&repo, &spot.inner)?;
+
+        // Probe with HEAD (never send `Authorization` to `seafhttp/files/...`).
+        let probe_size = match self.api.agent.head(&url).call() {
+            Ok(resp) if resp.status().as_u16() == 200 => {
+                let no_ranges = resp
+                    .headers()
+                    .get("accept-ranges")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("none"));
+                let len = resp
+                    .headers()
+                    .get("content-length")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.trim().parse::<u64>().ok());
+                if no_ranges { None } else { len.filter(|&sz| sz >= min_size) }
+            }
+            _ => None,
+        };
+        let Some(size) = probe_size else {
+            let mut out = file;
+            return self.download_from_url(&repo, &spot.inner, &name, url, &mut out, progress);
+        };
+
+        let link = Arc::new(Mutex::new(LinkState { generation: 0, url, refreshes: 0 }));
+        let pause_until = Arc::new(AtomicU64::new(0));
+        let agent = self.api.agent.clone();
+        let base_url = self.api.base_url().to_string();
+        let auth_header = self.api.auth_header();
+        let endpoint = format!("/api2/repos/{}/file/?p={}&reuse=1", encode_param(&repo.id), encode_path_param(&spot.inner));
+        let repo_name = repo.display_name.clone();
+        let dl_name = name.clone();
+        let link_cb = Arc::clone(&link);
+        let pause_cb = Arc::clone(&pause_until);
+
+        let open_range: Arc<dyn Fn(u64, u64, Duration) -> segmented::RangeOpen + Send + Sync> = Arc::new(move |from, until, stall| {
+            let (my_gen, cur_url) = {
+                let st = link_cb.lock().unwrap_or_else(|e| e.into_inner());
+                (st.generation, st.url.clone())
+            };
+            // Never send `Authorization` header to `seafhttp/files/...` download links.
+            let resp = agent
+                .get(&cur_url)
+                .header("Accept-Encoding", "identity")
+                .header("Range", &format!("bytes={from}-{}", until - 1))
+                .config()
+                .timeout_recv_response(Some(stall.saturating_mul(3)))
+                .timeout_per_read(Some(stall))
+                .build()
+                .call();
+            match resp {
+                Err(e) => segmented::RangeOpen::Retry { reason: Fail::Network(e.to_string()).text(), wait: None },
+                Ok(mut resp) => {
+                    let status = resp.status().as_u16();
+                    match status {
+                        206 => segmented::RangeOpen::Stream(Box::new(resp.into_body().into_reader())),
+                        200 => segmented::RangeOpen::Fatal(NO_RANGE_SENTINEL.into()),
+                        400 | 401 | 403 | 404 => {
+                            let mut st = link_cb.lock().unwrap_or_else(|e| e.into_inner());
+                            if st.generation != my_gen {
+                                return segmented::RangeOpen::Retry {
+                                    reason: format!("HTTP {status}"),
+                                    wait: Some(Duration::ZERO),
+                                };
+                            }
+                            if st.refreshes >= MAX_LINK_REFRESHES {
+                                let fail = failure(&mut resp);
+                                return segmented::RangeOpen::Fatal(match fail.status() {
+                                    404 => tr!("seafile.name_is_no_longer_on", name = dl_name),
+                                    _ => tr!("seafile.the_download_of_name_stopped", name = dl_name, text = fail.text()),
+                                });
+                            }
+                            match fetch_download_link_raw(&agent, &base_url, &auth_header, &endpoint, &repo_name, &dl_name, stall) {
+                                Ok(fresh_url) => {
+                                    st.generation += 1;
+                                    st.url = fresh_url;
+                                    st.refreshes += 1;
+                                    segmented::RangeOpen::Retry {
+                                        reason: format!("HTTP {status}"),
+                                        wait: Some(Duration::ZERO),
+                                    }
+                                }
+                                Err(err) => segmented::RangeOpen::Fatal(err),
+                            }
+                        }
+                        429 | 503 => {
+                            let fail = failure(&mut resp);
+                            let secs = fail.retry_after().unwrap_or(crate::api::PAUSE);
+                            let until_ts = crate::cache::now().saturating_add(secs);
+                            pause_cb.fetch_max(until_ts, Ordering::Relaxed);
+                            let wait = fail.retry_after().map(|s| Duration::from_secs(s).min(Duration::from_secs(120)));
+                            segmented::RangeOpen::Retry { reason: fail.text(), wait }
+                        }
+                        _ => {
+                            let fail = failure(&mut resp);
+                            if fail.transient() {
+                                let wait = fail.retry_after().map(|s| Duration::from_secs(s).min(Duration::from_secs(120)));
+                                segmented::RangeOpen::Retry { reason: fail.text(), wait }
+                            } else {
+                                segmented::RangeOpen::Fatal(tr!("seafile.the_download_of_name_stopped", name = dl_name, text = fail.text()))
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let log_name = name.clone();
+        let log: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |msg| {
+            crate::api::log(&format!("Seafile {log_name}: {msg}"));
+        });
+        let res = segmented::download_file(file, size, cfg, open_range, &mut *progress, log);
+        let until_ts = pause_until.load(Ordering::Relaxed);
+        let now = crate::cache::now();
+        if until_ts > now {
+            self.api.note_pause(until_ts - now);
+        }
+        match res {
+            Ok(()) => Ok(()),
+            Err(e) if e == NO_RANGE_SENTINEL => {
+                file.set_len(0).map_err(|err| tr!("common.couldnt_write_the_file_error", error = err))?;
+                let mut out = file;
+                out.seek(SeekFrom::Start(0)).map_err(|err| tr!("common.couldnt_write_the_file_error", error = err))?;
+                let cur_url = link.lock().unwrap_or_else(|e| e.into_inner()).url.clone();
+                self.download_from_url(&repo, &spot.inner, &name, cur_url, &mut out, progress)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn download_from_url(
+        &self,
+        repo: &crate::account::Library,
+        inner: &str,
+        name: &str,
+        mut url: String,
+        out: &mut dyn Write,
+        progress: Progress,
+    ) -> Result<()> {
         let mut done = 0u64;
         let mut total: Option<u64> = None;
         let mut refreshed_link = false;
@@ -184,7 +398,7 @@ impl Account {
             // If a download link expired mid-transfer, fetch a fresh reuse=1 link once and resume.
             if done > 0 && !refreshed_link && matches!(why.status(), 400 | 401 | 403 | 404) {
                 refreshed_link = true;
-                url = self.fetch_download_link(&repo, &spot.inner)?;
+                url = self.fetch_download_link(repo, inner)?;
                 continue;
             }
             if why.transient() && no_progress_tries + 1 < self.api.attempts {
