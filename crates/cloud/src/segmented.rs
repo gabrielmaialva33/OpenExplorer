@@ -22,7 +22,7 @@ pub const SEGMENTS: usize = 8;
 /// first byte, `after` how long a request must receive before trusting its speed, `min` the
 /// smallest tail worth splitting into a new request, and `stall` the quiet time after which a
 /// request is abandoned and retried (three times `stall` before its first byte).
-pub const SPLIT: Split = Split { ask: 0.7, after: 0.5, min: 256 * 1024, stall: Duration::from_secs(2) };
+pub const SPLIT: Split = Split { ask: 0.7, after: 0.5, min: 2 * 1024 * 1024, stall: Duration::from_secs(2) };
 
 /// Default number of consecutive zero-progress retries before giving up.
 pub const DEFAULT_RETRIES: u32 = 6;
@@ -95,13 +95,13 @@ pub fn write_at(file: &File, buf: &[u8], at: u64) -> std::io::Result<()> {
 }
 
 #[cfg(windows)]
-fn read_at(file: &File, buf: &mut [u8], at: u64) -> std::io::Result<usize> {
+pub fn read_at(file: &File, buf: &mut [u8], at: u64) -> std::io::Result<usize> {
     use std::os::windows::fs::FileExt;
     file.seek_read(buf, at)
 }
 
 #[cfg(unix)]
-fn read_at(file: &File, buf: &mut [u8], at: u64) -> std::io::Result<usize> {
+pub fn read_at(file: &File, buf: &mut [u8], at: u64) -> std::io::Result<usize> {
     use std::os::unix::fs::FileExt;
     file.read_at(buf, at)
 }
@@ -134,12 +134,14 @@ struct Seg {
     first: Option<Instant>,
     last: Instant,
     from: u64,
+    /// When another worker last stole this span's tail, to avoid cascading micro-splits.
+    stolen_at: Option<Instant>,
 }
 
 impl Seg {
     fn new(at: u64, until: Option<u64>) -> Self {
         let now = Instant::now();
-        Seg { at, until, asked: now, first: None, last: now, from: at }
+        Seg { at, until, asked: now, first: None, last: now, from: at, stolen_at: None }
     }
 
     fn left(&self) -> u64 {
@@ -180,16 +182,23 @@ enum Next {
 
 /// Gives idle worker `idle` the tail of the span that would finish last at its current speed,
 /// sized so both finish together accounting for `split.ask`.
-fn take_over(spans: &[Span], idle: usize, split: Split) -> Next {
+fn take_over(spans: &[Span], idle: usize, split: Split, log: &dyn Fn(&str)) -> Next {
+    let cooldown = Duration::from_secs_f64(split.ask.max(0.05));
     let (mut last, mut fastest, mut busy) = (None::<(usize, f64)>, 0f64, false);
     for (j, span) in spans.iter().enumerate().filter(|&(j, _)| j != idle) {
         let s = lock(span);
+        if let Some(v) = s.speed(split) {
+            fastest = fastest.max(v);
+        }
         if s.left() == 0 {
             continue;
         }
         busy = true;
+        // Don't let multiple idle workers immediately shred the same slow tail at once.
+        if s.stolen_at.is_some_and(|t| t.elapsed() < cooldown) {
+            continue;
+        }
         let Some(v) = s.speed(split) else { continue };
-        fastest = fastest.max(v);
         let eta = s.left() as f64 / v.max(1.0);
         if last.is_none_or(|(_, e)| eta > e) {
             last = Some((j, eta));
@@ -198,9 +207,16 @@ fn take_over(spans: &[Span], idle: usize, split: Split) -> Next {
     if !busy {
         return Next::Done;
     }
-    let Some((j, _)) = last else { return Next::Wait };
-    let (mid, end) = {
+    let Some((j, eta)) = last else { return Next::Wait };
+    // Don't pay a fresh connection RTT to steal a span that is about to finish anyway.
+    if eta <= split.ask * 3.0 && eta.is_finite() {
+        return Next::Wait;
+    }
+    let (mid, end, rv, rt) = {
         let mut s = lock(&spans[j]);
+        if s.stolen_at.is_some_and(|t| t.elapsed() < cooldown) {
+            return Next::Wait;
+        }
         let (Some(rv), Some(end)) = (s.speed(split), s.until) else { return Next::Wait };
         // The slow one keeps x, the taker the rest: x / rv = ask + (rest - x) / rt.
         let rest = s.left() as f64;
@@ -211,9 +227,11 @@ fn take_over(spans: &[Span], idle: usize, split: Split) -> Next {
         }
         let mid = s.at + x;
         s.until = Some(mid);
-        (mid, end)
+        s.stolen_at = Some(Instant::now());
+        (mid, end, rv, rt)
     };
     *lock(&spans[idle]) = Seg::new(mid, Some(end));
+    log(&format!("take_over worker {idle} stole {mid}..{end} from {j} (rv={:.1} MB/s, rt={:.1} MB/s)", rv / 1_048_576.0, rt / 1_048_576.0));
     Next::Took
 }
 
@@ -267,17 +285,33 @@ fn ask_range(
     rx
 }
 
-/// Sleeps for `delay` in cancel-aware ticks; returns `false` if `stop` turns true.
-fn wait_cancelable(delay: Duration, stop: &AtomicBool) -> bool {
+/// Checks whether an HTTP `Content-Range` response header on a `206` answer starts at
+/// `expected_start`. Returns `true` when the header is absent only for `expected_start == 0`.
+pub fn content_range_matches_start(header: Option<&str>, expected_start: u64) -> bool {
+    let Some(raw) = header else { return expected_start == 0 };
+    let trimmed = raw.trim();
+    let Some(prefix) = trimmed.get(..6) else { return false };
+    if !prefix.eq_ignore_ascii_case("bytes ") {
+        return false;
+    }
+    let Some((start, _)) = trimmed[6..].trim_start().split_once('-') else {
+        return false;
+    };
+    let start = start.trim();
+    !start.is_empty() && start.bytes().all(|b| b.is_ascii_digit()) && start.parse::<u64>().ok() == Some(expected_start)
+}
+
+/// Sleeps for `delay` in cancel-aware ticks; returns `false` if `should_stop` returns true.
+fn wait_cancelable(delay: Duration, should_stop: impl Fn() -> bool) -> bool {
     let until = Instant::now() + delay;
     while Instant::now() < until {
-        if stop.load(Ordering::Relaxed) {
+        if should_stop() {
             return false;
         }
         let left = until.saturating_duration_since(Instant::now());
         std::thread::sleep(left.min(BACKOFF_TICK));
     }
-    !stop.load(Ordering::Relaxed)
+    !should_stop()
 }
 
 /// Fetches a span until it reaches its (possibly shortened) `until`, retrying transient errors
@@ -375,8 +409,8 @@ fn fetch_span(
             return Err(why);
         }
         let delay = retry_wait.unwrap_or_else(|| Duration::from_secs(1 << failures.min(5)));
-        if !wait_cancelable(delay, stop) {
-            return Err(cfg.cancelled.into());
+        if !wait_cancelable(delay, || stop.load(Ordering::Relaxed) || until() == Some(at)) {
+            return if until() == Some(at) { Ok(()) } else { Err(cfg.cancelled.into()) };
         }
         failures += 1;
     }
@@ -420,7 +454,7 @@ pub fn download_file(
                         if stop.load(Ordering::Relaxed) {
                             return Err(cfg.cancelled.into());
                         }
-                        match take_over(spans, i, cfg.split) {
+                        match take_over(spans, i, cfg.split, log.as_ref()) {
                             Next::Took => break,
                             Next::Done => return Ok(()),
                             Next::Wait => std::thread::sleep(WAIT_INTERVAL),
@@ -772,6 +806,20 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2), "cancel took too long: {:?}", started.elapsed());
         drop(file);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn content_range_start_validation() {
+        assert!(content_range_matches_start(None, 0));
+        assert!(!content_range_matches_start(None, 1234));
+        assert!(content_range_matches_start(Some("bytes 100-199/500"), 100));
+        assert!(content_range_matches_start(Some("BYTES 0-9/10"), 0));
+        assert!(content_range_matches_start(Some(" bytes  42-80/* "), 42));
+        assert!(!content_range_matches_start(Some("bytes +100-199/500"), 100));
+        assert!(!content_range_matches_start(Some("bytes 0-99/500"), 100));
+        assert!(!content_range_matches_start(Some("bytes */500"), 0));
+        assert!(!content_range_matches_start(Some("items 0-9/10"), 0));
+        assert!(!content_range_matches_start(Some(""), 0));
     }
 
     #[test]

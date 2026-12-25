@@ -20,19 +20,19 @@
 //! - [`Account::same_content`] tells, from a kept listing known current and without a request, a
 //!   file already on Dropbox with the same bytes, so it isn't sent again.
 
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::sync_channel;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use openexplorer_cloud::segmented;
 use openexplorer_i18n::{t, tn, tr};
 use serde_json::{Value, json};
 
 use crate::account::{Account, StreamRev};
-use crate::api::{Body, Fail, RangeFail};
+use crate::api::{Body, Fail};
 use crate::content::Hasher;
 use crate::meta::{Change, Entry, api_path, entry, last};
 use crate::{CANCELLED, Result};
@@ -51,6 +51,84 @@ pub const ONE_REQUEST: u64 = 150 << 20;
 pub const SEGMENT_MIN: u64 = segmented::SEGMENT_MIN;
 /// How many segments a big file comes in.
 pub const SEGMENTS: usize = segmented::SEGMENTS;
+/// Maximum temporary CDN link refreshes during one segmented download.
+const MAX_LINK_REFRESHES: u32 = 2;
+/// Internal sentinel returned when the CDN link ignores `Range` or shifts `Content-Range`.
+const NO_RANGE_SENTINEL: &str = "\x00oe-dropbox-no-range";
+
+struct TempLinkState {
+    epoch: u64,
+    url: String,
+    stale_epoch: Option<u64>,
+    refreshes: u32,
+    fatal: Option<String>,
+    cancelled: bool,
+    done: bool,
+}
+
+fn wait_for_temp_link_refresh(state: &(Mutex<TempLinkState>, Condvar), saw_epoch: u64, status: u16, stall: Duration) -> segmented::RangeOpen {
+    let mut st = state.0.lock().unwrap_or_else(PoisonError::into_inner);
+    if st.cancelled {
+        return segmented::RangeOpen::Fatal(CANCELLED.into());
+    }
+    if let Some(err) = &st.fatal {
+        return segmented::RangeOpen::Fatal(err.clone());
+    }
+    if st.epoch != saw_epoch {
+        return segmented::RangeOpen::Retry { reason: format!("HTTP {status}"), wait: Some(Duration::ZERO) };
+    }
+    if st.refreshes >= MAX_LINK_REFRESHES {
+        let err = tr!("dropbox.dropbox_answered_with_http_error", status = status);
+        st.fatal = Some(err.clone());
+        state.1.notify_all();
+        return segmented::RangeOpen::Fatal(err);
+    }
+    if st.stale_epoch.is_none() {
+        st.stale_epoch = Some(saw_epoch);
+        state.1.notify_all();
+    }
+    let deadline = Instant::now() + stall.saturating_mul(2).max(Duration::from_millis(500));
+    loop {
+        if st.cancelled {
+            return segmented::RangeOpen::Fatal(CANCELLED.into());
+        }
+        if let Some(err) = &st.fatal {
+            return segmented::RangeOpen::Fatal(err.clone());
+        }
+        if st.epoch != saw_epoch || st.done {
+            return segmented::RangeOpen::Retry { reason: format!("HTTP {status}"), wait: Some(Duration::ZERO) };
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return segmented::RangeOpen::Retry { reason: format!("HTTP {status}"), wait: Some(Duration::from_millis(100)) };
+        }
+        let (guard, _) = state.1.wait_timeout(st, left).unwrap_or_else(PoisonError::into_inner);
+        st = guard;
+    }
+}
+
+fn safe_cdn_error(e: &ureq::Error) -> String {
+    match e {
+        ureq::Error::BadUri(_) | ureq::Error::RequireHttpsOnly(_) => "invalid address".into(),
+        other => other.to_string(),
+    }
+}
+
+fn is_http_or_https(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+}
+
+fn resolve_redirect_url(current: &str, location: &str) -> Option<String> {
+    let base = url::Url::parse(current).ok()?;
+    let next = base.join(location).ok()?;
+    if !matches!(next.scheme(), "http" | "https") {
+        return None;
+    }
+    if base.scheme() == "https" && next.scheme() != "https" {
+        return None;
+    }
+    Some(next.into())
+}
 
 /// Called with the bytes moved so far; `false` stops the transfer with [`CANCELLED`].
 pub type Progress<'a> = &'a mut dyn FnMut(u64) -> bool;
@@ -76,67 +154,219 @@ pub(crate) fn holds(m: &Value, len: u64, hash: &str) -> bool {
 }
 
 impl Account {
-    /// Writes the file at `path` into `file`, a new one: with `segmented`, a file from
-    /// [`SEGMENT_MIN`] in [`SEGMENTS`] parallel pieces, else as [`Account::download`] does.
+    /// Writes the file at `path` into `file` (opened read+write for `content_hash` verification):
+    /// with `segmented`, a file from [`SEGMENT_MIN`] downloads in parallel segments from a
+    /// temporary CDN link (`files/get_temporary_link`, no `Authorization` header on range GETs).
     pub fn download_file(&self, path: &str, file: &std::fs::File, segmented: bool, progress: Progress) -> Result<()> {
         if segmented {
-            // Its revision, size and hash: from the kept listing when it's current, else asked.
-            let known = match self.known(path) {
-                Some(Some(e)) => Some(e),
-                _ => self.metadata(path).map_err(|f| format!("“{}”: {}", last(&api_path(path)), f.text()))?.and_then(|v| entry(&v)),
-            };
-            if let Some(e) = known.filter(|e| !e.dir && e.size >= SEGMENT_MIN && !e.rev.is_empty()) {
-                return self.download_split(&e, file, SEGMENTS, progress);
+            // Skip `files/get_temporary_link` completely when the cached listing shows a small file.
+            if let Some(Some(e)) = self.known(path)
+                && !e.dir
+                && e.size < SEGMENT_MIN
+            {
+                let mut out = file;
+                return self.download(path, &mut out, progress);
             }
+            return self.download_via_temp_link(path, file, SEGMENT_MIN, segmented::Config::default_with(CANCELLED), progress);
         }
         let mut out = file;
         self.download(path, &mut out, progress)
     }
 
-    /// Revision `e.rev` into `file` in `pieces` parallel `Range` requests with work-stealing
-    /// and stall recovery, checked whole against `e.hash`.
-    pub(crate) fn download_split(&self, e: &Entry, file: &std::fs::File, pieces: usize, progress: Progress) -> Result<()> {
-        let cfg = segmented::Config { pieces, ..segmented::Config::default_with(CANCELLED) };
-        self.download_split_with(e, file, cfg, progress)
-    }
-
-    /// [`Account::download_split`] with explicit segmented engine configuration.
-    pub(crate) fn download_split_with(&self, e: &Entry, file: &std::fs::File, cfg: segmented::Config, progress: Progress) -> Result<()> {
-        let size = e.size;
-        let opener = self.api.range_opener();
-        let target = json!({"path": format!("rev:{}", e.rev)});
-        let open_range = Arc::new(move |from: u64, until: u64, stall: Duration| {
-            match opener.download_range("files/download", &target, from, until, stall) {
-                Ok((_, resp)) => {
-                    let status = resp.status().as_u16();
-                    if status != 206 && !(status == 200 && from == 0 && until >= size) {
-                        return segmented::RangeOpen::Fatal(t!("dropbox.dropbox_didnt_send_only_the").into());
-                    }
-                    segmented::RangeOpen::Stream(Box::new(resp.into_body().into_reader()))
-                }
-                Err(RangeFail::Retry { reason, wait }) => segmented::RangeOpen::Retry { reason, wait },
-                Err(RangeFail::Fatal(f)) => segmented::RangeOpen::Fatal(f.text()),
+    pub(crate) fn download_via_temp_link(
+        &self,
+        path: &str,
+        file: &std::fs::File,
+        min_size: u64,
+        cfg: segmented::Config,
+        progress: Progress,
+    ) -> Result<()> {
+        let answer = match self.api.rpc("files/get_temporary_link", &json!({"path": api_path(path)})) {
+            Ok(v) => v,
+            Err(Fail::Route { summary, .. }) if summary.contains("not_found") => {
+                return Err(format!("“{}”: {}", last(&api_path(path)), Fail::Route { summary, error: Value::Null }.text()));
             }
+            Err(_) => {
+                let mut out = file;
+                return self.download(path, &mut out, progress);
+            }
+        };
+        let initial_url = answer.get("link").and_then(Value::as_str).unwrap_or("").to_string();
+        let Some(meta) = answer.get("metadata").and_then(entry) else {
+            let mut out = file;
+            return self.download(path, &mut out, progress);
+        };
+        if meta.dir || meta.size < min_size || initial_url.is_empty() || meta.rev.is_empty() || !is_http_or_https(&initial_url) {
+            let mut out = file;
+            return self.download(path, &mut out, progress);
+        }
+        let size = meta.size;
+        let pinned_rev = meta.rev.clone();
+        let link_state = Arc::new((
+            Mutex::new(TempLinkState {
+                epoch: 0,
+                url: initial_url,
+                stale_epoch: None,
+                refreshes: 0,
+                fatal: None,
+                cancelled: false,
+                done: false,
+            }),
+            Condvar::new(),
+        ));
+        let open_state = Arc::clone(&link_state);
+        let agent = crate::api::cdn_agent();
+        let open_range: Arc<dyn Fn(u64, u64, Duration) -> segmented::RangeOpen + Send + Sync> = Arc::new(move |from, until, stall| {
+            let (saw_epoch, mut url) = {
+                let st = open_state.0.lock().unwrap_or_else(PoisonError::into_inner);
+                if st.cancelled {
+                    return segmented::RangeOpen::Fatal(CANCELLED.into());
+                }
+                if let Some(err) = &st.fatal {
+                    return segmented::RangeOpen::Fatal(err.clone());
+                }
+                (st.epoch, st.url.clone())
+            };
+            for _ in 0..4 {
+                // Direct temporary CDN link: never send an Authorization header.
+                let req = agent
+                    .get(&url)
+                    .header("Accept-Encoding", "identity")
+                    .header("Range", format!("bytes={from}-{}", until - 1))
+                    .config()
+                    .timeout_recv_response(Some(stall.saturating_mul(3)))
+                    .timeout_per_read(Some(stall))
+                    .build();
+                let resp = match req.call() {
+                    Ok(r) => r,
+                    Err(e) => return segmented::RangeOpen::Retry { reason: safe_cdn_error(&e), wait: None },
+                };
+                let status = resp.status().as_u16();
+                if matches!(status, 301 | 302 | 307 | 308)
+                    && let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok())
+                    && let Some(next) = resolve_redirect_url(&url, loc)
+                {
+                    url = next;
+                    continue;
+                }
+                return match status {
+                    206 => {
+                        let cr = resp.headers().get("content-range").and_then(|v| v.to_str().ok());
+                        if !segmented::content_range_matches_start(cr, from) {
+                            return segmented::RangeOpen::Fatal(NO_RANGE_SENTINEL.into());
+                        }
+                        segmented::RangeOpen::Stream(Box::new(resp.into_body().into_reader()))
+                    }
+                    200 => segmented::RangeOpen::Fatal(NO_RANGE_SENTINEL.into()),
+                    401 | 403 | 404 | 410 => wait_for_temp_link_refresh(&open_state, saw_epoch, status, stall),
+                    429 | 503 => {
+                        let wait = resp
+                            .headers()
+                            .get("retry-after")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|v| v.trim().parse::<u64>().ok())
+                            .map(|s| Duration::from_secs(s.max(1)).min(Duration::from_secs(60)));
+                        segmented::RangeOpen::Retry { reason: format!("HTTP {status}"), wait }
+                    }
+                    s if s >= 500 => segmented::RangeOpen::Retry { reason: format!("HTTP {s}"), wait: None },
+                    s => segmented::RangeOpen::Fatal(tr!("dropbox.dropbox_answered_with_http_error", status = s)),
+                };
+            }
+            segmented::RangeOpen::Fatal(t!("dropbox.dropbox_didnt_send_only_the").into())
         });
-        segmented::download_file(
-            file,
-            size,
-            cfg,
-            open_range,
-            &mut *progress,
-            Arc::new(|line| crate::api::log(&format!("Dropbox download: {line}"))),
-        )?;
-        if !e.hash.is_empty() {
-            let mut hash = Hasher::default();
-            segmented::read_file_chunks(file, |chunk| {
-                if !progress(size) {
+        let refresh_state = Arc::clone(&link_state);
+        let api_path_owned = api_path(path);
+        let refresh_name = meta.name.clone();
+        let res = std::thread::scope(|scope| {
+            // Single-flight temporary link refresher off the coordinator progress/cancel loop.
+            scope.spawn(move || loop {
+                {
+                    let mut st = refresh_state.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    loop {
+                        if st.done || st.cancelled || st.fatal.is_some() {
+                            return;
+                        }
+                        if st.stale_epoch == Some(st.epoch) {
+                            break;
+                        }
+                        st = refresh_state.1.wait(st).unwrap_or_else(PoisonError::into_inner);
+                    }
+                }
+                let refreshed = self.api.rpc("files/get_temporary_link", &json!({"path": api_path_owned}));
+                let mut st = refresh_state.0.lock().unwrap_or_else(PoisonError::into_inner);
+                st.stale_epoch = None;
+                match refreshed {
+                    Ok(v) => {
+                        let new_url = v.get("link").and_then(Value::as_str).map(str::to_string);
+                        let new_meta = v.get("metadata").and_then(entry);
+                        match (new_url, new_meta) {
+                            (Some(u), Some(m)) if !u.is_empty() && m.rev == pinned_rev && is_http_or_https(&u) => {
+                                st.url = u;
+                                st.epoch += 1;
+                                st.refreshes += 1;
+                            }
+                            (Some(_), Some(_)) => {
+                                st.fatal = Some(tr!("dropbox.the_file_name_arrived_different", name = refresh_name));
+                            }
+                            _ => {
+                                st.fatal = Some(t!("dropbox.dropbox_didnt_send_only_the").into());
+                            }
+                        }
+                    }
+                    Err(f) => {
+                        st.fatal = Some(f.text());
+                    }
+                }
+                refresh_state.1.notify_all();
+            });
+            let res = segmented::download_file(
+                file,
+                size,
+                cfg,
+                open_range,
+                |bytes| {
+                    let already_cancelled = link_state.0.lock().unwrap_or_else(PoisonError::into_inner).cancelled;
+                    if already_cancelled {
+                        return false;
+                    }
+                    if !progress(bytes) {
+                        let mut st = link_state.0.lock().unwrap_or_else(PoisonError::into_inner);
+                        st.cancelled = true;
+                        link_state.1.notify_all();
+                        return false;
+                    }
+                    link_state.0.lock().unwrap_or_else(PoisonError::into_inner).fatal.is_none()
+                },
+                Arc::new(|line| crate::api::log(&format!("Dropbox download: {line}"))),
+            );
+            {
+                let mut st = link_state.0.lock().unwrap_or_else(PoisonError::into_inner);
+                st.done = true;
+                link_state.1.notify_all();
+            }
+            res
+        });
+        match res {
+            Ok(()) => {}
+            Err(e) if e == NO_RANGE_SENTINEL => {
+                file.set_len(0).map_err(|err| tr!("common.couldnt_write_the_file_error", error = err))?;
+                let mut out = file;
+                out.seek(SeekFrom::Start(0)).map_err(|err| tr!("common.couldnt_write_the_file_error", error = err))?;
+                return self.download(path, &mut out, progress);
+            }
+            Err(e) => {
+                let st = link_state.0.lock().unwrap_or_else(PoisonError::into_inner);
+                if st.cancelled {
                     return Err(CANCELLED.into());
                 }
-                hash.update(chunk);
-                Ok(())
-            })?;
-            if hash.finish() != e.hash {
-                return Err(tr!("dropbox.the_file_name_arrived_different", name = e.name));
+                return Err(st.fatal.clone().unwrap_or(e));
+            }
+        }
+        if !meta.hash.is_empty() {
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            let hash = crate::content::of_file_parallel(file, size, &stop, || progress(size))?;
+            if hash != meta.hash {
+                return Err(tr!("dropbox.the_file_name_arrived_different", name = meta.name));
             }
         }
         Ok(())
@@ -542,14 +772,14 @@ mod tests {
         let data = bytes(3 * crate::content::BLOCK + 3);
         fake.put_file("/grande.iso", &data);
         let a = fake.account();
-        let e = a.stat("/grande.iso").unwrap().unwrap();
         fake.cut_next_download(100_000);
         let dir = std::env::temp_dir().join(format!("oe-dropbox-split-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let local = dir.join("grande.iso");
         let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&local).unwrap();
+        let cfg = super::segmented::Config { pieces: 4, ..super::segmented::Config::default_with(crate::CANCELLED) };
         let mut last = 0;
-        a.download_split(&e, &file, 4, &mut |n| {
+        a.download_via_temp_link("/grande.iso", &file, 64 * 1024, cfg, &mut |n| {
             assert!(n >= last, "the sum never goes back");
             last = n;
             true
@@ -557,8 +787,9 @@ mod tests {
         .unwrap();
         drop(file);
         assert_eq!(std::fs::read(&local).unwrap(), data);
-        let ranges = fake.ranges();
-        assert!(ranges.len() >= 5 && ranges.iter().all(|(target, _)| target.starts_with("rev:")), "four segments and one resumed, of one revision: {ranges:?}");
+        assert!(!fake.temp_dl_saw_auth(), "Authorization must never be sent to temporary CDN link");
+        let spans = fake.range_spans();
+        assert!(spans.len() >= 5 && spans.iter().all(|(target, _, _)| target.starts_with("temp:")), "four segments and one resumed, of one revision: {spans:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -568,7 +799,6 @@ mod tests {
         let data = bytes(4 << 20);
         fake.put_file("/stalled.bin", &data);
         let a = fake.account();
-        let e = a.stat("/stalled.bin").unwrap().unwrap();
         fake.stall_next_download(std::time::Duration::from_secs(2));
         let dir = std::env::temp_dir().join(format!("oe-dropbox-stall-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -586,7 +816,7 @@ mod tests {
             cancelled: crate::CANCELLED,
         };
         let started = std::time::Instant::now();
-        a.download_split_with(&e, &file, cfg, &mut |_| true).unwrap();
+        a.download_via_temp_link("/stalled.bin", &file, 64 << 10, cfg, &mut |_| true).unwrap();
         let elapsed = started.elapsed();
         drop(file);
         assert_eq!(std::fs::read(&local).unwrap(), data);
@@ -608,7 +838,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let local = dir.join("corrupt.bin");
         let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&local).unwrap();
-        let err = a.download_split(&e, &file, 2, &mut |_| true).unwrap_err();
+        let cfg = super::segmented::Config { pieces: 2, ..super::segmented::Config::default_with(crate::CANCELLED) };
+        let err = a.download_via_temp_link("/corrupt.bin", &file, 64 << 10, cfg, &mut |_| true).unwrap_err();
         let expected = openexplorer_i18n::tr!("dropbox.the_file_name_arrived_different", name = e.name);
         assert_eq!(err, expected);
         let _ = std::fs::remove_dir_all(dir);
@@ -620,15 +851,15 @@ mod tests {
         let data = bytes(2 << 20);
         fake.put_file("/cancel-seg.bin", &data);
         let a = fake.account();
-        let e = a.stat("/cancel-seg.bin").unwrap().unwrap();
         fake.stall_next_download(std::time::Duration::from_secs(2));
         let dir = std::env::temp_dir().join(format!("oe-dropbox-cancel-seg-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let local = dir.join("cancel-seg.bin");
         let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&local).unwrap();
+        let cfg = super::segmented::Config { pieces: 2, ..super::segmented::Config::default_with(crate::CANCELLED) };
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let err = a
-            .download_split(&e, &file, 2, &mut |_| calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 1)
+            .download_via_temp_link("/cancel-seg.bin", &file, 64 << 10, cfg, &mut |_| calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 1)
             .unwrap_err();
         assert_eq!(err, crate::CANCELLED);
         let _ = std::fs::remove_dir_all(dir);
@@ -796,5 +1027,84 @@ mod tests {
         assert!(spans[3].0.starts_with("rev:") && spans[3].0 != spans[1].0 && spans[3].1 == 5000 && spans[3].2 == Some(8999), "{spans:?}");
 
         assert_eq!(a.read_range("/clip.mp4", 2, 0, 100, &|| false).unwrap_err(), crate::CANCELLED);
+    }
+
+    #[test]
+    fn temp_link_segmented_download_no_auth_fallback_refresh_and_hash() {
+        use crate::CANCELLED;
+        use openexplorer_cloud::segmented;
+        use std::time::Duration;
+        let fake = Fake::start();
+        let data = bytes(1_024 * 1024 + 517);
+        fake.put_file("/big-cdn.bin", &data);
+        let a = fake.account();
+        let cfg = segmented::Config {
+            pieces: 4,
+            split: segmented::Split { ask: 0.02, after: 0.02, min: 32 * 1024, stall: Duration::from_millis(200) },
+            retries: 3,
+            cancelled: CANCELLED,
+        };
+        let open_rw = |tag: &str| {
+            let p = std::env::temp_dir().join(format!("oe-dbx-cdn-{tag}-{}.bin", std::process::id()));
+            let _ = std::fs::remove_file(&p);
+            let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&p).unwrap();
+            (p, f)
+        };
+
+        // 1. Segmented temp-link download succeeds with zero Authorization sent to CDN.
+        fake.clear_temp_dl_stats();
+        let (p, f) = open_rw("ok");
+        a.download_via_temp_link("/big-cdn.bin", &f, 64 * 1024, cfg, &mut |_| true).unwrap();
+        drop(f);
+        assert_eq!(std::fs::read(&p).unwrap(), data);
+        assert!(!fake.temp_dl_saw_auth(), "Authorization must never be sent to temporary CDN link");
+        assert!(fake.temp_dl_hits() >= 4, "expected parallel range hits, got {}", fake.temp_dl_hits());
+        let _ = std::fs::remove_file(&p);
+
+        // 2. HTTP 200 ignoring Range falls back cleanly to single-stream download.
+        fake.clear_temp_dl_stats();
+        fake.set_temp_dl_ignore_range(true);
+        let (p, f) = open_rw("200");
+        a.download_via_temp_link("/big-cdn.bin", &f, 64 * 1024, cfg, &mut |_| true).unwrap();
+        drop(f);
+        assert_eq!(std::fs::read(&p).unwrap(), data);
+        assert!(!fake.temp_dl_saw_auth());
+        let _ = std::fs::remove_file(&p);
+        fake.set_temp_dl_ignore_range(false);
+
+        // 3. Expired link (403) refreshes once via RPC and completes.
+        fake.clear_temp_dl_stats();
+        fake.set_temp_dl_expire_first(true);
+        let (p, f) = open_rw("refresh");
+        a.download_via_temp_link("/big-cdn.bin", &f, 64 * 1024, cfg, &mut |_| true).unwrap();
+        drop(f);
+        assert_eq!(std::fs::read(&p).unwrap(), data);
+        assert!(!fake.temp_dl_saw_auth());
+        let _ = std::fs::remove_file(&p);
+
+        // 4. Corrupt bytes are rejected by parallel content_hash.
+        fake.clear_temp_dl_stats();
+        fake.corrupt_next_download();
+        let (p, f) = open_rw("corrupt");
+        let err = a.download_via_temp_link("/big-cdn.bin", &f, 64 * 1024, cfg, &mut |_| true).unwrap_err();
+        drop(f);
+        assert!(err.contains("big-cdn.bin"), "expected mismatch error, got {err}");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn resolve_redirect_url_blocks_downgrade_and_non_http_schemes() {
+        assert_eq!(
+            super::resolve_redirect_url("https://cdn.example.com/a", "https://cdn2.example.com/b").as_deref(),
+            Some("https://cdn2.example.com/b")
+        );
+        assert_eq!(
+            super::resolve_redirect_url("https://cdn.example.com/dir/a", "../b").as_deref(),
+            Some("https://cdn.example.com/b")
+        );
+        assert_eq!(super::resolve_redirect_url("https://cdn.example.com/a", "http://cdn.example.com/b"), None);
+        assert_eq!(super::resolve_redirect_url("https://cdn.example.com/a", "file:///etc/passwd"), None);
+        assert_eq!(super::resolve_redirect_url("http://127.0.0.1:8080/a", "http://127.0.0.1:8080/b").as_deref(), Some("http://127.0.0.1:8080/b"));
+        assert!(!super::is_http_or_https("file:///etc/passwd"));
     }
 }

@@ -25,6 +25,7 @@ use openexplorer_i18n::{t, tr};
 use serde::{Deserialize, Serialize};
 
 pub use crypt::try_password;
+pub use dav::set_log as set_dav_log;
 pub use store::Store;
 pub use tls::{Rejected, fingerprint};
 
@@ -957,8 +958,15 @@ impl Pool {
     }
 }
 
-/// Copies `src` to `out` in chunks, reporting the bytes so far.
-pub(crate) fn pump(src: &mut dyn Read, out: &mut dyn Write, progress: Progress) -> Result<u64> {
+/// Failure kind returned by [`pump_split`] so resumable downloads never retry local write errors.
+pub(crate) enum PumpErr {
+    Read(String),
+    Write(String),
+    Cancelled,
+}
+
+/// Copies `src` to `out` in chunks, reporting the bytes so far and separating read vs write errors.
+pub(crate) fn pump_split(src: &mut dyn Read, out: &mut dyn Write, progress: Progress) -> std::result::Result<u64, PumpErr> {
     let mut buf = vec![0u8; 256 * 1024];
     let mut done = 0u64;
     loop {
@@ -966,14 +974,22 @@ pub(crate) fn pump(src: &mut dyn Read, out: &mut dyn Write, progress: Progress) 
             Ok(0) => return Ok(done),
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(tr!("remote.the_transfer_stopped_error", error = e)),
+            Err(e) => return Err(PumpErr::Read(tr!("remote.the_transfer_stopped_error", error = e))),
         };
-        out.write_all(&buf[..n]).map_err(|e| tr!("remote.the_transfer_stopped_error", error = e))?;
+        out.write_all(&buf[..n]).map_err(|e| PumpErr::Write(tr!("remote.the_transfer_stopped_error", error = e)))?;
         done += n as u64;
         if !progress(done) {
-            return Err(CANCELLED.into());
+            return Err(PumpErr::Cancelled);
         }
     }
+}
+
+/// Copies `src` to `out` in chunks, reporting the bytes so far.
+pub(crate) fn pump(src: &mut dyn Read, out: &mut dyn Write, progress: Progress) -> Result<u64> {
+    pump_split(src, out, progress).map_err(|e| match e {
+        PumpErr::Read(m) | PumpErr::Write(m) => m,
+        PumpErr::Cancelled => CANCELLED.into(),
+    })
 }
 
 /// The message for an I/O error while reaching a host.

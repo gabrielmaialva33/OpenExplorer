@@ -70,13 +70,8 @@ impl Conn for Dropbox {
         self.account.download(path, out, &mut onward(progress)).map_err(same_cancel)
     }
 
-    /// Keeps Dropbox on single-stream by default: `Account::download_file(..., true, ...)` is
-    /// upgraded to the shared work-stealing engine and tested, but alternating 500 MiB A/B runs
-    /// lost with both 8 segments (single 10.27s vs segmented 13.30s, 0.77x, 1/3 wins) and 4
-    /// segments (single 9.38s vs segmented 11.71s, 0.80x, 1/3 wins).
-    fn download_file(&mut self, path: &str, file: &std::fs::File, _segmented: bool, progress: Progress) -> Result<()> {
-        let mut out = file;
-        self.account.download(path, &mut out, &mut onward(progress)).map_err(same_cancel)
+    fn download_file(&mut self, path: &str, file: &std::fs::File, segmented: bool, progress: Progress) -> Result<()> {
+        self.account.download_file(path, file, segmented, &mut onward(progress)).map_err(same_cancel)
     }
 
     fn read_range(&mut self, path: &str, session: u64, start: u64, end: u64, keep_going: &dyn Fn() -> bool) -> Result<Vec<u8>> {

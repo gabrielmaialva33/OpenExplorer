@@ -44,6 +44,7 @@ struct UrlState {
     refreshes: u32,
     fatal: Option<String>,
     cancelled: bool,
+    done: bool,
 }
 
 /// The hash Graph gives for a file, if any.
@@ -77,7 +78,7 @@ impl Account {
         cfg: segmented::Config,
         progress: &mut dyn FnMut(u64) -> bool,
     ) -> Result<()> {
-        let item = self.item_with_url(path)?;
+        let mut item = self.item_with_url(path)?;
         let name = item.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
         if item.get("folder").is_some() {
             return Err(tr!("onedrive.name_is_a_folder", name));
@@ -94,7 +95,7 @@ impl Account {
             .map(str::to_string)
             .ok_or_else(|| t!("onedrive.onedrive_gave_no_address_for").to_string())?;
         let url_state = Arc::new((
-            Mutex::new(UrlState { epoch: 0, url: initial_url, stale_epoch: None, refreshes: 0, fatal: None, cancelled: false }),
+            Mutex::new(UrlState { epoch: 0, url: initial_url, stale_epoch: None, refreshes: 0, fatal: None, cancelled: false, done: false }),
             Condvar::new(),
         ));
         let open_state = Arc::clone(&url_state);
@@ -122,7 +123,13 @@ impl Account {
                 .build();
             match req.call() {
                 Ok(resp) => match resp.status().as_u16() {
-                    206 => segmented::RangeOpen::Stream(Box::new(resp.into_body().into_reader())),
+                    206 => {
+                        let cr = resp.headers().get("content-range").and_then(|v| v.to_str().ok());
+                        if !segmented::content_range_matches_start(cr, from) {
+                            return segmented::RangeOpen::Fatal(NO_RANGE_SENTINEL.into());
+                        }
+                        segmented::RangeOpen::Stream(Box::new(resp.into_body().into_reader()))
+                    }
                     429 | 503 => segmented::RangeOpen::Retry {
                         reason: format!("HTTP {}", resp.status().as_u16()),
                         wait: crate::graph::retry_after(&resp).map(|s| Duration::from_secs(s.min(60))),
@@ -135,59 +142,75 @@ impl Account {
                 Err(e) => segmented::RangeOpen::Retry { reason: safe_net_error(&e), wait: None },
             }
         });
-        let res = segmented::download_file(
-            file,
-            size,
-            cfg,
-            open_range,
-            |done| {
-                let already_cancelled = url_state.0.lock().unwrap_or_else(|e| e.into_inner()).cancelled;
-                if already_cancelled {
-                    return false;
-                }
-                if !progress(done) {
-                    let mut st = url_state.0.lock().unwrap_or_else(|e| e.into_inner());
-                    st.cancelled = true;
-                    url_state.1.notify_all();
-                    return false;
-                }
-                let need_refresh = {
-                    let st = url_state.0.lock().unwrap_or_else(|e| e.into_inner());
-                    st.fatal.is_none() && st.stale_epoch == Some(st.epoch)
-                };
-                if need_refresh {
-                    match self.item_with_url(path) {
-                        Ok(fresh) => {
-                            let new_url = fresh.get("@microsoft.graph.downloadUrl").and_then(Value::as_str).map(str::to_string);
-                            let mut st = url_state.0.lock().unwrap_or_else(|e| e.into_inner());
-                            st.stale_epoch = None;
-                            match new_url {
-                                Some(u) => {
-                                    st.url = u;
-                                    st.epoch += 1;
-                                    st.refreshes += 1;
-                                    url_state.1.notify_all();
-                                }
-                                None => {
-                                    st.fatal = Some(t!("onedrive.onedrive_gave_no_address_for").to_string());
-                                    url_state.1.notify_all();
-                                    return false;
-                                }
-                            }
+        let refresh_state = Arc::clone(&url_state);
+        let res = std::thread::scope(|scope| {
+            // Single-flight URL refresher off the coordinator progress/cancel loop.
+            scope.spawn(move || loop {
+                {
+                    let mut st = refresh_state.0.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if st.done || st.cancelled || st.fatal.is_some() {
+                            return;
                         }
-                        Err(e) => {
-                            let mut st = url_state.0.lock().unwrap_or_else(|e| e.into_inner());
-                            st.stale_epoch = None;
-                            st.fatal = Some(e);
-                            url_state.1.notify_all();
-                            return false;
+                        if st.stale_epoch == Some(st.epoch) {
+                            break;
                         }
+                        st = refresh_state.1.wait(st).unwrap_or_else(|e| e.into_inner());
                     }
                 }
-                url_state.0.lock().unwrap_or_else(|e| e.into_inner()).fatal.is_none()
-            },
-            Arc::new(|msg: &str| log(&format!("OneDrive: {msg}"))),
-        );
+                match self.item_with_url(path) {
+                    Ok(fresh) => {
+                        let new_url = fresh.get("@microsoft.graph.downloadUrl").and_then(Value::as_str).map(str::to_string);
+                        let mut st = refresh_state.0.lock().unwrap_or_else(|e| e.into_inner());
+                        st.stale_epoch = None;
+                        match new_url {
+                            Some(u) => {
+                                st.url = u;
+                                st.epoch += 1;
+                                st.refreshes += 1;
+                            }
+                            None => {
+                                st.fatal = Some(t!("onedrive.onedrive_gave_no_address_for").to_string());
+                            }
+                        }
+                        refresh_state.1.notify_all();
+                    }
+                    Err(e) => {
+                        let mut st = refresh_state.0.lock().unwrap_or_else(|e| e.into_inner());
+                        st.stale_epoch = None;
+                        st.fatal = Some(e);
+                        refresh_state.1.notify_all();
+                        return;
+                    }
+                }
+            });
+            let res = segmented::download_file(
+                file,
+                size,
+                cfg,
+                open_range,
+                |done| {
+                    let already_cancelled = url_state.0.lock().unwrap_or_else(|e| e.into_inner()).cancelled;
+                    if already_cancelled {
+                        return false;
+                    }
+                    if !progress(done) {
+                        let mut st = url_state.0.lock().unwrap_or_else(|e| e.into_inner());
+                        st.cancelled = true;
+                        url_state.1.notify_all();
+                        return false;
+                    }
+                    url_state.0.lock().unwrap_or_else(|e| e.into_inner()).fatal.is_none()
+                },
+                Arc::new(|msg: &str| log(&format!("OneDrive: {msg}"))),
+            );
+            {
+                let mut st = url_state.0.lock().unwrap_or_else(|e| e.into_inner());
+                st.done = true;
+                url_state.1.notify_all();
+            }
+            res
+        });
         match res {
             Ok(()) => {
                 if let Some(want) = want {
@@ -206,14 +229,21 @@ impl Account {
                 Ok(())
             }
             Err(e) if e == NO_RANGE_SENTINEL => {
+                let latest_url = url_state.0.lock().unwrap_or_else(|e| e.into_inner()).url.clone();
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("@microsoft.graph.downloadUrl".into(), Value::String(latest_url));
+                }
                 file.set_len(0).map_err(|e| tr!("common.couldnt_write_the_file_error", error = e))?;
                 (&*file).seek(SeekFrom::Start(0)).map_err(|e| tr!("common.couldnt_write_the_file_error", error = e))?;
                 let mut out = file;
                 self.download_item(path, item, &mut out, progress)
             }
             Err(e) => {
-                let fatal = url_state.0.lock().unwrap_or_else(|e| e.into_inner()).fatal.clone();
-                Err(fatal.unwrap_or(e))
+                let st = url_state.0.lock().unwrap_or_else(|e| e.into_inner());
+                if st.cancelled {
+                    return Err(CANCELLED.into());
+                }
+                Err(st.fatal.clone().unwrap_or(e))
             }
         }
     }
@@ -552,6 +582,7 @@ fn wait_for_url_refresh(url_state: &(Mutex<UrlState>, Condvar), saw_epoch: u64, 
     }
     if st.stale_epoch.is_none() {
         st.stale_epoch = Some(saw_epoch);
+        url_state.1.notify_all();
     }
     let deadline = Instant::now() + stall.saturating_mul(2).max(Duration::from_millis(500));
     loop {
@@ -561,7 +592,7 @@ fn wait_for_url_refresh(url_state: &(Mutex<UrlState>, Condvar), saw_epoch: u64, 
         if let Some(err) = &st.fatal {
             return segmented::RangeOpen::Fatal(err.clone());
         }
-        if st.epoch != saw_epoch {
+        if st.epoch != saw_epoch || st.done {
             return segmented::RangeOpen::Retry { reason: format!("HTTP {status}"), wait: Some(Duration::ZERO) };
         }
         let left = deadline.saturating_duration_since(Instant::now());

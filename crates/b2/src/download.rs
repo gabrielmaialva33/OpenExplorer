@@ -4,9 +4,9 @@
 //! files; a large file has none, unless its upload noted `large_file_sha1`).
 
 use std::fs::File;
-use std::io::{Read, Write};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use openexplorer_cloud::segmented::{self, RangeOpen};
 use openexplorer_i18n::{t, tr};
@@ -16,7 +16,16 @@ use crate::account::{Account, Spot, StreamId};
 use crate::api::{Auth, Fail, V, encode, failure, hex};
 use crate::{CANCELLED, Progress, Result};
 
-type RenewReq = (u64, std::sync::mpsc::SyncSender<std::result::Result<Arc<Auth>, String>>);
+const NO_RANGE_SENTINEL: &str = "\x00oe-b2-no-range";
+
+struct RenewState {
+    auth: Arc<Auth>,
+    pending_seen: Option<u64>,
+    renewed: usize,
+    fatal: Option<String>,
+    done: bool,
+    cancelled: bool,
+}
 
 enum HeadOutcome {
     Info { auth: Arc<Auth>, file_id: String, size: u64, expected: Option<String> },
@@ -146,7 +155,15 @@ impl Account {
             let mut out = file;
             return self.download(path, &mut out, progress);
         }
-        let name = s.parent().1.to_string();
+        // G1: skip HEAD when a cached listing already shows this file is smaller than min_size.
+        let (parent_spot, leaf_name) = s.parent();
+        if let Some(listing) = self.lists.get(&parent_spot.bucket, &parent_spot.prefix())
+            && listing.items.iter().any(|it| !it.is_dir && it.name == leaf_name && it.size.is_some_and(|sz| sz < min_size))
+        {
+            let mut out = file;
+            return self.download(path, &mut out, progress);
+        }
+        let name = leaf_name.to_string();
         let (auth, file_id, size, expected) = match self.head_file(&s, &name)? {
             HeadOutcome::Info { auth, file_id, size, expected } => (auth, file_id, size, expected),
             HeadOutcome::Fallback => {
@@ -158,14 +175,15 @@ impl Account {
             let mut out = file;
             return self.download(path, &mut out, progress);
         }
-        let auth_slot = Arc::new(Mutex::new(auth));
-        let (renew_tx, renew_rx) = std::sync::mpsc::channel::<RenewReq>();
+        let renew_state = Arc::new((
+            Mutex::new(RenewState { auth, pending_seen: None, renewed: 0, fatal: None, done: false, cancelled: false }),
+            Condvar::new(),
+        ));
         let open_range: Arc<dyn Fn(u64, u64, Duration) -> RangeOpen + Send + Sync> = {
             let ctx = Arc::new(RangeCtx {
                 agent: self.api.agent.clone(),
                 test_mode: self.api.test_mode.clone(),
-                auth: Arc::clone(&auth_slot),
-                renew_tx,
+                renew: Arc::clone(&renew_state),
                 file_id,
                 name: name.clone(),
                 size,
@@ -173,46 +191,85 @@ impl Account {
             Arc::new(move |from, until, stall| open_b2_range(&ctx, from, until, stall))
         };
         let log: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(crate::api::log);
-        let mut renewed = 0usize;
-        let mut cancelled = false;
-        let auth_for_progress = Arc::clone(&auth_slot);
-        let name_for_progress = name.clone();
-        segmented::download_file(
-            file,
-            size,
-            cfg,
-            open_range,
-            |bytes| {
-                if !cancelled && !progress(bytes) {
-                    cancelled = true;
+        let renew_for_thread = Arc::clone(&renew_state);
+        let name_for_thread = name.clone();
+        let res = std::thread::scope(|scope| {
+            // Single-flight renewer off the coordinator progress/cancel loop.
+            scope.spawn(move || loop {
+                let seen = {
+                    let mut st = renew_for_thread.0.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if st.done || st.cancelled {
+                            return;
+                        }
+                        if let Some(seen) = st.pending_seen {
+                            if st.auth.generation > seen {
+                                st.pending_seen = None;
+                                renew_for_thread.1.notify_all();
+                                continue;
+                            }
+                            break seen;
+                        }
+                        st = renew_for_thread.1.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                if let Some(cur) = self.api.known_auth()
+                    && cur.generation > seen
+                {
+                    let mut st = renew_for_thread.0.lock().unwrap_or_else(|e| e.into_inner());
+                    st.auth = cur;
+                    st.pending_seen = None;
+                    renew_for_thread.1.notify_all();
+                    continue;
                 }
-                while let Ok((seen, reply)) = renew_rx.try_recv() {
-                    if cancelled {
-                        let _ = reply.send(Err(CANCELLED.into()));
-                        continue;
+                let out = self.api.renew(seen).map_err(|f| f.text());
+                let mut st = renew_for_thread.0.lock().unwrap_or_else(|e| e.into_inner());
+                st.pending_seen = None;
+                match out {
+                    Ok(next) => {
+                        st.auth = next;
+                        st.renewed += 1;
                     }
-                    if let Some(cur) = self.api.known_auth()
-                        && cur.generation > seen
-                    {
-                        *auth_for_progress.lock().unwrap_or_else(|e| e.into_inner()) = cur.clone();
-                        let _ = reply.send(Ok(cur));
-                        continue;
+                    Err(err) => {
+                        st.fatal = Some(tr!("b2.the_download_of_name_stopped", name = &name_for_thread, text = err));
                     }
-                    if renewed >= 2 {
-                        let _ = reply.send(Err(tr!("b2.the_download_of_name_stopped", name = &name_for_progress, text = t!("b2.the_b2_authorization_expired_and"))));
-                        continue;
-                    }
-                    renewed += 1;
-                    let out = self.api.renew(seen).map_err(|f| f.text());
-                    if let Ok(ref next) = out {
-                        *auth_for_progress.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
-                    }
-                    let _ = reply.send(out);
                 }
-                !cancelled
-            },
-            log,
-        )?;
+                renew_for_thread.1.notify_all();
+            });
+            let mut cancelled = false;
+            let res = segmented::download_file(
+                file,
+                size,
+                cfg,
+                open_range,
+                |bytes| {
+                    if !cancelled && !progress(bytes) {
+                        cancelled = true;
+                        let mut st = renew_state.0.lock().unwrap_or_else(|e| e.into_inner());
+                        st.cancelled = true;
+                        renew_state.1.notify_all();
+                    }
+                    !cancelled
+                },
+                log,
+            );
+            {
+                let mut st = renew_state.0.lock().unwrap_or_else(|e| e.into_inner());
+                st.done = true;
+                renew_state.1.notify_all();
+            }
+            res
+        });
+        match res {
+            Ok(()) => {}
+            Err(e) if e == NO_RANGE_SENTINEL => {
+                file.set_len(0).map_err(|err| tr!("common.couldnt_write_the_file_error", error = err))?;
+                let mut out = file;
+                out.seek(SeekFrom::Start(0)).map_err(|err| tr!("common.couldnt_write_the_file_error", error = err))?;
+                return self.download(path, &mut out, progress);
+            }
+            Err(e) => return Err(e),
+        }
         if let Some(want) = expected {
             let mut hasher = sha1::Sha1::new();
             segmented::read_file_chunks(file, |chunk| {
@@ -369,15 +426,14 @@ impl Account {
 struct RangeCtx {
     agent: ureq::Agent,
     test_mode: Option<String>,
-    auth: Arc<Mutex<Arc<Auth>>>,
-    renew_tx: std::sync::mpsc::Sender<RenewReq>,
+    renew: Arc<(Mutex<RenewState>, Condvar)>,
     file_id: String,
     name: String,
     size: u64,
 }
 
 fn open_b2_range(ctx: &RangeCtx, from: u64, until: u64, stall: Duration) -> RangeOpen {
-    let auth = ctx.auth.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let auth = ctx.renew.0.lock().unwrap_or_else(|e| e.into_inner()).auth.clone();
     let seen_gen = auth.generation;
     let url = format!("{}/{V}/b2_download_file_by_id?fileId={}", auth.download_url, encode(&ctx.file_id));
     let mut req = ctx
@@ -402,28 +458,58 @@ fn open_b2_range(ctx: &RangeCtx, from: u64, until: u64, stall: Duration) -> Rang
     };
     let status = resp.status().as_u16();
     if status == 206 {
+        let cr = resp.headers().get("content-range").and_then(|v| v.to_str().ok());
+        if !segmented::content_range_matches_start(cr, from) {
+            return RangeOpen::Fatal(NO_RANGE_SENTINEL.into());
+        }
         return RangeOpen::Stream(Box::new(resp.into_body().into_reader()));
     }
     if status == 200 {
         if from == 0 && until == ctx.size {
             return RangeOpen::Stream(Box::new(resp.into_body().into_reader()));
         }
-        return RangeOpen::Fatal(tr!("b2.the_download_of_name_stopped", name = &ctx.name, text = "HTTP 200"));
+        return RangeOpen::Fatal(NO_RANGE_SENTINEL.into());
     }
     let why = failure(&mut resp);
     if why.expired() {
-        if ctx.auth.lock().unwrap_or_else(|e| e.into_inner()).generation > seen_gen {
+        let mut st = ctx.renew.0.lock().unwrap_or_else(|e| e.into_inner());
+        if st.cancelled {
+            return RangeOpen::Fatal(CANCELLED.into());
+        }
+        if let Some(err) = &st.fatal {
+            return RangeOpen::Fatal(err.clone());
+        }
+        if st.auth.generation > seen_gen {
             return RangeOpen::Retry { reason: why.text(), wait: Some(Duration::ZERO) };
         }
-        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
-        if ctx.renew_tx.send((seen_gen, reply_tx)).is_err() {
-            return RangeOpen::Retry { reason: why.text(), wait: Some(Duration::ZERO) };
+        if st.renewed >= 2 {
+            let err = tr!("b2.the_download_of_name_stopped", name = &ctx.name, text = t!("b2.the_b2_authorization_expired_and"));
+            st.fatal = Some(err.clone());
+            ctx.renew.1.notify_all();
+            return RangeOpen::Fatal(err);
         }
-        return match reply_rx.recv() {
-            Ok(Ok(_)) => RangeOpen::Retry { reason: why.text(), wait: Some(Duration::ZERO) },
-            Ok(Err(err)) => RangeOpen::Fatal(err),
-            Err(_) => RangeOpen::Retry { reason: why.text(), wait: Some(Duration::ZERO) },
-        };
+        if st.pending_seen.is_none() {
+            st.pending_seen = Some(seen_gen);
+            ctx.renew.1.notify_all();
+        }
+        let deadline = Instant::now() + stall.saturating_mul(2).max(Duration::from_millis(500));
+        loop {
+            if st.cancelled {
+                return RangeOpen::Fatal(CANCELLED.into());
+            }
+            if let Some(err) = &st.fatal {
+                return RangeOpen::Fatal(err.clone());
+            }
+            if st.auth.generation > seen_gen || st.done {
+                return RangeOpen::Retry { reason: why.text(), wait: Some(Duration::ZERO) };
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return RangeOpen::Retry { reason: why.text(), wait: Some(Duration::from_millis(100)) };
+            }
+            let (guard, _) = ctx.renew.1.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner());
+            st = guard;
+        }
     }
     if why.status() == 404 {
         return RangeOpen::Fatal(tr!("b2.name_is_no_longer_on", name = &ctx.name));
@@ -549,6 +635,26 @@ mod tests {
         let elapsed = started.elapsed();
         assert!(elapsed < Duration::from_secs(2), "expected stall recovery promptly, took {elapsed:?}");
         assert_eq!(std::fs::read(&path).unwrap(), data);
+        drop(file);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn cached_small_file_skips_head_request() {
+        let mock = Mock::start();
+        let data = pattern(32 * 1024);
+        mock.lock().add("bkt_fotos", "small.bin", &data);
+        let account = mock.account();
+        // Warm the listing cache.
+        let _ = account.list("/fotos").unwrap();
+        let before = mock.lock().requests;
+        let (path, file) = temp_file("cached-small");
+        account
+            .download_file_with("/fotos/small.bin", &file, true, 64 * 1024, fast_cfg(4), &mut |_| true)
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        // Only the single GET should have been sent (no HEAD probe).
+        assert_eq!(mock.lock().requests - before, 1, "expected 1 GET without HEAD");
         drop(file);
         let _ = std::fs::remove_file(path);
     }

@@ -14,7 +14,7 @@ use quick_xml::events::Event;
 use ureq::Agent;
 use ureq::http::{Method, Request, Response};
 
-use crate::{CANCELLED, Conn, Item, Progress, Protocol, Result, Server, TIMEOUT, pump};
+use crate::{CANCELLED, Conn, Item, Progress, Protocol, PumpErr, Result, Server, TIMEOUT, pump_split};
 
 pub struct Dav {
     agent: Agent,
@@ -33,6 +33,19 @@ pub struct Dav {
 const SEGMENT: &AsciiSet = &CONTROLS.add(b' ').add(b'"').add(b'#').add(b'%').add(b'<').add(b'>').add(b'?').add(b'`').add(b'{').add(b'}').add(b'/').add(b'[').add(b']').add(b'^').add(b'|').add(b'\\');
 
 const PROPS: &str = r#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>"#;
+
+static LOG: std::sync::RwLock<Option<fn(&str)>> = std::sync::RwLock::new(None);
+
+/// Where WebDAV diagnostic log lines go (optional).
+pub fn set_log(f: fn(&str)) {
+    *LOG.write().unwrap_or_else(|e| e.into_inner()) = Some(f);
+}
+
+fn log(line: &str) {
+    if let Some(f) = *LOG.read().unwrap_or_else(|e| e.into_inner()) {
+        f(line);
+    }
+}
 
 /// Sentinel returned from `open_range` when the server ignored `Range` and answered `200 OK`.
 const NO_RANGE_SENTINEL: &str = "\x00oe-dav-no-range";
@@ -92,16 +105,40 @@ impl Dav {
     }
 
     /// Sends a request with a body that can be sent again: a redirect to the same server (a
-    /// folder's address without its `/`) is followed once. Returns the final resolved URL too.
+    /// folder's address without its `/`) is followed once. Retries once on a stale-connection
+    /// disconnect for idempotent read methods (`HEAD`, `GET`, `PROPFIND`).
     fn call_url(&self, name: &str, url: &str, headers: &[(&str, String)], body: &str) -> Result<(String, Response<ureq::Body>)> {
+        let idempotent = matches!(name, "HEAD" | "GET" | "PROPFIND");
         let mut url = url.to_string();
-        for _ in 0..2 {
+        let mut retried_disconnect = false;
+        for _ in 0..3 {
             let mut r = self.request(name, &url);
             for (k, v) in headers {
                 r = r.header(*k, v);
             }
             let req = r.body(body.to_string()).map_err(|e| e.to_string())?;
-            let res = self.agent.run(req).map_err(|e| self.failed(e))?;
+            let res = match self.agent.run(req) {
+                Ok(res) => res,
+                Err(e)
+                    if idempotent
+                        && !retried_disconnect
+                        && match &e {
+                            ureq::Error::Protocol(_) => true,
+                            ureq::Error::Io(io) => matches!(
+                                io.kind(),
+                                std::io::ErrorKind::ConnectionReset
+                                    | std::io::ErrorKind::ConnectionAborted
+                                    | std::io::ErrorKind::BrokenPipe
+                                    | std::io::ErrorKind::UnexpectedEof
+                            ),
+                            _ => false,
+                        } =>
+                {
+                    retried_disconnect = true;
+                    continue;
+                }
+                Err(e) => return Err(self.failed(e)),
+            };
             if matches!(res.status().as_u16(), 301 | 302 | 307 | 308)
                 && let Some(to) = res.headers().get("location").and_then(|v| v.to_str().ok())
             {
@@ -322,23 +359,107 @@ impl Conn for Dav {
     }
 
     fn download(&mut self, path: &str, out: &mut dyn Write, progress: Progress) -> Result<()> {
-        let res = self.call("GET", &self.url(path, false), &[], "")?;
-        if !res.status().is_success() {
-            return Err(self.refused(res.status().as_u16()));
+        let url = self.url(path, false);
+        let mut done = 0u64;
+        let mut expected_total: Option<u64> = None;
+        let mut etag: Option<String> = None;
+        let mut tries = 0u32;
+        const MAX_TRIES: u32 = 4;
+        loop {
+            let mut headers: Vec<(&str, String)> = vec![("Accept-Encoding", "identity".into())];
+            if done > 0 {
+                headers.push(("Range", format!("bytes={done}-")));
+                if let Some(tag) = &etag {
+                    headers.push(("If-Range", tag.clone()));
+                }
+            }
+            let res = match self.call("GET", &url, &headers, "") {
+                Ok(r) => r,
+                Err(e) if done > 0 && tries + 1 < MAX_TRIES => {
+                    log(&format!("DAV download GET retry (try {}): {e} at {done}", tries + 1));
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(300 << tries.min(3)));
+                    continue;
+                }
+                Err(e) => {
+                    log(&format!("DAV download GET fail (try {}): {e} at {done}", tries + 1));
+                    return Err(e);
+                }
+            };
+            let status = res.status().as_u16();
+            if done > 0 {
+                let cr = res.headers().get("content-range").and_then(|v| v.to_str().ok());
+                log(&format!("DAV download resume status={status} done={done} cr={cr:?} expected={expected_total:?}"));
+                let same_total = match (expected_total, cr.and_then(|s| s.rsplit('/').next()).and_then(|t| t.trim().parse::<u64>().ok())) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true,
+                };
+                if status != 206 || !segmented::content_range_matches_start(cr, done) || !same_total {
+                    return Err(self.refused(status));
+                }
+            } else {
+                if !res.status().is_success() {
+                    return Err(self.refused(status));
+                }
+                expected_total = res
+                    .headers()
+                    .get("content-length")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.trim().parse::<u64>().ok());
+                etag = res
+                    .headers()
+                    .get("etag")
+                    .and_then(|v| v.to_str().ok())
+                    .filter(|v| !v.starts_with("W/"))
+                    .map(str::to_string);
+                log(&format!("DAV download status={status} len={expected_total:?}"));
+            }
+            let mut body = res.into_body();
+            let mut reader = body.as_reader();
+            let start = done;
+            let mut got = 0u64;
+            match pump_split(&mut reader, out, &mut |n| {
+                got = n;
+                progress(start + n)
+            }) {
+                Ok(n) => {
+                    done = start + n;
+                    if let Some(total) = expected_total
+                        && done < total
+                    {
+                        if tries + 1 < MAX_TRIES {
+                            log(&format!("DAV download short read {done}/{total}, resuming"));
+                            tries += 1;
+                            continue;
+                        }
+                        return Err(tr!("remote.the_transfer_stopped_error", error = t!("common.the_connection_ended_early")));
+                    }
+                    return Ok(());
+                }
+                Err(PumpErr::Cancelled) => return Err(CANCELLED.into()),
+                Err(PumpErr::Write(e)) => return Err(e),
+                Err(PumpErr::Read(e)) if tries + 1 < MAX_TRIES => {
+                    done = start + got;
+                    tries += 1;
+                    log(&format!("DAV download pump err (try {tries}): {e} (start={start} got={got} done={done})"));
+                    if done > 0 {
+                        std::thread::sleep(Duration::from_millis(300 << tries.min(3)));
+                    }
+                    continue;
+                }
+                Err(PumpErr::Read(e)) => return Err(e),
+            }
         }
-        let mut body = res.into_body();
-        let mut reader = body.as_reader();
-        pump(&mut reader, out, progress).map(|_| ())
     }
 
-    /// Keeps WebDAV on single-stream by default: `download_file_with` is implemented and tested,
-    /// but alternating 100 MiB A/B runs on pCloud US lost with both 8 connections (pair 1: single
-    /// 4.32s vs segmented 4.98s; pair 2: `Peer disconnected`) and 4 connections (single 2.15s vs
-    /// segmented 3.48s, 0.62x, 1/3 wins). Koofr disconnected during pair 1 (`Peer disconnected`).
-    fn download_file(&mut self, path: &str, file: &std::fs::File, _segmented: bool, progress: Progress) -> Result<()> {
+    fn download_file(&mut self, path: &str, file: &std::fs::File, segmented: bool, progress: Progress) -> Result<()> {
         let pieces = self.limit.min(segmented::SEGMENTS);
-        let cfg = segmented::Config { pieces, ..segmented::Config::default_with(CANCELLED) };
-        self.download_file_with(path, file, false, segmented::SEGMENT_MIN, cfg, progress)
+        let cfg = segmented::Config {
+            pieces,
+            split: segmented::Split { stall: Duration::from_secs(5), ..segmented::SPLIT },
+            ..segmented::Config::default_with(CANCELLED)
+        };
+        self.download_file_with(path, file, segmented && pieces > 1, segmented::SEGMENT_MIN, cfg, progress)
     }
 
     fn read_range(&mut self, path: &str, _session: u64, start: u64, end: u64, keep_going: &dyn Fn() -> bool) -> Result<Vec<u8>> {
@@ -467,11 +588,25 @@ impl Dav {
                     .get("content-length")
                     .and_then(|v| v.to_str().ok())
                     .and_then(|v| v.trim().parse::<u64>().ok());
-                if no_ranges { None } else { len.filter(|&sz| sz >= min_size).map(|sz| (resolved_url, sz)) }
+                let etag = res
+                    .headers()
+                    .get("etag")
+                    .and_then(|v| v.to_str().ok())
+                    .filter(|v| !v.starts_with("W/"))
+                    .map(str::to_string);
+                log(&format!("DAV HEAD status=200 len={len:?} no_ranges={no_ranges}"));
+                if no_ranges { None } else { len.filter(|&sz| sz >= min_size).map(|sz| (resolved_url, sz, etag)) }
             }
-            _ => None,
+            Ok((_, res)) => {
+                log(&format!("DAV HEAD status={}", res.status().as_u16()));
+                None
+            }
+            Err(e) => {
+                log(&format!("DAV HEAD err={e}"));
+                None
+            }
         };
-        let Some((resolved_url, size)) = probe else {
+        let Some((resolved_url, size, head_etag)) = probe else {
             let mut out = file;
             return self.download(path, &mut out, progress);
         };
@@ -487,6 +622,9 @@ impl Dav {
                     .get(&url)
                     .header("Accept-Encoding", "identity")
                     .header("Range", &format!("bytes={from}-{}", until - 1));
+                if let Some(tag) = &head_etag {
+                    req = req.header("If-Range", tag);
+                }
                 if let Some(a) = &auth {
                     req = req.header("Authorization", a);
                 }
@@ -511,7 +649,17 @@ impl Dav {
                     continue;
                 }
                 return match status {
-                    206 => segmented::RangeOpen::Stream(Box::new(res.into_body().into_reader())),
+                    206 => {
+                        let content_range = res.headers().get("content-range").and_then(|v| v.to_str().ok());
+                        let same_total = match content_range.and_then(|s| s.rsplit('/').next()).and_then(|t| t.trim().parse::<u64>().ok()) {
+                            Some(t) => t == size,
+                            None => true,
+                        };
+                        if !segmented::content_range_matches_start(content_range, from) || !same_total {
+                            return segmented::RangeOpen::Fatal(NO_RANGE_SENTINEL.into());
+                        }
+                        segmented::RangeOpen::Stream(Box::new(res.into_body().into_reader()))
+                    }
                     200 => segmented::RangeOpen::Fatal(NO_RANGE_SENTINEL.into()),
                     429 | 503 => {
                         let wait = res
@@ -529,7 +677,7 @@ impl Dav {
             segmented::RangeOpen::Fatal(tr!("remote.host_redirected_to_another_address", host = host))
         });
 
-        match segmented::download_file(file, size, cfg, open_range, &mut *progress, Arc::new(|_| {})) {
+        match segmented::download_file(file, size, cfg, open_range, &mut *progress, Arc::new(|line| log(&format!("DAV seg: {line}")))) {
             Ok(()) => Ok(()),
             Err(e) if e == NO_RANGE_SENTINEL => {
                 file.set_len(0).map_err(|err| tr!("common.couldnt_write_the_file_error", error = err))?;
@@ -860,5 +1008,164 @@ mod tests {
         assert!(srv.ranges.lock().unwrap().is_empty());
         let _ = std::fs::remove_file(&p);
         srv.stop();
+    }
+
+    #[test]
+    fn download_resumes_mid_stream_with_range_and_if_range() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        let payload: Vec<u8> = (0..128 * 1024).map(|i| ((i * 13 + 7) % 251) as u8).collect();
+        let served = payload.clone();
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let seen_ranges = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_srv = Arc::clone(&seen_ranges);
+        let handle = std::thread::spawn(move || {
+            for idx in 0..2 {
+                let mut sock = server.accept().unwrap().0;
+                let mut r = BufReader::new(sock.try_clone().unwrap());
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                let mut range = None;
+                let mut if_range = None;
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("range") {
+                            range = Some(v.trim().to_string());
+                        } else if k.trim().eq_ignore_ascii_case("if-range") {
+                            if_range = Some(v.trim().to_string());
+                        }
+                    }
+                }
+                if let Some(rg) = range.clone() {
+                    seen_srv.lock().unwrap().push((rg, if_range));
+                }
+                if idx == 0 {
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n", served.len());
+                    sock.write_all(head.as_bytes()).unwrap();
+                    sock.write_all(&served[..32 * 1024]).unwrap();
+                } else {
+                    let start = 32 * 1024;
+                    let slice = &served[start..];
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        served.len() - 1,
+                        served.len(),
+                        slice.len()
+                    );
+                    sock.write_all(head.as_bytes()).unwrap();
+                    sock.write_all(slice).unwrap();
+                }
+            }
+        });
+        let mut dav = test_dav(port);
+        let mut out = Vec::new();
+        let mut last = 0u64;
+        dav.download("/big.bin", &mut out, &mut |n| {
+            assert!(n >= last, "progress must not regress across resume");
+            last = n;
+            true
+        })
+        .unwrap();
+        assert_eq!(out, payload);
+        let ranges = seen_ranges.lock().unwrap();
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0].0, format!("bytes={}-", 32 * 1024));
+        assert_eq!(ranges[0].1.as_deref(), Some("\"v1\""));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn download_fails_after_exhausting_short_reads() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            for idx in 0..4 {
+                let mut sock = server.accept().unwrap().0;
+                let mut r = BufReader::new(sock.try_clone().unwrap());
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                let mut accept_encoding = None;
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("accept-encoding")
+                    {
+                        accept_encoding = Some(v.trim().to_string());
+                    }
+                }
+                assert_eq!(accept_encoding.as_deref(), Some("identity"), "GET attempt {idx} must send Accept-Encoding: identity");
+                if idx == 0 {
+                    let head = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n";
+                    sock.write_all(head.as_bytes()).unwrap();
+                    sock.write_all(&[1u8; 10]).unwrap();
+                } else {
+                    let start = idx * 10;
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-99/100\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        100 - start
+                    );
+                    sock.write_all(head.as_bytes()).unwrap();
+                    sock.write_all(&[1u8; 10]).unwrap();
+                }
+            }
+        });
+        let mut dav = test_dav(port);
+        let mut out = Vec::new();
+        let err = dav.download("/short.bin", &mut out, &mut |_| true).unwrap_err();
+        assert!(!err.is_empty(), "short read exhausting retries must fail");
+        assert!(out.len() < 100);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn download_does_not_retry_local_write_errors() {
+        struct FailWrite;
+        impl Write for FailWrite {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("disk full"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let handle = std::thread::spawn(move || {
+            let mut sock = server.accept().unwrap().0;
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut r = BufReader::new(sock.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = r.read_line(&mut line);
+            loop {
+                let mut h = String::new();
+                if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                    break;
+                }
+            }
+            let head = "HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\n";
+            let _ = sock.write_all(head.as_bytes());
+            let _ = sock.write_all(&[0x42u8; 16]);
+        });
+        let mut dav = test_dav(port);
+        let mut out = FailWrite;
+        let err = dav.download("/disk-full.bin", &mut out, &mut |_| true).unwrap_err();
+        assert!(err.contains("disk full"), "unexpected error: {err}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "write errors must not be retried");
+        handle.join().unwrap();
     }
 }

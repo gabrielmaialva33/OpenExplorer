@@ -4,7 +4,8 @@
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use openexplorer_cloud::segmented;
@@ -45,6 +46,9 @@ struct UrlState {
     generation: u64,
     url: String,
     refreshes: u32,
+    in_flight: bool,
+    cancelled: bool,
+    fatal: Option<String>,
 }
 
 fn retry_after(resp: &ureq::http::Response<ureq::Body>) -> Option<Duration> {
@@ -77,7 +81,8 @@ impl Account {
     /// [`segmented::SEGMENT_MIN`] bytes.
     pub fn download_file(&self, path: &str, file: &File, segmented: bool, progress: Progress) -> Result<()> {
         let n = self.node(path)?;
-        self.download_node_file_with(&n, file, segmented, segmented::SEGMENT_MIN, segmented::Config::default_with(CANCELLED), progress)
+        let cfg = segmented::Config { pieces: 4, ..segmented::Config::default_with(CANCELLED) };
+        self.download_node_file_with(&n, file, segmented, segmented::SEGMENT_MIN, cfg, progress)
     }
 
     pub(crate) fn download_node_file_with(&self, n: &Node, file: &File, segmented: bool, min_size: u64, cfg: segmented::Config, progress: Progress) -> Result<()> {
@@ -94,7 +99,10 @@ impl Account {
             return self.download_from_url(n, url, size, &mut out, progress);
         }
         let (key, nonce, mac) = split_file_key(&n.key);
-        let state = Arc::new(Mutex::new(UrlState { generation: 0, url, refreshes: 0 }));
+        let state = Arc::new((
+            Mutex::new(UrlState { generation: 0, url, refreshes: 0, in_flight: false, cancelled: false, fatal: None }),
+            Condvar::new(),
+        ));
         let refresh_api = crate::api::Api::new(self.api.base());
         refresh_api.set_sid(self.api.sid());
         let refresh_api = Arc::new(refresh_api);
@@ -111,7 +119,13 @@ impl Account {
                     return segmented::RangeOpen::Fatal(tr!("mega.the_download_of_name_stopped", name = name.as_str(), why = "invalid range"));
                 }
                 let (req_gen, url) = {
-                    let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                    let st = state.0.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.cancelled {
+                        return segmented::RangeOpen::Fatal(CANCELLED.into());
+                    }
+                    if let Some(err) = &st.fatal {
+                        return segmented::RangeOpen::Fatal(err.clone());
+                    }
                     (st.generation, st.url.clone())
                 };
                 let ranged = format!("{url}/{from}-{}", until - 1);
@@ -135,34 +149,84 @@ impl Account {
                         segmented::RangeOpen::Stream(Box::new(reader))
                     }
                     Ok(resp) if matches!(resp.status().as_u16(), 403 | 404 | 410) => {
+                        // L4: never hold the mutex across blocking `/cs` refresh I/O.
                         let status = resp.status().as_u16();
-                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                        if st.generation == req_gen {
-                            if st.refreshes >= MAX_URL_REFRESHES {
-                                return segmented::RangeOpen::Fatal(tr!("mega.mega_answered_http_status_downloading", status = status, name = name.as_str()));
-                            }
-                            match fetch_download_target(&refresh_api, &handle, size) {
-                                Ok((new_url, new_size)) if new_size == size => {
-                                    st.url = new_url;
-                                    st.generation += 1;
-                                    st.refreshes += 1;
-                                }
-                                Ok(_) => {
-                                    return segmented::RangeOpen::Fatal(tr!("mega.the_download_of_name_stopped", name = name.as_str(), why = "file size changed"));
-                                }
-                                Err(e) => return segmented::RangeOpen::Fatal(e),
-                            }
+                        let mut st = state.0.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.cancelled {
+                            return segmented::RangeOpen::Fatal(CANCELLED.into());
                         }
-                        segmented::RangeOpen::Retry {
-                            reason: tr!("mega.mega_answered_http_status_downloading", status = status, name = name.as_str()),
-                            wait: Some(Duration::ZERO),
+                        if let Some(err) = &st.fatal {
+                            return segmented::RangeOpen::Fatal(err.clone());
                         }
+                        if st.generation != req_gen {
+                            return segmented::RangeOpen::Retry {
+                                reason: tr!("mega.mega_answered_http_status_downloading", status = status, name = name.as_str()),
+                                wait: Some(Duration::ZERO),
+                            };
+                        }
+                        if st.in_flight {
+                            let deadline = std::time::Instant::now() + stall.max(Duration::from_millis(200));
+                            while st.in_flight && !st.cancelled && st.fatal.is_none() && st.generation == req_gen {
+                                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                                if left.is_zero() {
+                                    return segmented::RangeOpen::Retry {
+                                        reason: tr!("mega.mega_answered_http_status_downloading", status = status, name = name.as_str()),
+                                        wait: Some(Duration::from_millis(100)),
+                                    };
+                                }
+                                let (guard, _) = state.1.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner());
+                                st = guard;
+                            }
+                            if st.cancelled {
+                                return segmented::RangeOpen::Fatal(CANCELLED.into());
+                            }
+                            if let Some(err) = &st.fatal {
+                                return segmented::RangeOpen::Fatal(err.clone());
+                            }
+                            return segmented::RangeOpen::Retry {
+                                reason: tr!("mega.mega_answered_http_status_downloading", status = status, name = name.as_str()),
+                                wait: Some(Duration::ZERO),
+                            };
+                        }
+                        if st.refreshes >= MAX_URL_REFRESHES {
+                            let err = tr!("mega.mega_answered_http_status_downloading", status = status, name = name.as_str());
+                            st.fatal = Some(err.clone());
+                            state.1.notify_all();
+                            return segmented::RangeOpen::Fatal(err);
+                        }
+                        st.in_flight = true;
+                        drop(st);
+                        let refreshed = fetch_download_target(&refresh_api, &handle, size);
+                        let mut st = state.0.lock().unwrap_or_else(|e| e.into_inner());
+                        st.in_flight = false;
+                        let out = match refreshed {
+                            Ok((new_url, new_size)) if new_size == size => {
+                                st.url = new_url;
+                                st.generation += 1;
+                                st.refreshes += 1;
+                                segmented::RangeOpen::Retry {
+                                    reason: tr!("mega.mega_answered_http_status_downloading", status = status, name = name.as_str()),
+                                    wait: Some(Duration::ZERO),
+                                }
+                            }
+                            Ok(_) => {
+                                let err = tr!("mega.the_download_of_name_stopped", name = name.as_str(), why = "file size changed");
+                                st.fatal = Some(err.clone());
+                                segmented::RangeOpen::Fatal(err)
+                            }
+                            Err(e) => {
+                                st.fatal = Some(e.clone());
+                                segmented::RangeOpen::Fatal(e)
+                            }
+                        };
+                        state.1.notify_all();
+                        out
                     }
                     Ok(resp) if matches!(resp.status().as_u16(), 429 | 500 | 502 | 503 | 504) => {
                         let status = resp.status().as_u16();
                         segmented::RangeOpen::Retry {
                             reason: tr!("mega.mega_answered_http_status_downloading", status = status, name = name.as_str()),
-                            wait: retry_after(&resp),
+                            wait: retry_after(&resp).map(|d| d.min(Duration::from_secs(120))),
                         }
                     }
                     Ok(resp) => segmented::RangeOpen::Fatal(tr!("mega.mega_answered_http_status_downloading", status = resp.status().as_u16(), name = name.as_str())),
@@ -172,14 +236,37 @@ impl Account {
         };
         let log_handle = Arc::clone(&handle);
         let log = Arc::new(move |line: &str| crate::api::log(&format!("MEGA download {}: {line}", log_handle.as_str())));
-        match segmented::download_file(file, size, cfg, open_range, &mut *progress, log) {
+        let res = segmented::download_file(
+            file,
+            size,
+            cfg,
+            open_range,
+            |done| {
+                let keep = progress(done);
+                if !keep {
+                    refresh_api.stop.store(true, Ordering::Relaxed);
+                    let mut st = state.0.lock().unwrap_or_else(|e| e.into_inner());
+                    st.cancelled = true;
+                    state.1.notify_all();
+                }
+                keep
+            },
+            log,
+        );
+        refresh_api.stop.store(true, Ordering::Relaxed);
+        {
+            let mut st = state.0.lock().unwrap_or_else(|e| e.into_inner());
+            st.cancelled = true;
+            state.1.notify_all();
+        }
+        match res {
             Ok(()) => {}
             Err(e) if e == RANGE_LENGTH_MISMATCH => {
                 crate::api::log(&format!("MEGA download {}: servidor ignorou faixa; baixando em stream único", n.handle));
                 file.set_len(0).map_err(|err| tr!("common.couldnt_write_the_file_error", error = err))?;
                 let mut out = file;
                 out.seek(SeekFrom::Start(0)).map_err(|err| tr!("common.couldnt_write_the_file_error", error = err))?;
-                let fallback_url = state.lock().unwrap_or_else(|e| e.into_inner()).url.clone();
+                let fallback_url = state.0.lock().unwrap_or_else(|e| e.into_inner()).url.clone();
                 return self.download_from_url(n, fallback_url, size, &mut out, progress);
             }
             Err(e) => return Err(e),

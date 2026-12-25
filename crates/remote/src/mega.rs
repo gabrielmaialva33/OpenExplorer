@@ -67,13 +67,8 @@ impl Conn for Mega {
         self.account.download(path, out, &mut onward(progress)).map_err(same_cancel)
     }
 
-    /// Keeps MEGA on single-stream by default: `mega::Account::download_file` is implemented and
-    /// tested, but a 3-pair 500 MiB A/B hit HTTP 509 (free-tier IP bandwidth quota) during pair 2
-    /// (pair 1: single 15.11s vs segmented 12.38s; pair 2: single 9.95s vs HTTP 509). Default
-    /// enablement waits for a full 3-pair A/B without quota throttling.
-    fn download_file(&mut self, path: &str, file: &std::fs::File, _segmented: bool, progress: Progress) -> Result<()> {
-        let mut out = file;
-        self.account.download(path, &mut out, &mut onward(progress)).map_err(same_cancel)
+    fn download_file(&mut self, path: &str, file: &std::fs::File, segmented: bool, progress: Progress) -> Result<()> {
+        self.account.download_file(path, file, segmented, &mut onward(progress)).map_err(same_cancel)
     }
 
     fn read_range(&mut self, path: &str, session: u64, start: u64, end: u64, keep_going: &dyn Fn() -> bool) -> Result<Vec<u8>> {

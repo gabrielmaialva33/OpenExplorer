@@ -95,6 +95,7 @@ pub fn repeatable(route: &str) -> bool {
                 | "files/list_folder/longpoll"
                 | "files/get_metadata"
                 | "files/list_revisions"
+                | "files/get_temporary_link"
                 | "files/download"
                 | "files/upload"
                 | "files/upload_session/start"
@@ -175,93 +176,6 @@ enum Auth {
     Refresh { app_key: String, refresh: String, access: Mutex<Option<(String, Instant)>> },
     /// A token as it is (tests, benchmarks).
     Fixed(String),
-}
-
-/// Failure from a single range-download request, distinguishing retryable errors from permanent ones.
-pub(crate) enum RangeFail {
-    Retry { reason: String, wait: Option<Duration> },
-    Fatal(Fail),
-}
-
-/// Cloneable handle sharing auth, path root, clock, and transfer agent with background range threads.
-#[derive(Clone)]
-pub(crate) struct RangeOpener {
-    hosts: Hosts,
-    auth: std::sync::Arc<Auth>,
-    rpc: ureq::Agent,
-    transfer: ureq::Agent,
-    root: std::sync::Arc<RwLock<Option<String>>>,
-    clock: std::sync::Arc<Mutex<Option<(i64, Instant)>>>,
-    max_wait: Duration,
-}
-
-impl RangeOpener {
-    /// Sends one closed byte-range download request `[from, until)` with per-request stall
-    /// timeouts, renewing an expired access token once on 401 and reporting `Retry-After` on 429/503.
-    pub(crate) fn download_range(&self, route: &str, arg: &Value, from: u64, until: u64, stall: Duration) -> Result<(Value, ureq::http::Response<ureq::Body>), RangeFail> {
-        let url = format!("{}/2/{route}", self.hosts.content);
-        let arg = header_json(&arg.to_string());
-        let range = if until > from {
-            format!("bytes={from}-{}", until - 1)
-        } else {
-            format!("bytes={from}-")
-        };
-        let mut refreshed: Option<String> = None;
-        loop {
-            let tk = token_from(&self.auth, &self.rpc, &self.hosts.api, refreshed.as_deref()).map_err(RangeFail::Fatal)?;
-            let mut req = self
-                .transfer
-                .post(&url)
-                .config()
-                .timeout_recv_response(Some(stall * 3))
-                .timeout_per_read(Some(stall))
-                .build()
-                .header("Authorization", &format!("Bearer {tk}"))
-                .header("Dropbox-API-Arg", &arg)
-                .header("Range", &range)
-                .header("Accept-Encoding", "identity");
-            if let Some(root) = &*self.root.read().unwrap_or_else(|e| e.into_inner()) {
-                req = req.header("Dropbox-API-Path-Root", root);
-            }
-            let mut resp = match req.send_empty() {
-                Ok(r) => r,
-                Err(e) => return Err(RangeFail::Retry { reason: net_text(&e), wait: None }),
-            };
-            record_date(&self.clock, &resp);
-            let status = resp.status().as_u16();
-            if (200..300).contains(&status) {
-                let result = api_result(&resp);
-                return Ok((result, resp));
-            }
-            let header_wait = retry_after_header(&resp);
-            let text = resp.body_mut().read_to_string().unwrap_or_default();
-            let json: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-            let summary = json.get("error_summary").and_then(Value::as_str).unwrap_or("").to_string();
-            match status {
-                401 if summary.starts_with("expired_access_token") && refreshed.is_none() && matches!(&*self.auth, Auth::Refresh { .. }) => {
-                    refreshed = Some(tk);
-                }
-                401 => {
-                    log(&format!("Dropbox 401: {summary}"));
-                    return Err(RangeFail::Fatal(Fail::Auth(t!("dropbox.access_to_this_dropbox_account_was_revoked").into())));
-                }
-                429 | 503 => {
-                    let asked = header_wait.or_else(|| json.pointer("/error/retry_after").and_then(Value::as_u64));
-                    let wait = asked.map(|secs| Duration::from_secs(secs.max(1)).min(self.max_wait));
-                    let reason = if summary.is_empty() { tr!("dropbox.dropbox_answered_with_http_error", status = status) } else { summary };
-                    return Err(RangeFail::Retry { reason, wait });
-                }
-                409 => return Err(RangeFail::Fatal(Fail::Route { summary, error: json.get("error").cloned().unwrap_or(Value::Null) })),
-                500..=599 => {
-                    log(&format!("Dropbox {url}: HTTP {status} ({summary})"));
-                    return Err(RangeFail::Retry { reason: tr!("dropbox.dropbox_answered_with_http_error", status = status), wait: None });
-                }
-                400 => return Err(RangeFail::Fatal(Fail::Other(tr!("dropbox.dropbox_turned_the_request_down", reason = text.chars().take(300).collect::<String>())))),
-                403 => return Err(RangeFail::Fatal(Fail::Other(tr!("dropbox.dropbox_denied_access_reason", reason = if summary.is_empty() { text.chars().take(300).collect::<String>() } else { summary })))),
-                s => return Err(RangeFail::Fatal(Fail::Other(tr!("dropbox.dropbox_answered_with_http_error", status = s)))),
-            }
-        }
-    }
 }
 
 fn token_from(auth: &Auth, rpc: &ureq::Agent, api_host: &str, stale: Option<&str>) -> Result<String, Fail> {
@@ -398,6 +312,24 @@ fn agent(global: Option<Duration>, per_read: Option<Duration>) -> ureq::Agent {
         .into()
 }
 
+/// Shared agent for unauthenticated temporary CDN links (`files/get_temporary_link`): manual
+/// redirects (`max_redirects(0)`), no `Authorization`, reused TLS keep-alive connections.
+pub(crate) fn cdn_agent() -> ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT
+        .get_or_init(|| {
+            ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .max_redirects(0)
+                .timeout_connect(Some(Duration::from_secs(30)))
+                .timeout_recv_response(Some(Duration::from_secs(300)))
+                .timeout_per_read(Some(Duration::from_secs(120)))
+                .build()
+                .into()
+        })
+        .clone()
+}
+
 impl Api {
     /// An account's connection, from its refresh token.
     pub fn new(hosts: Hosts, app_key: &str, refresh: &str) -> Api {
@@ -429,19 +361,6 @@ impl Api {
             requests: AtomicU64::new(0),
             received: AtomicU64::new(0),
             max_wait: Duration::from_secs(60),
-        }
-    }
-
-    /// A cloneable handle for background range-download worker threads.
-    pub(crate) fn range_opener(&self) -> RangeOpener {
-        RangeOpener {
-            hosts: self.hosts.clone(),
-            auth: std::sync::Arc::clone(&self.auth),
-            rpc: self.rpc.clone(),
-            transfer: self.transfer.clone(),
-            root: std::sync::Arc::clone(&self.root),
-            clock: std::sync::Arc::clone(&self.clock),
-            max_wait: self.max_wait,
         }
     }
 

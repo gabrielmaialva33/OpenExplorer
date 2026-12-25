@@ -536,4 +536,17 @@ fn download_file_segmented_no_auth_fallbacks_refresh_stall_and_cancel() {
     drop(f);
     assert_eq!(err, CANCELLED);
     let _ = std::fs::remove_file(&p);
+
+    // 7. Cached file smaller than min_size skips HEAD probe completely (G2).
+    let small = vec![0x42u8; 16 * 1024];
+    fake.put_file("repo-default-1", "/small.bin", &small);
+    let _ = a.list("/My Library").unwrap();
+    fake.clear_download_records();
+    let (p, f) = temp_dl_file("cached-small");
+    a.download_file_with("/My Library/small.bin", &f, true, 64 * 1024, cfg, &mut |_| true).unwrap();
+    drop(f);
+    assert_eq!(std::fs::read(&p).unwrap(), small);
+    assert_eq!(fake.download_heads(), 0, "cached small file must not send HEAD");
+    assert!(fake.download_ranges().is_empty());
+    let _ = std::fs::remove_file(&p);
 }

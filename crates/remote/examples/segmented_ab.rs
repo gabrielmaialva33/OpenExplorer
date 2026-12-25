@@ -116,9 +116,17 @@ fn main() {
     let mut roundtrip_mb: Option<u64> = None;
     let mut rt_dir: Option<String> = None;
     let mut remote_path: Option<String> = None;
+    let mut verbose = false;
+    let mut seg_first = false;
     let mut i = 2;
     while i < args.len() {
         match args[i].as_str() {
+            "--verbose" | "-v" => {
+                verbose = true;
+            }
+            "--seg-first" => {
+                seg_first = true;
+            }
             "--pairs" => {
                 i += 1;
                 pairs = args.get(i).and_then(|s| s.parse().ok()).expect("--pairs <N>");
@@ -144,6 +152,19 @@ fn main() {
             }
         }
         i += 1;
+    }
+
+    if verbose {
+        fn print_log(line: &str) {
+            let ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() % 100_000).unwrap_or(0);
+            eprintln!("[{ms:05}ms] {line}");
+        }
+        openexplorer_onedrive::set_log(print_log);
+        openexplorer_dropbox::set_log(print_log);
+        openexplorer_mega::set_log(print_log);
+        openexplorer_b2::set_log(print_log);
+        openexplorer_seafile::set_log(print_log);
+        openexplorer_remote::set_dav_log(print_log);
     }
 
     let (mut conn, label) = connect_target(kind, account).unwrap_or_else(|e| {
@@ -211,7 +232,8 @@ fn main() {
 
     'pairs: for p in 1..=pairs {
         let mut pair_time = [0.0f64; 2];
-        for (idx, segmented) in [(0usize, false), (1usize, true)] {
+        let order = if (p % 2 == 1) ^ seg_first { [(0usize, false), (1usize, true)] } else { [(1usize, true), (0usize, false)] };
+        for (idx, segmented) in order {
             let mode = if segmented { "segmented" } else { "single" };
             let tmp = std::env::temp_dir().join(format!("oe-seg-ab-{stamp}-p{p}-{mode}.bin"));
             let _ = fs::remove_file(&tmp);
@@ -224,7 +246,9 @@ fn main() {
                 failed = Some(format!("pair {p} {mode} failed: {e}"));
                 break 'pairs;
             }
+            let th0 = Instant::now();
             let (len, hash) = sha256_file(&file).expect("sha256");
+            let hash_ms = th0.elapsed().as_millis();
             drop(file);
             let _ = fs::remove_file(&tmp);
             if let Some((want_len, ref want_hash)) = ref_hash {
@@ -236,7 +260,7 @@ fn main() {
                 ref_hash = Some((len, hash.clone()));
             }
             let mib_s = (len as f64 / 1_048_576.0) / dt.max(0.0001);
-            println!("  pair {p}/{pairs} {mode:<9}: {dt:6.2} s  ({mib_s:6.1} MiB/s)  sha256={}", &hash[..12]);
+            println!("  pair {p}/{pairs} {mode:<9}: {dt:6.2} s  ({mib_s:6.1} MiB/s)  sha256={}  hash={hash_ms}ms", &hash[..12]);
             pair_time[idx] = dt;
             if segmented {
                 seg_secs.push(dt);
