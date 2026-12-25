@@ -329,6 +329,7 @@ pub fn download(s: &mut State, from: &Location, items: Vec<Entry>, dst: PathBuf,
         guard
     });
     let at_once = usize::from(s.settings.downloads);
+    let segmented = s.settings.segmented_downloads;
     s.download_slots.set_limit(at_once);
     let ticket = s.download_slots.register();
     let may_have_more = items.len() > 1 || items.iter().any(|e| e.is_dir);
@@ -471,7 +472,7 @@ pub fn download(s: &mut State, from: &Location, items: Vec<Entry>, dst: PathBuf,
         on_dispatched();
         let mut kept = false;
         let place = if e.is_dir { child_place(&src_root, &e.name) } else { src_root.clone() };
-        if let Err(err) = fetch(c, &src_server, &paths[i], e.is_dir, e.modified, &local, created, &place, resolver.as_ref(), &mut kept, p, 0) {
+        if let Err(err) = fetch(c, &src_server, &paths[i], e.is_dir, e.modified, &local, created, &place, resolver.as_ref(), &mut kept, segmented, p, 0) {
             // What arrived of an item cancelled midway is no use (never remove pre-existing files/folders).
             if err == CANCELLED && created {
                 let _ = if e.is_dir { std::fs::remove_dir_all(&local) } else { std::fs::remove_file(&local) };
@@ -508,6 +509,7 @@ pub(super) fn fetch(
     src_place: &str,
     resolver: Option<&Resolver>,
     kept: &mut bool,
+    segmented: bool,
     p: &Progress,
     depth: usize,
 ) -> Result<(), String> {
@@ -582,14 +584,20 @@ pub(super) fn fetch(
                 }
             };
             let next_place = if it.is_dir { child_place(src_place, &it.name) } else { src_place.to_string() };
-            fetch(c, server, &child(path, &it.name), it.is_dir, it.modified, &to, child_created, &next_place, resolver, kept, p, depth + 1)?;
+            fetch(c, server, &child(path, &it.name), it.is_dir, it.modified, &to, child_created, &next_place, resolver, kept, segmented, p, depth + 1)?;
         }
         return Ok(());
     }
     let part = ops::part_path(local);
-    let mut file = std::fs::File::create_new(&part).map_err(|e| tr!("servers.couldnt_create_local_error", local = local.display(), error = e))?;
+    // Read+write so providers can read back written bytes to verify hashes after segmented downloads.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&part)
+        .map_err(|e| tr!("servers.couldnt_create_local_error", local = local.display(), error = e))?;
     let mut last = 0;
-    let got = c.download(path, &mut file, &mut |n| {
+    let got = c.download_file(path, &file, segmented, &mut |n| {
         p.reached(&mut last, n);
         !p.cancelled()
     });

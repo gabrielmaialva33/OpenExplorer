@@ -498,6 +498,27 @@ impl Run<'_> {
         })
     }
 
+    pub(super) fn fetch_server_file(&self, conn: &mut dyn openexplorer_remote::Conn, src_remote: &str, to: &Path, modified: Option<SystemTime>) -> Result<(), String> {
+        write_local(to, modified, |f| conn.download_file(src_remote, f, self.segmented, &mut |_| !self.cancel.load(Ordering::Relaxed)))
+    }
+
+    pub(super) fn fetch_server_temp(&self, conn: &mut dyn openexplorer_remote::Conn, src_remote: &str, tmp_file: &Path, modified: Option<SystemTime>) -> Result<(), String> {
+        // Read+write so providers can read back written bytes to verify hashes after segmented downloads.
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(tmp_file)
+            .map_err(|e| e.to_string())?;
+        conn.download_file(src_remote, &f, self.segmented, &mut |_| !self.cancel.load(Ordering::Relaxed))?;
+        // What is sent on reads its date off this file.
+        if let Some(modified) = modified {
+            let _ = f.set_modified(modified);
+        }
+        Ok(())
+    }
+
     pub(super) fn copy_item(
         &self,
         src_root: &SyncLocation,
@@ -578,7 +599,7 @@ impl Run<'_> {
             return servers::with(self.pool, server, |conn| {
                 // The date the server lists, which is what the next comparison sets it against.
                 let modified = src_meta.and_then(|m| m.modified);
-                write_local(&to, modified, |f| conn.download(&src_remote, f, &mut |_| !self.cancel.load(Ordering::Relaxed)))
+                self.fetch_server_file(conn, &src_remote, &to, modified)
             });
         }
 
@@ -613,15 +634,7 @@ impl Run<'_> {
             SyncLocation::Server { server_id, path, .. } => {
                 let server = find_server(self.servers, server_id)?;
                 let src_remote = remote_join_rel(server, path, rel_path);
-                servers::with(self.pool, server, |conn| {
-                    let mut f = std::fs::File::create(&tmp_file).map_err(|e| e.to_string())?;
-                    conn.download(&src_remote, &mut f, &mut |_| !self.cancel.load(Ordering::Relaxed))?;
-                    // What is sent on reads its date off this file.
-                    if let Some(modified) = src_meta.and_then(|m| m.modified) {
-                        let _ = f.set_modified(modified);
-                    }
-                    Ok(())
-                })?;
+                servers::with(self.pool, server, |conn| self.fetch_server_temp(conn, &src_remote, &tmp_file, src_meta.and_then(|m| m.modified)))?;
             }
             SyncLocation::Local(_) => unreachable!(),
         }
@@ -757,7 +770,14 @@ pub(super) fn write_local(to: &Path, modified: Option<SystemTime>, fill: impl Fn
     let link = std::fs::symlink_metadata(to).is_ok_and(|m| m.file_type().is_symlink());
     let part = if link { to.to_path_buf() } else { crate::ops::part_path(to) };
     let got = (|| {
-        let mut f = std::fs::File::create(&part).map_err(|e| e.to_string())?;
+        // Read+write so providers can read back written bytes to verify hashes after segmented downloads.
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&part)
+            .map_err(|e| e.to_string())?;
         if !link && let Ok(old) = std::fs::metadata(to) {
             let _ = f.set_permissions(old.permissions());
         }
