@@ -3,15 +3,25 @@
 //! meanwhile can't splice two versions. The bytes are checked against the SHA-1 B2 keeps (small
 //! files; a large file has none, unless its upload noted `large_file_sha1`).
 
+use std::fs::File;
 use std::io::{Read, Write};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use openexplorer_cloud::segmented::{self, RangeOpen};
 use openexplorer_i18n::{t, tr};
 use sha1::Digest;
 
 use crate::account::{Account, Spot, StreamId};
-use crate::api::{Fail, V, encode, failure, hex};
+use crate::api::{Auth, Fail, V, encode, failure, hex};
 use crate::{CANCELLED, Progress, Result};
+
+type RenewReq = (u64, std::sync::mpsc::SyncSender<std::result::Result<Arc<Auth>, String>>);
+
+enum HeadOutcome {
+    Info { auth: Arc<Auth>, file_id: String, size: u64, expected: Option<String> },
+    Fallback,
+}
 
 impl Account {
     /// The file at `path` into `out`.
@@ -119,6 +129,148 @@ impl Account {
         Ok(())
     }
 
+    /// Writes the file at `path` into `file` (opened read+write for SHA-1 verification), fetching
+    /// files of at least [`segmented::SEGMENT_MIN`] bytes in parallel segments when `segmented` is
+    /// true. Falls back to [`Account::download`] when `segmented` is false, smaller, or `HEAD`
+    /// lacks the file id or length.
+    pub fn download_file(&self, path: &str, file: &File, segmented: bool, progress: Progress) -> Result<()> {
+        self.download_file_with(path, file, segmented, segmented::SEGMENT_MIN, segmented::Config::default_with(CANCELLED), progress)
+    }
+
+    pub(crate) fn download_file_with(&self, path: &str, file: &File, segmented: bool, min_size: u64, cfg: segmented::Config, progress: Progress) -> Result<()> {
+        let s = match Spot::of(path) {
+            Some(s) if !s.key.is_empty() => s,
+            _ => return Err(t!("b2.thats_a_bucket_not_a").into()),
+        };
+        if !segmented {
+            let mut out = file;
+            return self.download(path, &mut out, progress);
+        }
+        let name = s.parent().1.to_string();
+        let (auth, file_id, size, expected) = match self.head_file(&s, &name)? {
+            HeadOutcome::Info { auth, file_id, size, expected } => (auth, file_id, size, expected),
+            HeadOutcome::Fallback => {
+                let mut out = file;
+                return self.download(path, &mut out, progress);
+            }
+        };
+        if size < min_size {
+            let mut out = file;
+            return self.download(path, &mut out, progress);
+        }
+        let auth_slot = Arc::new(Mutex::new(auth));
+        let (renew_tx, renew_rx) = std::sync::mpsc::channel::<RenewReq>();
+        let open_range: Arc<dyn Fn(u64, u64, Duration) -> RangeOpen + Send + Sync> = {
+            let ctx = Arc::new(RangeCtx {
+                agent: self.api.agent.clone(),
+                test_mode: self.api.test_mode.clone(),
+                auth: Arc::clone(&auth_slot),
+                renew_tx,
+                file_id,
+                name: name.clone(),
+                size,
+            });
+            Arc::new(move |from, until, stall| open_b2_range(&ctx, from, until, stall))
+        };
+        let log: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(crate::api::log);
+        let mut renewed = 0usize;
+        let mut cancelled = false;
+        let auth_for_progress = Arc::clone(&auth_slot);
+        let name_for_progress = name.clone();
+        segmented::download_file(
+            file,
+            size,
+            cfg,
+            open_range,
+            |bytes| {
+                if !cancelled && !progress(bytes) {
+                    cancelled = true;
+                }
+                while let Ok((seen, reply)) = renew_rx.try_recv() {
+                    if cancelled {
+                        let _ = reply.send(Err(CANCELLED.into()));
+                        continue;
+                    }
+                    if let Some(cur) = self.api.known_auth()
+                        && cur.generation > seen
+                    {
+                        *auth_for_progress.lock().unwrap_or_else(|e| e.into_inner()) = cur.clone();
+                        let _ = reply.send(Ok(cur));
+                        continue;
+                    }
+                    if renewed >= 2 {
+                        let _ = reply.send(Err(tr!("b2.the_download_of_name_stopped", name = &name_for_progress, text = t!("b2.the_b2_authorization_expired_and"))));
+                        continue;
+                    }
+                    renewed += 1;
+                    let out = self.api.renew(seen).map_err(|f| f.text());
+                    if let Ok(ref next) = out {
+                        *auth_for_progress.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
+                    }
+                    let _ = reply.send(out);
+                }
+                !cancelled
+            },
+            log,
+        )?;
+        if let Some(want) = expected {
+            let mut hasher = sha1::Sha1::new();
+            segmented::read_file_chunks(file, |chunk| {
+                hasher.update(chunk);
+                if !progress(size) {
+                    return Err(CANCELLED.into());
+                }
+                Ok(())
+            })?;
+            if hex(&hasher.finalize()) != want {
+                return Err(tr!("b2.name_arrived_corrupted_its_sha", name));
+            }
+        }
+        Ok(())
+    }
+
+    fn head_file(&self, s: &Spot, name: &str) -> Result<HeadOutcome> {
+        let mut renewed = false;
+        loop {
+            let Ok(auth) = self.api.auth() else {
+                return Ok(HeadOutcome::Fallback);
+            };
+            let url = format!("{}/file/{}/{}", auth.download_url, encode(&s.bucket), encode(&s.key));
+            let mut req = self.api.agent.head(&url).header("Authorization", &auth.token);
+            if let Some(m) = &self.api.test_mode {
+                req = req.header("X-Bz-Test-Mode", m);
+            }
+            let Ok(resp) = req.call() else {
+                return Ok(HeadOutcome::Fallback);
+            };
+            let status = resp.status().as_u16();
+            // HEAD responses carry no body, so check 401 directly instead of parsing a JSON code.
+            if status == 401 && !renewed {
+                renewed = true;
+                self.api.renew(auth.generation)?;
+                continue;
+            }
+            if status == 404 {
+                return Err(tr!("b2.name_is_no_longer_on", name));
+            }
+            if status != 200 {
+                return Ok(HeadOutcome::Fallback);
+            }
+            let header = |k: &str| resp.headers().get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
+            let Some(file_id) = header("X-Bz-File-Id").filter(|id| !id.is_empty()) else {
+                return Ok(HeadOutcome::Fallback);
+            };
+            let Some(size) = header("Content-Length").and_then(|l| l.parse::<u64>().ok()) else {
+                return Ok(HeadOutcome::Fallback);
+            };
+            let sha1 = header("X-Bz-Content-Sha1")
+                .filter(|v| v != "none" && !v.is_empty())
+                .or_else(|| header("X-Bz-Info-large_file_sha1").filter(|v| !v.is_empty()));
+            let expected = sha1.map(|v| v.trim_start_matches("unverified:").to_ascii_lowercase());
+            return Ok(HeadOutcome::Info { auth, file_id, size, expected });
+        }
+    }
+
     /// Reads bytes `[start, end)` of `path`, pinned to `X-Bz-File-Id` for `session` and renewing
     /// an expired token once on 401. Stops with [`CANCELLED`] when `keep_going` turns false.
     pub fn read_range(&self, path: &str, session: u64, start: u64, end: u64, keep_going: &dyn Fn() -> bool) -> Result<Vec<u8>> {
@@ -214,6 +366,75 @@ impl Account {
     }
 }
 
+struct RangeCtx {
+    agent: ureq::Agent,
+    test_mode: Option<String>,
+    auth: Arc<Mutex<Arc<Auth>>>,
+    renew_tx: std::sync::mpsc::Sender<RenewReq>,
+    file_id: String,
+    name: String,
+    size: u64,
+}
+
+fn open_b2_range(ctx: &RangeCtx, from: u64, until: u64, stall: Duration) -> RangeOpen {
+    let auth = ctx.auth.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let seen_gen = auth.generation;
+    let url = format!("{}/{V}/b2_download_file_by_id?fileId={}", auth.download_url, encode(&ctx.file_id));
+    let mut req = ctx
+        .agent
+        .get(&url)
+        .header("Authorization", &auth.token)
+        .header("Accept-Encoding", "identity")
+        .header("Range", &format!("bytes={from}-{}", until - 1))
+        .config()
+        .timeout_recv_response(Some(stall * 3))
+        .timeout_per_read(Some(stall))
+        .build();
+    if let Some(m) = &ctx.test_mode {
+        req = req.header("X-Bz-Test-Mode", m);
+    }
+    let mut resp = match req.call() {
+        Ok(r) => r,
+        Err(e) => {
+            let why = Fail::Network(e.to_string());
+            return RangeOpen::Retry { reason: tr!("b2.the_download_of_name_stopped", name = &ctx.name, text = why.text()), wait: None };
+        }
+    };
+    let status = resp.status().as_u16();
+    if status == 206 {
+        return RangeOpen::Stream(Box::new(resp.into_body().into_reader()));
+    }
+    if status == 200 {
+        if from == 0 && until == ctx.size {
+            return RangeOpen::Stream(Box::new(resp.into_body().into_reader()));
+        }
+        return RangeOpen::Fatal(tr!("b2.the_download_of_name_stopped", name = &ctx.name, text = "HTTP 200"));
+    }
+    let why = failure(&mut resp);
+    if why.expired() {
+        if ctx.auth.lock().unwrap_or_else(|e| e.into_inner()).generation > seen_gen {
+            return RangeOpen::Retry { reason: why.text(), wait: Some(Duration::ZERO) };
+        }
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        if ctx.renew_tx.send((seen_gen, reply_tx)).is_err() {
+            return RangeOpen::Retry { reason: why.text(), wait: Some(Duration::ZERO) };
+        }
+        return match reply_rx.recv() {
+            Ok(Ok(_)) => RangeOpen::Retry { reason: why.text(), wait: Some(Duration::ZERO) },
+            Ok(Err(err)) => RangeOpen::Fatal(err),
+            Err(_) => RangeOpen::Retry { reason: why.text(), wait: Some(Duration::ZERO) },
+        };
+    }
+    if why.status() == 404 {
+        return RangeOpen::Fatal(tr!("b2.name_is_no_longer_on", name = &ctx.name));
+    }
+    if why.transient() {
+        let wait = why.retry_after().map(|s| Duration::from_secs(s.min(120)));
+        return RangeOpen::Retry { reason: tr!("b2.the_download_of_name_stopped", name = &ctx.name, text = why.text()), wait };
+    }
+    RangeOpen::Fatal(tr!("b2.the_download_of_name_stopped", name = &ctx.name, text = why.text()))
+}
+
 /// Reads `want` bytes from `body` in chunks, stopping with [`CANCELLED`] when `keep_going` turns false.
 fn read_exact_range(mut body: impl Read, want: usize, name: &str, keep_going: &dyn Fn() -> bool) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(want.min(64 << 10));
@@ -231,4 +452,120 @@ fn read_exact_range(mut body: impl Read, want: usize, name: &str, keep_going: &d
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::OpenOptions;
+    use std::path::PathBuf;
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+
+    use openexplorer_cloud::segmented::{Config, Split};
+
+    use super::*;
+    use crate::mock::Mock;
+
+    fn temp_file(tag: &str) -> (PathBuf, File) {
+        let path = std::env::temp_dir().join(format!("oe-b2-seg-{tag}-{}-{:?}.bin", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_file(&path);
+        let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
+        (path, file)
+    }
+
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len as u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect()
+    }
+
+    fn fast_cfg(pieces: usize) -> Config {
+        Config {
+            pieces,
+            split: Split { ask: 0.02, after: 0.02, min: 16 * 1024, stall: Duration::from_millis(150) },
+            retries: 3,
+            cancelled: CANCELLED,
+        }
+    }
+
+    #[test]
+    fn segmented_download_matches_sha1() {
+        let mock = Mock::start();
+        let data = pattern(1024 * 1024 + 137);
+        mock.lock().add("bkt_fotos", "big.bin", &data);
+        let account = mock.account();
+        let (path, file) = temp_file("ok");
+        let mut last = 0u64;
+        account
+            .download_file_with("/fotos/big.bin", &file, true, 0, fast_cfg(4), &mut |n| {
+                last = n;
+                true
+            })
+            .unwrap();
+        assert_eq!(last, data.len() as u64);
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        assert!(mock.calls("b2_download_file_by_id") >= 4);
+        drop(file);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn segmented_download_rejects_corrupt_sha1() {
+        let mock = Mock::start();
+        let data = pattern(512 * 1024);
+        let id = mock.lock().add("bkt_fotos", "bad.bin", &data);
+        mock.lock().versions.iter_mut().find(|v| v.id == id).unwrap().sha1 = "0".repeat(40);
+        let account = mock.account();
+        let (path, file) = temp_file("corrupt");
+        let err = account.download_file_with("/fotos/bad.bin", &file, true, 0, fast_cfg(4), &mut |_| true).unwrap_err();
+        assert_eq!(err, tr!("b2.name_arrived_corrupted_its_sha", name = "bad.bin"));
+        drop(file);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn segmented_download_renews_expired_token_mid_segment() {
+        let mock = Mock::start();
+        let data = pattern(1024 * 1024);
+        mock.lock().add("bkt_fotos", "renew.bin", &data);
+        mock.faults.expire_range.store(1, Ordering::SeqCst);
+        let account = mock.account();
+        let (path, file) = temp_file("renew");
+        account.download_file_with("/fotos/renew.bin", &file, true, 0, fast_cfg(4), &mut |_| true).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        assert_eq!(mock.calls("b2_authorize_account"), 2);
+        drop(file);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn segmented_download_recovers_from_stalled_segment() {
+        let mock = Mock::start();
+        let data = pattern(1024 * 1024);
+        mock.lock().add("bkt_fotos", "stall.bin", &data);
+        mock.faults.stall_first_range_ms.store(3000, Ordering::SeqCst);
+        let account = mock.account();
+        let (path, file) = temp_file("stall");
+        let started = Instant::now();
+        account.download_file_with("/fotos/stall.bin", &file, true, 0, fast_cfg(4), &mut |_| true).unwrap();
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(2), "expected stall recovery promptly, took {elapsed:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        drop(file);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn segmented_download_cancel_returns_cancelled() {
+        let mock = Mock::start();
+        let data = pattern(1024 * 1024);
+        mock.lock().add("bkt_fotos", "cancel.bin", &data);
+        mock.faults.stall_first_range_ms.store(3000, Ordering::SeqCst);
+        let account = mock.account();
+        let (path, file) = temp_file("cancel");
+        let started = Instant::now();
+        let err = account.download_file_with("/fotos/cancel.bin", &file, true, 0, fast_cfg(4), &mut |_| false).unwrap_err();
+        assert_eq!(err, CANCELLED);
+        assert!(started.elapsed() < Duration::from_secs(2), "cancel took too long: {:?}", started.elapsed());
+        drop(file);
+        let _ = std::fs::remove_file(path);
+    }
 }
