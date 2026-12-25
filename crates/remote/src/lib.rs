@@ -536,6 +536,14 @@ pub trait Conn: Send {
     fn remove_dir(&mut self, path: &str) -> Result<()>;
     /// Writes the file at `path` into `out`.
     fn download(&mut self, path: &str, out: &mut dyn Write, progress: Progress) -> Result<()>;
+    /// Writes the file at `path` into `file` (opened read+write so providers may verify hashes),
+    /// using parallel segments for large files when `segmented` is true and supported; defaults
+    /// to [`Conn::download`].
+    fn download_file(&mut self, path: &str, file: &std::fs::File, segmented: bool, progress: Progress) -> Result<()> {
+        let _ = segmented;
+        let mut out = file;
+        self.download(path, &mut out, progress)
+    }
     /// Reads bytes `[start, end)` of `path` (clamped at EOF) for stream `session`, cancelling
     /// with [`CANCELLED`] when `keep_going` returns `false`.
     fn read_range(&mut self, path: &str, session: u64, start: u64, end: u64, keep_going: &dyn Fn() -> bool) -> Result<Vec<u8>> {

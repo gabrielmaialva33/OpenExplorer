@@ -5,6 +5,7 @@
 //! here, so a fix to it reaches all of them.
 
 pub mod sealed;
+pub mod segmented;
 pub mod varint;
 
 use std::io::Read;

@@ -3185,6 +3185,7 @@ dependencies = [
  "getrandom 0.3.4",
  "keyring",
  "openexplorer-b2",
+ "openexplorer-cloud",
  "openexplorer-dropbox",
  "openexplorer-i18n",
  "openexplorer-mega",
