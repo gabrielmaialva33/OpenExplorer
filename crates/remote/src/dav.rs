@@ -22,6 +22,8 @@ pub struct Dav {
     origin: String,
     host: String,
     auth: Option<String>,
+    /// Maximum concurrent connections configured for this server (caps segmented downloads).
+    limit: usize,
     /// Whether the server keeps the date sent with a file (`X-OC-Mtime`), once that is known:
     /// from the first file sent with one, read back.
     keeps_dates: Option<bool>,
@@ -62,7 +64,7 @@ impl Dav {
             let pair = format!("{}:{secret}", server.user);
             format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(pair))
         });
-        let mut dav = Dav { agent, origin: format!("{scheme}://{host}{port}"), host: server.host.clone(), auth, keeps_dates: None };
+        let mut dav = Dav { agent, origin: format!("{scheme}://{host}{port}"), host: server.host.clone(), auth, limit: server.limit().max(1), keeps_dates: None };
         // Checks the address and the login now, with a clear message.
         dav.stat(if server.root.is_empty() { "/" } else { &server.root })?;
         Ok(dav)
@@ -329,8 +331,14 @@ impl Conn for Dav {
         pump(&mut reader, out, progress).map(|_| ())
     }
 
-    fn download_file(&mut self, path: &str, file: &std::fs::File, segmented: bool, progress: Progress) -> Result<()> {
-        self.download_file_with(path, file, segmented, segmented::SEGMENT_MIN, segmented::Config::default_with(CANCELLED), progress)
+    /// Keeps WebDAV on single-stream by default: `download_file_with` is implemented and tested,
+    /// but alternating 100 MiB A/B runs on pCloud US lost with both 8 connections (pair 1: single
+    /// 4.32s vs segmented 4.98s; pair 2: `Peer disconnected`) and 4 connections (single 2.15s vs
+    /// segmented 3.48s, 0.62x, 1/3 wins). Koofr disconnected during pair 1 (`Peer disconnected`).
+    fn download_file(&mut self, path: &str, file: &std::fs::File, _segmented: bool, progress: Progress) -> Result<()> {
+        let pieces = self.limit.min(segmented::SEGMENTS);
+        let cfg = segmented::Config { pieces, ..segmented::Config::default_with(CANCELLED) };
+        self.download_file_with(path, file, false, segmented::SEGMENT_MIN, cfg, progress)
     }
 
     fn read_range(&mut self, path: &str, _session: u64, start: u64, end: u64, keep_going: &dyn Fn() -> bool) -> Result<Vec<u8>> {
@@ -613,7 +621,7 @@ mod tests {
     #[test]
     fn addresses_escape_each_segment() {
         let server = Server { id: "x".into(), name: "x".into(), protocol: Protocol::Davs, brand: None, host: "h".into(), port: 443, user: String::new(), root: "/".into(), key: None, host_key: None, cert: None, connections: 4, implicit: false, base_id: String::new(), base_path: Vec::new(), base: None };
-        let dav = Dav { agent: Agent::new_with_defaults(), origin: "https://h".into(), host: server.host.clone(), auth: None, keeps_dates: None };
+        let dav = Dav { agent: Agent::new_with_defaults(), origin: "https://h".into(), host: server.host.clone(), auth: None, limit: 4, keeps_dates: None };
         assert_eq!(dav.url("/a b/c#d%", false), "https://h/a%20b/c%23d%25");
         assert_eq!(dav.url("/a", true), "https://h/a/");
         assert_eq!(dav.url("/", true), "https://h/");
@@ -674,7 +682,7 @@ mod tests {
             }
         });
 
-        let mut dav = Dav { agent: Agent::config_builder().http_status_as_error(false).build().into(), origin: format!("http://127.0.0.1:{port}"), host: "127.0.0.1".into(), auth: None, keeps_dates: None };
+        let mut dav = Dav { agent: Agent::config_builder().http_status_as_error(false).build().into(), origin: format!("http://127.0.0.1:{port}"), host: "127.0.0.1".into(), auth: None, limit: 4, keeps_dates: None };
         assert_eq!(dav.read_range("/clip.mp4", 1, 100, 300, &|| true).unwrap(), &payload[100..300]);
         assert!(dav.read_range("/clip.mp4", 1, 100, 300, &|| true).is_err(), "200 OK on start > 0 must fail");
         assert!(dav.read_range("/clip.mp4", 1, 0, 200, &|| true).is_err(), "200 OK with total > STREAM_CAP must fail");
@@ -783,6 +791,7 @@ mod tests {
             origin: format!("http://127.0.0.1:{port}"),
             host: "127.0.0.1".into(),
             auth: None,
+            limit: 4,
             keeps_dates: None,
         }
     }

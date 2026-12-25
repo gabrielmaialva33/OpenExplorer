@@ -158,7 +158,7 @@ impl Account {
                             wait: Some(Duration::ZERO),
                         }
                     }
-                    Ok(resp) if resp.status().as_u16() == 429 || resp.status().is_server_error() => {
+                    Ok(resp) if matches!(resp.status().as_u16(), 429 | 500 | 502 | 503 | 504) => {
                         let status = resp.status().as_u16();
                         segmented::RangeOpen::Retry {
                             reason: tr!("mega.mega_answered_http_status_downloading", status = status, name = name.as_str()),
@@ -768,6 +768,37 @@ mod tests {
         a.download_node_file_with(&n, &file, true, 64 * 1024, test_cfg(4, Duration::from_secs(2)), &mut |_| true).unwrap();
         assert_eq!(full_hits.load(Ordering::SeqCst), 1);
         assert_eq!(std::fs::read(&path).unwrap(), plain);
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn segmented_download_fails_immediately_on_http_509() {
+        let size = 512 * 1024;
+        let (k, n, _, cipher) = make_file_fixture(size);
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let base_slot = std::sync::Arc::new(Mutex::new(String::new()));
+        let base_srv = base_slot.clone();
+        let (base, stop, handle) = spawn_mega_server(move |mut sock, target| {
+            if target.starts_with("/cs") {
+                let b = base_srv.lock().unwrap().clone();
+                write_json(&mut sock, json!([{"g": format!("{b}/dl/0"), "s": cipher.len()}]).to_string());
+            } else if target.starts_with("/dl/0/") {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = sock.write_all(b"HTTP/1.1 509 Bandwidth Limit Exceeded\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        *base_slot.lock().unwrap() = base.clone();
+
+        let a = Account::offline_at(k, Tree::default(), Api::new(&base));
+        let (path, file) = temp_rw_file("509-fatal");
+        let err = a.download_node_file_with(&n, &file, true, 64 * 1024, test_cfg(1, Duration::from_secs(2)), &mut |_| true).unwrap_err();
+        assert!(err.contains("509"), "expected HTTP 509 error, got {err}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "HTTP 509 must fail without retrying");
 
         stop.store(true, Ordering::SeqCst);
         let _ = handle.join();
