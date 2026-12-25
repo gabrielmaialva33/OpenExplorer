@@ -67,6 +67,10 @@ impl Conn for Mega {
         self.account.download(path, out, &mut onward(progress)).map_err(same_cancel)
     }
 
+    fn download_file(&mut self, path: &str, file: &std::fs::File, segmented: bool, progress: Progress) -> Result<()> {
+        self.account.download_file(path, file, segmented, &mut onward(progress)).map_err(same_cancel)
+    }
+
     fn read_range(&mut self, path: &str, session: u64, start: u64, end: u64, keep_going: &dyn Fn() -> bool) -> Result<Vec<u8>> {
         self.account.read_range(path, session, start, end, keep_going).map_err(same_cancel)
     }
