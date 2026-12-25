@@ -69,6 +69,8 @@ struct State {
     batches: Vec<(String, usize)>,
     drop_append: bool,
     cut_download: Option<u64>,
+    stall_download: Option<Duration>,
+    corrupt_download: bool,
     ranges: Vec<(String, u64)>,
     range_spans: Vec<(String, u64, Option<u64>)>,
     tokens: u64,
@@ -371,6 +373,14 @@ impl Fake {
 
     pub fn cut_next_download(&self, at: u64) {
         self.st().cut_download = Some(at);
+    }
+
+    pub fn stall_next_download(&self, delay: Duration) {
+        self.st().stall_download = Some(delay);
+    }
+
+    pub fn corrupt_next_download(&self) {
+        self.st().corrupt_download = true;
     }
 
     pub fn ranges(&self) -> Vec<(String, u64)> {
@@ -803,13 +813,23 @@ fn serve(state: &Arc<(Mutex<State>, Condvar)>, mut conn: TcpStream) {
                     let header = crate::api::header_json(&m.to_string());
                     let start = (from as usize).min(n.data.len());
                     let end = to_incl.map_or(n.data.len(), |e| (e as usize).saturating_add(1).min(n.data.len())).max(start);
-                    let data = n.data[start..end].to_vec();
+                    let mut data = n.data[start..end].to_vec();
+                    if std::mem::take(&mut st.corrupt_download) && !data.is_empty() {
+                        data[0] ^= 0xff;
+                    }
+                    if let Some(delay) = st.stall_download.take() {
+                        drop(st);
+                        std::thread::sleep(delay);
+                        let status = if req.headers.contains_key("range") { 206 } else { 200 };
+                        respond(&mut conn, status, &[("Dropbox-API-Result".into(), header)], &data);
+                        return;
+                    }
                     if let Some(cut) = st.cut_download.take() {
                         drop(st);
                         let status = if req.headers.contains_key("range") { "206 Partial Content" } else { "200 OK" };
                         let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nDropbox-API-Result: {header}\r\nConnection: close\r\n\r\n", data.len());
                         let _ = conn.write_all(head.as_bytes());
-                        let _ = conn.write_all(&data[..cut as usize]);
+                        let _ = conn.write_all(&data[..(cut as usize).min(data.len())]);
                         let _ = conn.flush();
                         let _ = conn.shutdown(std::net::Shutdown::Both);
                         return;

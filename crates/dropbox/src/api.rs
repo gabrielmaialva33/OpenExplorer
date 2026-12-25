@@ -177,6 +177,127 @@ enum Auth {
     Fixed(String),
 }
 
+/// Failure from a single range-download request, distinguishing retryable errors from permanent ones.
+pub(crate) enum RangeFail {
+    Retry { reason: String, wait: Option<Duration> },
+    Fatal(Fail),
+}
+
+/// Cloneable handle sharing auth, path root, clock, and transfer agent with background range threads.
+#[derive(Clone)]
+pub(crate) struct RangeOpener {
+    hosts: Hosts,
+    auth: std::sync::Arc<Auth>,
+    rpc: ureq::Agent,
+    transfer: ureq::Agent,
+    root: std::sync::Arc<RwLock<Option<String>>>,
+    clock: std::sync::Arc<Mutex<Option<(i64, Instant)>>>,
+    max_wait: Duration,
+}
+
+impl RangeOpener {
+    /// Sends one closed byte-range download request `[from, until)` with per-request stall
+    /// timeouts, renewing an expired access token once on 401 and reporting `Retry-After` on 429/503.
+    pub(crate) fn download_range(&self, route: &str, arg: &Value, from: u64, until: u64, stall: Duration) -> Result<(Value, ureq::http::Response<ureq::Body>), RangeFail> {
+        let url = format!("{}/2/{route}", self.hosts.content);
+        let arg = header_json(&arg.to_string());
+        let range = if until > from {
+            format!("bytes={from}-{}", until - 1)
+        } else {
+            format!("bytes={from}-")
+        };
+        let mut refreshed: Option<String> = None;
+        loop {
+            let tk = token_from(&self.auth, &self.rpc, &self.hosts.api, refreshed.as_deref()).map_err(RangeFail::Fatal)?;
+            let mut req = self
+                .transfer
+                .post(&url)
+                .config()
+                .timeout_recv_response(Some(stall * 3))
+                .timeout_per_read(Some(stall))
+                .build()
+                .header("Authorization", &format!("Bearer {tk}"))
+                .header("Dropbox-API-Arg", &arg)
+                .header("Range", &range)
+                .header("Accept-Encoding", "identity");
+            if let Some(root) = &*self.root.read().unwrap_or_else(|e| e.into_inner()) {
+                req = req.header("Dropbox-API-Path-Root", root);
+            }
+            let mut resp = match req.send_empty() {
+                Ok(r) => r,
+                Err(e) => return Err(RangeFail::Retry { reason: net_text(&e), wait: None }),
+            };
+            record_date(&self.clock, &resp);
+            let status = resp.status().as_u16();
+            if (200..300).contains(&status) {
+                let result = api_result(&resp);
+                return Ok((result, resp));
+            }
+            let header_wait = retry_after_header(&resp);
+            let text = resp.body_mut().read_to_string().unwrap_or_default();
+            let json: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            let summary = json.get("error_summary").and_then(Value::as_str).unwrap_or("").to_string();
+            match status {
+                401 if summary.starts_with("expired_access_token") && refreshed.is_none() && matches!(&*self.auth, Auth::Refresh { .. }) => {
+                    refreshed = Some(tk);
+                }
+                401 => {
+                    log(&format!("Dropbox 401: {summary}"));
+                    return Err(RangeFail::Fatal(Fail::Auth(t!("dropbox.access_to_this_dropbox_account_was_revoked").into())));
+                }
+                429 | 503 => {
+                    let asked = header_wait.or_else(|| json.pointer("/error/retry_after").and_then(Value::as_u64));
+                    let wait = asked.map(|secs| Duration::from_secs(secs.max(1)).min(self.max_wait));
+                    let reason = if summary.is_empty() { tr!("dropbox.dropbox_answered_with_http_error", status = status) } else { summary };
+                    return Err(RangeFail::Retry { reason, wait });
+                }
+                409 => return Err(RangeFail::Fatal(Fail::Route { summary, error: json.get("error").cloned().unwrap_or(Value::Null) })),
+                500..=599 => {
+                    log(&format!("Dropbox {url}: HTTP {status} ({summary})"));
+                    return Err(RangeFail::Retry { reason: tr!("dropbox.dropbox_answered_with_http_error", status = status), wait: None });
+                }
+                400 => return Err(RangeFail::Fatal(Fail::Other(tr!("dropbox.dropbox_turned_the_request_down", reason = text.chars().take(300).collect::<String>())))),
+                403 => return Err(RangeFail::Fatal(Fail::Other(tr!("dropbox.dropbox_denied_access_reason", reason = if summary.is_empty() { text.chars().take(300).collect::<String>() } else { summary })))),
+                s => return Err(RangeFail::Fatal(Fail::Other(tr!("dropbox.dropbox_answered_with_http_error", status = s)))),
+            }
+        }
+    }
+}
+
+fn token_from(auth: &Auth, rpc: &ureq::Agent, api_host: &str, stale: Option<&str>) -> Result<String, Fail> {
+    match auth {
+        Auth::Fixed(t) => Ok(t.clone()),
+        Auth::Refresh { app_key, refresh, access } => {
+            // Held while renewing, so calls that all found it expired renew it once.
+            let mut held = access.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((token, until)) = &*held
+                && Some(token.as_str()) != stale
+                && Instant::now() + Duration::from_secs(60) < *until
+            {
+                return Ok(token.clone());
+            }
+            let fresh = crate::oauth::refresh(rpc, api_host, app_key, refresh)?;
+            let token = fresh.access_token.clone();
+            *held = Some((fresh.access_token, Instant::now() + Duration::from_secs(fresh.expires_in.max(60))));
+            Ok(token)
+        }
+    }
+}
+
+fn record_date(clock: &Mutex<Option<(i64, Instant)>>, resp: &ureq::http::Response<ureq::Body>) {
+    if let Some(date) = resp.headers().get("Date").and_then(|v| v.to_str().ok()).and_then(http_date) {
+        *clock.lock().unwrap_or_else(|e| e.into_inner()) = Some((date, Instant::now()));
+    }
+}
+
+fn retry_after_header(resp: &ureq::http::Response<ureq::Body>) -> Option<u64> {
+    resp.headers().get("Retry-After").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok())
+}
+
+fn api_result(resp: &ureq::http::Response<ureq::Body>) -> Value {
+    resp.headers().get("Dropbox-API-Result").and_then(|v| v.to_str().ok()).and_then(|v| serde_json::from_str(v).ok()).unwrap_or(Value::Null)
+}
+
 /// The body a call sends.
 pub(crate) enum Body<'a> {
     Empty,
@@ -242,7 +363,7 @@ impl Read for Sending<'_, '_> {
 /// The connection to the API of one account.
 pub struct Api {
     pub hosts: Hosts,
-    auth: Auth,
+    auth: std::sync::Arc<Auth>,
     /// RPC calls: a minute at most.
     rpc: ureq::Agent,
     /// Downloads and uploads: no overall limit, only on connecting and on a stall.
@@ -250,10 +371,10 @@ pub struct Api {
     /// The longpoll, which holds the answer back up to its timeout.
     poll: ureq::Agent,
     /// `Dropbox-API-Path-Root`'s value, for an account whose root isn't its home.
-    root: RwLock<Option<String>>,
+    root: std::sync::Arc<RwLock<Option<String>>>,
     /// Dropbox's clock as its last answer gave it (`Date`, seconds since 1970), and when that
     /// answer came: see [`Api::server_now`].
-    clock: Mutex<Option<(i64, Instant)>>,
+    clock: std::sync::Arc<Mutex<Option<(i64, Instant)>>>,
     /// Requests sent and bytes of JSON received, for the benchmarks.
     pub requests: AtomicU64,
     pub received: AtomicU64,
@@ -298,16 +419,29 @@ impl Api {
     fn with(hosts: Hosts, auth: Auth) -> Api {
         Api {
             hosts,
-            auth,
+            auth: std::sync::Arc::new(auth),
             rpc: agent(Some(Duration::from_secs(90)), None),
             transfer: agent(None, Some(Duration::from_secs(120))),
             // The longest longpoll is 480 s, and Dropbox adds up to 90 s of jitter.
             poll: agent(Some(Duration::from_secs(480 + 120)), None),
-            root: RwLock::new(None),
-            clock: Mutex::new(None),
+            root: std::sync::Arc::new(RwLock::new(None)),
+            clock: std::sync::Arc::new(Mutex::new(None)),
             requests: AtomicU64::new(0),
             received: AtomicU64::new(0),
             max_wait: Duration::from_secs(60),
+        }
+    }
+
+    /// A cloneable handle for background range-download worker threads.
+    pub(crate) fn range_opener(&self) -> RangeOpener {
+        RangeOpener {
+            hosts: self.hosts.clone(),
+            auth: std::sync::Arc::clone(&self.auth),
+            rpc: self.rpc.clone(),
+            transfer: self.transfer.clone(),
+            root: std::sync::Arc::clone(&self.root),
+            clock: std::sync::Arc::clone(&self.clock),
+            max_wait: self.max_wait,
         }
     }
 
@@ -319,7 +453,7 @@ impl Api {
 
     /// The refresh token, to keep in the credential store.
     pub fn refresh_token(&self) -> Option<&str> {
-        match &self.auth {
+        match &*self.auth {
             Auth::Refresh { refresh, .. } => Some(refresh),
             Auth::Fixed(_) => None,
         }
@@ -332,23 +466,7 @@ impl Api {
 
     /// A valid access token: the one held, else a new one from the refresh token.
     fn token(&self, stale: Option<&str>) -> Result<String, Fail> {
-        match &self.auth {
-            Auth::Fixed(t) => Ok(t.clone()),
-            Auth::Refresh { app_key, refresh, access } => {
-                // Held while renewing, so calls that all found it expired renew it once.
-                let mut held = access.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some((token, until)) = &*held
-                    && Some(token.as_str()) != stale
-                    && Instant::now() + Duration::from_secs(60) < *until
-                {
-                    return Ok(token.clone());
-                }
-                let fresh = crate::oauth::refresh(&self.rpc, &self.hosts.api, app_key, refresh)?;
-                let token = fresh.access_token.clone();
-                *held = Some((fresh.access_token, Instant::now() + Duration::from_secs(fresh.expires_in.max(60))));
-                Ok(token)
-            }
-        }
+        token_from(&self.auth, &self.rpc, &self.hosts.api, stale)
     }
 
     /// Sends one call, trying again as the module docs say: `repeat` when a try whose answer
@@ -462,19 +580,17 @@ impl Api {
                     continue;
                 }
             };
-            if let Some(date) = resp.headers().get("Date").and_then(|v| v.to_str().ok()).and_then(http_date) {
-                *self.clock.lock().unwrap_or_else(|e| e.into_inner()) = Some((date, Instant::now()));
-            }
+            record_date(&self.clock, &resp);
             let status = resp.status().as_u16();
             if (200..300).contains(&status) {
                 return Ok(resp);
             }
-            let header_wait = resp.headers().get("Retry-After").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok());
+            let header_wait = retry_after_header(&resp);
             let text = resp.body_mut().read_to_string().unwrap_or_default();
             let json: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
             let summary = json.get("error_summary").and_then(Value::as_str).unwrap_or("").to_string();
             match status {
-                401 if summary.starts_with("expired_access_token") && refreshed.is_none() && matches!(self.auth, Auth::Refresh { .. }) => {
+                401 if summary.starts_with("expired_access_token") && refreshed.is_none() && matches!(&*self.auth, Auth::Refresh { .. }) => {
                     refreshed = token;
                 }
                 401 => {
@@ -548,16 +664,14 @@ impl Api {
     pub fn download(&self, route: &str, arg: &Value, from: u64) -> Result<(Value, ureq::http::Response<ureq::Body>), Fail> {
         let url = format!("{}/2/{route}", self.hosts.content);
         let resp = self.exec(Agent::Transfer, &url, Some(arg), (from > 0).then_some(from), &mut Body::Empty, true, true)?;
-        let result = resp.headers().get("Dropbox-API-Result").and_then(|v| v.to_str().ok()).and_then(|v| serde_json::from_str(v).ok()).unwrap_or(Value::Null);
-        Ok((result, resp))
+        Ok((api_result(&resp), resp))
     }
 
     /// A closed byte-range content-download route (`[start, end)`), cancelling when `keep_going` turns false.
     pub fn download_range(&self, route: &str, arg: &Value, start: u64, end: u64, keep_going: &dyn Fn() -> bool) -> Result<(Value, ureq::http::Response<ureq::Body>), Fail> {
         let url = format!("{}/2/{route}", self.hosts.content);
         let resp = self.exec_with(Agent::Transfer, &url, Some(arg), Some((start, Some(end))), &mut Body::Empty, true, true, Some(keep_going))?;
-        let result = resp.headers().get("Dropbox-API-Result").and_then(|v| v.to_str().ok()).and_then(|v| serde_json::from_str(v).ok()).unwrap_or(Value::Null);
-        Ok((result, resp))
+        Ok((api_result(&resp), resp))
     }
 
     /// A content-upload route.

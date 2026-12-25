@@ -24,14 +24,15 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::sync_channel;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use openexplorer_cloud::segmented;
 use openexplorer_i18n::{t, tn, tr};
 use serde_json::{Value, json};
 
 use crate::account::{Account, StreamRev};
-use crate::api::{Body, Fail};
+use crate::api::{Body, Fail, RangeFail};
 use crate::content::Hasher;
 use crate::meta::{Change, Entry, api_path, entry, last};
 use crate::{CANCELLED, Result};
@@ -47,9 +48,9 @@ const PIECE: usize = 8 << 20;
 /// A file on this computer up to this goes in one request, the most Dropbox takes that way.
 pub const ONE_REQUEST: u64 = 150 << 20;
 /// Files from this size come in parallel segments, when asked to.
-pub const SEGMENT_MIN: u64 = 64 << 20;
+pub const SEGMENT_MIN: u64 = segmented::SEGMENT_MIN;
 /// How many segments a big file comes in.
-pub const SEGMENTS: usize = 8;
+pub const SEGMENTS: usize = segmented::SEGMENTS;
 
 /// Called with the bytes moved so far; `false` stops the transfer with [`CANCELLED`].
 pub type Progress<'a> = &'a mut dyn FnMut(u64) -> bool;
@@ -74,23 +75,6 @@ pub(crate) fn holds(m: &Value, len: u64, hash: &str) -> bool {
     entry(m).is_some_and(|e| !e.dir && e.size == len && e.hash == hash)
 }
 
-/// Writes `buf` at byte `at` of `file`, whatever else writes elsewhere in it meanwhile.
-fn write_at(file: &std::fs::File, buf: &[u8], at: u64) -> std::io::Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::FileExt;
-        let mut done = 0;
-        while done < buf.len() {
-            done += file.seek_write(&buf[done..], at + done as u64)?;
-        }
-        Ok(())
-    }
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::FileExt::write_all_at(file, buf, at)
-    }
-}
-
 impl Account {
     /// Writes the file at `path` into `file`, a new one: with `segmented`, a file from
     /// [`SEGMENT_MIN`] in [`SEGMENTS`] parallel pieces, else as [`Account::download`] does.
@@ -109,115 +93,53 @@ impl Account {
         self.download(path, &mut out, progress)
     }
 
-    /// Revision `e.rev` into `file` in `pieces` parallel `Range` requests, each asked again
-    /// from where it stopped when its connection drops, checked whole against `e.hash`.
+    /// Revision `e.rev` into `file` in `pieces` parallel `Range` requests with work-stealing
+    /// and stall recovery, checked whole against `e.hash`.
     pub(crate) fn download_split(&self, e: &Entry, file: &std::fs::File, pieces: usize, progress: Progress) -> Result<()> {
-        let size = e.size;
-        file.set_len(size).map_err(|err| tr!("dropbox.no_room_for_the_file", error = err))?;
-        // Whole blocks of the content hash each, so each segment hashes its own.
-        let block = crate::content::BLOCK as u64;
-        let step = size.div_ceil(pieces as u64).div_ceil(block).max(1) * block;
-        let ranges: Vec<(u64, u64)> = (0..pieces as u64).map(|i| (i * step, ((i + 1) * step).min(size))).filter(|(a, b)| a < b).collect();
-        let total = AtomicU64::new(0);
-        let digests: Vec<Mutex<Vec<[u8; 32]>>> = ranges.iter().map(|_| Mutex::new(Vec::new())).collect();
-        let failed: Mutex<Option<String>> = Mutex::new(None);
-        let stopped = || failed.lock().unwrap_or_else(PoisonError::into_inner).is_some();
-        let fail = |err: String| {
-            failed.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert(err);
-        };
-        let target = json!({"path": format!("rev:{}", e.rev)});
-        std::thread::scope(|scope| {
-            let runs: Vec<_> = ranges
-                .iter()
-                .zip(&digests)
-                .map(|(&(from, until), digests)| {
-                    let (total, target) = (&total, &target);
-                    scope.spawn(move || match self.segment(target, file, from, until, &|n| {
-                        total.fetch_add(n, Ordering::Relaxed);
-                        !stopped()
-                    }) {
-                        Ok(d) => *digests.lock().unwrap_or_else(PoisonError::into_inner) = d,
-                        Err(err) => fail(err),
-                    })
-                })
-                .collect();
-            while !runs.iter().all(|r| r.is_finished()) {
-                if !progress(total.load(Ordering::Relaxed)) {
-                    fail(CANCELLED.into());
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        });
-        if let Some(err) = failed.into_inner().unwrap_or_else(PoisonError::into_inner) {
-            return Err(err);
-        }
-        if !progress(size) {
-            return Err(CANCELLED.into());
-        }
-        let hash = crate::content::joined(digests.into_iter().flat_map(|d| d.into_inner().unwrap_or_else(PoisonError::into_inner)));
-        if !e.hash.is_empty() && hash != e.hash {
-            return Err(tr!("dropbox.the_file_name_arrived_different", name = e.name));
-        }
-        Ok(())
+        let cfg = segmented::Config { pieces, ..segmented::Config::default_with(CANCELLED) };
+        self.download_split_with(e, file, cfg, progress)
     }
 
-    /// Bytes `from..until` of the revision `target` names into the same place in `file`; asked
-    /// again from where it stopped when the connection drops. `moved` hears each batch written
-    /// (and 0 while waiting); `false` stops it. The content hash's digests of its blocks.
-    fn segment(&self, target: &Value, file: &std::fs::File, from: u64, until: u64, moved: &dyn Fn(u64) -> bool) -> Result<Vec<[u8; 32]>> {
-        let mut hash = crate::content::Blocks::default();
-        let mut at = from;
-        let mut tries = 0;
-        let mut buf = vec![0u8; 256 << 10];
-        while at < until {
-            if !moved(0) {
-                return Err(CANCELLED.into());
-            }
-            let before = at;
-            let why = match self.api.download("files/download", target, at) {
-                Err(Fail::Other(err)) if err == CANCELLED => return Err(CANCELLED.into()),
-                Err(f @ Fail::Route { .. }) => return Err(f.text()),
-                Err(f) => f.text(),
-                // A server that ignored the Range would send it all again.
-                Ok((_, resp)) if at > 0 && resp.status().as_u16() != 206 => return Err(t!("dropbox.dropbox_didnt_send_only_the").into()),
+    /// [`Account::download_split`] with explicit segmented engine configuration.
+    pub(crate) fn download_split_with(&self, e: &Entry, file: &std::fs::File, cfg: segmented::Config, progress: Progress) -> Result<()> {
+        let size = e.size;
+        let opener = self.api.range_opener();
+        let target = json!({"path": format!("rev:{}", e.rev)});
+        let open_range = Arc::new(move |from: u64, until: u64, stall: Duration| {
+            match opener.download_range("files/download", &target, from, until, stall) {
                 Ok((_, resp)) => {
-                    let mut body = resp.into_body().into_reader();
-                    loop {
-                        let want = buf.len().min((until - at) as usize);
-                        if want == 0 {
-                            break String::new();
-                        }
-                        match body.read(&mut buf[..want]) {
-                            Ok(0) => break t!("common.the_connection_ended_early").to_string(),
-                            Ok(n) => {
-                                write_at(file, &buf[..n], at).map_err(|err| tr!("dropbox.couldnt_write_the_file_error", error = err))?;
-                                hash.update(&buf[..n]);
-                                at += n as u64;
-                                if !moved(n as u64) {
-                                    return Err(CANCELLED.into());
-                                }
-                            }
-                            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-                            Err(err) => break err.to_string(),
-                        }
+                    let status = resp.status().as_u16();
+                    if status != 206 && !(status == 200 && from == 0 && until >= size) {
+                        return segmented::RangeOpen::Fatal(t!("dropbox.dropbox_didnt_send_only_the").into());
                     }
+                    segmented::RangeOpen::Stream(Box::new(resp.into_body().into_reader()))
                 }
-            };
-            if at >= until {
-                break;
+                Err(RangeFail::Retry { reason, wait }) => segmented::RangeOpen::Retry { reason, wait },
+                Err(RangeFail::Fatal(f)) => segmented::RangeOpen::Fatal(f.text()),
             }
-            // Only drops that get nowhere add up to giving up.
-            if at > before {
-                tries = 0;
+        });
+        segmented::download_file(
+            file,
+            size,
+            cfg,
+            open_range,
+            &mut *progress,
+            Arc::new(|line| crate::api::log(&format!("Dropbox download: {line}"))),
+        )?;
+        if !e.hash.is_empty() {
+            let mut hash = Hasher::default();
+            segmented::read_file_chunks(file, |chunk| {
+                if !progress(size) {
+                    return Err(CANCELLED.into());
+                }
+                hash.update(chunk);
+                Ok(())
+            })?;
+            if hash.finish() != e.hash {
+                return Err(tr!("dropbox.the_file_name_arrived_different", name = e.name));
             }
-            tries += 1;
-            if tries >= TRIES {
-                return Err(tr!("dropbox.the_download_stopped_why", why));
-            }
-            crate::api::log(&format!("Dropbox download: segmento parou em {at} ({why}), retomando"));
-            std::thread::sleep(Duration::from_millis(500 << tries));
         }
-        Ok(hash.finish())
+        Ok(())
     }
 
     /// Writes the file at `path` into `out`.
@@ -625,7 +547,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("oe-dropbox-split-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let local = dir.join("grande.iso");
-        let file = std::fs::File::create(&local).unwrap();
+        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&local).unwrap();
         let mut last = 0;
         a.download_split(&e, &file, 4, &mut |n| {
             assert!(n >= last, "the sum never goes back");
@@ -637,6 +559,78 @@ mod tests {
         assert_eq!(std::fs::read(&local).unwrap(), data);
         let ranges = fake.ranges();
         assert!(ranges.len() >= 5 && ranges.iter().all(|(target, _)| target.starts_with("rev:")), "four segments and one resumed, of one revision: {ranges:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_stalled_segment_is_taken_over_by_another_worker() {
+        let fake = Fake::start();
+        let data = bytes(4 << 20);
+        fake.put_file("/stalled.bin", &data);
+        let a = fake.account();
+        let e = a.stat("/stalled.bin").unwrap().unwrap();
+        fake.stall_next_download(std::time::Duration::from_secs(2));
+        let dir = std::env::temp_dir().join(format!("oe-dropbox-stall-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = dir.join("stalled.bin");
+        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&local).unwrap();
+        let cfg = super::segmented::Config {
+            pieces: 2,
+            split: super::segmented::Split {
+                ask: 0.05,
+                after: 0.05,
+                min: 64 << 10,
+                stall: std::time::Duration::from_millis(300),
+            },
+            retries: 3,
+            cancelled: crate::CANCELLED,
+        };
+        let started = std::time::Instant::now();
+        a.download_split_with(&e, &file, cfg, &mut |_| true).unwrap();
+        let elapsed = started.elapsed();
+        drop(file);
+        assert_eq!(std::fs::read(&local).unwrap(), data);
+        assert!(elapsed < std::time::Duration::from_millis(1800), "stalled segment should have been taken over before 2s stall ended (took {elapsed:?})");
+        let spans = fake.range_spans();
+        assert!(spans.len() >= 3, "expected a takeover request in addition to the two initial ranges: {spans:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_corrupt_segmented_download_is_rejected_by_content_hash() {
+        let fake = Fake::start();
+        let data = bytes(2 << 20);
+        fake.put_file("/corrupt.bin", &data);
+        let a = fake.account();
+        let e = a.stat("/corrupt.bin").unwrap().unwrap();
+        fake.corrupt_next_download();
+        let dir = std::env::temp_dir().join(format!("oe-dropbox-corrupt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = dir.join("corrupt.bin");
+        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&local).unwrap();
+        let err = a.download_split(&e, &file, 2, &mut |_| true).unwrap_err();
+        let expected = openexplorer_i18n::tr!("dropbox.the_file_name_arrived_different", name = e.name);
+        assert_eq!(err, expected);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancelling_stops_a_segmented_download() {
+        let fake = Fake::start();
+        let data = bytes(2 << 20);
+        fake.put_file("/cancel-seg.bin", &data);
+        let a = fake.account();
+        let e = a.stat("/cancel-seg.bin").unwrap().unwrap();
+        fake.stall_next_download(std::time::Duration::from_secs(2));
+        let dir = std::env::temp_dir().join(format!("oe-dropbox-cancel-seg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = dir.join("cancel-seg.bin");
+        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&local).unwrap();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let err = a
+            .download_split(&e, &file, 2, &mut |_| calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 1)
+            .unwrap_err();
+        assert_eq!(err, crate::CANCELLED);
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -130,7 +130,7 @@ fn roundtrip(account: &openexplorer_dropbox::Account) {
     println!("up {:.2} s", t.elapsed().as_secs_f64());
     for segmented in [true, false] {
         let _ = std::fs::remove_file(&local);
-        let file = std::fs::File::create_new(&local).unwrap();
+        let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&local).unwrap();
         let t = Instant::now();
         account.download_file(&path, &file, segmented, &mut |_| true).unwrap_or_else(|e| panic!("reading back: {e}"));
         println!("back {} {:.2} s, hash ok", if segmented { "in segments" } else { "in one stream" }, t.elapsed().as_secs_f64());
