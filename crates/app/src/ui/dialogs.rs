@@ -900,15 +900,22 @@ fn props_dialog(s: &State, k: &Kit, p: &actions::Props, layer: &mut Vec<El>) {
             cards.split(k);
             // Where and how big.
             cards.push(prop_text(k, t!("ui.path"), place_of(p)));
-            let size = match (p.single(), &p.totals) {
-                (_, Some(t)) => format_bytes(t.bytes),
-                // A server folder whose size came with the listing (OneDrive's).
-                (Some(e), None) if !e.is_dir || e.size.is_some() => e.size.map(format_bytes).unwrap_or_else(|| "—".into()),
-                (_, None) if loc.is_local() => t!("ui.calculating").into(),
-                (None, None) => format_bytes(p.listed_bytes),
-                _ => "—".into(),
+            let size: El = if let Some(err) = &p.totals_error {
+                text(err.clone()).font(k.ty.text_small).color(k.c.danger.fg).selectable(true).wrap().w_full().min_w(0.0)
+            } else {
+                let label = match (p.single(), &p.totals, p.totals_running) {
+                    (_, Some(t), true) => tr!("ui.size_calculating", size = format_bytes(t.bytes)),
+                    (_, Some(t), false) => format_bytes(t.bytes),
+                    (_, None, true) => t!("ui.calculating").into(),
+                    // A file, or a server folder whose size came with the listing (OneDrive's).
+                    (Some(e), None, false) if !e.is_dir || e.size.is_some() => e.size.map(format_bytes).unwrap_or_else(|| "—".into()),
+                    // Files and pre-sized server folders (OneDrive) sum directly; unmeasured folders/shortcuts show "—".
+                    (None, None, false) if p.items.iter().all(|e| !e.is_dir || e.size.is_some()) => format_bytes(p.listed_bytes),
+                    _ => "—".into(),
+                };
+                text(label).font(k.ty.text_small).color(k.c.text_base).selectable(true).wrap_anywhere().w_full().min_w(0.0)
             };
-            cards.push(prop_text(k, t!("ui.size"), size));
+            cards.push(prop_row(k, t!("ui.size"), size));
             if let Some(totals) = &p.totals
                 && (p.items.len() > 1 || p.items.iter().any(|e| e.is_dir))
             {
