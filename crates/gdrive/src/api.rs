@@ -232,14 +232,21 @@ impl Drive {
         Ok(d)
     }
 
+    /// A Drive whose API, uploads and downloads go to `base_url`, with a token that needs no
+    /// renewing.
+    #[doc(hidden)]
+    pub fn for_test_server(base_url: String) -> Drive {
+        let cfg = ClientConfig { client_id: "x".into(), client_secret: "x".into() };
+        let d = Drive { api_url: base_url.clone(), upload_url: base_url, ..Drive::new(cfg, "x".into()) };
+        *d.access.lock().unwrap() = Some(("token".into(), Instant::now() + Duration::from_secs(3600)));
+        d
+    }
+
     /// A Drive whose uploads and downloads go to `upload_url`, with a token that needs no
     /// renewing.
     #[cfg(test)]
     pub(crate) fn for_tests(upload_url: String) -> Drive {
-        let cfg = ClientConfig { client_id: "x".into(), client_secret: "x".into() };
-        let d = Drive { api_url: upload_url.clone(), upload_url, ..Drive::new(cfg, "x".into()) };
-        *d.access.lock().unwrap() = Some(("token".into(), Instant::now() + Duration::from_secs(3600)));
-        d
+        Self::for_test_server(upload_url)
     }
 
     pub fn refresh_token(&self) -> &str {

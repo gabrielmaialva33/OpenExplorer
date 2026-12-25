@@ -3302,6 +3302,7 @@
   "ui.simultaneous_downloads": "Downloads simultâneos",
   "ui.simultaneous_uploads": "Uploads simultâneos",
   "ui.size": "Tamanho",
+  "ui.size_calculating": "{{size}} (calculando…)",
   "ui.size_free": "{{size}} livres",
   "ui.size_used_unlimited": "{{size}} usados · Ilimitado",
   "ui.smooth_list_zoom_ctrl_scroll": "Zoom suave na lista (Ctrl + Scroll)",
