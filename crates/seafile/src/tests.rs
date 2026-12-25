@@ -441,3 +441,112 @@ fn cache_invalidates_on_head_commit_id_change_poll_handles_unrelated_and_cold_st
     assert_eq!(a2.cached("/My Library/Docs").unwrap().items.len(), 2);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+fn temp_dl_file(tag: &str) -> (std::path::PathBuf, std::fs::File) {
+    let path = std::env::temp_dir().join(format!("oe-seafile-seg-{tag}-{}-{:?}.bin", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_file(&path);
+    let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
+    (path, file)
+}
+
+#[test]
+fn download_file_segmented_no_auth_fallbacks_refresh_stall_and_cancel() {
+    use openexplorer_cloud::segmented::{Config, Split};
+    use std::time::{Duration, Instant};
+
+    let fake = Fake::start();
+    let payload: Vec<u8> = (0..1_024 * 1024 + 313).map(|i| ((i * 29 + 7) % 251) as u8).collect();
+    fake.put_file("repo-default-1", "/seg.bin", &payload);
+    let a = fake.account();
+    let cfg = Config {
+        pieces: 4,
+        split: Split { ask: 0.02, after: 0.02, min: 32 * 1024, stall: Duration::from_millis(120) },
+        retries: 3,
+        cancelled: CANCELLED,
+    };
+
+    // 1. Segmented download succeeds without ever sending Authorization to seafhttp.
+    let (p, f) = temp_dl_file("ok");
+    let mut seen = 0u64;
+    a.download_file_with("/My Library/seg.bin", &f, true, 64 * 1024, cfg, &mut |n| {
+        seen = n;
+        true
+    })
+    .unwrap();
+    drop(f);
+    assert_eq!(std::fs::read(&p).unwrap(), payload);
+    assert_eq!(seen, payload.len() as u64);
+    assert!(!fake.download_saw_auth(), "Authorization must never be sent to seafhttp/files");
+    assert_eq!(fake.download_heads(), 1);
+    assert!(fake.download_ranges().len() >= 4, "expected parallel range requests, got {:?}", fake.download_ranges());
+    let _ = std::fs::remove_file(&p);
+
+    // 2. HTTP 200 ignoring Range falls back seamlessly with exact bytes.
+    fake.clear_download_records();
+    fake.set_ignore_range(true);
+    let (p, f) = temp_dl_file("200");
+    a.download_file_with("/My Library/seg.bin", &f, true, 64 * 1024, cfg, &mut |_| true).unwrap();
+    drop(f);
+    assert_eq!(std::fs::read(&p).unwrap(), payload);
+    assert!(!fake.download_saw_auth());
+    let _ = std::fs::remove_file(&p);
+    fake.set_ignore_range(false);
+
+    // 3. Accept-Ranges: none falls back directly to single-stream download.
+    fake.clear_download_records();
+    fake.set_no_accept_ranges(true);
+    let (p, f) = temp_dl_file("no-ranges");
+    a.download_file_with("/My Library/seg.bin", &f, true, 64 * 1024, cfg, &mut |_| true).unwrap();
+    drop(f);
+    assert_eq!(std::fs::read(&p).unwrap(), payload);
+    assert_eq!(fake.download_heads(), 1);
+    assert!(fake.download_ranges().is_empty(), "must not send Range when Accept-Ranges: none");
+    assert!(!fake.download_saw_auth());
+    let _ = std::fs::remove_file(&p);
+    fake.set_no_accept_ranges(false);
+
+    // 4. Expired link mid-transfer refreshes once per generation and finishes cleanly.
+    fake.clear_download_records();
+    fake.set_expire_download_after_first(true);
+    let before = fake.calls();
+    let (p, f) = temp_dl_file("refresh");
+    a.download_file_with("/My Library/seg.bin", &f, true, 64 * 1024, cfg, &mut |_| true).unwrap();
+    drop(f);
+    assert_eq!(std::fs::read(&p).unwrap(), payload);
+    assert!(!fake.download_saw_auth());
+    let link_calls = fake.calls_since(before).iter().filter(|c| c.starts_with("GET /api2/repos/") && c.ends_with("/file/")).count();
+    assert_eq!(link_calls, 2, "expected initial link + 1 coalesced refresh");
+    let _ = std::fs::remove_file(&p);
+
+    // 5. Stalled segment is abandoned and retried promptly to completion.
+    fake.clear_download_records();
+    fake.stall_first_range(Duration::from_secs(3));
+    let started = Instant::now();
+    let (p, f) = temp_dl_file("stall");
+    a.download_file_with("/My Library/seg.bin", &f, true, 64 * 1024, cfg, &mut |_| true).unwrap();
+    let elapsed = started.elapsed();
+    drop(f);
+    assert_eq!(std::fs::read(&p).unwrap(), payload);
+    assert!(elapsed < Duration::from_secs(3), "expected stall recovery faster than 3s, took {elapsed:?}");
+    let _ = std::fs::remove_file(&p);
+
+    // 6. Cancellation returns CANCELLED promptly.
+    let (p, f) = temp_dl_file("cancel");
+    let err = a.download_file_with("/My Library/seg.bin", &f, true, 64 * 1024, cfg, &mut |_| false).unwrap_err();
+    drop(f);
+    assert_eq!(err, CANCELLED);
+    let _ = std::fs::remove_file(&p);
+
+    // 7. Cached file smaller than min_size skips HEAD probe completely (G2).
+    let small = vec![0x42u8; 16 * 1024];
+    fake.put_file("repo-default-1", "/small.bin", &small);
+    let _ = a.list("/My Library").unwrap();
+    fake.clear_download_records();
+    let (p, f) = temp_dl_file("cached-small");
+    a.download_file_with("/My Library/small.bin", &f, true, 64 * 1024, cfg, &mut |_| true).unwrap();
+    drop(f);
+    assert_eq!(std::fs::read(&p).unwrap(), small);
+    assert_eq!(fake.download_heads(), 0, "cached small file must not send HEAD");
+    assert!(fake.download_ranges().is_empty());
+    let _ = std::fs::remove_file(&p);
+}

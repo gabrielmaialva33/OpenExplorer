@@ -99,6 +99,83 @@ pub fn of_reader(src: &mut dyn Read, stop: &dyn Fn() -> bool) -> std::io::Result
     }
 }
 
+/// Computes Dropbox's `content_hash` for `file` (`size` bytes) across CPU threads in independent
+/// 4 MiB blocks using positional reads. Setting `stop` cancels between blocks.
+pub fn of_file_parallel(file: &std::fs::File, size: u64, stop: &std::sync::atomic::AtomicBool, mut poll: impl FnMut() -> bool) -> Result<String, String> {
+    if size == 0 {
+        return if poll() { Ok(joined(std::iter::empty())) } else { Err(crate::CANCELLED.into()) };
+    }
+    let block_u64 = BLOCK as u64;
+    let count = size.div_ceil(block_u64) as usize;
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8).min(count);
+    let digests: Vec<std::sync::Mutex<Option<[u8; 32]>>> = (0..count).map(|_| std::sync::Mutex::new(None)).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failed: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let fail = |e: String| {
+        failed.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert(e);
+    };
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let (digests, next, failed) = (&digests, &next, &failed);
+                scope.spawn(move || {
+                    let mut buf = vec![0u8; 256 << 10];
+                    loop {
+                        if failed.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
+                            return;
+                        }
+                        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            fail(crate::CANCELLED.into());
+                            return;
+                        }
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= count {
+                            return;
+                        }
+                        let mut at = idx as u64 * block_u64;
+                        let end = (at + block_u64).min(size);
+                        let mut h = Sha256::new();
+                        while at < end {
+                            let take = buf.len().min((end - at) as usize);
+                            match openexplorer_cloud::segmented::read_at(file, &mut buf[..take], at) {
+                                Ok(0) => {
+                                    fail("unexpected EOF while verifying content_hash".into());
+                                    return;
+                                }
+                                Ok(n) => {
+                                    h.update(&buf[..n]);
+                                    at += n as u64;
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                Err(e) => {
+                                    fail(e.to_string());
+                                    return;
+                                }
+                            }
+                        }
+                        let digest: [u8; 32] = h.finalize().into();
+                        *digests[idx].lock().unwrap_or_else(|p| p.into_inner()) = Some(digest);
+                    }
+                })
+            })
+            .collect();
+        while !handles.iter().all(|h| h.is_finished()) {
+            if !poll() {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    });
+    if let Some(err) = failed.into_inner().unwrap_or_else(|p| p.into_inner()) {
+        return Err(err);
+    }
+    let ordered: Vec<[u8; 32]> = digests
+        .into_iter()
+        .map(|d| d.into_inner().unwrap_or_else(|p| p.into_inner()).expect("every block hashed"))
+        .collect();
+    Ok(joined(ordered))
+}
+
 /// The hash of a file on this computer.
 pub fn of_file(path: &Path, stop: &dyn Fn() -> bool) -> std::io::Result<String> {
     of_reader(&mut std::fs::File::open(path)?, stop)
@@ -137,5 +214,21 @@ mod tests {
         assert_eq!(of_reader(&mut &data[..BLOCK], &|| false).unwrap(), by_definition(&data[..BLOCK]));
         // It's not the plain SHA-256 of the bytes once there's more than one block.
         assert_ne!(by_definition(&data), hex(&Sha256::digest(&data)));
+    }
+
+    #[test]
+    fn parallel_hash_matches_definition_across_sizes() {
+        let dir = std::env::temp_dir();
+        for (tag, len) in [("zero", 0usize), ("small", 12_345), ("one-block", BLOCK), ("multi", 2 * BLOCK + 12_345)] {
+            let p = dir.join(format!("oe-dbx-parhash-{tag}-{}.bin", std::process::id()));
+            let data: Vec<u8> = (0..len).map(|i| ((i * 37 + 11) % 251) as u8).collect();
+            std::fs::write(&p, &data).unwrap();
+            let f = std::fs::File::open(&p).unwrap();
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            let got = of_file_parallel(&f, data.len() as u64, &stop, || true).unwrap();
+            assert_eq!(got, by_definition(&data), "size {len}");
+            drop(f);
+            let _ = std::fs::remove_file(&p);
+        }
     }
 }

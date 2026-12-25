@@ -2123,3 +2123,94 @@ fn a_failed_copy_between_folders_leaves_no_part_file() {
     assert_eq!(there, ["a.txt"]);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Sync server downloads (`Server -> Local` via `write_local` and relay `Server -> temp`) pass
+/// `self.segmented` through to `Conn::download_file` with a file handle opened read+write so
+/// providers can read back written bytes to verify hashes.
+#[test]
+fn server_downloads_pass_segmented_and_read_write_file() {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    struct RecordDownload {
+        body: &'static [u8],
+        seen: Vec<(String, bool, Vec<u8>)>,
+    }
+    impl openexplorer_remote::Conn for RecordDownload {
+        fn list(&mut self, _: &str) -> openexplorer_remote::Result<Vec<openexplorer_remote::Item>> {
+            Ok(Vec::new())
+        }
+        fn stat(&mut self, _: &str) -> openexplorer_remote::Result<Option<openexplorer_remote::Item>> {
+            Ok(None)
+        }
+        fn mkdir(&mut self, _: &str) -> openexplorer_remote::Result<()> {
+            Ok(())
+        }
+        fn rename(&mut self, _: &str, _: &str) -> openexplorer_remote::Result<()> {
+            Ok(())
+        }
+        fn remove_file(&mut self, _: &str) -> openexplorer_remote::Result<()> {
+            Ok(())
+        }
+        fn remove_dir(&mut self, _: &str) -> openexplorer_remote::Result<()> {
+            Ok(())
+        }
+        fn download(&mut self, _: &str, _: &mut dyn std::io::Write, _: openexplorer_remote::Progress) -> openexplorer_remote::Result<()> {
+            Err("unexpected fallback to download".into())
+        }
+        fn download_file(&mut self, path: &str, mut file: &std::fs::File, segmented: bool, progress: openexplorer_remote::Progress) -> openexplorer_remote::Result<()> {
+            file.write_all(self.body).map_err(|e| e.to_string())?;
+            file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+            let mut back = Vec::new();
+            file.read_to_end(&mut back).map_err(|e| e.to_string())?;
+            assert!(progress(self.body.len() as u64));
+            self.seen.push((path.into(), segmented, back));
+            Ok(())
+        }
+        fn upload(&mut self, _: &str, _: &mut dyn std::io::Read, _: u64, _: openexplorer_remote::Progress) -> openexplorer_remote::Result<()> {
+            Ok(())
+        }
+        fn home(&mut self) -> openexplorer_remote::Result<String> {
+            Ok("/".into())
+        }
+        fn is_link(&mut self, _: &str) -> openexplorer_remote::Result<bool> {
+            Ok(false)
+        }
+        fn alive(&mut self) -> bool {
+            true
+        }
+    }
+
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("oe-sync-segmented-{stamp}"));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let old = UNIX_EPOCH + Duration::from_secs(1_577_934_245);
+    let (pool, drives, cancel, known) = (Pool::default(), HashMap::new(), AtomicBool::new(false), Known::default());
+    let mut conn = RecordDownload { body: b"sync-verified", seen: Vec::new() };
+
+    for segmented in [true, false] {
+        let mut run = local_run(&pool, &drives, &cancel, &known);
+        run.segmented = segmented;
+        let tag = if segmented { "on" } else { "off" };
+        let dst = root.join(format!("local-{tag}.bin"));
+        let tmp = root.join(format!("relay-{tag}.tmp"));
+        run.fetch_server_file(&mut conn, &format!("/local-{tag}.bin"), &dst, Some(old)).unwrap();
+        run.fetch_server_temp(&mut conn, &format!("/relay-{tag}.bin"), &tmp, Some(old)).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"sync-verified");
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"sync-verified");
+        assert_eq!(std::fs::metadata(&dst).unwrap().modified().unwrap(), old);
+        assert_eq!(std::fs::metadata(&tmp).unwrap().modified().unwrap(), old);
+    }
+
+    assert_eq!(
+        conn.seen,
+        vec![
+            ("/local-on.bin".into(), true, b"sync-verified".to_vec()),
+            ("/relay-on.bin".into(), true, b"sync-verified".to_vec()),
+            ("/local-off.bin".into(), false, b"sync-verified".to_vec()),
+            ("/relay-off.bin".into(), false, b"sync-verified".to_vec()),
+        ]
+    );
+    assert!(std::fs::read_dir(&root).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".openexplorer-part")));
+    let _ = std::fs::remove_dir_all(&root);
+}

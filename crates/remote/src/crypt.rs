@@ -926,6 +926,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `Conn::download_file` inherits the default that routes through `Crypt::download`, so
+    /// even when `segmented` is `true` it decrypts through `Opener` and still catches tampered
+    /// or truncated files.
+    #[test]
+    fn download_file_still_decrypts_and_checks_integrity() {
+        let dir = temp("download-file");
+        let (mut c, _) = crypt(&dir, "/", PASSWORD);
+        let long = pattern(200_000);
+        c.upload("/long.bin", &mut &long[..], long.len() as u64, &mut |_| true).unwrap();
+
+        let out_path = dir.join("out.bin");
+        let out_file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&out_path).unwrap();
+        let mut top = 0;
+        c.download_file("/long.bin", &out_file, true, &mut |n| {
+            top = n;
+            true
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&out_path).unwrap(), long);
+        assert!(top <= long.len() as u64, "progress passed the file's size");
+
+        // Truncated at a block boundary: refused.
+        let disk = Disk { dir: dir.clone(), seen: Arc::default(), cut: Some(HEADER + SEALED), stat_as: |i| i };
+        let mut cut = Crypt::new(Box::new(disk), "/".into(), PASSWORD);
+        let bad_file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(dir.join("cut.bin")).unwrap();
+        assert_eq!(cut.download_file("/long.bin", &bad_file, true, &mut |_| true), Err(t!("remote.crypt_damaged_file").to_string()));
+
+        // Tampered byte in the ciphertext: refused.
+        let stored_path = dir.join(keys().encrypt_name("long.bin"));
+        let mut bytes = std::fs::read(&stored_path).unwrap();
+        bytes[HEADER + TAG + 5] ^= 0x01;
+        std::fs::write(&stored_path, bytes).unwrap();
+        let tampered_file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(dir.join("tampered.bin")).unwrap();
+        let err = c.download_file("/long.bin", &tampered_file, true, &mut |_| true).unwrap_err();
+        assert!(err.contains(t!("remote.crypt_damaged_file")), "unexpected error: {err}");
+
+        drop((out_file, bad_file, tampered_file));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A folder holding only files no password wrote (a system's own) is empty, not one of
     /// another password; one name of another password among them says it is.
     #[test]

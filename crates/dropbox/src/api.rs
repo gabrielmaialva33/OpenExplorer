@@ -95,6 +95,7 @@ pub fn repeatable(route: &str) -> bool {
                 | "files/list_folder/longpoll"
                 | "files/get_metadata"
                 | "files/list_revisions"
+                | "files/get_temporary_link"
                 | "files/download"
                 | "files/upload"
                 | "files/upload_session/start"
@@ -177,6 +178,40 @@ enum Auth {
     Fixed(String),
 }
 
+fn token_from(auth: &Auth, rpc: &ureq::Agent, api_host: &str, stale: Option<&str>) -> Result<String, Fail> {
+    match auth {
+        Auth::Fixed(t) => Ok(t.clone()),
+        Auth::Refresh { app_key, refresh, access } => {
+            // Held while renewing, so calls that all found it expired renew it once.
+            let mut held = access.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((token, until)) = &*held
+                && Some(token.as_str()) != stale
+                && Instant::now() + Duration::from_secs(60) < *until
+            {
+                return Ok(token.clone());
+            }
+            let fresh = crate::oauth::refresh(rpc, api_host, app_key, refresh)?;
+            let token = fresh.access_token.clone();
+            *held = Some((fresh.access_token, Instant::now() + Duration::from_secs(fresh.expires_in.max(60))));
+            Ok(token)
+        }
+    }
+}
+
+fn record_date(clock: &Mutex<Option<(i64, Instant)>>, resp: &ureq::http::Response<ureq::Body>) {
+    if let Some(date) = resp.headers().get("Date").and_then(|v| v.to_str().ok()).and_then(http_date) {
+        *clock.lock().unwrap_or_else(|e| e.into_inner()) = Some((date, Instant::now()));
+    }
+}
+
+fn retry_after_header(resp: &ureq::http::Response<ureq::Body>) -> Option<u64> {
+    resp.headers().get("Retry-After").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok())
+}
+
+fn api_result(resp: &ureq::http::Response<ureq::Body>) -> Value {
+    resp.headers().get("Dropbox-API-Result").and_then(|v| v.to_str().ok()).and_then(|v| serde_json::from_str(v).ok()).unwrap_or(Value::Null)
+}
+
 /// The body a call sends.
 pub(crate) enum Body<'a> {
     Empty,
@@ -242,7 +277,7 @@ impl Read for Sending<'_, '_> {
 /// The connection to the API of one account.
 pub struct Api {
     pub hosts: Hosts,
-    auth: Auth,
+    auth: std::sync::Arc<Auth>,
     /// RPC calls: a minute at most.
     rpc: ureq::Agent,
     /// Downloads and uploads: no overall limit, only on connecting and on a stall.
@@ -250,10 +285,10 @@ pub struct Api {
     /// The longpoll, which holds the answer back up to its timeout.
     poll: ureq::Agent,
     /// `Dropbox-API-Path-Root`'s value, for an account whose root isn't its home.
-    root: RwLock<Option<String>>,
+    root: std::sync::Arc<RwLock<Option<String>>>,
     /// Dropbox's clock as its last answer gave it (`Date`, seconds since 1970), and when that
     /// answer came: see [`Api::server_now`].
-    clock: Mutex<Option<(i64, Instant)>>,
+    clock: std::sync::Arc<Mutex<Option<(i64, Instant)>>>,
     /// Requests sent and bytes of JSON received, for the benchmarks.
     pub requests: AtomicU64,
     pub received: AtomicU64,
@@ -277,6 +312,24 @@ fn agent(global: Option<Duration>, per_read: Option<Duration>) -> ureq::Agent {
         .into()
 }
 
+/// Shared agent for unauthenticated temporary CDN links (`files/get_temporary_link`): manual
+/// redirects (`max_redirects(0)`), no `Authorization`, reused TLS keep-alive connections.
+pub(crate) fn cdn_agent() -> ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT
+        .get_or_init(|| {
+            ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .max_redirects(0)
+                .timeout_connect(Some(Duration::from_secs(30)))
+                .timeout_recv_response(Some(Duration::from_secs(300)))
+                .timeout_per_read(Some(Duration::from_secs(120)))
+                .build()
+                .into()
+        })
+        .clone()
+}
+
 impl Api {
     /// An account's connection, from its refresh token.
     pub fn new(hosts: Hosts, app_key: &str, refresh: &str) -> Api {
@@ -298,13 +351,13 @@ impl Api {
     fn with(hosts: Hosts, auth: Auth) -> Api {
         Api {
             hosts,
-            auth,
+            auth: std::sync::Arc::new(auth),
             rpc: agent(Some(Duration::from_secs(90)), None),
             transfer: agent(None, Some(Duration::from_secs(120))),
             // The longest longpoll is 480 s, and Dropbox adds up to 90 s of jitter.
             poll: agent(Some(Duration::from_secs(480 + 120)), None),
-            root: RwLock::new(None),
-            clock: Mutex::new(None),
+            root: std::sync::Arc::new(RwLock::new(None)),
+            clock: std::sync::Arc::new(Mutex::new(None)),
             requests: AtomicU64::new(0),
             received: AtomicU64::new(0),
             max_wait: Duration::from_secs(60),
@@ -319,7 +372,7 @@ impl Api {
 
     /// The refresh token, to keep in the credential store.
     pub fn refresh_token(&self) -> Option<&str> {
-        match &self.auth {
+        match &*self.auth {
             Auth::Refresh { refresh, .. } => Some(refresh),
             Auth::Fixed(_) => None,
         }
@@ -332,23 +385,7 @@ impl Api {
 
     /// A valid access token: the one held, else a new one from the refresh token.
     fn token(&self, stale: Option<&str>) -> Result<String, Fail> {
-        match &self.auth {
-            Auth::Fixed(t) => Ok(t.clone()),
-            Auth::Refresh { app_key, refresh, access } => {
-                // Held while renewing, so calls that all found it expired renew it once.
-                let mut held = access.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some((token, until)) = &*held
-                    && Some(token.as_str()) != stale
-                    && Instant::now() + Duration::from_secs(60) < *until
-                {
-                    return Ok(token.clone());
-                }
-                let fresh = crate::oauth::refresh(&self.rpc, &self.hosts.api, app_key, refresh)?;
-                let token = fresh.access_token.clone();
-                *held = Some((fresh.access_token, Instant::now() + Duration::from_secs(fresh.expires_in.max(60))));
-                Ok(token)
-            }
-        }
+        token_from(&self.auth, &self.rpc, &self.hosts.api, stale)
     }
 
     /// Sends one call, trying again as the module docs say: `repeat` when a try whose answer
@@ -462,19 +499,17 @@ impl Api {
                     continue;
                 }
             };
-            if let Some(date) = resp.headers().get("Date").and_then(|v| v.to_str().ok()).and_then(http_date) {
-                *self.clock.lock().unwrap_or_else(|e| e.into_inner()) = Some((date, Instant::now()));
-            }
+            record_date(&self.clock, &resp);
             let status = resp.status().as_u16();
             if (200..300).contains(&status) {
                 return Ok(resp);
             }
-            let header_wait = resp.headers().get("Retry-After").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok());
+            let header_wait = retry_after_header(&resp);
             let text = resp.body_mut().read_to_string().unwrap_or_default();
             let json: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
             let summary = json.get("error_summary").and_then(Value::as_str).unwrap_or("").to_string();
             match status {
-                401 if summary.starts_with("expired_access_token") && refreshed.is_none() && matches!(self.auth, Auth::Refresh { .. }) => {
+                401 if summary.starts_with("expired_access_token") && refreshed.is_none() && matches!(&*self.auth, Auth::Refresh { .. }) => {
                     refreshed = token;
                 }
                 401 => {
@@ -548,16 +583,14 @@ impl Api {
     pub fn download(&self, route: &str, arg: &Value, from: u64) -> Result<(Value, ureq::http::Response<ureq::Body>), Fail> {
         let url = format!("{}/2/{route}", self.hosts.content);
         let resp = self.exec(Agent::Transfer, &url, Some(arg), (from > 0).then_some(from), &mut Body::Empty, true, true)?;
-        let result = resp.headers().get("Dropbox-API-Result").and_then(|v| v.to_str().ok()).and_then(|v| serde_json::from_str(v).ok()).unwrap_or(Value::Null);
-        Ok((result, resp))
+        Ok((api_result(&resp), resp))
     }
 
     /// A closed byte-range content-download route (`[start, end)`), cancelling when `keep_going` turns false.
     pub fn download_range(&self, route: &str, arg: &Value, start: u64, end: u64, keep_going: &dyn Fn() -> bool) -> Result<(Value, ureq::http::Response<ureq::Body>), Fail> {
         let url = format!("{}/2/{route}", self.hosts.content);
         let resp = self.exec_with(Agent::Transfer, &url, Some(arg), Some((start, Some(end))), &mut Body::Empty, true, true, Some(keep_going))?;
-        let result = resp.headers().get("Dropbox-API-Result").and_then(|v| v.to_str().ok()).and_then(|v| serde_json::from_str(v).ok()).unwrap_or(Value::Null);
-        Ok((result, resp))
+        Ok((api_result(&resp), resp))
     }
 
     /// A content-upload route.

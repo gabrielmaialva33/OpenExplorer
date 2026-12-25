@@ -149,6 +149,10 @@ pub struct Faults {
     pub upload_busy: AtomicUsize,
     /// The next download sends only this many bytes, then closes.
     pub cut_download: AtomicU64,
+    /// The next ranged download answers 401 `expired_auth_token` (and rotates the token).
+    pub expire_range: AtomicUsize,
+    /// Sleeps this many milliseconds before sending the body of the next ranged download.
+    pub stall_first_range_ms: AtomicU64,
     /// A delay before each answer, in milliseconds.
     pub latency_ms: AtomicU64,
     /// Bytes a second one connection's upload body is read at (0: as fast as it comes).
@@ -398,7 +402,7 @@ fn serve(conn: TcpStream, state: &Mutex<State>, faults: &Faults, url: &str) -> s
         let (s, v) = upload(&req, state);
         return json_reply(&mut conn, s, &v);
     }
-    if req.method == "GET" && (req.path.starts_with("/file/") || call == "b2_download_file_by_id") {
+    if matches!(req.method.as_str(), "GET" | "HEAD") && (req.path.starts_with("/file/") || call == "b2_download_file_by_id") {
         return download(&mut conn, &req, state, faults);
     }
     if take(&faults.busy) {
@@ -485,17 +489,34 @@ fn download(conn: &mut TcpStream, req: &Request, state: &Mutex<State>, faults: &
         }
         None => (0, None),
     };
-    let has_range = range_hdr.is_some();
+    let has_range = req.method == "GET" && range_hdr.is_some();
+    if has_range && take(&faults.expire_range) {
+        state.lock().unwrap().generation += 1;
+        let (s, b) = error(401, "expired_auth_token", "");
+        return json_reply(conn, s, &b);
+    }
     let status = if has_range { 206 } else { 200 };
-    let end = to_incl.map_or(v.data.len(), |e| e.saturating_add(1).min(v.data.len())).max(from);
-    let body = &v.data[from..end];
+    let end = if req.method == "HEAD" { v.data.len() } else { to_incl.map_or(v.data.len(), |e| e.saturating_add(1).min(v.data.len())).max(from) };
+    let body = if req.method == "HEAD" { &v.data[..] } else { &v.data[from..end] };
     let sha1 = if v.content_type == "large" { "none".to_string() } else { v.sha1.clone() };
     let mut head = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\nX-Bz-File-Id: {}\r\nX-Bz-Content-Sha1: {sha1}\r\n", body.len(), v.id);
+    if let Some(large_sha1) = v.info.get("large_file_sha1").and_then(Value::as_str) {
+        head.push_str(&format!("X-Bz-Info-large_file_sha1: {large_sha1}\r\n"));
+    }
     if has_range && end > from {
         head.push_str(&format!("Content-Range: bytes {from}-{}/{}\r\n", end - 1, v.data.len()));
     }
     head.push_str("\r\n");
     conn.write_all(head.as_bytes())?;
+    if req.method == "HEAD" {
+        return conn.flush();
+    }
+    if has_range {
+        let stall = faults.stall_first_range_ms.swap(0, Ordering::SeqCst);
+        if stall > 0 {
+            std::thread::sleep(Duration::from_millis(stall));
+        }
+    }
     let cut = faults.cut_download.swap(0, Ordering::SeqCst);
     if cut > 0 && (cut as usize) < body.len() {
         conn.write_all(&body[..cut as usize])?;

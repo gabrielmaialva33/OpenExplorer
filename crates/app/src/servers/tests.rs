@@ -85,8 +85,85 @@ fn a_count_that_goes_back_neither_wraps_nor_counts_twice() {
     send(&mut Resends(vec![10, 20, 5, 30]), &server, &local, "/x.bin", false, "", &Resolver::fixed(conflict::Choice::Replace), &mut false, &p).unwrap();
     assert_eq!(p.bytes.load(Ordering::Relaxed), 30);
     let p = Progress::new(None);
-    fetch(&mut Resends(vec![10, 20, 5, 30]), &server, "/x.bin", false, None, &dir.join("y.bin"), true, "", None, &mut false, &p, 0).unwrap();
+    fetch(&mut Resends(vec![10, 20, 5, 30]), &server, "/x.bin", false, None, &dir.join("y.bin"), true, "", None, &mut false, false, &p, 0).unwrap();
     assert_eq!(p.bytes.load(Ordering::Relaxed), 30);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `fetch` passes the `segmented` setting through to `Conn::download_file` with a file handle
+/// opened read+write so providers can read back written bytes to verify hashes.
+#[test]
+fn fetch_passes_segmented_and_read_write_file() {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    struct RecordDownload {
+        body: &'static [u8],
+        seen: Vec<(String, bool, Vec<u8>)>,
+    }
+    impl Conn for RecordDownload {
+        fn list(&mut self, _: &str) -> remote::Result<Vec<Item>> {
+            Ok(Vec::new())
+        }
+        fn stat(&mut self, _: &str) -> remote::Result<Option<Item>> {
+            Ok(None)
+        }
+        fn mkdir(&mut self, _: &str) -> remote::Result<()> {
+            Ok(())
+        }
+        fn rename(&mut self, _: &str, _: &str) -> remote::Result<()> {
+            Ok(())
+        }
+        fn remove_file(&mut self, _: &str) -> remote::Result<()> {
+            Ok(())
+        }
+        fn remove_dir(&mut self, _: &str) -> remote::Result<()> {
+            Ok(())
+        }
+        fn download(&mut self, _: &str, _: &mut dyn std::io::Write, _: remote::Progress) -> remote::Result<()> {
+            Err("unexpected fallback to download".into())
+        }
+        fn download_file(&mut self, path: &str, mut file: &std::fs::File, segmented: bool, progress: remote::Progress) -> remote::Result<()> {
+            file.write_all(self.body).map_err(|e| e.to_string())?;
+            file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+            let mut back = Vec::new();
+            file.read_to_end(&mut back).map_err(|e| e.to_string())?;
+            assert!(progress(self.body.len() as u64));
+            self.seen.push((path.into(), segmented, back));
+            Ok(())
+        }
+        fn upload(&mut self, _: &str, _: &mut dyn std::io::Read, _: u64, _: remote::Progress) -> remote::Result<()> {
+            Ok(())
+        }
+        fn home(&mut self) -> remote::Result<String> {
+            Ok("/".into())
+        }
+        fn is_link(&mut self, _: &str) -> remote::Result<bool> {
+            Ok(false)
+        }
+        fn alive(&mut self) -> bool {
+            true
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("oe-servers-segmented-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let server = Server { id: "s".into(), name: "S".into(), protocol: Protocol::Dav, brand: None, host: "127.0.0.1".into(), port: 8080, user: String::new(), root: "/".into(), key: None, host_key: None, cert: None, connections: 1, implicit: false, base_id: String::new(), base_path: Vec::new(), base: None };
+    let mut conn = RecordDownload { body: b"verified-bytes", seen: Vec::new() };
+    for (name, segmented) in [("on.bin", true), ("off.bin", false)] {
+        let p = Progress::new(None);
+        let dst = dir.join(name);
+        fetch(&mut conn, &server, &format!("/{name}"), false, None, &dst, true, "", None, &mut false, segmented, &p, 0).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"verified-bytes");
+        assert_eq!(p.bytes.load(Ordering::Relaxed), b"verified-bytes".len() as u64);
+    }
+    assert_eq!(
+        conn.seen,
+        vec![
+            ("/on.bin".into(), true, b"verified-bytes".to_vec()),
+            ("/off.bin".into(), false, b"verified-bytes".to_vec()),
+        ]
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 

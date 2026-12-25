@@ -322,6 +322,20 @@ impl<L: Link + Clone> Lanes<L> {
 }
 
 #[cfg(test)]
+impl<L> Lanes<L> {
+    /// Moves all rest deadlines back by `by`, simulating elapsed time without relying on OS sleep precision.
+    fn advance(&self, by: Duration) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, until) in st.ceiling.values_mut() {
+            *until -= by;
+        }
+        for until in st.refused.values_mut() {
+            *until -= by;
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -444,7 +458,7 @@ mod tests {
 
     #[test]
     fn a_connection_that_broke_goes_and_its_dc_takes_one_fewer_for_a_while() {
-        let l = Lanes::new(Fake::default(), Tuning { general: 4, media: 1, parts: 16 }, Duration::from_millis(80));
+        let l = Lanes::new(Fake::default(), Tuning { general: 4, media: 1, parts: 16 }, Duration::from_secs(1));
         open(&l, 1, Kind::General);
         open(&l, 1, Kind::Media);
         let media = l.pick(1, true);
@@ -459,55 +473,55 @@ mod tests {
         // The DC's own address still has its four, and another DC is as it was.
         assert_eq!((l.wanted(1, Kind::General), l.wanted(2, Kind::Media)), (4, 1));
         // After a while it's tried again.
-        std::thread::sleep(Duration::from_millis(100));
+        l.advance(Duration::from_millis(1200));
         assert_eq!((l.wanted(1, Kind::Media), l.grow(1, Kind::Media, Fake::default).len()), (1, 1));
     }
 
     #[test]
     fn an_address_that_never_answers_is_tried_less_and_less_often() {
-        let l = Lanes::new(Fake::default(), Tuning { general: 4, media: 1, parts: 16 }, Duration::from_millis(60));
+        let l = Lanes::new(Fake::default(), Tuning { general: 4, media: 1, parts: 16 }, Duration::from_secs(1));
         // The probe of a new connection got no answer: one rest, as for any that broke (a short
         // network drop may have caught it being made).
         let first = l.grow(1, Kind::Media, Fake::default).remove(0);
         assert!(l.drop_lane(1, &first));
         assert_eq!((l.wanted(1, Kind::Media), l.to_open(1, true, true)), (0, Some(Kind::General)));
-        std::thread::sleep(Duration::from_millis(80));
+        l.advance(Duration::from_millis(1200));
         assert_eq!(l.to_open(1, true, true), Some(Kind::Media));
         // Again no answer: twice as long.
         let second = l.grow(1, Kind::Media, Fake::default).remove(0);
         assert!(l.drop_lane(1, &second));
-        std::thread::sleep(Duration::from_millis(80));
+        l.advance(Duration::from_millis(1200));
         assert_eq!(l.wanted(1, Kind::Media), 0, "one rest isn't enough the second time");
-        std::thread::sleep(Duration::from_millis(60));
+        l.advance(Duration::from_millis(1000));
         assert_eq!(l.wanted(1, Kind::Media), 1);
         // One answers at last, then breaks: counted from the start again.
         let third = l.grow(1, Kind::Media, Fake::default).remove(0);
         l.answered(1, &third);
         assert!(l.drop_lane(1, &third));
-        std::thread::sleep(Duration::from_millis(80));
+        l.advance(Duration::from_millis(1200));
         let fourth = l.grow(1, Kind::Media, Fake::default).remove(0);
         assert!(l.drop_lane(1, &fourth));
-        std::thread::sleep(Duration::from_millis(80));
+        l.advance(Duration::from_millis(1200));
         assert_eq!(l.wanted(1, Kind::Media), 1, "one rest, not four");
     }
 
     #[test]
     fn a_long_rest_isnt_cut_short_by_another_connection_breaking() {
-        let l = Lanes::new(Fake::default(), Tuning { general: 4, media: 0, parts: 16 }, Duration::from_millis(60));
+        let l = Lanes::new(Fake::default(), Tuning { general: 4, media: 0, parts: 16 }, Duration::from_secs(1));
         // Of the three new ones, two answer and one never does: one rest.
         let new = l.grow(1, Kind::General, Fake::default);
         l.answered(1, &new[1]);
         l.answered(1, &new[2]);
         assert!(l.drop_lane(1, &new[0]));
-        std::thread::sleep(Duration::from_millis(80));
+        l.advance(Duration::from_millis(1200));
         // The one opened in its place doesn't answer either: two rests this time.
         let again = l.grow(1, Kind::General, Fake::default).remove(0);
         assert!(l.drop_lane(1, &again));
         // One that had answered breaks right after: its one rest doesn't replace the two.
         assert!(l.drop_lane(1, &new[1]));
-        std::thread::sleep(Duration::from_millis(80));
+        l.advance(Duration::from_millis(1200));
         assert_eq!(l.wanted(1, Kind::General), 2, "past one rest, still the two that are left");
-        std::thread::sleep(Duration::from_millis(60));
+        l.advance(Duration::from_millis(1000));
         assert_eq!(l.wanted(1, Kind::General), 4);
     }
 
@@ -534,7 +548,7 @@ mod tests {
 
     #[test]
     fn after_a_refusal_no_connection_opens_in_its_place_for_a_while() {
-        let l = Lanes::new(Fake::default(), Tuning { general: 4, media: 1, parts: 16 }, Duration::from_millis(60));
+        let l = Lanes::new(Fake::default(), Tuning { general: 4, media: 1, parts: 16 }, Duration::from_secs(1));
         let media = open(&l, 1, Kind::Media).remove(0);
         // Telegram refuses the media connection as one too many: it goes, and the download
         // doesn't get the three to the DC's own address instead, as it does when one just broke.
@@ -545,7 +559,7 @@ mod tests {
         // Another DC is as it was.
         assert_eq!(l.to_open(2, true, true), Some(Kind::Media));
         // After the rest, the media connection again.
-        std::thread::sleep(Duration::from_millis(80));
+        l.advance(Duration::from_millis(1200));
         assert_eq!(l.to_open(1, true, true), Some(Kind::Media));
     }
 

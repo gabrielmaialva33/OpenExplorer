@@ -69,6 +69,8 @@ struct State {
     batches: Vec<(String, usize)>,
     drop_append: bool,
     cut_download: Option<u64>,
+    stall_download: Option<Duration>,
+    corrupt_download: bool,
     ranges: Vec<(String, u64)>,
     range_spans: Vec<(String, u64, Option<u64>)>,
     tokens: u64,
@@ -82,6 +84,11 @@ struct State {
     /// Longpolls waiting now, and the most that ever waited at once.
     polling: usize,
     most_polling: usize,
+    base: String,
+    temp_dl_saw_auth: bool,
+    temp_dl_ignore_range: bool,
+    temp_dl_expire_first: bool,
+    temp_dl_hits: usize,
 }
 
 /// The stand-in, serving until dropped.
@@ -268,6 +275,7 @@ impl Fake {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", server.local_addr().unwrap());
         let state: Arc<(Mutex<State>, Condvar)> = Arc::default();
+        state.0.lock().unwrap().base = base.clone();
         let st = Arc::downgrade(&state);
         std::thread::spawn(move || {
             for conn in server.incoming() {
@@ -330,6 +338,28 @@ impl Fake {
         self.st().nodes[&display.to_lowercase()].data.to_vec()
     }
 
+    pub fn temp_dl_saw_auth(&self) -> bool {
+        self.st().temp_dl_saw_auth
+    }
+
+    pub fn temp_dl_hits(&self) -> usize {
+        self.st().temp_dl_hits
+    }
+
+    pub fn set_temp_dl_ignore_range(&self, on: bool) {
+        self.st().temp_dl_ignore_range = on;
+    }
+
+    pub fn set_temp_dl_expire_first(&self, on: bool) {
+        self.st().temp_dl_expire_first = on;
+    }
+
+    pub fn clear_temp_dl_stats(&self) {
+        let mut st = self.st();
+        st.temp_dl_saw_auth = false;
+        st.temp_dl_hits = 0;
+    }
+
     /// Every cursor given so far stops working (`reset`).
     pub fn reset_cursors(&self) {
         self.st().epoch += 1;
@@ -371,6 +401,14 @@ impl Fake {
 
     pub fn cut_next_download(&self, at: u64) {
         self.st().cut_download = Some(at);
+    }
+
+    pub fn stall_next_download(&self, delay: Duration) {
+        self.st().stall_download = Some(delay);
+    }
+
+    pub fn corrupt_next_download(&self) {
+        self.st().corrupt_download = true;
     }
 
     pub fn ranges(&self) -> Vec<(String, u64)> {
@@ -533,6 +571,58 @@ fn parse_range(header: Option<&str>) -> (u64, Option<u64>) {
 
 fn serve(state: &Arc<(Mutex<State>, Condvar)>, mut conn: TcpStream) {
     let Some(req) = read_request(&conn) else { return };
+    if let Some(rev) = req.path.strip_prefix("/temp-dl/") {
+        let rev = rev.split('?').next().unwrap_or(rev).to_string();
+        let mut st = state.0.lock().unwrap();
+        st.temp_dl_hits += 1;
+        if req.headers.contains_key("authorization") {
+            st.temp_dl_saw_auth = true;
+        }
+        if st.temp_dl_expire_first {
+            st.temp_dl_expire_first = false;
+            drop(st);
+            return respond(&mut conn, 403, &[], b"expired");
+        }
+        let Some((_, data)) = st.revs.get(&rev).cloned() else {
+            drop(st);
+            return respond(&mut conn, 404, &[], b"not found");
+        };
+        let ignore_range = st.temp_dl_ignore_range;
+        let corrupt = std::mem::take(&mut st.corrupt_download);
+        let stall = st.stall_download.take();
+        let cut = st.cut_download.take();
+        let (from, to_incl) = parse_range(req.headers.get("range").map(String::as_str));
+        st.range_spans.push((format!("temp:{rev}"), from, to_incl));
+        drop(st);
+        if let Some(delay) = stall {
+            std::thread::sleep(delay);
+        }
+        let has_range = req.headers.contains_key("range") && !ignore_range;
+        let (status, mut body, extra) = if has_range {
+            let start = (from as usize).min(data.len());
+            let end = to_incl.map_or(data.len(), |e| (e as usize).saturating_add(1).min(data.len())).max(start);
+            let cr = format!("bytes {start}-{}/{}", end.saturating_sub(1), data.len());
+            (206, data[start..end].to_vec(), vec![("Content-Range".into(), cr)])
+        } else {
+            (200, data.to_vec(), vec![])
+        };
+        if corrupt && !body.is_empty() {
+            body[0] ^= 0xff;
+        }
+        if let Some(at) = cut {
+            let mut head = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\nDate: {}\r\n", body.len(), http_date(now()));
+            for (k, v) in &extra {
+                head.push_str(&format!("{k}: {v}\r\n"));
+            }
+            head.push_str("\r\n");
+            let _ = conn.write_all(head.as_bytes());
+            let keep = (at as usize).min(body.len());
+            let _ = conn.write_all(&body[..keep]);
+            let _ = conn.shutdown(std::net::Shutdown::Both);
+            return;
+        }
+        return respond(&mut conn, status, &extra, &body);
+    }
     let route = req.path.trim_start_matches("/2/").trim_start_matches('/').to_string();
     let arg: Value = match req.headers.get("dropbox-api-arg") {
         Some(a) => serde_json::from_str(a).unwrap_or(Value::Null),
@@ -787,6 +877,17 @@ fn serve(state: &Arc<(Mutex<State>, Condvar)>, mut conn: TcpStream) {
             }
             None => route_error("invalid_revision/", json!({".tag": "invalid_revision"})),
         },
+        "files/get_temporary_link" => {
+            let p = lower(s("path"));
+            match st.nodes.get(&p).filter(|n| !n.dir).cloned() {
+                None => not_found("path"),
+                Some(n) => {
+                    let m = meta(&p, &n);
+                    let link = format!("{}/temp-dl/{}", st.base, n.rev);
+                    ok(json!({"metadata": untagged(m), "link": link}))
+                }
+            }
+        }
         "files/download" => {
             let p = s("path");
             let (from, to_incl) = parse_range(req.headers.get("range").map(String::as_str));
@@ -803,13 +904,23 @@ fn serve(state: &Arc<(Mutex<State>, Condvar)>, mut conn: TcpStream) {
                     let header = crate::api::header_json(&m.to_string());
                     let start = (from as usize).min(n.data.len());
                     let end = to_incl.map_or(n.data.len(), |e| (e as usize).saturating_add(1).min(n.data.len())).max(start);
-                    let data = n.data[start..end].to_vec();
+                    let mut data = n.data[start..end].to_vec();
+                    if std::mem::take(&mut st.corrupt_download) && !data.is_empty() {
+                        data[0] ^= 0xff;
+                    }
+                    if let Some(delay) = st.stall_download.take() {
+                        drop(st);
+                        std::thread::sleep(delay);
+                        let status = if req.headers.contains_key("range") { 206 } else { 200 };
+                        respond(&mut conn, status, &[("Dropbox-API-Result".into(), header)], &data);
+                        return;
+                    }
                     if let Some(cut) = st.cut_download.take() {
                         drop(st);
                         let status = if req.headers.contains_key("range") { "206 Partial Content" } else { "200 OK" };
                         let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nDropbox-API-Result: {header}\r\nConnection: close\r\n\r\n", data.len());
                         let _ = conn.write_all(head.as_bytes());
-                        let _ = conn.write_all(&data[..cut as usize]);
+                        let _ = conn.write_all(&data[..(cut as usize).min(data.len())]);
                         let _ = conn.flush();
                         let _ = conn.shutdown(std::net::Shutdown::Both);
                         return;
