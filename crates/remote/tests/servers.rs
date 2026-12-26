@@ -210,8 +210,10 @@ fn webdav_keeps_a_sent_files_date() {
 }
 
 /// A source that gives a little and then breaks.
+#[cfg(unix)]
 struct Breaks(bool);
 
+#[cfg(unix)]
 impl std::io::Read for Breaks {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if std::mem::replace(&mut self.0, true) {
@@ -220,6 +222,20 @@ impl std::io::Read for Breaks {
         buf[..4].copy_from_slice(b"half");
         Ok(4)
     }
+}
+
+/// `rclone serve sftp` opens a file already there when asked for a new one: a shorter one over it
+/// must not keep the old one's end.
+#[test]
+#[ignore]
+fn sftp_a_shorter_file_replaces_all_of_a_longer_one() {
+    let served = serve("sftp", 22250);
+    let mut s = server(Protocol::Sftp, 22250);
+    let secret = Some("s3nh@ forte");
+    probe(&mut s, secret).unwrap();
+    let mut c = connect(&s, secret).unwrap();
+    c.upload("/Fotos de férias/praia #1.txt", &mut &b"mar"[..], 3, &mut |_| true).unwrap();
+    assert_eq!(std::fs::read(served.dir.join("raiz/Fotos de férias/praia #1.txt")).unwrap(), b"mar");
 }
 
 /// An upload over a file that fails leaves the old one as it was and nothing beside it; one

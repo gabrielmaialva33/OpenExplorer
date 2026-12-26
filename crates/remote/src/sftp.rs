@@ -85,7 +85,8 @@ fn usual_keys() -> Vec<PathBuf> {
 /// or of another owner or group. So is any file on a server that ignores `EXCLUDE` (rclone's);
 /// asking first whether it's there would slow down every new file.
 async fn create(sftp: &SftpSession, path: &str) -> Result<(File, Option<String>)> {
-    let new = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
+    // TRUNCATE is for the servers that ignore EXCLUDE.
+    let new = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::TRUNCATE | OpenFlags::WRITE;
     if let Ok(file) = sftp.open_with_flags(path, new).await {
         return Ok((file, None));
     }
