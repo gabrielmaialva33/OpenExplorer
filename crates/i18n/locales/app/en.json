@@ -1507,6 +1507,7 @@
   "remote.the_item_is_locked_on": "The item is locked on the server.",
   "remote.the_key_path_asks_for": "The key {{path}} asks for its password: type it in the Password field.",
   "remote.the_login_failed_error": "The login failed: {{error}}",
+  "remote.the_new_file_arrived_as_name": "The new file arrived as {{name}}, but couldn't take the old one's name: {{error}}",
   "remote.the_server": "the server",
   "remote.the_server_answered_error_message": "The server answered: {{error_message}}",
   "remote.the_server_answered_status": "The server answered {{status}}.",

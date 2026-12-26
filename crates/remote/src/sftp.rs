@@ -3,6 +3,7 @@
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -12,7 +13,8 @@ use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertific
 use russh::Disconnect;
 use russh_sftp::client::SftpSession;
 use russh_sftp::client::error::Error as SftpError;
-use russh_sftp::protocol::StatusCode;
+use russh_sftp::client::fs::File;
+use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::runtime::Runtime;
 
@@ -74,6 +76,41 @@ fn usual_keys() -> Vec<PathBuf> {
     let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) else { return Vec::new() };
     let dir = PathBuf::from(home).join(".ssh");
     ["id_ed25519", "id_ecdsa", "id_rsa"].iter().map(|n| dir.join(n)).filter(|p| p.is_file()).collect()
+}
+
+/// Opens the file an upload to `path` writes, and where it is when that's not `path`: over a
+/// file already there, the new one is sent beside it, so the old one stays until it arrived.
+/// Written straight over are a link, whose target is what changes, a read-only file, which the
+/// server refuses, and one a new file can't stand in for: in a folder that takes no new files,
+/// or of another owner or group. So is any file on a server that ignores `EXCLUDE` (rclone's);
+/// asking first whether it's there would slow down every new file.
+async fn create(sftp: &SftpSession, path: &str) -> Result<(File, Option<String>)> {
+    let new = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
+    if let Ok(file) = sftp.open_with_flags(path, new).await {
+        return Ok((file, None));
+    }
+    if let Ok(old) = sftp.symlink_metadata(path).await
+        // A plain file its owner may write (`is_regular` says yes to links too).
+        && old.permissions.is_some_and(|m| m & 0o170200 == 0o100200)
+    {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let part = format!("{path}.{}-{}.openexplorer-part", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let mode = FileAttributes { permissions: old.permissions, ..FileAttributes::empty() };
+        if let Ok(file) = sftp.open_with_flags_and_attributes(&part, new, mode.clone()).await {
+            let same = match file.metadata().await {
+                Ok(m) if (m.uid, m.gid) != (old.uid, old.gid) => false,
+                // The server's umask took some of the permissions.
+                Ok(m) if m.permissions != old.permissions => file.set_metadata(mode).await.is_ok(),
+                m => m.is_ok(),
+            };
+            if same {
+                return Ok((file, Some(part)));
+            }
+            let _ = file.close().await;
+            let _ = sftp.remove_file(&part).await;
+        }
+    }
+    Ok((sftp.create(path).await.map_err(said)?, None))
 }
 
 impl Sftp {
@@ -308,10 +345,9 @@ impl Conn for Sftp {
         let Sftp { rt, sftp, .. } = self;
         // Only a file this upload made is taken away on failure: a create the server refused
         // (a read-only file already there, say) leaves what was there.
-        let mut made = false;
+        let (mut file, part) = rt.block_on(create(sftp, path))?;
+        let made = part.as_deref().unwrap_or(path);
         let result = rt.block_on(async {
-            let mut file = sftp.create(path).await.map_err(said)?;
-            made = true;
             let mut buf = vec![0u8; 256 * 1024];
             let mut done = 0u64;
             loop {
@@ -328,11 +364,22 @@ impl Conn for Sftp {
             // Closed now, not when dropped: until then the server may hold the file open.
             file.close().await.map_err(|e| tr!("remote.the_transfer_stopped_error", error = e))
         });
-        if result.is_err() && made {
+        if result.is_err() {
             // What arrived of the file is no use.
-            let _ = rt.block_on(sftp.remove_file(path));
+            let _ = rt.block_on(sftp.remove_file(made));
+            return result;
         }
-        result
+        let Some(part) = &part else { return Ok(()) };
+        // SFTP's rename doesn't go over a file, so the old one goes first. `part`, whole by now,
+        // stays if either fails: the old one may be gone.
+        rt.block_on(async {
+            sftp.remove_file(path).await?;
+            sftp.rename(part, path).await
+        })
+        .map_err(|e| {
+            let name = part.rsplit('/').next().unwrap_or(part);
+            tr!("remote.the_new_file_arrived_as_name", name, error = said(e))
+        })
     }
 
     fn sets_dates(&self) -> bool {
@@ -342,7 +389,7 @@ impl Conn for Sftp {
     /// SETSTAT with the two times (the protocol sets them together), to the second.
     fn set_modified(&mut self, path: &str, at: SystemTime) -> Result<bool> {
         let secs = at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()).min(u64::from(u32::MAX)) as u32;
-        let times = russh_sftp::protocol::FileAttributes { atime: Some(secs), mtime: Some(secs), ..Default::default() };
+        let times = FileAttributes { atime: Some(secs), mtime: Some(secs), ..Default::default() };
         match self.rt.block_on(self.sftp.set_metadata(path, times)) {
             Ok(()) => Ok(true),
             Err(e) if matches!(status(&e), Some(StatusCode::OpUnsupported | StatusCode::PermissionDenied)) => Ok(false),

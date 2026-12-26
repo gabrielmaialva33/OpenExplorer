@@ -209,6 +209,77 @@ fn webdav_keeps_a_sent_files_date() {
     a_file_sent_keeps_its_date(Protocol::Dav, "webdav", 28090, true);
 }
 
+/// A source that gives a little and then breaks.
+struct Breaks(bool);
+
+impl std::io::Read for Breaks {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if std::mem::replace(&mut self.0, true) {
+            return Err(std::io::Error::other("connection lost"));
+        }
+        buf[..4].copy_from_slice(b"half");
+        Ok(4)
+    }
+}
+
+/// An upload over a file that fails leaves the old one as it was and nothing beside it; one
+/// that arrives takes its place and its permissions. A link stays a link, and a read-only file
+/// is refused. Needs OpenSSH's `sshd` in `/usr/sbin`, which `rclone serve` doesn't stand in for:
+/// it opens a file already there when asked for a new one.
+#[cfg(unix)]
+#[test]
+#[ignore]
+fn sftp_keeps_the_old_file_until_the_new_one_arrived() {
+    use std::os::unix::fs::PermissionsExt;
+    let port = 22240;
+    let dir = std::env::temp_dir().join(format!("oe-remote-sshd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let root = dir.join("raiz");
+    std::fs::create_dir_all(&root).unwrap();
+    for key in ["host", "user"] {
+        assert!(Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-f"]).arg(dir.join(key)).status().unwrap().success());
+    }
+    let conf = dir.join("sshd.conf");
+    let at = dir.display();
+    std::fs::write(&conf, format!("Port {port}\nListenAddress 127.0.0.1\nHostKey {at}/host\nAuthorizedKeysFile {at}/user.pub\nPidFile none\nStrictModes no\nSubsystem sftp internal-sftp\n")).unwrap();
+    let child = Command::new("/usr/sbin/sshd").arg("-D").arg("-f").arg(&conf).stderr(Stdio::null()).spawn().expect("sshd in /usr/sbin");
+    let _served = Served { child, dir: dir.clone() };
+    let start = Instant::now();
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(start.elapsed() < Duration::from_secs(20), "sshd didn't start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut s = Server { user: std::env::var("USER").unwrap(), key: Some(dir.join("user").display().to_string()), ..server(Protocol::Sftp, port) };
+    probe(&mut s, None).unwrap_or_else(|e| panic!("{e}"));
+    let mut c = connect(&s, None).unwrap();
+    let on_server = |name: &str| root.join(name).display().to_string();
+    let put = |name: &str, mode: u32| {
+        std::fs::write(root.join(name), b"areia").unwrap();
+        std::fs::set_permissions(root.join(name), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let read = |name: &str| std::fs::read_to_string(root.join(name)).unwrap();
+    let count = || std::fs::read_dir(&root).unwrap().count();
+
+    put("praia.txt", 0o664);
+    assert!(c.upload(&on_server("praia.txt"), &mut Breaks(false), 8, &mut |_| true).is_err());
+    assert!(c.upload(&on_server("praia.txt"), &mut &b"mar"[..], 3, &mut |_| false).is_err(), "cancelled");
+    assert_eq!((read("praia.txt").as_str(), count()), ("areia", 1));
+    c.upload(&on_server("praia.txt"), &mut &b"mar"[..], 3, &mut |_| true).unwrap();
+    assert_eq!((read("praia.txt").as_str(), count()), ("mar", 1));
+    assert_eq!(std::fs::metadata(root.join("praia.txt")).unwrap().permissions().mode() & 0o777, 0o664);
+    // A new file that fails still leaves nothing.
+    assert!(c.upload(&on_server("nova.txt"), &mut Breaks(false), 8, &mut |_| true).is_err());
+    assert_eq!(count(), 1);
+
+    std::os::unix::fs::symlink("praia.txt", root.join("atalho")).unwrap();
+    c.upload(&on_server("atalho"), &mut &b"sol"[..], 3, &mut |_| true).unwrap();
+    assert!(std::fs::symlink_metadata(root.join("atalho")).unwrap().is_symlink());
+    assert_eq!(read("praia.txt"), "sol");
+    put("fixa.txt", 0o444);
+    assert!(c.upload(&on_server("fixa.txt"), &mut &b"mar"[..], 3, &mut |_| true).is_err());
+    assert_eq!(read("fixa.txt"), "areia");
+}
+
 #[test]
 #[ignore]
 fn sftp_refuses_a_changed_host_key() {
