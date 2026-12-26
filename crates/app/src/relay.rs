@@ -92,17 +92,14 @@ impl Ends<'_> {
         }
     }
 
-    /// One file, `len` bytes, from `from` at the source to `to` at the destination; on any
-    /// failure `to` is taken away. Progress counts the bytes arriving.
+    /// One file, `len` bytes, from `from` at the source to `to` at the destination. Progress
+    /// counts the bytes arriving. What a failure leaves at `to` is the caller's to take away:
+    /// it may be the file being replaced.
     fn file(&mut self, from: &str, to: &str, len: u64, p: &Progress) -> Result<(), String> {
-        let done = match self {
+        match self {
             Ends::Two(a, b) => stream(&mut **a, from, &mut **b, to, len, p),
             Ends::One(c) => relay(&mut **c, from, to, len, p),
-        };
-        if done.is_err() {
-            let _ = self.dst().remove_file(to);
         }
-        done
     }
 }
 
@@ -164,7 +161,8 @@ fn child_place(place: &str, name: &str) -> String {
 
 /// A file or a folder and all it holds, from `from` to `to`, `depth` folders down.
 /// When `merge` is true, `to` already exists on the destination server and its contents are
-/// merged with conflict prompts via `resolver`.
+/// merged with conflict prompts via `resolver`. On a failure a new file inside the folder is
+/// taken away; `to` itself is left to the caller.
 #[allow(clippy::too_many_arguments)]
 fn copy_tree(
     ends: &mut Ends,
@@ -242,12 +240,13 @@ fn copy_tree(
         };
         let next_src = if it.is_dir { child_place(src_place, &it.name) } else { src_place.to_string() };
         let next_dst = if it.is_dir { child_place(dst_place, &dst_name) } else { dst_place.to_string() };
-        copy_tree(
+        let target = child(to, &dst_name);
+        let done = copy_tree(
             ends,
             src_server,
             dst_server,
             &child(from, &it.name),
-            &child(to, &dst_name),
+            &target,
             it.is_dir,
             it.size.unwrap_or(0),
             child_merge,
@@ -257,7 +256,11 @@ fn copy_tree(
             kept,
             p,
             depth + 1,
-        )?;
+        );
+        if done.is_err() && !it.is_dir && !existing.contains_key(&dst_name.to_lowercase()) {
+            let _ = ends.dst().remove_file(&target);
+        }
+        done?;
     }
     Ok(())
 }
@@ -1294,5 +1297,71 @@ mod tests {
         assert!(!into_itself(&nas, &cofre, "/srv/Doc", "/"));
         assert!(!into_itself(&nas, &cofre, "/srv/Docs/Cofre/Sub", "/"));
         assert!(!into_itself(&other, &cofre, "/srv/Docs", "/"));
+    }
+
+    /// A connection whose folders hold `files`, whose downloads break, and which notes what it's
+    /// told to remove.
+    struct Broken {
+        files: Vec<&'static str>,
+        removed: Vec<String>,
+    }
+
+    impl Conn for Broken {
+        fn list(&mut self, _: &str) -> Result<Vec<Item>, String> {
+            Ok(self.files.iter().map(|n| Item { name: n.to_string(), is_dir: false, size: Some(4), modified: None, link: false }).collect())
+        }
+        fn stat(&mut self, _: &str) -> Result<Option<Item>, String> {
+            Ok(None)
+        }
+        fn mkdir(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn rename(&mut self, _: &str, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn remove_file(&mut self, path: &str) -> Result<(), String> {
+            self.removed.push(path.into());
+            Ok(())
+        }
+        fn remove_dir(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn download(&mut self, _: &str, _: &mut dyn io::Write, _: openexplorer_remote::Progress) -> Result<(), String> {
+            Err("connection lost".into())
+        }
+        fn upload(&mut self, _: &str, src: &mut dyn Read, _: u64, _: openexplorer_remote::Progress) -> Result<(), String> {
+            io::copy(src, &mut io::sink()).map(|_| ()).map_err(|e| e.to_string())
+        }
+        fn home(&mut self) -> Result<String, String> {
+            Ok("/".into())
+        }
+        fn is_link(&mut self, _: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn alive(&mut self) -> bool {
+            true
+        }
+    }
+
+    /// What a copy that fails from `/from`, holding `a.txt`, to `to`, holding `there`, removes
+    /// at the destination.
+    fn removed_by_a_failed_copy(to: &str, is_dir: bool, there: &[&'static str]) -> Vec<String> {
+        let sv = Server::mega("ana");
+        let (mut src, mut dst) = (Broken { files: vec!["a.txt"], removed: Vec::new() }, Broken { files: there.to_vec(), removed: Vec::new() });
+        let replace = Resolver::fixed(crate::conflict::Choice::Replace);
+        let done = copy_tree(&mut Ends::Two(&mut src, &mut dst), &sv, &sv, "/from", to, is_dir, 4, is_dir, "", "", Some(&replace), &mut false, &Progress::new(None), 0);
+        assert_eq!(done, Err("connection lost".into()));
+        assert!(src.removed.is_empty());
+        dst.removed
+    }
+
+    /// A copy that fails takes away the new file it left, never the one it was replacing, which
+    /// a service that takes files whole (Dropbox, OneDrive) still has.
+    #[test]
+    fn a_failed_copy_keeps_the_file_it_was_replacing() {
+        let none: [String; 0] = [];
+        assert_eq!(removed_by_a_failed_copy("/to/a.txt", false, &["a.txt"]), none);
+        assert_eq!(removed_by_a_failed_copy("/to", true, &["A.txt"]), none);
+        assert_eq!(removed_by_a_failed_copy("/to", true, &["b.txt"]), ["/to/a.txt"]);
     }
 }
