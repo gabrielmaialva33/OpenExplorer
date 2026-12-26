@@ -3,7 +3,7 @@
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine;
 use openexplorer_cloud::segmented;
@@ -689,6 +689,21 @@ impl Dav {
         }
     }
 
+    /// Whether the file at `path` was written since `started`, going by the server's own clock:
+    /// `false` too when the server doesn't say, and `None` when there's no file.
+    fn written_since(&self, path: &str, started: Instant) -> Result<Option<bool>> {
+        let res = self.call("HEAD", &self.url(path, false), &[], "")?;
+        match res.status().as_u16() {
+            200..=299 => {}
+            404 => return Ok(None),
+            s => return Err(self.refused(s)),
+        }
+        let date = |name| res.headers().get(name).and_then(|v| v.to_str().ok()).and_then(|v| chrono::DateTime::parse_from_rfc2822(v.trim()).ok()).map(SystemTime::from);
+        // A second more, as the dates come without their fractions.
+        let ago = started.elapsed() + Duration::from_secs(1);
+        Ok(Some(date("last-modified").zip(date("date")).is_some_and(|(written, now)| written + ago >= now)))
+    }
+
     /// PUT of `len` bytes of `src` at `path`, with the modification time `modified` for a server
     /// that takes one.
     fn put(&mut self, path: &str, src: &mut dyn Read, len: u64, modified: Option<SystemTime>, progress: Progress) -> Result<()> {
@@ -717,14 +732,18 @@ impl Dav {
             req = req.header("X-OC-Mtime", secs.as_secs().to_string());
         }
         let req = req.body(ureq::SendBody::from_reader(&mut counting)).map_err(|e| e.to_string())?;
+        let started = Instant::now();
         let res = self.agent.run(req);
         if counting.stopped {
             // The server may still be writing what arrived, and keep it once the request ends:
-            // delete until it's gone.
+            // delete until it's gone. A file from before the upload stays: some servers (Apache)
+            // keep it until the new one is whole. Others (rclone) go on giving its date for a
+            // moment after writing over it, so one look isn't enough.
             for _ in 0..10 {
-                let _ = self.remove_file(path);
-                if matches!(self.stat(path), Ok(None)) {
-                    break;
+                match self.written_since(path, started) {
+                    Ok(Some(true)) => drop(self.remove_file(path)),
+                    Ok(Some(false)) | Err(_) => {}
+                    Ok(None) => break,
                 }
                 std::thread::sleep(Duration::from_millis(200));
             }
@@ -941,6 +960,42 @@ mod tests {
             auth: None,
             limit: 4,
             keeps_dates: None,
+        }
+    }
+
+    /// A cancelled upload takes away what arrived of the file, and not the old one that a server
+    /// keeps until the new one is whole.
+    #[test]
+    fn a_cancelled_upload_leaves_the_old_file() {
+        use std::io::{BufRead, BufReader};
+        for (written_ago, deletes) in [(3600, 0), (0, 1)] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let deleted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = Arc::clone(&deleted);
+            std::thread::spawn(move || {
+                for sock in listener.incoming() {
+                    let mut sock = sock.unwrap();
+                    let mut head = BufReader::new(sock.try_clone().unwrap()).lines().map_while(std::result::Result::ok).take_while(|l| !l.is_empty());
+                    let request = head.next().unwrap_or_default();
+                    head.for_each(drop);
+                    let http = |ago| (chrono::Utc::now() - chrono::Duration::seconds(ago)).format("%a, %d %b %Y %H:%M:%S GMT");
+                    let gone = seen.load(std::sync::atomic::Ordering::SeqCst) > 0;
+                    let answer = match request.split(' ').next() {
+                        Some("HEAD") if !gone => format!("200 OK\r\nDate: {}\r\nLast-Modified: {}", http(0), http(written_ago)),
+                        Some("DELETE") => {
+                            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            "204 No Content".into()
+                        }
+                        _ => "404 Not Found".into(),
+                    };
+                    let _ = write!(sock, "HTTP/1.1 {answer}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+            });
+            let data = vec![0u8; 4 << 20];
+            let stopped = test_dav(port).upload("/a.bin", &mut data.as_slice(), data.len() as u64, &mut |_| false);
+            assert_eq!(stopped, Err(CANCELLED.to_string()));
+            assert_eq!(deleted.load(std::sync::atomic::Ordering::SeqCst), deletes, "written {written_ago} s ago");
         }
     }
 
