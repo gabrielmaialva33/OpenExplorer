@@ -114,6 +114,17 @@ pub fn parse_address(text: &str) -> Option<Address> {
     Some(Address { protocol, user, password, host, port, path })
 }
 
+/// `text` without the password of a server's address (`sftp://ana:s3nh@@nas/docs`); any other
+/// text as it is.
+pub fn without_password(text: &str) -> String {
+    let Some((scheme, rest)) = text.split_once("://") else { return text.into() };
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    match authority.rsplit_once('@').and_then(|(login, host)| Some((login.split_once(':')?.0, host))) {
+        Some((user, host)) => format!("{scheme}://{user}@{host}{path}"),
+        None => text.into(),
+    }
+}
+
 /// The address bar's text for a server location: the server's address and the full path.
 pub fn address_text(loc: &Location) -> String {
     let Location::Server { server, path, .. } = loc else { return String::new() };

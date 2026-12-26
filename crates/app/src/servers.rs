@@ -30,7 +30,7 @@ pub(crate) mod tests;
 #[cfg(test)]
 mod real;
 
-pub use address::{Address, address_text, parse_address, reach};
+pub use address::{Address, address_text, parse_address, reach, without_password};
 pub use form::{
     Category, Form, Provider, ProviderVariant, Step, ask_add, ask_edit, back_to_pick, checked, clear_filter, close_group, pick_variant, remove, set_category, submit,
     submit_filter, submit_google, toggle_group, toggle_tls, trust,

@@ -475,6 +475,14 @@ fn addresses_are_read_whole() {
 }
 
 #[test]
+fn a_password_is_left_out_of_an_address() {
+    assert_eq!(without_password("sftp://ana%40casa:s3nh@@nas:2222/a:b@c"), "sftp://ana%40casa@nas:2222/a:b@c");
+    for text in ["sftp://ana@nas/docs", "ftp://[::1]:21/x", r"C:\Fotos", "https://drive.google.com/file/d/1a@b:c"] {
+        assert_eq!(without_password(text), text);
+    }
+}
+
+#[test]
 fn an_address_finds_its_server_and_folder() {
     let list = vec![server(Protocol::Sftp, "nas", "/home/ana"), server(Protocol::Sftp, "nas", "/"), server(Protocol::Davs, "cloud", "/dav/files/ana")];
     let at = |text: &str| reach(&list, &parse_address(text).unwrap());
