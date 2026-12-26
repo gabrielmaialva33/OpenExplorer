@@ -283,6 +283,12 @@ fn sftp_keeps_the_old_file_until_the_new_one_arrived() {
     c.upload(&on_server("praia.txt"), &mut &b"mar"[..], 3, &mut |_| true).unwrap();
     assert_eq!((read("praia.txt").as_str(), count()), ("mar", 1));
     assert_eq!(std::fs::metadata(root.join("praia.txt")).unwrap().permissions().mode() & 0o777, 0o664);
+    // Nor is one lost whose name has no room for more letters.
+    let long = format!("{}n", "é".repeat(127));
+    put(&long, 0o644);
+    assert!(c.upload(&on_server(&long), &mut Breaks(false), 8, &mut |_| true).is_err());
+    assert_eq!(read(&long), "areia");
+    std::fs::remove_file(root.join(&long)).unwrap();
     // A new file that fails still leaves nothing.
     assert!(c.upload(&on_server("nova.txt"), &mut Breaks(false), 8, &mut |_| true).is_err());
     assert_eq!(count(), 1);

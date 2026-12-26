@@ -95,7 +95,10 @@ async fn create(sftp: &SftpSession, path: &str) -> Result<(File, Option<String>)
         && old.permissions.is_some_and(|m| m & 0o170200 == 0o100200)
     {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let part = format!("{path}.{}-{}.openexplorer-part", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        // The start of the name is enough to tell whose it is, and always fits in 255 bytes.
+        let (folder, name) = path.split_at(path.rfind('/').map_or(0, |i| i + 1));
+        let name: String = name.chars().take(48).collect();
+        let part = format!("{folder}{name}.{}-{}.openexplorer-part", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
         let mode = FileAttributes { permissions: old.permissions, ..FileAttributes::empty() };
         if let Ok(file) = sftp.open_with_flags_and_attributes(&part, new, mode.clone()).await {
             let same = match file.metadata().await {
