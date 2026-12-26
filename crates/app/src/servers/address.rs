@@ -117,6 +117,10 @@ pub fn parse_address(text: &str) -> Option<Address> {
 /// `text` without the password of a server's address (`sftp://ana:s3nh@@nas/docs`); any other
 /// text as it is.
 pub fn without_password(text: &str) -> String {
+    // Read as the address field reads it, quotes aside.
+    if parse_address(text.trim().trim_matches('"')).is_none_or(|a| a.password.is_none()) {
+        return text.into();
+    }
     let Some((scheme, rest)) = text.split_once("://") else { return text.into() };
     let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
     match authority.rsplit_once('@').and_then(|(login, host)| Some((login.split_once(':')?.0, host))) {
