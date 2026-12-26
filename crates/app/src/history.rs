@@ -10,6 +10,7 @@ use rune::{Key, KeyEvent};
 use serde::{Deserialize, Serialize};
 
 use crate::State;
+use crate::servers::without_password;
 
 /// How many entries each list keeps; older ones go.
 pub const CAP: usize = 50;
@@ -107,8 +108,15 @@ pub struct History {
 
 impl History {
     fn at(file: Option<PathBuf>) -> History {
-        let saved = file.as_ref().and_then(|f| std::fs::read(f).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        History { saved, file, address: Default::default(), search: Default::default(), pending: Default::default() }
+        let saved: Saved = file.as_ref().and_then(|f| std::fs::read(f).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut h = History { saved, file, address: Default::default(), search: Default::default(), pending: Default::default() };
+        // Earlier versions kept the passwords typed.
+        let clean: Vec<String> = h.saved.address.iter().map(|a| without_password(a)).collect();
+        if clean != h.saved.address {
+            h.saved.address = clean;
+            h.save();
+        }
+        h
     }
 
     /// The lists saved; in tests, empty ones that are never written.
@@ -125,9 +133,9 @@ impl History {
         let _ = std::fs::write(file, text);
     }
 
-    /// An address the pane got to.
+    /// An address the pane got to, kept without its password.
     pub fn add_address(&mut self, text: &str) {
-        if add(&mut self.saved.address, text) {
+        if add(&mut self.saved.address, &without_password(text)) {
             self.address.iter_mut().for_each(Recall::reset);
             self.save();
         }
@@ -303,6 +311,19 @@ mod tests {
         assert_eq!(again.saved, Saved { address: list(&["C:\\Windows"]), search: list(&["relatório"]) });
         // Tests save nothing of the user's.
         assert!(History::load().file.is_none());
+    }
+
+    /// A password typed in a server's address isn't kept, and one an earlier version kept goes.
+    #[test]
+    fn passwords_typed_in_addresses_are_not_kept() {
+        let file = std::env::temp_dir().join(format!("oe-history-password-{}", std::process::id())).join("history.json");
+        let mut h = History::at(Some(file.clone()));
+        h.add_address("sftp://ana:s3nh@@nas:2222/docs");
+        assert_eq!(h.saved.address, list(&["sftp://ana@nas:2222/docs"]));
+        std::fs::write(&file, r#"{"address":["ftp://ana:s3nh@nas","C:\\Fotos"]}"#).unwrap();
+        assert_eq!(History::at(Some(file.clone())).saved.address, list(&["ftp://ana@nas", "C:\\Fotos"]));
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("s3nh"));
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }
 
     /// ↑ in a field brings back the newest entry with the caret at its end, and ↓ what was typed;
