@@ -166,15 +166,21 @@ impl Dav {
         refused_host(&self.host, status)
     }
 
-    fn propfind(&self, path: &str, depth: &str, dir: bool) -> Result<Option<Vec<(String, Item)>>> {
+    fn propfind(&self, path: &str, depth: &str, dir: bool) -> Result<Option<Found>> {
+        Ok(self.propfind_at(path, depth, dir)?.map(|(_, items)| items))
+    }
+
+    /// [`Dav::propfind`], with the server's own time when it answered.
+    fn propfind_at(&self, path: &str, depth: &str, dir: bool) -> Result<Option<(Option<SystemTime>, Found)>> {
         let res = self.call("PROPFIND", &self.url(path, dir), &[("Depth", depth.into()), ("Content-Type", "application/xml; charset=utf-8".into())], PROPS)?;
         match res.status().as_u16() {
             207 => {}
             404 => return Ok(None),
             s => return Err(self.refused(s)),
         }
+        let now = res.headers().get("date").and_then(|v| v.to_str().ok()).and_then(|v| chrono::DateTime::parse_from_rfc2822(v.trim()).ok()).map(SystemTime::from);
         let text = res.into_body().read_to_string().map_err(|e| tr!("remote.the_servers_answer_didnt_arrive", error = e))?;
-        Ok(Some(parse_multistatus(&text)))
+        Ok(Some((now, parse_multistatus(&text))))
     }
 
     fn ok(&self, res: Response<ureq::Body>) -> Result<()> {
@@ -185,8 +191,11 @@ impl Dav {
     }
 }
 
-/// The items of a multistatus answer, each with its decoded path.
-pub(crate) fn parse_multistatus(text: &str) -> Vec<(String, Item)> {
+/// Items, each with its decoded path.
+type Found = Vec<(String, Item)>;
+
+/// The items of a multistatus answer.
+pub(crate) fn parse_multistatus(text: &str) -> Found {
     let mut out = Vec::new();
     let mut reader = Reader::from_str(text);
     reader.config_mut().trim_text(true);
@@ -692,16 +701,11 @@ impl Dav {
     /// Whether the file at `path` was written since `started`, going by the server's own clock:
     /// `false` too when the server doesn't say, and `None` when there's no file.
     fn written_since(&self, path: &str, started: Instant) -> Result<Option<bool>> {
-        let res = self.call("HEAD", &self.url(path, false), &[], "")?;
-        match res.status().as_u16() {
-            200..=299 => {}
-            404 => return Ok(None),
-            s => return Err(self.refused(s)),
-        }
-        let date = |name| res.headers().get(name).and_then(|v| v.to_str().ok()).and_then(|v| chrono::DateTime::parse_from_rfc2822(v.trim()).ok()).map(SystemTime::from);
+        let Some((now, items)) = self.propfind_at(path, "0", false)? else { return Ok(None) };
+        let written = items.first().and_then(|(_, i)| i.modified);
         // A second more, as the dates come without their fractions.
-        let ago = started.elapsed() + Duration::from_secs(1);
-        Ok(Some(date("last-modified").zip(date("date")).is_some_and(|(written, now)| written + ago >= now)))
+        let since = started.elapsed() + Duration::from_secs(1);
+        Ok(Some(now.zip(written).is_some_and(|(now, written)| now.duration_since(written).is_ok_and(|ago| ago <= since))))
     }
 
     /// PUT of `len` bytes of `src` at `path`, with the modification time `modified` for a server
@@ -954,7 +958,7 @@ mod tests {
 
     fn test_dav(port: u16) -> Dav {
         Dav {
-            agent: Agent::config_builder().http_status_as_error(false).max_redirects(0).build().into(),
+            agent: Agent::config_builder().http_status_as_error(false).max_redirects(0).allow_non_standard_methods(true).build().into(),
             origin: format!("http://127.0.0.1:{port}"),
             host: "127.0.0.1".into(),
             auth: None,
@@ -963,39 +967,55 @@ mod tests {
         }
     }
 
+    /// Cancels an upload over a file that the server says was written `written` seconds ago, each
+    /// time it's asked (the last one from then on), and returns how many times it was deleted.
+    fn deletes_after_a_cancel(written: &'static [Option<i64>]) -> usize {
+        use std::io::{BufRead, BufReader};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let deleted = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&deleted);
+        std::thread::spawn(move || {
+            let mut asked = 0;
+            for sock in listener.incoming() {
+                let mut sock = sock.unwrap();
+                let mut request = BufReader::new(sock.try_clone().unwrap());
+                let head: Vec<String> = request.by_ref().lines().map_while(std::result::Result::ok).take_while(|l| !l.is_empty()).collect();
+                let http = |ago| (chrono::Utc::now() - chrono::Duration::seconds(ago)).format("%a, %d %b %Y %H:%M:%S GMT");
+                let (status, body) = match head.first().and_then(|l| l.split(' ').next()) {
+                    Some("PROPFIND") if seen.load(Ordering::SeqCst) == 0 => {
+                        // Closing with some of the request unread would drop the answer.
+                        request.read_exact(&mut vec![0; PROPS.len()]).unwrap();
+                        let date = written[asked.min(written.len() - 1)].map(|ago| format!("<d:getlastmodified>{}</d:getlastmodified>", http(ago))).unwrap_or_default();
+                        asked += 1;
+                        ("207 Multi-Status", format!("<d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>/a.bin</d:href><d:propstat><d:prop>{date}</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"))
+                    }
+                    Some("DELETE") => {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        ("204 No Content", String::new())
+                    }
+                    _ => ("404 Not Found", String::new()),
+                };
+                let _ = write!(sock, "HTTP/1.1 {status}\r\nDate: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", http(0), body.len());
+            }
+        });
+        let data = vec![0u8; 4 << 20];
+        let stopped = test_dav(port).upload("/a.bin", &mut data.as_slice(), data.len() as u64, &mut |_| false);
+        assert_eq!(stopped, Err(CANCELLED.to_string()));
+        deleted.load(Ordering::SeqCst)
+    }
+
     /// A cancelled upload takes away what arrived of the file, and not the old one that a server
     /// keeps until the new one is whole.
     #[test]
     fn a_cancelled_upload_leaves_the_old_file() {
-        use std::io::{BufRead, BufReader};
-        for (written_ago, deletes) in [(3600, 0), (0, 1)] {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let deleted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let seen = Arc::clone(&deleted);
-            std::thread::spawn(move || {
-                for sock in listener.incoming() {
-                    let mut sock = sock.unwrap();
-                    let mut head = BufReader::new(sock.try_clone().unwrap()).lines().map_while(std::result::Result::ok).take_while(|l| !l.is_empty());
-                    let request = head.next().unwrap_or_default();
-                    head.for_each(drop);
-                    let http = |ago| (chrono::Utc::now() - chrono::Duration::seconds(ago)).format("%a, %d %b %Y %H:%M:%S GMT");
-                    let gone = seen.load(std::sync::atomic::Ordering::SeqCst) > 0;
-                    let answer = match request.split(' ').next() {
-                        Some("HEAD") if !gone => format!("200 OK\r\nDate: {}\r\nLast-Modified: {}", http(0), http(written_ago)),
-                        Some("DELETE") => {
-                            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                            "204 No Content".into()
-                        }
-                        _ => "404 Not Found".into(),
-                    };
-                    let _ = write!(sock, "HTTP/1.1 {answer}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                }
-            });
-            let data = vec![0u8; 4 << 20];
-            let stopped = test_dav(port).upload("/a.bin", &mut data.as_slice(), data.len() as u64, &mut |_| false);
-            assert_eq!(stopped, Err(CANCELLED.to_string()));
-            assert_eq!(deleted.load(std::sync::atomic::Ordering::SeqCst), deletes, "written {written_ago} s ago");
+        // Old, a leftover, a leftover that still has the old date at first, one dated ahead of
+        // the server's clock, and no date.
+        let cases: [(&[Option<i64>], usize); 5] = [(&[Some(3600)], 0), (&[Some(0)], 1), (&[Some(3600), Some(0)], 1), (&[Some(-3600)], 0), (&[None], 0)];
+        let runs = cases.map(|(written, deletes)| (written, deletes, std::thread::spawn(move || deletes_after_a_cancel(written))));
+        for (written, deletes, run) in runs {
+            assert_eq!(run.join().unwrap(), deletes, "written {written:?} s ago");
         }
     }
 
