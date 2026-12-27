@@ -277,8 +277,9 @@ fn sftp_keeps_the_old_file_until_the_new_one_arrived() {
     let count = || std::fs::read_dir(&root).unwrap().count();
 
     put("praia.txt", 0o664);
-    assert!(c.upload(&on_server("praia.txt"), &mut Breaks(false), 8, &mut |_| true).is_err());
-    assert!(c.upload(&on_server("praia.txt"), &mut &b"mar"[..], 3, &mut |_| false).is_err(), "cancelled");
+    let broke = c.upload(&on_server("praia.txt"), &mut Breaks(false), 8, &mut |_| true).unwrap_err();
+    assert!(broke.contains("connection lost"), "{broke}");
+    assert_eq!(c.upload(&on_server("praia.txt"), &mut &b"mar"[..], 3, &mut |_| false).unwrap_err(), openexplorer_remote::CANCELLED);
     assert_eq!((read("praia.txt").as_str(), count()), ("areia", 1));
     c.upload(&on_server("praia.txt"), &mut &b"mar"[..], 3, &mut |_| true).unwrap();
     assert_eq!((read("praia.txt").as_str(), count()), ("mar", 1));
@@ -287,7 +288,7 @@ fn sftp_keeps_the_old_file_until_the_new_one_arrived() {
     let long = format!("{}n", "é".repeat(127));
     put(&long, 0o644);
     assert!(c.upload(&on_server(&long), &mut Breaks(false), 8, &mut |_| true).is_err());
-    assert_eq!(read(&long), "areia");
+    assert_eq!((read(&long).as_str(), count()), ("areia", 2));
     std::fs::remove_file(root.join(&long)).unwrap();
     // A new file that fails still leaves nothing.
     assert!(c.upload(&on_server("nova.txt"), &mut Breaks(false), 8, &mut |_| true).is_err());
