@@ -360,3 +360,12 @@ SHA-256 verified identical on `big` (same & other disk). Primary local-copy gap 
   - `seq_4MiB` (64 x 64 KiB): `[463.4, 463.6, 465.2, 463.7, 462.8]` (`463.6 ms`, 8 RPCs) -> `[357.5, 356.1, 358.2, 358.7, 356.8]` (**`357.5 ms`**, 10 RPCs including 2 prefetched ahead, **-22.9%, 1.30x faster**, won 5/5 pairs).
 - **Verification**: `mbx clippy --workspace --all-targets -- -D warnings` (passed), `preview::tests` (`84 passed, 0 failed`, incl. new `remote_media_stream_prefetches_tail_and_reads_ahead_sequentially` and all existing `RemoteMediaStream` tests).
 - **Verdict**: **KEPT**.
+
+### Attempt 7.1 — Recycle chunk buffers in `relay.rs` (`PipeIn` / `PipeOut`)
+- **Hypothesis**: `PipeIn::write` called `buf.to_vec()` on every chunk, causing per-chunk heap allocation and OS page churn on high-throughput server-to-server relays and drag-out streams. Recycling `Vec<u8>` buffers from `PipeOut` back to `PipeIn` over a bounded non-blocking return channel (`try_send`, capped at `4 MiB`) eliminates steady-state allocations.
+- **Command**: 5 alternating pairs comparing `current/openexplorer-test.exe` vs `w7_1/openexplorer-test.exe` on `relay::tests::relay_pipe_cost`.
+- **Before -> After** (5 alternating pairs, median of 9 each, release, 64 MiB in 64 KiB chunks):
+  - `old`: `[6.30, 5.63, 6.02, 6.72, 11.43]` (`6.30 ms` / `10,151 MB/s`, best `2.99 ms`)
+  - `new`: `[1.56, 1.47, 1.75, 1.72, 1.44]` (**`1.56 ms`** / **`41,094 MB/s`**, best **`1.27 ms`**, **-75.2%, 4.04x faster**, won 5/5 pairs).
+- **Verification**: `mbx clippy --workspace --all-targets -- -D warnings` (passed), `relay::tests` (`4 passed, 0 failed`, incl. new `pipe_recycles_buffers_and_propagates_errors`).
+- **Verdict**: **KEPT**.

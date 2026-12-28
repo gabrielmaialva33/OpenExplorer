@@ -30,11 +30,25 @@ const DEEPEST: usize = 64;
 // ---------------------------------------------------------------------------------------------
 // A pipe between a download and an upload
 
-struct PipeIn(SyncSender<Result<Vec<u8>, String>>);
+const MAX_RECYCLED_CHUNK: usize = 4 << 20;
+
+struct PipeIn {
+    tx: SyncSender<Result<Vec<u8>, String>>,
+    free: Receiver<Vec<u8>>,
+}
+
+impl PipeIn {
+    fn send_err(&self, err: String) {
+        let _ = self.tx.send(Err(err));
+    }
+}
 
 impl Write for PipeIn {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.send(Ok(buf.to_vec())).map_err(|_| io::Error::other(t!("relay.the_transfer_stopped")))?;
+        let mut chunk = self.free.try_recv().unwrap_or_else(|_| Vec::with_capacity(buf.len()));
+        chunk.clear();
+        chunk.extend_from_slice(buf);
+        self.tx.send(Ok(chunk)).map_err(|_| io::Error::other(t!("relay.the_transfer_stopped")))?;
         Ok(buf.len())
     }
 
@@ -45,6 +59,7 @@ impl Write for PipeIn {
 
 struct PipeOut {
     rx: Receiver<Result<Vec<u8>, String>>,
+    free: SyncSender<Vec<u8>>,
     chunk: Vec<u8>,
     at: usize,
 }
@@ -52,6 +67,10 @@ struct PipeOut {
 impl Read for PipeOut {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         while self.at == self.chunk.len() {
+            if self.chunk.capacity() > 0 && self.chunk.capacity() <= MAX_RECYCLED_CHUNK {
+                let recycled = std::mem::take(&mut self.chunk);
+                let _ = self.free.try_send(recycled);
+            }
             match self.rx.recv() {
                 Ok(Ok(chunk)) => (self.chunk, self.at) = (chunk, 0),
                 // The download failed: an error, never the end of the file, so the upload
@@ -65,6 +84,12 @@ impl Read for PipeOut {
         self.at += n;
         Ok(n)
     }
+}
+
+fn pipe(cap: usize) -> (PipeIn, PipeOut) {
+    let (tx, rx) = sync_channel(cap);
+    let (free_tx, free_rx) = sync_channel(cap + 2);
+    (PipeIn { tx, free: free_rx }, PipeOut { rx, free: free_tx, chunk: Vec::new(), at: 0 })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -105,17 +130,15 @@ impl Ends<'_> {
 
 /// Downloads on `a` while uploading on `b`, through a pipe of a few chunks.
 fn stream(a: &mut dyn Conn, from: &str, b: &mut dyn Conn, to: &str, len: u64, p: &Progress) -> Result<(), String> {
-    let (tx, rx) = sync_channel(8);
+    let (mut pipe, mut out) = pipe(8);
     std::thread::scope(|scope| {
         let reading = scope.spawn(move || {
-            let mut pipe = PipeIn(tx);
             let got = a.download(from, &mut pipe, &mut |_| !p.cancelled());
             if let Err(e) = &got {
-                let _ = pipe.0.send(Err(e.clone()));
+                pipe.send_err(e.clone());
             }
             got
         });
-        let mut out = PipeOut { rx, chunk: Vec::new(), at: 0 };
         let mut last = 0;
         let sent = b.upload(to, &mut out, len, &mut |n| {
             p.reached(&mut last, n);
@@ -1252,16 +1275,14 @@ impl crate::dragout::Files for ServerFiles {
 
     fn open(&self, file: &crate::dragout::File, from: u64) -> Result<Box<dyn Read + Send>, String> {
         let crate::dragout::Fetch::Server(path) = &file.fetch else { return Err(t!("common.file_from_another_place").into()) };
-        let (tx, rx) = sync_channel(8);
+        let (mut pipe, mut r) = pipe(8);
         let (pool, server, path) = (self.pool.clone(), self.server.clone(), path.clone());
         std::thread::spawn(move || {
-            let mut pipe = PipeIn(tx);
             // The target letting go of the stream closes the pipe, which stops this.
             if let Err(e) = with(&pool, &server, |c| c.download(&path, &mut pipe, &mut |_| true)) {
-                let _ = pipe.0.send(Err(e));
+                pipe.send_err(e);
             }
         });
-        let mut r = PipeOut { rx, chunk: Vec::new(), at: 0 };
         // From a place past the start: the bytes before it are read and let go.
         io::copy(&mut (&mut r).take(from), &mut io::sink()).map_err(|e| e.to_string())?;
         Ok(Box::new(r))
@@ -1571,24 +1592,60 @@ mod tests {
     }
 
     #[test]
+    fn pipe_recycles_buffers_and_propagates_errors() {
+        // 1. Exact byte integrity across 64 x 4 KiB chunks with partial 1000-byte reads.
+        let (mut writer_end, mut reader_end) = pipe(4);
+        let chunks: Vec<Vec<u8>> = (0..64u8)
+            .map(|i| (0..4096usize).map(|j| i.wrapping_mul(31).wrapping_add(j as u8)).collect())
+            .collect();
+        let want: Vec<u8> = chunks.iter().flatten().copied().collect();
+        let writer = std::thread::spawn(move || {
+            for c in chunks {
+                writer_end.write_all(&c).unwrap();
+            }
+        });
+        let mut got = Vec::with_capacity(want.len());
+        let mut buf = [0u8; 1000];
+        loop {
+            let n = reader_end.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        writer.join().unwrap();
+        assert_eq!(got, want);
+
+        // 2. Writer error via send_err surfaces as io::Error, never silent EOF.
+        let (writer_end, mut reader_end) = pipe(2);
+        writer_end.send_err("boom".into());
+        drop(writer_end);
+        let err = reader_end.read(&mut buf).unwrap_err();
+        assert!(err.to_string().contains("boom"), "unexpected error: {err}");
+
+        // 3. Dropping PipeOut early fails PipeIn::write without blocking.
+        let (mut writer_end, reader_end) = pipe(2);
+        drop(reader_end);
+        assert!(writer_end.write_all(&[1, 2, 3]).is_err());
+    }
+
+    #[test]
     #[ignore = "benchmark"]
     fn relay_pipe_cost() {
         const TOTAL: usize = 64 << 20;
         const CHUNK: usize = 64 << 10;
         let payload = vec![0x5Au8; CHUNK];
         let run_once = || {
-            let (tx, rx) = sync_channel(16);
+            let (mut p, mut reader) = pipe(16);
             let t0 = std::time::Instant::now();
             let writer = std::thread::spawn({
                 let payload = payload.clone();
                 move || {
-                    let mut p = PipeIn(tx);
                     for _ in 0..(TOTAL / CHUNK) {
                         p.write_all(&payload).unwrap();
                     }
                 }
             });
-            let mut reader = PipeOut { rx, chunk: Vec::new(), at: 0 };
             let mut buf = vec![0u8; CHUNK];
             let mut got = 0usize;
             loop {
