@@ -148,3 +148,14 @@ SHA-256 verified identical on `big` (same & other disk). Primary local-copy gap 
 
 ## Attempt Log
 (Wave 1–8 entries will be appended below in strict Improve Lane format.)
+
+### Attempt 1.1 — Parallelize release `codegen-units` on `openexplorer` and slow dependencies
+- **Hypothesis**: Adding `codegen-units = 16` (`openexplorer`, `psychoscript`, `windows`) and `codegen-units = 8` (`rune-kit-core`, `grammers-tl-types`) in `[profile.release.package.*]` removes the single-threaded LLVM bottleneck (`openexplorer` bin = `285.2 s`, 48% of cold build) with minimal size or runtime cost under `lto = "thin"`.
+- **Command**: `mbx build --release -p openexplorer` & `mbx test --release -p openexplorer --bin openexplorer --no-run` (plus 1-file `main.rs` comment touch & restore); runtime A/B via `pwsh bench/test-ab.ps1 -Old baseline/openexplorer-test-w0.exe -New w1_1/openexplorer-test.exe -Rounds 5` and 3 alternating pairs of 4 microbenchmarks.
+- **Before → After**:
+  - 1-file release bin rebuild: `285.2 s` → `141.2 s` (**−50.5%**, 2.02× faster)
+  - 1-file release test rebuild: `374.0 s` → `148.8 s` (**−60.2%**, 2.51× faster)
+  - Release exe size: `90,192,384 B` → `91,193,856 B` (`+1,001,472 B`, **+1.11%**)
+  - `test-ab.ps1` (5 rounds): hover `1101→1118 µs` (`+1.5%`), wheel Fast `2919→2833 µs` (`−2.9%`), focus `4203→4171 µs` (`−0.8%`), tab switch `16515→16583 µs` (`+0.4%`), list progress `1587→1589 µs` (`+0.1%`), queue `1575→1490 µs` (`−5.4%`), compare_table 1st `26.2→26.3 ms` (`+0.4%`), text/pdf previews flat/slightly faster.
+  - Microbenches (3 alt pairs): `tiff_decode_cost` ~`139.5→140.3 ms`, `svg_preview_cost` ~`46.5→46.9 ms`, `thumbnails_batch_cost` ~`182→180 ms`, `sort_entries_cost (Name)` ~`109→104 ms`.
+- **Verdict**: **KEPT**. Cut release rebuild times by 50–60% with runtime within noise and only +1.11% binary size.
