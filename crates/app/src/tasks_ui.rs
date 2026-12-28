@@ -1149,7 +1149,7 @@ pub fn dialogs(s: &State, k: &Kit, window_h: Option<f32>, layer: &mut Vec<El>) {
         let cancel = Button::new(t!("common.cancel")).variant(ButtonVariant::Neutral).on_press(close).build(k).cursor(Cursor::Pointer).key("cancel").default_button();
         let go = ui::danger_button(k, "confirm", t!("common.delete"), delete_confirmed);
         let title = tr!("tasks_ui.delete_the_task_name", name);
-        ui::small_dialog(k, "task-delete", &title, t!("tasks_ui.delete_note"), &icons::M_DELETE, k.c.danger.fg, Vec::new(), el(), vec![cancel, go], 380.0, close, layer);
+        ui::small_alert_dialog(k, "task-delete", &title, t!("tasks_ui.delete_note"), &icons::M_DELETE, k.c.danger.fg, Vec::new(), el(), vec![cancel, go], 380.0, close, layer);
     }
 }
 

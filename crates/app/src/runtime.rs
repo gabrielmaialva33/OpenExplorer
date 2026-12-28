@@ -970,6 +970,11 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if let Some(actions::Dialog::Options(opt)) = &mut s.dialog {
         changed |= opt.log_copy.poll(now);
     }
+    if !s.dialog_in_picker
+        && let Some(actions::Dialog::Share(sh)) = &mut s.dialog
+    {
+        changed |= sh.link_copy.poll(now);
+    }
     // Smooth Ctrl+wheel / pinch zoom, keyboard selection glide, and sort row reorder animations.
     let mut anim_wake = false;
     for p in 0..MAX_PANES {

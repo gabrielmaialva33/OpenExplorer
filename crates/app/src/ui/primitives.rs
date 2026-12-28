@@ -4,26 +4,25 @@ use super::*;
 /// runs from top to bottom. It closes as the kit's do (Esc, a press outside), through `close`;
 /// `label` names it for screen readers. Keyed `{key}-dialog`.
 pub(crate) fn bare_modal(k: &Kit, key: &str, label: &str, width: f32, body: El, close: impl Fn(&mut State) + Clone + 'static, layer: &mut Vec<El>) {
-    let panel = col()
-        .key(format!("{key}-dialog"))
-        .role("dialog")
-        .label(label.to_string())
-        .w_full()
-        .max_w(width)
-        .shrink()
-        .min_h(0.0)
-        .radius(k.radius.md)
-        .clip_rounded(k.radius.md)
-        .fill(k.c.layer_01)
-        // A faint edge, so a dark dialog stands clear of the dark window under it.
-        .border(1.0, k.alpha(k.c.text_base, if k.dark { 0.14 } else { 0.06 }))
-        // Inside the edge, so the body's own fill doesn't paint over it.
-        .padding(1.0)
-        .child(body)
-        .token_motion(k.motion.overlay);
-    let panel = k.elevate(panel, &k.elevation.overlay).modal(true, close);
-    layer.push(el().key(format!("{key}-scrim")).absolute(0.0, 0.0).w_full().h_full().fill(k.c.scrim).token_motion(k.motion.overlay).a11y_hidden());
-    layer.push(col().key(format!("{key}-layer")).absolute(0.0, 0.0).w_full().h_full().padding(16.0).center().child(panel));
+    modal_shell(k, key, label, width, false, body, close, layer);
+}
+
+/// Alert variant of [`bare_modal`] (`role="alertdialog"`, outside clicks ignored so urgent
+/// confirmations cannot be dismissed accidentally).
+pub(crate) fn alert_modal(k: &Kit, key: &str, label: &str, width: f32, body: El, close: impl Fn(&mut State) + Clone + 'static, layer: &mut Vec<El>) {
+    modal_shell(k, key, label, width, true, body, close, layer);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn modal_shell(k: &Kit, key: &str, label: &str, width: f32, alert: bool, body: El, close: impl Fn(&mut State) + Clone + 'static, layer: &mut Vec<El>) {
+    let d = if alert { rune_kit::Dialog::alert(key, label) } else { rune_kit::Dialog::new(key, label) };
+    d.open(true)
+        .header(false)
+        .fit()
+        .width(width)
+        .on_close(close)
+        .child(body.radius(k.radius.md).clip_rounded(k.radius.md))
+        .build(k, layer);
 }
 
 /// A dialog's title, in the size Opções' pages use under theirs.
@@ -82,6 +81,14 @@ pub(crate) fn dialog_foot(lead: El, buttons: Vec<El>, k: &Kit) -> El {
 pub(crate) fn page_dialog(k: &Kit, key: &str, label: &str, width: f32, head: El, content: El, foot: El, close: impl Fn(&mut State) + Clone + 'static, layer: &mut Vec<El>) {
     let body = opt_page_fill(k, col().key("content").w_full().min_h(0.0).shrink()).child(head).child(content).child(foot);
     bare_modal(k, key, label, width, body, close, layer);
+}
+
+/// Alert variant of [`page_dialog`] (`role="alertdialog"`, outside clicks ignored) with the
+/// tinted footer band from `opt_nav_fill`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn alert_page_dialog(k: &Kit, key: &str, label: &str, width: f32, head: El, content: El, foot: El, close: impl Fn(&mut State) + Clone + 'static, layer: &mut Vec<El>) {
+    let body = opt_page_fill(k, col().key("content").w_full().min_h(0.0).shrink()).child(head).child(content).child(foot.fill(opt_nav_fill(k)));
+    alert_modal(k, key, label, width, body, close, layer);
 }
 
 /// A red button for what can't be undone: Excluir permanentemente, Esvaziar lixeira.

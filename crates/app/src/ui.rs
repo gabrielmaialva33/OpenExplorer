@@ -44,7 +44,7 @@ pub use primitives::thousands;
 
 pub(crate) use accounts_hub::{HubQuota, HubCard, drive_quota, server_quota, hub_cards};
 pub(crate) use chrome::resize;
-pub(crate) use dialogs::{small_dialog, dialog};
+pub(crate) use dialogs::{small_alert_dialog, small_dialog, dialog};
 #[cfg(all(test, windows))]
 pub(crate) use dialogs::name_limit;
 pub(crate) use list::{grip, bar_style, list_key, HEADER_H};
@@ -55,7 +55,7 @@ pub(crate) use options::fold;
 #[cfg(test)]
 pub(crate) use options::{ctx_preview_file, ctx_preview_empty, found_tabs, mini_rows_normalized};
 pub(crate) use pane::{pane, window_edges, fit_view, listed_name, address_key, search_key};
-pub(crate) use primitives::{bare_modal, dialog_title, dialog_close_button, dialog_head, dialog_foot, page_dialog, danger_button, danger_button_tx, dialog_body_height, opt_nav_item, opt_nav_row, opt_nav_fill, opt_page_fill, opt_page_color, opt_line, opt_card, opt_surface, opt_divider, opt_words, opt_row_title, opt_group, opt_page, opt_page_about, opt_control_row, acct_line, account_tip, acct_group, acct_lock, eye_toggle, warn_strip, acct_note, acct_connected, acct_ready, opt_switch_row, opt_switch, OptChoice, Dropdown, Tone, tone, count_chip, tone_dot, popup_surface, popup_fill, shell_icon, entry_icon, whole_size};
+pub(crate) use primitives::{alert_page_dialog, bare_modal, dialog_title, dialog_close_button, dialog_head, dialog_foot, page_dialog, danger_button, danger_button_tx, dialog_body_height, opt_nav_item, opt_nav_row, opt_nav_fill, opt_page_fill, opt_page_color, opt_line, opt_card, opt_surface, opt_divider, opt_words, opt_row_title, opt_group, opt_page, opt_page_about, opt_control_row, acct_line, account_tip, acct_group, acct_lock, eye_toggle, warn_strip, acct_note, acct_connected, acct_ready, opt_switch_row, opt_switch, OptChoice, Dropdown, Tone, tone, count_chip, tone_dot, popup_surface, popup_fill, shell_icon, entry_icon, whole_size};
 pub(crate) use tree::{selection_fill, capacity_bar, tree_meter, tree_key, tree_shown_w};
 
 use accounts_hub::accounts_hub;
@@ -92,6 +92,12 @@ pub(crate) fn kit(dark: bool) -> Kit {
     k.c.submit_highlight = k.alpha(Color::WHITE, 0.14);
     k.c.submit_fg = Color::WHITE;
     k.c.submit_icon = Color::WHITE;
+    k.metrics.dialog = Some(rune_kit::DialogMetrics {
+        border_width: 1.0,
+        border_color: Some(k.alpha(k.c.text_base, if dark { 0.14 } else { 0.06 })),
+        fill: Some(opt_page_color(&k)),
+        ..rune_kit::DialogMetrics::kit(&k)
+    });
     k
 }
 

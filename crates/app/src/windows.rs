@@ -879,7 +879,7 @@ fn setup_account_window(_: &mut State, waker: Waker) {
     *ACCOUNT_WAKER.lock().unwrap_or_else(|e| e.into_inner()) = Some(waker);
 }
 
-fn poll_account_window(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+pub(crate) fn poll_account_window(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.is_placeholder {
         return false;
     }
@@ -890,8 +890,11 @@ fn poll_account_window(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.account_titled = Some(editing);
         tx.set_title(ui::account_window_title(editing));
     }
-    let tipped = s.account_form.as_mut().is_some_and(|f| tips::poll(&mut f.tip, now, tx));
-    std::mem::take(&mut s.account_dirty) || tipped
+    let form_tick = s
+        .account_form
+        .as_mut()
+        .is_some_and(|f| tips::poll(&mut f.tip, now, tx) | f.cert_copy.poll(now));
+    std::mem::take(&mut s.account_dirty) || form_tick
 }
 
 pub(crate) fn account_window_key(s: &mut State, ev: &KeyEvent, _: &mut Tx) -> bool {
@@ -1103,6 +1106,11 @@ pub(crate) fn poll_picker_window(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= notice_changed;
     s.notices.schedule_wake(notice_now, tx);
     changed |= bring_into_view(s, PICKER_PANE, tx);
+    if s.dialog_in_picker
+        && let Some(actions::Dialog::Share(sh)) = &mut s.dialog
+    {
+        changed |= sh.link_copy.poll(now);
+    }
     if s.lasso.as_ref().is_some_and(|l| l.pane == PICKER_PANE) {
         changed |= lasso::step(s, now, tx);
     }

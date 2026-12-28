@@ -19,7 +19,7 @@ pub(super) fn quit_question(s: &State, k: &Kit, layer: &mut Vec<El>) {
     };
     let keep = Button::new(t!("ui.keep_transferring")).variant(ButtonVariant::Neutral).on_press(actions::keep_running).build(k).default_button().cursor(Cursor::Pointer);
     let go = danger_button_tx(k, "quit-anyway", t!("ui.close_anyway"), actions::quit_anyway);
-    small_dialog(k, "quit", t!("ui.close_open_explorer"), &note, &icons::DOWNLOAD, k.c.warning.fg, Vec::new(), el(), vec![keep, go], 420.0, actions::keep_running, layer);
+    small_alert_dialog(k, "quit", t!("ui.close_open_explorer"), &note, &icons::DOWNLOAD, k.c.warning.fg, Vec::new(), el(), vec![keep, go], 420.0, actions::keep_running, layer);
 }
 
 /// Confirmation dialog for `@openexplorer.move(paths, to)`, showing the destination folder,
@@ -100,7 +100,7 @@ fn plugin_move_dialog(k: &Kit, prompt: &crate::plugins::MovePrompt, layer: &mut 
         .default_button()
         .cursor(Cursor::Pointer)
         .key("plugin-move-confirm");
-    small_dialog(
+    small_alert_dialog(
         k,
         "plugin-move",
         &title,
@@ -116,10 +116,23 @@ fn plugin_move_dialog(k: &Kit, prompt: &crate::plugins::MovePrompt, layer: &mut 
     );
 }
 
-/// A small dialog in the app's look: a round badge (`glyph` on a tint of `ink`) by the title
-/// and its note, `extra` under them, `lead` at the bottom left and `buttons` at the bottom right.
+/// A small dialog in the app's look backed by [`rune_kit::Dialog`]: a round badge (`glyph` on a
+/// tint of `ink`) by the title and its note, `extra` under them, and a tinted footer band with
+/// `lead` at the bottom left and `buttons` at the bottom right.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn small_dialog(k: &Kit, key: &str, title: &str, note: &str, glyph: &'static Icon, ink: Color, extra: Vec<El>, lead: El, buttons: Vec<El>, width: f32, on_close: impl Fn(&mut State) + Clone + 'static, layer: &mut Vec<El>) {
+    small_dialog_inner(k, key, title, note, glyph, ink, extra, lead, buttons, width, false, on_close, layer);
+}
+
+/// Alert variant of [`small_dialog`] backed by [`rune_kit::Dialog::alert`] (`role="alertdialog"`,
+/// outside clicks ignored so urgent confirmations require an explicit button or Escape).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn small_alert_dialog(k: &Kit, key: &str, title: &str, note: &str, glyph: &'static Icon, ink: Color, extra: Vec<El>, lead: El, buttons: Vec<El>, width: f32, on_close: impl Fn(&mut State) + Clone + 'static, layer: &mut Vec<El>) {
+    small_dialog_inner(k, key, title, note, glyph, ink, extra, lead, buttons, width, true, on_close, layer);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn small_dialog_inner(k: &Kit, key: &str, title: &str, note: &str, glyph: &'static Icon, ink: Color, extra: Vec<El>, lead: El, buttons: Vec<El>, width: f32, alert: bool, on_close: impl Fn(&mut State) + Clone + 'static, layer: &mut Vec<El>) {
     let badge = row()
         .size(28.0, 28.0)
         .center()
@@ -130,16 +143,32 @@ pub(crate) fn small_dialog(k: &Kit, key: &str, title: &str, note: &str, glyph: &
     if !note.is_empty() {
         words = words.child(text(note.to_string()).font(k.ty.text_xsmall).color(k.c.text_muted).wrap().w_full().min_w(0.0));
     }
-    let content = col()
+    let body = col()
+        .key("content")
         .w_full()
         .px(18.0)
         .pt(18.0)
         .pb(16.0)
         .gap(12.0)
         .child(row().w_full().gap(12.0).child(badge).child(words))
-        .children(extra)
-        .child(row().key("actions").w_full().pt(4.0).gap(8.0).center_y().child(row().grow(1.0).w(0.0).min_w(0.0).child(lead)).children(buttons));
-    bare_modal(k, key, title, width, opt_page_fill(k, col().key("content").w_full()).child(content), on_close, layer);
+        .children(extra);
+    let foot = row()
+        .key("actions")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(row().grow(1.0).w(0.0).min_w(0.0).child(lead))
+        .children(buttons);
+    let d = if alert { rune_kit::Dialog::alert(key, title) } else { rune_kit::Dialog::new(key, title) };
+    d.open(true)
+        .header(false)
+        .fit()
+        .width(width)
+        .on_close(on_close)
+        .child(body)
+        .footer(foot)
+        .footer_fill(opt_nav_fill(k))
+        .build(k, layer);
 }
 
 /// Excluir, Excluir permanentemente, Esvaziar lixeira: a red trash by the title and what will
@@ -150,7 +179,7 @@ fn confirm_delete(k: &Kit, key: &str, title: &str, note: &str, items: Option<El>
     let cancel = Button::new(t!("common.cancel")).variant(ButtonVariant::Neutral).on_press(close).build(k).cursor(Cursor::Pointer).key("cancel");
     let go = danger_button(k, "confirm", act, on_act);
     let (cancel, go) = if enter_acts { (cancel, go.default_button()) } else { (cancel.default_button(), go) };
-    small_dialog(k, key, title, note, &icons::M_DELETE, k.c.danger.fg, items.into_iter().collect(), el(), vec![cancel, go], 380.0, close, layer);
+    small_alert_dialog(k, key, title, note, &icons::M_DELETE, k.c.danger.fg, items.into_iter().collect(), el(), vec![cancel, go], 380.0, close, layer);
 }
 
 /// `window`: the window's width and height once known. `backdrop`: Windows shows Mica behind
@@ -199,7 +228,7 @@ pub(crate) fn dialog(s: &State, k: &Kit, window: Option<[f32; 2]>, backdrop: boo
             }
             let cancel = Button::new(t!("common.cancel")).variant(ButtonVariant::Neutral).on_press(close).build(k).cursor(Cursor::Pointer).key("cancel");
             let go = danger_button(k, "confirm", t!("ui.remove_account"), actions::confirm_remove_account).default_button();
-            small_dialog(k, "remove-account", &title, &note, &icons::TAB_ACCOUNTS, k.c.icon_muted, Vec::new(), el(), vec![cancel, go], 400.0, close, layer);
+            small_alert_dialog(k, "remove-account", &title, &note, &icons::TAB_ACCOUNTS, k.c.icon_muted, Vec::new(), el(), vec![cancel, go], 400.0, close, layer);
         }
         Dialog::NewFolder { error, loc, pane, .. } | Dialog::NewFile { error, loc, pane, .. } | Dialog::Rename { error, loc, pane, .. } => {
             let target_pane = *pane;
@@ -579,7 +608,7 @@ fn conflict_dialog(k: &Kit, prompt: &conflict::Prompt, layer: &mut Vec<El>) {
             .key("conflict-cancel"),
     );
     let foot = dialog_foot(lead_el, buttons, k);
-    page_dialog(k, "conflict", modal_title, 540.0, dialog_head(k, modal_title, cancel), content, foot, cancel, layer);
+    alert_page_dialog(k, "conflict", modal_title, 540.0, dialog_head(k, modal_title, cancel), content, foot, cancel, layer);
 }
 
 fn render_delete_dialog(s: &State, k: &Kit, groups: &[(Location, Vec<crate::model::Entry>)], layer: &mut Vec<El>) {

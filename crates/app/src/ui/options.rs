@@ -144,11 +144,12 @@ fn set_options_tab(s: &mut State, tab: crate::settings::OptionsTab) {
 /// 1920 × 1080 window), never under 840 × 608 points unless the window is smaller than that.
 /// The dialog doesn't scroll as a whole, so its height never passes the window's, keeping the
 /// footer's Concluído in view; [`bare_modal`] narrows it the same way. `window` is the window's
-/// size once known; the layer around the dialog pads 16 points and the dialog's edge 1. It has
+/// size once known; the layer around the dialog pads 16 points (the `rune_kit::Dialog` border is
+/// paint-only). It has
 /// no header: its sections' panel runs from top to bottom, as in the reference.
 fn options_size(window: Option<[f32; 2]>) -> [f32; 2] {
     let Some([w, h]) = window else { return [840.0, 608.0] };
-    [(w * 0.62).max(840.0), (h * 0.8).max(608.0).min(h - 2.0 * 16.0 - 2.0).max(240.0)]
+    [(w * 0.62).max(840.0), (h * 0.8).max(608.0).min(h - 2.0 * 16.0).max(240.0)]
 }
 
 

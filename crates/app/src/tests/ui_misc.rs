@@ -576,14 +576,14 @@ fn options_grow_with_the_window() {
             rt.frame(1.0 / 60.0);
         }
         let d = rt.presented("options-dialog").expect("Opções").0;
-        // The dialog's edge pads its body by a point on each side; the layer around it pads 16.
-        let want_h = (want_h + 2.0).min(h - 32.0);
+        // rune_kit::Dialog's border is paint-only; the layer around it pads 16 on each side.
+        let want_h = want_h.min(h - 32.0);
         assert!((d[2] - want_w).abs() < 1.0, "{w}×{h}: Opções {d:?} is {want_w} wide");
         assert!((d[3] - want_h).abs() < 1.0, "{w}×{h}: Opções {d:?} is {want_h} tall");
         assert!(d[0] >= 0.0 && d[1] >= 0.0 && d[0] + d[2] <= w && d[1] + d[3] <= h, "{w}×{h}: Opções {d:?} inside the window");
         // Concluído's footer whole, inside the dialog's edge.
         let f = rt.presented("opt-footer").expect("the footer").0;
-        assert!(f[1] + f[3] <= d[1] + d[3] - 1.0 + 0.01, "{w}×{h}: the footer {f:?} inside Opções {d:?}");
+        assert!(f[1] + f[3] <= d[1] + d[3] + 0.01, "{w}×{h}: the footer {f:?} inside Opções {d:?}");
     }
 }
 
@@ -1698,4 +1698,179 @@ fn toast_stack_picker_clock_and_close_preserve_main_deadlines() {
     assert!(s.notices.is_paused(), "pause held by main must survive picker close");
     s.notices.set_hovered(runtime::NoticeWindow::Main, false, 60.8, &mut tx);
     assert!(!s.notices.is_paused(), "releasing main must resume pause");
+}
+
+#[test]
+fn alert_dialogs_use_alertdialog_role_and_ignore_outside_click() {
+    // 1. Purge (small_alert_dialog) uses role="alertdialog" and ignores outside clicks.
+    let mut s = init();
+    s.dialog = Some(actions::Dialog::Purge {
+        loc: Location::Local(std::path::PathBuf::from(".")),
+        items: vec![Entry {
+            id: "a".into(),
+            name: "arquivo.txt".into(),
+            is_dir: false,
+            size: Some(12),
+            modified: None,
+            target: None,
+            mime: None,
+            md5: None,
+            starred: false,
+            drive_origin: None,
+        }],
+    });
+    let mut rt = rune::Runtime::new(s, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    let purge_el = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some("purge-dialog"))
+        .expect("purge-dialog mounted");
+    assert_eq!(purge_el.role, "alertdialog");
+    press_at(&mut rt, 10.0, 10.0);
+    assert!(rt.state.dialog.is_some(), "outside click must NOT dismiss Purge alertdialog");
+    let [cx, cy, cw, ch] = rt.presented("cancel").expect("cancel button").0;
+    press_at(&mut rt, cx + cw * 0.5, cy + ch * 0.5);
+    assert!(rt.state.dialog.is_none(), "Cancel must close Purge alertdialog");
+
+    // 2. Conflict (alert_page_dialog) uses role="alertdialog" and ignores outside clicks.
+    let mut s2 = init();
+    clash_scene(&mut s2, true);
+    let mut rt2 = rune::Runtime::new(s2, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+    for _ in 0..3 {
+        rt2.frame(1.0 / 60.0);
+    }
+    let conflict_el = rt2
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some("conflict-dialog"))
+        .expect("conflict-dialog mounted");
+    assert_eq!(conflict_el.role, "alertdialog");
+    press_at(&mut rt2, 10.0, 10.0);
+    assert!(rt2.state.dialog.is_some(), "outside click must NOT dismiss Conflict alertdialog");
+    let [kx, ky, kw, kh] = rt2.presented("conflict-cancel").expect("conflict-cancel").0;
+    press_at(&mut rt2, kx + kw * 0.5, ky + kh * 0.5);
+    assert!(rt2.state.dialog.is_none(), "Cancel must close Conflict alertdialog");
+
+    // 3. Non-alert Rename (small_dialog) keeps role="dialog" and DOES close on outside click.
+    let mut s3 = init();
+    s3.dialog = Some(actions::Dialog::Rename {
+        pane: 0,
+        loc: Location::Local(std::path::PathBuf::from(".")),
+        item: Entry {
+            id: "a".into(),
+            name: "arquivo.txt".into(),
+            is_dir: false,
+            size: Some(12),
+            modified: None,
+            target: None,
+            mime: None,
+            md5: None,
+            starred: false,
+            drive_origin: None,
+        },
+        error: None,
+    });
+    let mut rt3 = rune::Runtime::new(s3, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+    for _ in 0..3 {
+        rt3.frame(1.0 / 60.0);
+    }
+    let name_el = rt3
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some("name-dialog"))
+        .expect("name-dialog mounted");
+    assert_eq!(name_el.role, "dialog");
+    press_at(&mut rt3, 10.0, 10.0);
+    assert!(rt3.state.dialog.is_none(), "outside click should still dismiss non-alert Rename dialog");
+}
+
+#[test]
+fn share_dialog_copy_link_uses_copy_button_with_clipboard_ack() {
+    let mut s = init();
+    share_scene(&mut s);
+    let mut rt = rune::Runtime::new(s, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+    let clip = rune::clipboard::memory();
+    rt.use_clipboard(&clip);
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    let [bx, by, bw, bh] = rt.presented("copy-link").expect("copy-link CopyButton").0;
+    press_at(&mut rt, bx + bw * 0.5, by + bh * 0.5);
+    rt.frame(0.0);
+    let expected = "https://drive.google.com/file/d/x/view";
+    assert_eq!(clip.content().map(|c| c.text().to_owned()).as_deref(), Some(expected));
+    assert_eq!(rt.state.last_copied.as_deref(), Some(expected));
+    assert_eq!(rt.state.status, t!("sharing.link_copied"));
+    assert!(
+        matches!(&rt.state.dialog, Some(actions::Dialog::Share(sh)) if sh.link_copy.is_copied()),
+        "tx.copy_then Ok(()) callback should mark Share copy-link button as copied"
+    );
+    rt.update(|s, tx| {
+        let now = s.now + rune_kit::CopyButton::DEFAULT_DURATION + 0.5;
+        assert!(runtime::poll(s, now, tx), "runtime::poll should expire Share link_copy");
+        assert!(matches!(&s.dialog, Some(actions::Dialog::Share(sh)) if !sh.link_copy.is_copied()));
+    });
+
+    // When Share is hosted inside the picker window, runtime::poll must not consume its expiry;
+    // poll_picker_window owns it on the picker's clock.
+    press_at(&mut rt, bx + bw * 0.5, by + bh * 0.5);
+    rt.frame(0.0);
+    assert!(matches!(&rt.state.dialog, Some(actions::Dialog::Share(sh)) if sh.link_copy.is_copied()));
+    rt.state.dialog_in_picker = true;
+    rt.update(|s, tx| {
+        let now = s.now + rune_kit::CopyButton::DEFAULT_DURATION + 0.5;
+        let _ = runtime::poll(s, now, tx);
+        assert!(
+            matches!(&s.dialog, Some(actions::Dialog::Share(sh)) if sh.link_copy.is_copied()),
+            "runtime::poll must leave picker-hosted Share link_copy to poll_picker_window"
+        );
+        assert!(
+            windows::poll_picker_window(s, now, tx),
+            "poll_picker_window should expire picker-hosted Share link_copy"
+        );
+        assert!(matches!(&s.dialog, Some(actions::Dialog::Share(sh)) if !sh.link_copy.is_copied()));
+    });
+}
+
+#[test]
+fn account_cert_copy_button_copies_fingerprint_and_expires() {
+    let fp = "75:25:66:B8:60:50:B3:6B:5E:1A:58:FE:38:DE:1A:DB:F5:D6:86:41:DC:8C:9F:50:75:A6:E5:33:69:5A:A6:36";
+    let mut s = init();
+    let mut f = servers::Form::for_provider(servers::Provider::WebDav);
+    f.protocol = openexplorer_remote::Protocol::Davs;
+    f.host = rune::TextEdit::new("nas.local");
+    f.user = rune::TextEdit::new("ana");
+    f.untrusted = Some(openexplorer_remote::Rejected {
+        fingerprint: fp.into(),
+        why: "certificado próprio".into(),
+    });
+    s.open_account_form(f);
+
+    let mut rt = rune::Runtime::new(s, ui::account_window_view, (980.0, 900.0), rune::Env::new(false, 1.0));
+    let clip = rune::clipboard::memory();
+    rt.use_clipboard(&clip);
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.presented("untrusted").is_some(), "untrusted Callout should mount");
+    let [cx, cy, cw, ch] = rt.presented("cert-copy").expect("cert-copy CopyButton").0;
+    press_at(&mut rt, cx + cw * 0.5, cy + ch * 0.5);
+    rt.frame(0.0);
+    assert_eq!(clip.content().map(|c| c.text().to_owned()).as_deref(), Some(fp));
+    assert_eq!(rt.state.last_copied.as_deref(), Some(fp));
+    assert!(
+        rt.state.account_form.as_ref().is_some_and(|f| f.cert_copy.is_copied()),
+        "tx.copy_then Ok(()) callback should mark cert-copy button as copied"
+    );
+    rt.update(|s, tx| {
+        let now = s.now + rune_kit::CopyButton::DEFAULT_DURATION + 0.5;
+        assert!(
+            windows::poll_account_window(s, now, tx),
+            "poll_account_window should expire cert_copy"
+        );
+        assert!(s.account_form.as_ref().is_some_and(|f| !f.cert_copy.is_copied()));
+    });
 }
