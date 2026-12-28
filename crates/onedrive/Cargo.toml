@@ -8,9 +8,9 @@ license.workspace = true
 # Graph SDK (nor MSAL) for Rust; see the crate docs in `src/lib.rs`. Every version here is one
 # Cargo.lock already had, so the build stays offline-friendly.
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-getrandom = "0.3"
+getrandom = "0.4"
 # Refresh tokens and the cache key live in the OS credential store: Credential Manager on
 # Windows. Never on disk in the clear.
 keyring = { version = "3", features = ["windows-native", "apple-native", "linux-native"] }

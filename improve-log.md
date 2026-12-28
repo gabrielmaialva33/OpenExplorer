@@ -159,3 +159,15 @@ SHA-256 verified identical on `big` (same & other disk). Primary local-copy gap 
   - `test-ab.ps1` (5 rounds): hover `1101→1118 µs` (`+1.5%`), wheel Fast `2919→2833 µs` (`−2.9%`), focus `4203→4171 µs` (`−0.8%`), tab switch `16515→16583 µs` (`+0.4%`), list progress `1587→1589 µs` (`+0.1%`), queue `1575→1490 µs` (`−5.4%`), compare_table 1st `26.2→26.3 ms` (`+0.4%`), text/pdf previews flat/slightly faster.
   - Microbenches (3 alt pairs): `tiff_decode_cost` ~`139.5→140.3 ms`, `svg_preview_cost` ~`46.5→46.9 ms`, `thumbnails_batch_cost` ~`182→180 ms`, `sort_entries_cost (Name)` ~`109→104 ms`.
 - **Verdict**: **KEPT**. Cut release rebuild times by 50–60% with runtime within noise and only +1.11% binary size.
+
+### Attempt 1.2 — Deduplicate workspace crypto and encoding crates (`base64`, `getrandom`, `md-5`, `sha1`, `sha2`)
+- **Hypothesis**: Updating our workspace `Cargo.toml` manifests to match versions already in `Cargo.lock` (`base64 0.23`, `getrandom 0.4`, `md-5 0.11`, `sha1 0.11`, `sha2 0.11`) eliminates duplicate crate builds, reduces lockfile size, and shrinks the release binary.
+- **Command**: `mbx clippy --workspace --all-targets -- -D warnings && mbx test --workspace && mbx build --release -p openexplorer`
+- **Before → After**:
+  - `Cargo.lock` packages: `636` → `631` (`-5`)
+  - Eliminated duplicates: `base64 0.22.1`, `block-buffer 0.10.4`, `cpufeatures 0.2.17`, `crypto-common 0.1.7`, `digest 0.10.7`, `generic-array 0.14.7`, `getrandom 0.3.4`, `md-5 0.10.6`, `sha1 0.10.7`, `sha2 0.10.9`, `skrifa 0.44.0`, `windows-sys 0.59.0`, `windows-targets 0.52.6`, `windows_x86_64_msvc 0.52.6`, `zerocopy 0.7.35`, `zerocopy-derive 0.7.35`
+  - Release exe size: `91,193,856 B` → `91,125,760 B` (`−68,096 B`, **−0.07%**)
+  - Release build time (after dep update): `162.03 s`
+  - Rune pin: single commit `d9b1726dee640a7468fb1bc678c6d8ba3331fc0b`
+  - `THIRD-PARTY-NOTICES.txt`: refreshed (`615` packages, `368,250 B`), licenses test & full workspace tests passed (`exit 0`).
+- **Verdict**: **KEPT**. Zero code changes needed, removes duplicate crypto/encoding/Windows-sys graphs, and slightly shrinks the binary.

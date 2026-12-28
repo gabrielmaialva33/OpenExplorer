@@ -11,8 +11,8 @@ license.workspace = true
 fake = []
 
 [dependencies]
-base64 = "0.22"
-getrandom = "0.3"
+base64 = "0.23"
+getrandom = "0.4"
 # Refresh tokens live in the OS credential store: Credential Manager on Windows.
 keyring = { version = "3", features = ["windows-native", "apple-native", "linux-native"] }
 openexplorer-cloud = { path = "../cloud" }
