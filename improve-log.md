@@ -382,3 +382,18 @@ SHA-256 verified identical on `big` (same & other disk). Primary local-copy gap 
     - `40 files of 16 MB`: warm `1t` `0.83 -> 0.21 s` (**-74.7%, 3.95x faster**), `2t` `0.43 -> 0.13 s` (**-69.8%, 3.31x faster**), `4t` (default) `0.23/0.24 -> 0.10/0.09 s` (**-56.5% / -62.5%, 2.3-2.7x faster**), `8t` `0.15 -> 0.08 s` (**-46.7%, 1.88x faster**), won 3/3 pairs on every warm concurrency. (Cold 1st `1t` was `1.26 -> 1.67 s`, OS cache noise.)
 - **Verification**: `mbx clippy --workspace --all-targets -- -D warnings` (passed), `sync::tests` (`49 passed, 0 failed` incl. new `same_bytes_handles_short_exact_chunk_and_tail_differences` and `local_copy_item_cancels_immediately_without_polling`), `ops::tests` (`40 passed, 0 failed`).
 - **Verdict**: **KEPT**.
+
+### Attempt 7.3 — Zero-allocation XML tag matching in WebDAV `parse_multistatus` (`crates/remote/src/dav.rs`)
+- **Hypothesis**: `parse_multistatus` allocated a lowercased `String` on every XML start and end tag (`~12–16` heap allocations per WebDAV entry) and replaced `text` via `std::mem::take` instead of reusing its buffer. Matching `e.local_name().as_ref()` directly with `eq_ignore_ascii_case(b"...")` and calling `text.clear()` eliminates tag allocations and reuses the text buffer across entries.
+- **Command**: 5 alternating pairs comparing `w7_3/remote-test-old.exe` vs `w7_3/remote-test-new.exe` on `dav::tests::parse_multistatus_cost` (`cargo test --release -p openexplorer-remote --lib -- --ignored --exact --nocapture dav::tests::parse_multistatus_cost`).
+- **Before -> After** (5 alternating pairs, median of 9 each, release, 10,000 entries / 2,666 KB XML):
+  - `old`: `[10.77, 10.23, 10.64, 10.70, 10.81]` (`10.70 ms`, best `9.84 ms`)
+  - `new`: `[6.20, 5.60, 5.90, 6.15, 5.90]` (**`5.90 ms`**, best **`5.44 ms`**, **-44.9%, 1.81x faster**, won 5/5 pairs).
+- **Verification**: `mbx clippy --workspace --all-targets -- -D warnings` (passed), `mbx test -p openexplorer-remote` (`49 passed, 0 failed`).
+- **Verdict**: **KEPT**.
+
+### Wave 7 Audit Notes (Already Implemented / Verified)
+- **SFTP (`crates/remote/src/sftp.rs`)**: Uses `russh-sftp 3.0.1` high-level `File`, which already pipelines `max_concurrent_reads = 16` and `max_concurrent_writes = 16` in flight (`ReadState::request` and `AsyncWrite::poll_write`).
+- **Cloud Providers (`gdrive`, `onedrive`, `dropbox`, `mega`, `b2`, `seafile`, `telegram`, `dav`)**: Verified all HTTP providers reuse persistent `ureq::Agent` instances (`Agent::config_builder()`), and already adopt the `cloud-provider` performance patterns (`openexplorer_cloud::segmented` take-over engine on Drive/DAV/Seafile/B2/OneDrive, `uploadType=multipart` small-file upload on Drive, `upload_many` batch upload on Dropbox, and `read_ahead` `$batch` listing on OneDrive). No real cloud accounts accessed.
+- **Local Copy (`crates/app/src/ops/copy.rs`)**: Already beats `robocopy /MT:16` on 7 of 8 benchmark sets (`small`, `tree`, `uneven`, `flat`, `big` other disk, `merge`, `deep`) and uses `CopyFile2` / `FICLONE` / `copy_file_range` / `copyfile(COPYFILE_CLONE)`. Attempt 7.2 exposed `copy_file_to_stoppable` so Sync reuses the same fast path directly.
+- **CI (Waves 5-6, `618c8cf`)**: Run `52404154256` passed `linux-x64` (`3m31s`); `macos-arm64` hit a wall-clock assertion flake in the new Attempt 6.1 test (fixed deterministically in `4a1469e`); `windows-x64` hit a pre-existing race flake in `compare::tests::image_decode_scales_over_8192_and_clamps_swipe_split` (`apply_images` calls `tick()` internally before the test's `assert!(modal.tick())`).
