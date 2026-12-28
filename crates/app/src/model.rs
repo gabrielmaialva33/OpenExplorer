@@ -521,6 +521,10 @@ fn by_column(col: SortCol, a: &Entry, b: &Entry) -> Ordering {
 /// Sorts `entries` for `loc` by `sort` (folders first, then column, ties by natural name).
 pub fn sort_entries(loc: &Location, sort: (SortCol, bool), entries: &mut Vec<Entry>) {
     let (col, asc) = sort;
+    #[cfg(windows)]
+    if entries.len() >= 128 && sort_entries_win(loc, col, asc, entries) {
+        return;
+    }
     if col == SortCol::Name && *loc == Location::Computer {
         // The disks by letter, as Explorer has them: "AltMount (\\server) (X:)" after
         // "Disco Local (W:)".
@@ -534,6 +538,233 @@ pub fn sort_entries(loc: &Location, sort: (SortCol, bool), entries: &mut Vec<Ent
     } else {
         entries.sort_by(|a, b| order(asc, a, b, by_column(col, a, b)));
     }
+}
+
+/// Applies permutation `perm` (where `entries[perm[i]]` moves to position `i`) in place.
+#[cfg(windows)]
+fn apply_permutation<T>(entries: &mut [T], perm: &[usize]) {
+    debug_assert_eq!(entries.len(), perm.len());
+    let mut visited = vec![false; perm.len()];
+    for start in 0..perm.len() {
+        if visited[start] || perm[start] == start {
+            visited[start] = true;
+            continue;
+        }
+        let mut cur = start;
+        while !visited[cur] {
+            visited[cur] = true;
+            let next = perm[cur];
+            if !visited[next] {
+                entries.swap(cur, next);
+            }
+            cur = next;
+        }
+    }
+}
+
+#[cfg(windows)]
+type KeyChunk = (Vec<u8>, Vec<(u32, u32)>);
+#[cfg(windows)]
+type WinSortKeyArena = (Vec<Vec<u8>>, Vec<(usize, u32, u32)>);
+
+/// Computes Win32 `LCMapStringEx` natural sort keys matching `rune::text::compare_names`
+/// (`LINGUISTIC_IGNORECASE | NORM_LINGUISTIC_CASING | SORT_DIGITSASNUMBERS`, null/OS-default
+/// locale because the app never calls `rune::text::set_language`).
+/// Returns `None` on any OS error so callers fall back to `rune_kit::natural_cmp`.
+#[cfg(windows)]
+fn build_win_sort_keys(names: &[&str]) -> Option<WinSortKeyArena> {
+    use windows_sys::Win32::Globalization::{
+        LCMAP_SORTKEY, LCMapStringEx, LINGUISTIC_IGNORECASE, NORM_LINGUISTIC_CASING,
+        SORT_DIGITSASNUMBERS,
+    };
+
+    const FLAGS: u32 = LCMAP_SORTKEY | LINGUISTIC_IGNORECASE | NORM_LINGUISTIC_CASING | SORT_DIGITSASNUMBERS;
+
+    let encode_chunk = |chunk: &[&str]| -> Option<KeyChunk> {
+        let mut arena = Vec::with_capacity(chunk.len().saturating_mul(24));
+        let mut spans = Vec::with_capacity(chunk.len());
+        let mut utf16 = Vec::with_capacity(128);
+        let mut key_buf = [0u8; 512];
+        let mut key_heap = Vec::new();
+        for &s in chunk {
+            utf16.clear();
+            utf16.extend(s.encode_utf16());
+            // Empty strings produce a fixed minimal sort key; still let LCMapStringEx handle non-empty.
+            let src_ptr = if utf16.is_empty() { std::ptr::null() } else { utf16.as_ptr() };
+            let src_len = i32::try_from(utf16.len()).ok()?;
+            // SAFETY: null locale selects the user's default locale (matching Rune); `src_ptr`/`src_len`
+            // cover `utf16`; `key_buf` is valid writable memory of 512 bytes.
+            let mut written = unsafe {
+                LCMapStringEx(
+                    std::ptr::null(),
+                    FLAGS,
+                    src_ptr,
+                    src_len,
+                    key_buf.as_mut_ptr().cast(),
+                    key_buf.len() as i32,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                )
+            };
+            let key_bytes: &[u8] = if written > 0 {
+                &key_buf[..written as usize]
+            } else {
+                // Retry with exact required size for long strings.
+                let need = unsafe {
+                    LCMapStringEx(
+                        std::ptr::null(),
+                        FLAGS,
+                        src_ptr,
+                        src_len,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        0,
+                    )
+                };
+                if need <= 0 {
+                    return None;
+                }
+                key_heap.resize(need as usize, 0);
+                written = unsafe {
+                    LCMapStringEx(
+                        std::ptr::null(),
+                        FLAGS,
+                        src_ptr,
+                        src_len,
+                        key_heap.as_mut_ptr().cast(),
+                        need,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        0,
+                    )
+                };
+                if written <= 0 {
+                    return None;
+                }
+                &key_heap[..written as usize]
+            };
+            let start = u32::try_from(arena.len()).ok()?;
+            let len = u32::try_from(key_bytes.len()).ok()?;
+            arena.extend_from_slice(key_bytes);
+            spans.push((start, len));
+        }
+        Some((arena, spans))
+    };
+
+    let n = names.len();
+    let workers = if n >= 4096 {
+        std::thread::available_parallelism().map_or(1, |p| p.get().clamp(1, 8))
+    } else {
+        1
+    };
+    if workers <= 1 {
+        let (arena, spans) = encode_chunk(names)?;
+        let refs = spans.into_iter().map(|(st, ln)| (0usize, st, ln)).collect();
+        return Some((vec![arena], refs));
+    }
+    let chunk_size = n.div_ceil(workers);
+    let results: Vec<Option<KeyChunk>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = names
+            .chunks(chunk_size)
+            .map(|c| scope.spawn(move || encode_chunk(c)))
+            .collect();
+        handles.into_iter().map(|h| h.join().ok().flatten()).collect()
+    });
+    let mut arenas = Vec::with_capacity(results.len());
+    let mut refs = Vec::with_capacity(n);
+    for (ci, res) in results.into_iter().enumerate() {
+        let (arena, spans) = res?;
+        arenas.push(arena);
+        for (st, ln) in spans {
+            refs.push((ci, st, ln));
+        }
+    }
+    Some((arenas, refs))
+}
+
+#[cfg(windows)]
+fn sort_entries_win(loc: &Location, col: SortCol, asc: bool, entries: &mut [Entry]) -> bool {
+    let n = entries.len();
+    fn key_slice<'a>(arenas: &'a [Vec<u8>], refs: &[(usize, u32, u32)], i: usize) -> &'a [u8] {
+        let (ci, st, ln) = refs[i];
+        &arenas[ci][st as usize..(st + ln) as usize]
+    }
+
+    let mut perm: Vec<usize> = (0..n).collect();
+    match col {
+        SortCol::Name => {
+            let by_id = *loc == Location::Computer;
+            let names: Vec<&str> = if by_id {
+                entries.iter().map(|e| e.id.as_str()).collect()
+            } else {
+                entries.iter().map(|e| e.name.as_str()).collect()
+            };
+            let Some((arenas, refs)) = build_win_sort_keys(&names) else {
+                return false;
+            };
+            perm.sort_unstable_by(|&ia, &ib| {
+                let (a, b) = (&entries[ia], &entries[ib]);
+                b.is_dir
+                    .cmp(&a.is_dir)
+                    .then_with(|| {
+                        let ka = key_slice(&arenas, &refs, ia);
+                        let kb = key_slice(&arenas, &refs, ib);
+                        let o = ka.cmp(kb).then_with(|| names[ia].cmp(names[ib]));
+                        if asc { o } else { o.reverse() }
+                    })
+                    .then_with(|| ia.cmp(&ib))
+            });
+        }
+        SortCol::Kind => {
+            let found = loc.finds();
+            let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+            let Some((arenas, refs)) = build_win_sort_keys(&names) else {
+                return false;
+            };
+            let kinds: Vec<String> = entries.iter().map(|e| kind_key(found, e)).collect();
+            perm.sort_unstable_by(|&ia, &ib| {
+                let (a, b) = (&entries[ia], &entries[ib]);
+                b.is_dir
+                    .cmp(&a.is_dir)
+                    .then_with(|| {
+                        let o = kinds[ia]
+                            .cmp(&kinds[ib])
+                            .then_with(|| key_slice(&arenas, &refs, ia).cmp(key_slice(&arenas, &refs, ib)))
+                            .then_with(|| a.name.cmp(&b.name));
+                        if asc { o } else { o.reverse() }
+                    })
+                    .then_with(|| ia.cmp(&ib))
+            });
+        }
+        SortCol::Size | SortCol::Modified => {
+            let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+            let Some((arenas, refs)) = build_win_sort_keys(&names) else {
+                return false;
+            };
+            perm.sort_unstable_by(|&ia, &ib| {
+                let (a, b) = (&entries[ia], &entries[ib]);
+                b.is_dir
+                    .cmp(&a.is_dir)
+                    .then_with(|| {
+                        let primary = match col {
+                            SortCol::Size => a.size.cmp(&b.size),
+                            SortCol::Modified => a.modified.cmp(&b.modified),
+                            _ => unreachable!(),
+                        };
+                        let o = primary
+                            .then_with(|| key_slice(&arenas, &refs, ia).cmp(key_slice(&arenas, &refs, ib)))
+                            .then_with(|| a.name.cmp(&b.name));
+                        if asc { o } else { o.reverse() }
+                    })
+                    .then_with(|| ia.cmp(&ib))
+            });
+        }
+    }
+    apply_permutation(entries, &perm);
+    true
 }
 
 impl Pane {
@@ -1794,6 +2025,66 @@ mod tests {
         assert!(read_local(&empty, true).unwrap().is_empty());
         assert!(read_local(&dir.join("does_not_exist"), true).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn natural_sort_keys_match_rune_natural_cmp() {
+        let base_names = [
+            "file1.txt", "file2.txt", "file10.txt", "file02.txt", "file002.txt", "file00010.txt",
+            "FILE2.TXT", "File10.txt", "a.pdf", "á.pdf", "à.pdf", "â.pdf", "ã.pdf", "A.pdf", "Á.pdf",
+            "c.doc", "ç.doc", "Ç.doc", "e.rs", "é.rs", "ê.rs", "i.jpg", "í.jpg", "o.png", "ó.png",
+            "ô.png", "õ.png", "u.zip", "ú.zip", "ä.txt", "ö.txt", "ü.txt", "ß.txt", "ss.txt",
+            "a_b.txt", "a-b.txt", "a b.txt", "a.b.txt", "a(1).txt", "a(2).txt", "a(10).txt",
+            "9999999999999999999999999.bin", "9999999999999999999999998.bin", "10000000000000000000000000.bin",
+            "日本語.txt", "中文.txt", "한국어.txt", "😀.txt", "🎉.txt", "item", "item.txt", "item 2",
+        ];
+        let now = SystemTime::now();
+        let entries_tpl: Vec<Entry> = (0..520usize)
+            .map(|i| {
+                let name = if i < base_names.len() {
+                    base_names[i].to_string()
+                } else {
+                    format!("{}_{}", base_names[i % base_names.len()], i)
+                };
+                let is_dir = i % 7 == 0;
+                Entry {
+                    id: format!("id-{i}"),
+                    name,
+                    is_dir,
+                    size: if is_dir { None } else { Some((i as u64 % 5) * 1024) },
+                    modified: Some(now - Duration::from_secs((i as u64 % 6) * 3600)),
+                    target: None,
+                    mime: None,
+                    md5: None,
+                    starred: false,
+                    drive_origin: None,
+                }
+            })
+            .collect();
+        let loc = Location::Local(PathBuf::from("C:\\sort-parity"));
+        for col in [SortCol::Name, SortCol::Kind, SortCol::Size, SortCol::Modified] {
+            for asc in [true, false] {
+                let mut fast = entries_tpl.clone();
+                assert!(sort_entries_win(&loc, col, asc, &mut fast));
+
+                let mut reference = entries_tpl.clone();
+                if col == SortCol::Kind {
+                    let found = loc.finds();
+                    let mut keyed: Vec<(String, Entry)> = std::mem::take(&mut reference)
+                        .into_iter()
+                        .map(|e| (kind_key(found, &e), e))
+                        .collect();
+                    keyed.sort_by(|(ka, a), (kb, b)| order(asc, a, b, ka.cmp(kb)));
+                    reference = keyed.into_iter().map(|(_, e)| e).collect();
+                } else {
+                    reference.sort_by(|a, b| order(asc, a, b, by_column(col, a, b)));
+                }
+                let fast_ids: Vec<(&str, &str)> = fast.iter().map(|e| (e.id.as_str(), e.name.as_str())).collect();
+                let ref_ids: Vec<(&str, &str)> = reference.iter().map(|e| (e.id.as_str(), e.name.as_str())).collect();
+                assert_eq!(fast_ids, ref_ids, "mismatch for col={col:?} asc={asc}");
+            }
+        }
     }
 
     #[cfg(windows)]

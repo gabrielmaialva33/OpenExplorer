@@ -227,3 +227,15 @@ SHA-256 verified identical on `big` (same & other disk). Primary local-copy gap 
   - Parity: `read_local_each_matches_std_read_dir` passed (normal files, dirs, dotfiles, `FILE_ATTRIBUTE_HIDDEN`, empty dir, missing dir error).
   - `mbx clippy --workspace --all-targets -- -D warnings` & `pwsh tools/mac-check.ps1 -Package openexplorer`: passed.
 - **Verdict**: **KEPT**. Consistent 17–20% speedup on real Windows system folders (`System32`, `WinSxS`) with verified parity and clean fallback for long non-extended paths.
+
+### Attempt 2.3 — Precompute Win32 `LCMapStringEx` natural sort keys in `sort_entries`
+- **Hypothesis**: `rune_kit::natural_cmp` calls `CompareStringEx` on every comparator invocation ($O(N \log N)$ OS calls + UTF-16 encodes). Precomputing `LCMapStringEx` sort keys once per entry ($O(N)$, parallelized across up to 8 threads for `>= 4096` entries, null/OS-default locale matching `rune::text::compare_names`) and applying the sorted index permutation in place dramatically speeds up sorting large folders on Windows.
+- **Command**: 5 alternating pairs comparing `current/openexplorer-test.exe` vs `w2_3/openexplorer-test.exe` on `model::tests::sort_entries_cost` (`cmd /c "<exe>" --ignored --exact --nocapture model::tests::sort_entries_cost`).
+- **Before → After** (5 alternating pairs, median of pair medians, 50,000 items, release):
+  - `Name`: `[116.14, 109.34, 99.65, 94.80, 99.63]` (`99.65 ms`) → `[20.29, 17.16, 13.68, 12.56, 13.98]` (**`13.98 ms`**, **−86.0%, 7.13× faster**, won 5/5 pairs)
+  - `Size`: `[22.09, 20.37, 19.60, 20.42, 20.07]` (`20.37 ms`) → `[13.55, 11.45, 9.13, 7.53, 8.09]` (**`9.13 ms`**, **−55.2%, 2.23× faster**, won 5/5 pairs)
+  - `Modified`: `[14.63, 13.55, 13.67, 13.93, 14.02]` (`13.93 ms`) → `[12.17, 10.81, 7.53, 7.72, 8.36]` (**`8.36 ms`**, **−40.0%, 1.67× faster**, won 5/5 pairs)
+  - `Kind`: `[116.30, 104.64, 93.24, 92.65, 94.57]` (`94.57 ms`) → `[38.14, 31.34, 24.86, 23.28, 25.44]` (**`25.44 ms`**, **−73.1%, 3.72× faster**, won 5/5 pairs)
+- **Notes**: `openexplorer` never calls `rune::text::set_language`, so Rune always passes a null locale name to `CompareStringEx`; Attempt 2.3 passes `std::ptr::null()` to match Rune verbatim on all Windows locales (no `settings.rs` change, zero `Cargo.lock` diff — only `"Win32_Globalization"` added to `windows-sys` features).
+- **Verification**: `mbx clippy --workspace --all-targets -- -D warnings` (passed), `model::tests::natural_sort_keys_match_rune_natural_cmp` (520 tricky entries × 4 cols × asc/desc, passed in `0.01s`), `pwsh tools/mac-check.ps1 -Package openexplorer` (passed in `8.09s`), `git ls-files --eol` (`w/crlf`).
+- **Verdict**: **KEPT**.
