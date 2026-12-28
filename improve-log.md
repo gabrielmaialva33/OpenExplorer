@@ -171,3 +171,21 @@ SHA-256 verified identical on `big` (same & other disk). Primary local-copy gap 
   - Rune pin: single commit `d9b1726dee640a7468fb1bc678c6d8ba3331fc0b`
   - `THIRD-PARTY-NOTICES.txt`: refreshed (`615` packages, `368,250 B`), licenses test & full workspace tests passed (`exit 0`).
 - **Verdict**: **KEPT**. Zero code changes needed, removes duplicate crypto/encoding/Windows-sys graphs, and slightly shrinks the binary.
+
+### Attempt 1.3 — Selective `opt-level = 3` on compute-dense hot crates
+- **Hypothesis**: Compiling codecs, text/PDF rendering, crypto, and local index crates at `opt-level = 3` (instead of workspace `opt-level = "s"`) speeds up indexing, TIFF decoding, text/PDF previews, and UI hot paths within `< +3 MiB` binary growth.
+- **Crates set to `opt-level = 3`**: `rune-text`, `rune-text-raster`, `rune-image` (keeping existing `codegen-units = 8`), `openexplorer-index`, `openexplorer-mega`, `openexplorer-remote`, `memchr`, `crc32fast`, `zune-jpeg`, `tiff`, `hayro`, `vello_cpu`, `rune-jpeg`, `rune-webp`, `rune-deflate`, `zlib-rs`, `flate2`, `aes`, `aes-gcm`, `salsa20`, `poly1305`, `sha2`.
+- **Command**: `pwsh bench/test-ab.ps1 -Old current/openexplorer-test.exe -New w1_3/openexplorer-test.exe -Rounds 5` + 5 alternating pairs of microbenches & `tree::tests::index_tree_bench`.
+- **Before → After** (5 alternating pairs / rounds):
+  - `index_tree_bench build` (202k): `9.16 ms` → `6.06 ms` (**−33.8%**)
+  - `index_tree_bench save` (13 MB): `8.68 ms` → `2.30 ms` (**−73.5%**, 3.77× faster)
+  - `tiff_decode_cost` (2048×1536): `136.05 ms` → `125.22 ms` (**−8.0%**, won 5/5 pairs)
+  - `svg_preview_cost`: `44.49 ms` → `44.39 ms` (`−0.2%`, flat)
+  - `compare_table_cost` 1st frame: `25.3 ms` → `17.9 ms` (**−29.2%**); fling `6.20→5.65 ms` (`−8.9%`); jump `7.84→7.24 ms` (`−7.7%`)
+  - `focus_switch_cost`: `4484 µs` → `3451 µs` (**−23.0%**)
+  - `batch_rename_cost_window` 1st frame: `71.5 ms` → `64.5 ms` (**−9.8%**)
+  - `text_preview_timings`: `min.json` 1st `10.6→8.5 ms` (`−19.8%`), `long.md` 1st `27.2→24.2 ms` (`−11.0%`), `big.rs` 1st `18.2→16.6 ms` (`−8.8%`)
+  - `pdf_preview_timings`: 1st `43→40 ms` (`−7.0%`), PgDn p50 `6.6→6.2 ms` (`−6.1%`), p95 `9.9→9.2 ms` (`−7.1%`)
+  - Release exe size: `91,125,760 B` → `93,649,408 B` (`+2,523,648 B` / **`+2.41 MiB`**, `< +3 MiB` budget)
+  - Unchanged: `hover` (`+0.8%`), `tab_switch` (`+0.2%`), `thumbnails`, `preview_step`, `sort_entries`, `entry_ext_kind`, PDF RAM (`55/28` MB).
+- **Verdict**: **KEPT**. Clear, consistent speedups across index, TIFF, text/PDF previews, compare table, and focus switch within the binary-size budget.

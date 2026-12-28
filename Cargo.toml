@@ -61,16 +61,19 @@ codegen-units = 16
 [profile.release.package.rune-el]
 codegen-units = 8
 [profile.release.package.rune-text]
+opt-level = 3
 codegen-units = 8
 [profile.release.package.rune-text-fonts]
 codegen-units = 8
 [profile.release.package.rune-text-raster]
+opt-level = 3
 codegen-units = 8
 [profile.release.package.rune-render-core]
 codegen-units = 8
 [profile.release.package.rune-render-fx]
 codegen-units = 8
 [profile.release.package.rune-image]
+opt-level = 3
 codegen-units = 8
 [profile.release.package.rune-media-surface]
 codegen-units = 8
@@ -112,4 +115,42 @@ opt-level = 3
 [profile.release.package.rune-layout]
 opt-level = 3
 [profile.release.package.rune-svg]
+opt-level = 3
+[profile.release.package.openexplorer-index]
+opt-level = 3
+[profile.release.package.openexplorer-mega]
+opt-level = 3
+[profile.release.package.openexplorer-remote]
+opt-level = 3
+[profile.release.package.memchr]
+opt-level = 3
+[profile.release.package.crc32fast]
+opt-level = 3
+[profile.release.package.zune-jpeg]
+opt-level = 3
+[profile.release.package.tiff]
+opt-level = 3
+[profile.release.package.hayro]
+opt-level = 3
+[profile.release.package.vello_cpu]
+opt-level = 3
+[profile.release.package.rune-jpeg]
+opt-level = 3
+[profile.release.package.rune-webp]
+opt-level = 3
+[profile.release.package.rune-deflate]
+opt-level = 3
+[profile.release.package.zlib-rs]
+opt-level = 3
+[profile.release.package.flate2]
+opt-level = 3
+[profile.release.package.aes]
+opt-level = 3
+[profile.release.package.aes-gcm]
+opt-level = 3
+[profile.release.package.salsa20]
+opt-level = 3
+[profile.release.package.poly1305]
+opt-level = 3
+[profile.release.package.sha2]
 opt-level = 3
