@@ -189,3 +189,13 @@ SHA-256 verified identical on `big` (same & other disk). Primary local-copy gap 
   - Release exe size: `91,125,760 B` → `93,649,408 B` (`+2,523,648 B` / **`+2.41 MiB`**, `< +3 MiB` budget)
   - Unchanged: `hover` (`+0.8%`), `tab_switch` (`+0.2%`), `thumbnails`, `preview_step`, `sort_entries`, `entry_ext_kind`, PDF RAM (`55/28` MB).
 - **Verdict**: **KEPT**. Clear, consistent speedups across index, TIFF, text/PDF previews, compare table, and focus switch within the binary-size budget.
+
+### Attempt 1.4 — Fast linker (`rust-lld`) on Windows x64 MSVC
+- **Hypothesis**: Enabling `rust-lld` reduces incremental link time by > 15% without breaking Windows resources or `VersionInfo`.
+- **Finding 1**: `-C linker-features=+lld` is still unstable on `rustc 1.99.1` (requires `-Z unstable-options`).
+- **Finding 2**: `-C linker=rust-lld` works natively on stable `rustc 1.99.1` (verified via `index_ask`).
+- **Command**: 5 alternating pairs of 1-file `main.rs` debug test rebuild (`mbx test -p openexplorer --bin openexplorer --no-run`) after warmup, comparing default MSVC `link.exe` vs `-C linker=rust-lld`.
+- **Before → After** (5 alternating pairs):
+  - Debug incremental rebuild: `msvc` `[17.92, 11.06, 12.62, 12.71, 11.69]` → median **`12.62 s`** vs `rust-lld` `[10.30, 10.82, 11.20, 12.84, 10.44]` → median **`10.82 s`** (**−14.3%**, below the `> 15%` keep threshold).
+  - Cold release build w/ `rust-lld` (`opt-level = 3` + `codegen-units = 16`): `5m 56s` (`356 s`) compile (vs `9m 52s` Wave 0 cold baseline). Note `mbx` did not leave `target/release/openexplorer.exe` in place after its background cache GC, so `VersionInfo` was not re-checked.
+- **Verdict**: **SKIPPED** (no `.cargo/config.toml` added). At `−14.3%` (~1.8 s on debug rebuilds, negligible share of ~141 s release codegen), the gain does not clear the `> 15%` threshold enough to take on custom-linker maintenance risk across Windows CI/installer builds.
