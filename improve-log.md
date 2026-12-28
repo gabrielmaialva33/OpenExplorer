@@ -199,3 +199,9 @@ SHA-256 verified identical on `big` (same & other disk). Primary local-copy gap 
   - Debug incremental rebuild: `msvc` `[17.92, 11.06, 12.62, 12.71, 11.69]` → median **`12.62 s`** vs `rust-lld` `[10.30, 10.82, 11.20, 12.84, 10.44]` → median **`10.82 s`** (**−14.3%**, below the `> 15%` keep threshold).
   - Cold release build w/ `rust-lld` (`opt-level = 3` + `codegen-units = 16`): `5m 56s` (`356 s`) compile (vs `9m 52s` Wave 0 cold baseline). Note `mbx` did not leave `target/release/openexplorer.exe` in place after its background cache GC, so `VersionInfo` was not re-checked.
 - **Verdict**: **SKIPPED** (no `.cargo/config.toml` added). At `−14.3%` (~1.8 s on debug rebuilds, negligible share of ~141 s release codegen), the gain does not clear the `> 15%` threshold enough to take on custom-linker maintenance risk across Windows CI/installer builds.
+
+### Attempt 1.5 — Global allocator A/B (`mimalloc 0.1.52`)
+- **Hypothesis**: Replacing the system allocator with `mimalloc` speeds up allocation-heavy paths (`sort_entries`, UI frame builds, `read_local`, `relay`) without > 5% private RAM overhead.
+- **Compatibility gate**: `pwsh tools/mac-check.ps1 -Package openexplorer`
+- **Result**: Failed in `20 s` during `libmimalloc-sys v0.1.49` compilation under `zig cc` (`fatal error: 'CommonCrypto/CommonCryptoError.h' file not found` in `src/prim/osx/../unix/prim.c:869`).
+- **Verdict**: **REVERTED** immediately before benchmarking (`crates/app/Cargo.toml`, `crates/app/src/main.rs`, `Cargo.lock` restored to `HEAD`). Re-evaluate only if `mimalloc` is gated to Windows/Linux with a measured gain in a dedicated future pass.
