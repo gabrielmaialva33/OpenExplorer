@@ -190,7 +190,8 @@ fn previewable(e: &Entry) -> bool {
 fn win_supports_entry(e: &Entry) -> bool {
     #[cfg(windows)]
     {
-        e.ext().as_deref().is_some_and(crate::win_preview::WinPreviewHost::supports_extension)
+        let mut buf = [0u8; 8];
+        e.ext_ascii_lower(&mut buf).is_some_and(crate::win_preview::WinPreviewHost::supports_extension)
     }
     #[cfg(not(windows))]
     {
@@ -241,7 +242,8 @@ fn is_media(e: &Entry) -> bool {
 /// Windows' thumbnail. RAW files stay away from the decoder even when shaped like a TIFF (NEF, ARW,
 /// DNG): it would show the small picture inside, or the sensor's data, as if it were the photo.
 fn decodes(e: &Entry) -> bool {
-    matches!(e.ext().as_deref(), Some("jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "heic" | "heif" | "ico" | "svg" | "svgz" | "tif" | "tiff" | "avif" | "jxl" | "exr"))
+    let mut buf = [0u8; 8];
+    matches!(e.ext_ascii_lower(&mut buf), Some("jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "heic" | "heif" | "ico" | "svg" | "svgz" | "tif" | "tiff" | "avif" | "jxl" | "exr"))
 }
 
 fn entry_modified_secs(e: &Entry) -> Option<u64> {
@@ -249,11 +251,13 @@ fn entry_modified_secs(e: &Entry) -> Option<u64> {
 }
 
 fn is_heif(e: &Entry) -> bool {
-    matches!(e.ext().as_deref(), Some("heic" | "heif"))
+    let mut buf = [0u8; 8];
+    matches!(e.ext_ascii_lower(&mut buf), Some("heic" | "heif"))
 }
 
 fn is_avif(e: &Entry) -> bool {
-    matches!(e.ext().as_deref(), Some("avif"))
+    let mut buf = [0u8; 8];
+    matches!(e.ext_ascii_lower(&mut buf), Some("avif"))
 }
 
 /// Why a file over `cap` bytes has no preview.

@@ -117,16 +117,17 @@ pub fn classify(e: &Entry, missing: MissingCodecs) -> Option<ThumbKind> {
     if e.is_dir {
         return None;
     }
-    let ext = e.ext()?;
-    if is_image_ext(&ext) {
-        if (missing.heif && is_heif_ext(&ext)) || (missing.avif && is_avif_ext(&ext)) {
+    let mut buf = [0u8; 8];
+    let ext = e.ext_ascii_lower(&mut buf)?;
+    if is_image_ext(ext) {
+        if (missing.heif && is_heif_ext(ext)) || (missing.avif && is_avif_ext(ext)) {
             return None;
         }
         if e.size.is_some_and(|n| n > MAX_THUMB_IMAGE_BYTES) {
             return None;
         }
         Some(ThumbKind::Image)
-    } else if is_video_ext(&ext) {
+    } else if is_video_ext(ext) {
         Some(ThumbKind::Video)
     } else {
         None

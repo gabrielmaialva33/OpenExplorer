@@ -68,7 +68,8 @@ pub fn is_svg_entry(e: &Entry) -> bool {
     if e.is_dir || e.mime.as_deref().is_some_and(|m| m.starts_with("application/vnd.google-apps.")) {
         return false;
     }
-    matches!(e.ext().as_deref(), Some("svg" | "svgz"))
+    let mut buf = [0u8; 8];
+    matches!(e.ext_ascii_lower(&mut buf), Some("svg" | "svgz"))
         || e.mime.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("image/svg+xml"))
 }
 

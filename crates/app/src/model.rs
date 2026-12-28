@@ -69,10 +69,28 @@ pub enum Kind {
 }
 
 impl Entry {
+    /// The raw extension slice, if the name has a plausible one.
+    pub fn ext_raw(&self) -> Option<&str> {
+        let (stem, ext) = self.name.rsplit_once('.')?;
+        (!stem.is_empty() && !ext.is_empty() && ext.len() <= 8 && !ext.contains(' ')).then_some(ext)
+    }
+
+    /// Writes the ASCII-lowercased extension into `buf` without allocating.
+    /// Returns `None` if there is no plausible extension or if it contains non-ASCII bytes.
+    pub(crate) fn ext_ascii_lower<'a>(&self, buf: &'a mut [u8; 8]) -> Option<&'a str> {
+        let bytes = self.ext_raw()?.as_bytes();
+        if !bytes.is_ascii() {
+            return None;
+        }
+        for (dst, &b) in buf.iter_mut().zip(bytes) {
+            *dst = b.to_ascii_lowercase();
+        }
+        std::str::from_utf8(&buf[..bytes.len()]).ok()
+    }
+
     /// The lowercased extension, if the name has a plausible one.
     pub fn ext(&self) -> Option<String> {
-        let (stem, ext) = self.name.rsplit_once('.')?;
-        (!stem.is_empty() && !ext.is_empty() && ext.len() <= 8 && !ext.contains(' ')).then(|| ext.to_ascii_lowercase())
+        self.ext_raw().map(str::to_ascii_lowercase)
     }
 
     pub fn kind(&self) -> Kind {
@@ -85,7 +103,8 @@ impl Entry {
             Some("application/vnd.google-apps.presentation") => return Kind::Slides,
             _ => {}
         }
-        match self.ext().as_deref() {
+        let mut buf = [0u8; 8];
+        match self.ext_ascii_lower(&mut buf) {
             Some("jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "heic" | "heif" | "svg" | "tif" | "tiff" | "raw" | "ico" | "avif" | "jxl" | "exr" | "cr2" | "cr3" | "nef" | "arw" | "dng" | "raf" | "orf" | "rw2") => Kind::Image,
             Some("mp4" | "mkv" | "avi" | "mov" | "wmv" | "webm" | "m4v" | "flv" | "mpg" | "mpeg" | "m2ts") => Kind::Video,
             Some("mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" | "opus" | "wma") => Kind::Audio,
@@ -120,10 +139,19 @@ impl Entry {
         if let Some(g) = google {
             return g.into();
         }
-        match self.ext() {
+        match self.ext_raw() {
+            Some(ext) if ext.is_ascii() => {
+                let mut buf = [0u8; 8];
+                let bytes = ext.as_bytes();
+                for (dst, &b) in buf.iter_mut().zip(bytes) {
+                    *dst = b.to_ascii_uppercase();
+                }
+                let upper = std::str::from_utf8(&buf[..bytes.len()]).unwrap_or(ext);
+                tr!("model.ext_file", ext = upper)
+            }
             Some(ext) => {
-                let ext = ext.to_ascii_uppercase();
-                tr!("model.ext_file", ext)
+                let upper = ext.to_ascii_uppercase();
+                tr!("model.ext_file", ext = upper)
             }
             None => t!("common.file").into(),
         }

@@ -18,8 +18,8 @@ pub(super) fn plays(e: &Entry) -> bool {
     if !is_media(e) {
         return false;
     }
-    let ext = e.ext();
-    let ext = ext.as_deref();
+    let mut buf = [0u8; 8];
+    let ext = e.ext_ascii_lower(&mut buf);
     if cfg!(target_os = "macos") {
         matches!(ext, Some("mp4" | "m4v" | "mov" | "mp3" | "m4a" | "aac" | "wav" | "flac"))
     } else if cfg!(windows) {

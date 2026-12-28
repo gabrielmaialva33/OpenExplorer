@@ -93,7 +93,8 @@ pub fn form(e: &Entry) -> Option<Form> {
     if e.is_dir || e.mime.as_deref().is_some_and(|m| m.starts_with("application/vnd.google-apps.")) {
         return None;
     }
-    match e.ext().as_deref() {
+    let mut buf = [0u8; 8];
+    match e.ext_ascii_lower(&mut buf) {
         Some("md" | "markdown") => return Some(Form::Markdown),
         Some("csv") => return Some(Form::Plain),
         _ => {}

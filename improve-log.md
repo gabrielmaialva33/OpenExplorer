@@ -205,3 +205,14 @@ SHA-256 verified identical on `big` (same & other disk). Primary local-copy gap 
 - **Compatibility gate**: `pwsh tools/mac-check.ps1 -Package openexplorer`
 - **Result**: Failed in `20 s` during `libmimalloc-sys v0.1.49` compilation under `zig cc` (`fatal error: 'CommonCrypto/CommonCryptoError.h' file not found` in `src/prim/osx/../unix/prim.c:869`).
 - **Verdict**: **REVERTED** immediately before benchmarking (`crates/app/Cargo.toml`, `crates/app/src/main.rs`, `Cargo.lock` restored to `HEAD`). Re-evaluate only if `mimalloc` is gated to Windows/Linux with a measured gain in a dedicated future pass.
+
+### Attempt 2.1 — Zero-allocation `Entry::ext_raw()` and stack-buffered `kind()` / `kind_label()`
+- **Hypothesis**: Avoiding heap `String` allocations in `Entry::ext()` for `kind()`, `kind_label()` (which previously allocated twice: lowercase + uppercase), and hot extension predicates cuts per-entry listing/render overhead.
+- **Command**: 5 alternating pairs comparing `current/openexplorer-test.exe` vs `w2_1/openexplorer-test.exe` on `model::tests::entry_ext_kind_cost`, `model::tests::sort_entries_cost`, and `sysicons::tests::keys_of_cost`.
+- **Before → After** (5 alternating pairs, release):
+  - `entry_ext_kind_cost` (50k items): `8.78 ms` (`[8.88, 8.46, 8.14, 9.00, 8.78]`) → **`4.88 ms`** (`[4.86, 4.89, 4.81, 5.17, 4.88]`), **−44.4% (1.80× faster)**, won 5/5 pairs (`acc=8445120` identical).
+  - `sort_entries_cost`: flat (dominated by `CompareStringEx` inside `natural_cmp`, targeted by Attempt 2.3).
+  - `sysicons::tests::keys_of_cost`: flat (targeted by Attempt 2.4).
+  - `mbx clippy --workspace --all-targets -- -D warnings` & `mbx test -p openexplorer --bin openexplorer` (`1112 passed`): exit `0`.
+  - GitHub Actions CI run `52386211683` (Wave 1 `66d1e6c`): **success** on `windows-x64`, `linux-x64`, and `macos-arm64`.
+- **Verdict**: **KEPT**.
