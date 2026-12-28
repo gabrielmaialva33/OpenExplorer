@@ -557,45 +557,62 @@ impl Tree {
             return Err(bad("tamanhos"));
         }
         let read = |r: &mut dyn Read, len: usize| -> std::io::Result<Vec<u8>> {
-            let mut v = Vec::new();
-            r.take(len as u64).read_to_end(&mut v)?;
-            if v.len() == len { Ok(v) } else { Err(bad("cortado")) }
+            let mut v = vec![0u8; len];
+            r.read_exact(&mut v).map_err(|_| bad("cortado"))?;
+            Ok(v)
         };
         let root = String::from_utf8(read(r, root_len)?).map_err(|_| bad("raiz"))?;
         let mut t = Tree::new(&root);
-        let raw = read(r, nodes * 21)?;
-        t.nodes = raw
-            .as_chunks::<21>().0.iter()
-            .map(|c| Node {
+        let mut chunk_buf = vec![0u8; 4096 * 16];
+        const NODE_CHUNK: usize = 3072; // 3072 * 21 = 64512 <= 65536
+        t.nodes = Vec::with_capacity(nodes);
+        let mut rem_nodes = nodes;
+        while rem_nodes > 0 {
+            let batch = rem_nodes.min(NODE_CHUNK);
+            let buf = &mut chunk_buf[..batch * 21];
+            r.read_exact(buf).map_err(|_| bad("cortado"))?;
+            t.nodes.extend(buf.as_chunks::<21>().0.iter().map(|c| Node {
                 parent: u32::from_le_bytes(c[0..4].try_into().unwrap()),
                 slot: u32::from_le_bytes(c[4..8].try_into().unwrap()),
                 size: u64::from_le_bytes(c[8..16].try_into().unwrap()),
                 modified: u32::from_le_bytes(c[16..20].try_into().unwrap()),
                 flags: c[20],
-            })
-            .collect();
-        let raw = read(r, slots * 16)?;
-        t.slots = raw
-            .as_chunks::<16>().0.iter()
-            .map(|c| Slot {
+            }));
+            rem_nodes -= batch;
+        }
+        const SLOT_CHUNK: usize = 4096; // 4096 * 16 = 65536
+        t.slots = Vec::with_capacity(slots);
+        let mut rem_slots = slots;
+        while rem_slots > 0 {
+            let batch = rem_slots.min(SLOT_CHUNK);
+            let buf = &mut chunk_buf[..batch * 16];
+            r.read_exact(buf).map_err(|_| bad("cortado"))?;
+            t.slots.extend(buf.as_chunks::<16>().0.iter().map(|c| Slot {
                 record: u32::from_le_bytes(c[0..4].try_into().unwrap()),
                 name: u32::from_le_bytes(c[4..8].try_into().unwrap()),
                 folded: u32::from_le_bytes(c[8..12].try_into().unwrap()),
                 name_len: u16::from_le_bytes(c[12..14].try_into().unwrap()),
                 folded_len: u16::from_le_bytes(c[14..16].try_into().unwrap()),
-            })
-            .collect();
+            }));
+            rem_slots -= batch;
+        }
         t.names = read(r, names)?;
         t.folded = read(r, folded)?;
         (t.dead, t.live) = (dead, live);
         // Every live slot within the arenas and owned by its node, every node's slot real: what
         // the searches index by without checking.
+        let names_str = std::str::from_utf8(&t.names).ok();
         let ok = t.folded.first() == Some(&0)
-            && t.slots.iter().enumerate().all(|(i, s)| {
-                s.name as usize + s.name_len as usize <= t.names.len()
-                    && s.folded as usize + (s.folded_len as usize) < t.folded.len()
-                    && std::str::from_utf8(&t.names[s.name as usize..][..s.name_len as usize]).is_ok()
-                    && (s.record == NONE || t.nodes.get(s.record as usize).is_some_and(|n| n.slot == i as u32))
+            && names_str.is_some_and(|ns| {
+                t.slots.iter().enumerate().all(|(i, s)| {
+                    let start = s.name as usize;
+                    let end = start + s.name_len as usize;
+                    end <= t.names.len()
+                        && s.folded as usize + (s.folded_len as usize) < t.folded.len()
+                        && ns.is_char_boundary(start)
+                        && ns.is_char_boundary(end)
+                        && (s.record == NONE || t.nodes.get(s.record as usize).is_some_and(|n| n.slot == i as u32))
+                })
             })
             && t.slots.windows(2).all(|w| w[0].folded < w[1].folded)
             && t.nodes.iter().enumerate().all(|(i, n)| n.slot == NONE || t.slots.get(n.slot as usize).is_some_and(|s| s.record == i as u32))

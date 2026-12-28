@@ -259,3 +259,40 @@ SHA-256 verified identical on `big` (same & other disk). Primary local-copy gap 
   - `focus_switch_cost`: `3476 → 3449 µs` (`−0.8%`), `tab_switch_cost`: `14035 → 13940 µs` (`−0.7%`), `hover_sweep_cost`: `1028 → 1056 µs` (`+2.7%`, within run noise — `old` had spikes in r4/r5, `new` in r4)
 - **Verification**: `mbx clippy --workspace --all-targets -- -D warnings` (passed), `mbx test -p openexplorer --bin openexplorer` (`1115 passed, 0 failed`).
 - **Verdict**: **KEPT** (modest steady-state gain + eliminated per-tick allocations + fixed missing `queue-rows` `virtual_rows_version`).
+
+### Attempt 3.2 — Share `Rc<str>` / `Rc<Location>` in `ui/list.rs` and short-circuit empty search highlights
+- **Hypothesis**: Avoiding 5 `id.to_string()` clones per row in `wire_entry_interactions`, 4 `Location` clones + 2 `String` clones per dir row in `folder_drop_at`, and skipping `match_ranges` when `words.is_empty()` reduces `wheel_rows_entering_cost` and `tab_switch_cost`.
+- **Command**: `& .\bench\test-ab.ps1 -Old current/openexplorer-test.exe -New w3_2/openexplorer-test.exe -Rounds 5 -Tests @('tests::layout_views::hover_sweep_cost','tests::layout_views::focus_switch_cost','tests::layout_views::tab_switch_cost','tests::layout_views::list_view_progress_cost','tests::layout_views::wheel_rows_entering_cost')` (`bench/results/test-ab-2026-12-28_1908`).
+- **Before → After** (rounds 1–3 had heavy background CPU noise; quiet rounds 4–5):
+  - `hover_sweep_cost`: `1029 / 1024 µs` → `1020 / 1017 µs` (`−0.7%`, flat)
+  - `focus_switch_cost`: `3371 / 3331 µs` → `3613 / 3306 µs` (flat)
+  - `tab_switch_cost`: `13725 / 14514 µs` → `14527 / 13904 µs` (flat)
+  - `list_view_progress_cost`: `1451 / 1509 µs` → `1566 / 1466 µs` (flat)
+  - `wheel_rows_entering_cost`: Fast `2650 / 2614 µs` → `2727 / 2687 µs` (flat / `+2.8%`), Smooth `2859 / 2723` → `2794 / 2741` (flat), Off `2552 / 2543` → `2791 / 2637` (flat)
+- **Reason**: Virtualized lists only build ~40 visible rows per entering frame; saving ~5 short heap allocations per mounted row is invisible against Rune's `~2,650 µs` layout/mount/paint cost.
+- **Verdict**: **REVERTED** (`crates/app/src/ui/list.rs` restored to `HEAD`).
+
+### Attempt 3.3 — Wrap sidebar `tree()` in `rune::memo`
+- **Hypothesis**: Memoizing `ui/tree.rs::tree()` with a `DefaultHasher` key over all tree/sidebar/quota/disk/bookmark/drag/scrollbar inputs skips rebuilding `crate::tree::lines(s, p)`, `tree_content_width`, `set_positions`, and `missing_bookmarks` on every frame (especially `focus_switch_cost` where only `s.active` changes).
+- **Command**: `& .\bench\test-ab.ps1 -Old current/openexplorer-test.exe -New w3_3/openexplorer-test.exe -Rounds 5 -Tests @('tests::layout_views::hover_sweep_cost','tests::layout_views::focus_switch_cost','tests::layout_views::tab_switch_cost','tests::layout_views::list_view_progress_cost','tests::listing_transfers::queue_progress_cost','tests::layout_views::wheel_rows_entering_cost')` (`bench/results/test-ab-2026-12-28_1923`).
+- **Before → After** (5 alternating rounds, medians):
+  - `hover_sweep_cost`: `1077 → 1069 µs` (`−0.7%`, flat)
+  - `focus_switch_cost`: `3605 → 3705 µs` (`+2.8%`, flat)
+  - `tab_switch_cost`: `15240 → 15028 µs` (`−1.4%`, flat — switching tabs unmounts panes and drops unused memos)
+  - `list_view_progress_cost`: `1520 → 1536 µs` (`+1.1%`, flat)
+  - `queue_progress_cost`: `1426 → 1413 µs` (`−0.9%`, flat)
+  - `wheel_rows_entering_cost`: Fast `2708 → 2660 µs` (`−1.8%`), Smooth `2696 → 2794 µs` (`+3.6%`), Off `2652 → 2702 µs` (`+1.9%`)
+- **Reason**: With a typical small sidebar tree, Rune's own retained layout/diff dominates `focus_switch_cost` (`~3.6 ms`) and `hover_sweep_cost` (`~1.07 ms`); hashing tree inputs plus memo lookup gave zero win above noise. Also note: first test run caught `tree_rows_fill_the_tree_without_a_sideways_bar` needing `scrollbars::x_bar_state` in the memo key, which fixed it (`1115/1115` passed).
+- **Verdict**: **REVERTED** (`crates/app/src/sysicons.rs`, `crates/app/src/scrollbars.rs`, `crates/app/src/ui/tree.rs` restored to `HEAD`). Wave 3 closed cleanly after Attempt 3.1 kept and Attempts 3.2–3.3 flat.
+
+### Attempt 4.1 — Streaming single-allocation `Tree::load` and whole-arena UTF-8 check (`openexplorer-index`)
+- **Hypothesis**: Replacing `read_to_end` + full-size intermediate `raw` buffers for `nodes`/`slots` with exact-size `read_exact` + 64 KiB chunk decoding, and validating `std::str::from_utf8(&t.names)` once + `is_char_boundary` per slot instead of 202k `from_utf8` calls, speeds up `Tree::load`. Also tested adding `if s.is_ascii()` fast path in `fold::fold_into`.
+- **Command**: 5 alternating pairs comparing `current/index-test.exe` vs `w4_1/index-test.exe` on `tree::tests::index_tree_bench` (`cmd /c "<exe>" --ignored --exact --nocapture tree::tests::index_tree_bench`).
+- **Before → After** (5 alternating pairs, median, release, 202,220 items / 13 MB):
+  - With `fold::fold_into` `is_ascii()` double-pass: `build` **REGRESSED** `5.81 → 9.65 ms` (**+66%**) because `is_ascii()` + `bytes()` scanned every name twice; `fold.rs` was **reverted**.
+  - `Tree::load` alone (`fold.rs` reverted):
+    - `load`: `[7.31, 6.86, 6.41, 6.05, 6.69]` (`6.69 ms`) → `[2.35, 2.41, 2.54, 2.36, 2.30]` (**`2.36 ms`**, **−64.7%, 2.83× faster**, won 5/5 pairs)
+    - `build`: `5.88 ms` → `5.75 ms` (flat)
+    - `save`: `1.96 ms` → `1.95 ms` (flat)
+- **Verification**: `mbx clippy --workspace --all-targets -- -D warnings` (passed), `mbx test -p openexplorer-index` (`12/12 passed`), `git ls-files --eol` (`w/crlf`).
+- **Verdict**: **KEPT** (`Tree::load` only; `fold.rs` `is_ascii()` reverted).
