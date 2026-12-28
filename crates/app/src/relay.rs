@@ -274,7 +274,7 @@ fn copy_tree(
     if child_wrote {
         *wrote = true;
     }
-    if filled.is_err() && !merge && !child_wrote {
+    if filled.is_err() && !merge && !child_wrote && ends.dst().list(to).is_ok_and(|items| items.is_empty()) {
         let _ = ends.dst().remove_dir(to);
     }
     filled
@@ -690,8 +690,9 @@ fn up(
         if child_wrote {
             *wrote = true;
         }
-        // Keep a newly created folder once any file arrived inside it; only remove it if empty.
-        if filled.is_err() && created && !child_wrote {
+        // Keep a newly created folder once any file arrived inside it (including from another
+        // client); only remove it after confirming it is empty.
+        if filled.is_err() && created && !child_wrote && drive_list(d, &folder_id, shared).is_ok_and(|kids| kids.is_empty()) {
             let _ = d.trash(&folder_id);
         }
         return filled;
@@ -939,7 +940,7 @@ fn down(
         if child_wrote {
             *wrote = true;
         }
-        if filled.is_err() && !merge && !child_wrote {
+        if filled.is_err() && !merge && !child_wrote && c.list(target).is_ok_and(|items| items.is_empty()) {
             let _ = c.remove_dir(target);
         }
         return filled;
@@ -1188,8 +1189,9 @@ fn across(
         if child_wrote {
             *wrote = true;
         }
-        // Keep a newly created folder once any file arrived inside it; only remove it if empty.
-        if filled.is_err() && created && !child_wrote {
+        // Keep a newly created folder once any file arrived inside it (including from another
+        // client); only remove it after confirming it is empty.
+        if filled.is_err() && created && !child_wrote && drive_list(b, &folder_id, ends.shared_b).is_ok_and(|kids| kids.is_empty()) {
             let _ = b.trash(&folder_id);
         }
         return filled;
@@ -1455,8 +1457,20 @@ mod tests {
         assert_eq!(dst.removed_dirs, ["/to"]);
     }
 
+    #[test]
+    fn a_failed_folder_copy_keeps_folder_if_another_client_added_a_file() {
+        let sv = Server::mega("ana");
+        let (mut src, mut dst) = (Broken::new(vec!["a.txt"], Some("a.txt")), Broken::new(vec!["other.txt"], Some("a.txt")));
+        let mut wrote = false;
+        let done = copy_tree(&mut Ends::Two(&mut src, &mut dst), &sv, &sv, "/from", "/to", true, 0, false, "", "", None, &mut false, &mut wrote, &Progress::new(None), 0);
+        assert_eq!(done, Err("connection lost".into()));
+        assert!(!wrote);
+        assert_eq!(dst.removed_files, ["/to/a.txt"]);
+        assert!(dst.removed_dirs.is_empty(), "non-empty destination folder must not be removed");
+    }
+
     /// Runs `up` against a fake Drive HTTP server and reports whether the created folder was trashed.
-    fn fake_drive_up_trashed(fail_on: &'static str) -> (Vec<String>, Vec<String>) {
+    fn fake_drive_up_trashed(fail_on: &'static str, list_files_json: &'static str) -> (Vec<String>, Vec<String>) {
         use std::io::{BufRead, BufReader};
         use std::net::TcpListener;
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -1521,7 +1535,9 @@ mod tests {
                     let _ = sock.write_all(resp.as_bytes());
                     continue;
                 }
-                let resp_body = if req_line.starts_with("POST /files?") && body_str.contains("application/vnd.google-apps.folder") {
+                let resp_body = if req_line.starts_with("GET /files") {
+                    list_files_json
+                } else if req_line.starts_with("POST /files?") && body_str.contains("application/vnd.google-apps.folder") {
                     r#"{"id":"folder-1","name":"Series","mimeType":"application/vnd.google-apps.folder"}"#
                 } else {
                     r#"{"id":"file-1","name":"a.txt","mimeType":"text/plain","size":"4"}"#
@@ -1545,10 +1561,12 @@ mod tests {
 
     #[test]
     fn server_to_drive_keeps_folder_with_completed_file_and_trashes_empty_one() {
-        let (trashed_with_file, seen_with_file) = fake_drive_up_trashed("b.txt");
+        let (trashed_with_file, seen_with_file) = fake_drive_up_trashed("b.txt", r#"{"files":[]}"#);
         assert!(seen_with_file.iter().any(|s| s.contains("a.txt")), "expected a.txt upload; seen={seen_with_file:?}");
         assert!(trashed_with_file.is_empty(), "folder with uploaded a.txt must not be trashed; trashed={trashed_with_file:?}");
-        let (trashed_empty, seen_empty) = fake_drive_up_trashed("a.txt");
+        let (trashed_empty, seen_empty) = fake_drive_up_trashed("a.txt", r#"{"files":[]}"#);
         assert_eq!(trashed_empty, ["folder-1"], "empty newly created folder must be trashed; seen={seen_empty:?}");
+        let (trashed_concurrent, seen_concurrent) = fake_drive_up_trashed("a.txt", r#"{"files":[{"id":"other","name":"other.txt","mimeType":"text/plain"}]}"#);
+        assert!(trashed_concurrent.is_empty(), "folder with concurrent file must not be trashed; seen={seen_concurrent:?}");
     }
 }

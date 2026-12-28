@@ -996,14 +996,12 @@ pub(super) fn send(c: &mut dyn Conn, server: &Server, src: &Path, target: &str, 
                     !p.cancelled()
                 });
                 let mut first_err = None;
-                for ((path, _), res) in files.iter().zip(sent) {
+                for res in sent {
                     match res.map_err(cancelled) {
                         Ok(()) => child_wrote = true,
                         Err(e) => {
-                            let name_key = path.rsplit('/').next().unwrap_or_default().to_lowercase();
-                            if e == CANCELLED && !existing.contains_key(&name_key) {
-                                let _ = c.remove_file(path);
-                            }
+                            // Atomic batch providers commit nothing on cancel, so avoid firing
+                            // per-file deletes for an uncommitted batch.
                             if first_err.is_none() {
                                 first_err = Some(e);
                             }
@@ -1019,7 +1017,7 @@ pub(super) fn send(c: &mut dyn Conn, server: &Server, src: &Path, target: &str, 
         if child_wrote {
             *wrote = true;
         }
-        if matches!(&filled, Err(e) if e == CANCELLED) && !merge && !child_wrote {
+        if matches!(&filled, Err(e) if e == CANCELLED) && !merge && !child_wrote && c.list(target).is_ok_and(|items| items.is_empty()) {
             let _ = c.remove_dir(target);
         }
         return filled;

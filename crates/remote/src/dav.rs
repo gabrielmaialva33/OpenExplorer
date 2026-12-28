@@ -56,27 +56,42 @@ const MAX_RATE_RETRIES: u32 = 4;
 /// Maximum time to wait for a `Retry-After` header before retrying.
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(120);
 
-/// Parses a `Retry-After` header (delta seconds or RFC 2822 HTTP-date) clamped to `MAX_RETRY_WAIT`,
-/// returning `None` when absent or unparseable so callers can apply their own backoff.
-fn retry_after_wait_opt(res: &Response<ureq::Body>) -> Option<Duration> {
-    parse_retry_after(res.headers().get("retry-after").and_then(|v| v.to_str().ok()))
+/// Parses the response `Date` header as a [`SystemTime`].
+fn response_date(res: &Response<ureq::Body>) -> Option<SystemTime> {
+    res.headers()
+        .get("date")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| chrono::DateTime::parse_from_rfc2822(v.trim()).ok())
+        .map(SystemTime::from)
 }
 
-fn parse_retry_after(header: Option<&str>) -> Option<Duration> {
+/// Parses a `Retry-After` header (delta seconds or RFC 2822 HTTP-date) clamped to `MAX_RETRY_WAIT`,
+/// returning `None` when absent or unparseable so callers can apply their own backoff.
+/// HTTP-dates are measured against the response `Date` header (falling back to local clock).
+fn retry_after_wait_opt(res: &Response<ureq::Body>) -> Option<Duration> {
+    parse_retry_after(
+        res.headers().get("retry-after").and_then(|v| v.to_str().ok()),
+        response_date(res),
+    )
+}
+
+fn parse_retry_after(header: Option<&str>, server_now: Option<SystemTime>) -> Option<Duration> {
     let raw = header.map(str::trim).filter(|s| !s.is_empty())?;
     if raw.bytes().all(|b| b.is_ascii_digit()) {
         return Some(raw.parse::<u64>().map(Duration::from_secs).unwrap_or(MAX_RETRY_WAIT).min(MAX_RETRY_WAIT));
     }
     if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(raw) {
         let at = SystemTime::from(dt);
-        let delta = at.duration_since(SystemTime::now()).unwrap_or(Duration::ZERO);
+        let now = server_now.unwrap_or_else(SystemTime::now);
+        let delta = at.duration_since(now).unwrap_or(Duration::ZERO);
         return Some(delta.min(MAX_RETRY_WAIT));
     }
     None
 }
 
-fn retry_after_wait_from(header: Option<&str>, attempt: u32) -> Duration {
-    parse_retry_after(header).unwrap_or_else(|| Duration::from_secs(1u64 << attempt.min(4)).min(MAX_RETRY_WAIT))
+fn retry_after_wait_from(header: Option<&str>, server_now: Option<SystemTime>, attempt: u32) -> Duration {
+    parse_retry_after(header, server_now)
+        .unwrap_or_else(|| Duration::from_secs(1u64 << attempt.min(4)).min(MAX_RETRY_WAIT))
 }
 
 /// Sleeps for `wait` in small slices, returning `false` as soon as `keep_going()` says to stop.
@@ -158,7 +173,7 @@ impl Dav {
     /// `GET`, `PROPFIND`), retries once on a stale-connection disconnect and up to
     /// [`MAX_RATE_RETRIES`] times on `429`/`503` honoring `Retry-After`.
     fn call_url(&self, name: &str, url: &str, headers: &[(&str, String)], body: &str) -> Result<(String, Response<ureq::Body>)> {
-        self.call_url_cancelable(name, url, headers, body, &mut || true)
+        self.call_url_cancelable(name, url, headers, body, true, &mut || true)
     }
 
     fn call_url_cancelable(
@@ -167,6 +182,7 @@ impl Dav {
         url: &str,
         headers: &[(&str, String)],
         body: &str,
+        retry_rate_limit: bool,
         keep_going: &mut dyn FnMut() -> bool,
     ) -> Result<(String, Response<ureq::Body>)> {
         let idempotent = matches!(name, "HEAD" | "GET" | "PROPFIND");
@@ -216,8 +232,12 @@ impl Dav {
                 url = next;
                 continue;
             }
-            if idempotent && matches!(status, 429 | 503) && rate_retries < MAX_RATE_RETRIES {
-                let wait = retry_after_wait_from(res.headers().get("retry-after").and_then(|v| v.to_str().ok()), rate_retries);
+            if retry_rate_limit && idempotent && matches!(status, 429 | 503) && rate_retries < MAX_RATE_RETRIES {
+                let wait = retry_after_wait_from(
+                    res.headers().get("retry-after").and_then(|v| v.to_str().ok()),
+                    response_date(&res),
+                    rate_retries,
+                );
                 drop(res);
                 rate_retries += 1;
                 log(&format!("DAV {name} {status}, retrying in {}ms (try {rate_retries})", wait.as_millis()));
@@ -250,13 +270,24 @@ impl Dav {
 
     /// [`Dav::propfind`], with the server's own time when it answered.
     fn propfind_at(&self, path: &str, depth: &str, dir: bool) -> Result<Option<(Option<SystemTime>, Found)>> {
-        let res = self.call("PROPFIND", &self.url(path, dir), &[("Depth", depth.into()), ("Content-Type", "application/xml; charset=utf-8".into())], PROPS)?;
+        self.propfind_at_opts(path, depth, dir, true)
+    }
+
+    fn propfind_at_opts(&self, path: &str, depth: &str, dir: bool, retry_rate_limit: bool) -> Result<Option<(Option<SystemTime>, Found)>> {
+        let res = self.call_url_cancelable(
+            "PROPFIND",
+            &self.url(path, dir),
+            &[("Depth", depth.into()), ("Content-Type", "application/xml; charset=utf-8".into())],
+            PROPS,
+            retry_rate_limit,
+            &mut || true,
+        )?.1;
         match res.status().as_u16() {
             207 => {}
             404 => return Ok(None),
             s => return Err(self.refused(s)),
         }
-        let now = res.headers().get("date").and_then(|v| v.to_str().ok()).and_then(|v| chrono::DateTime::parse_from_rfc2822(v.trim()).ok()).map(SystemTime::from);
+        let now = response_date(&res);
         let text = res.into_body().read_to_string().map_err(|e| tr!("remote.the_servers_answer_didnt_arrive", error = e))?;
         Ok(Some((now, parse_multistatus(&text))))
     }
@@ -460,7 +491,7 @@ impl Conn for Dav {
                     headers.push(("If-Range", tag.clone()));
                 }
             }
-            let res = match self.call_url_cancelable("GET", &url, &headers, "", &mut || progress(done)).map(|(_, r)| r) {
+            let res = match self.call_url_cancelable("GET", &url, &headers, "", true, &mut || progress(done)).map(|(_, r)| r) {
                 Ok(r) => r,
                 Err(e) if e == CANCELLED => return Err(e),
                 Err(e) if done > 0 && tries + 1 < MAX_TRIES => {
@@ -563,6 +594,7 @@ impl Conn for Dav {
             &self.url(path, false),
             &[("Range", format!("bytes={start}-{}", end - 1)), ("Accept-Encoding", "identity".into())],
             "",
+            true,
             &mut || keep_going(),
         )?.1;
         if !keep_going() {
@@ -665,7 +697,7 @@ impl Dav {
             let mut out = file;
             return self.download(path, &mut out, progress);
         }
-        let probe = match self.call_url_cancelable("HEAD", &self.url(path, false), &[], "", &mut || progress(0)) {
+        let probe = match self.call_url_cancelable("HEAD", &self.url(path, false), &[], "", true, &mut || progress(0)) {
             Ok((resolved_url, res)) if res.status().as_u16() == 200 => {
                 let no_ranges = res
                     .headers()
@@ -685,6 +717,11 @@ impl Dav {
                     .map(str::to_string);
                 log(&format!("DAV HEAD status=200 len={len:?} no_ranges={no_ranges}"));
                 if no_ranges { None } else { len.filter(|&sz| sz >= min_size).map(|sz| (resolved_url, sz, etag)) }
+            }
+            Ok((_, res)) if matches!(res.status().as_u16(), 429 | 503) => {
+                let status = res.status().as_u16();
+                log(&format!("DAV HEAD exhausted with status={status}"));
+                return Err(self.refused(status));
             }
             Ok((_, res)) => {
                 log(&format!("DAV HEAD status={}", res.status().as_u16()));
@@ -777,7 +814,8 @@ impl Dav {
     /// Whether the file at `path` was written since `started`, going by the server's own clock:
     /// `false` too when the server doesn't say, and `None` when there's no file.
     fn written_since(&self, path: &str, started: Instant) -> Result<Option<bool>> {
-        let Some((now, items)) = self.propfind_at(path, "0", false)? else { return Ok(None) };
+        // Never retry 429/503 during upload cancel cleanup.
+        let Some((now, items)) = self.propfind_at_opts(path, "0", false, false)? else { return Ok(None) };
         let written = items.first().and_then(|(_, i)| i.modified);
         // A second more, as the dates come without their fractions.
         let since = started.elapsed() + Duration::from_secs(1);
@@ -1322,21 +1360,27 @@ mod tests {
 
     #[test]
     fn retry_after_wait_parses_seconds_http_date_and_caps() {
-        assert_eq!(retry_after_wait_from(Some("0"), 3), Duration::ZERO);
-        assert_eq!(retry_after_wait_from(Some("17"), 0), Duration::from_secs(17));
-        assert_eq!(retry_after_wait_from(Some("999"), 0), MAX_RETRY_WAIT);
-        assert_eq!(retry_after_wait_from(Some("9999999999999999999999999999"), 0), MAX_RETRY_WAIT);
-        assert_eq!(parse_retry_after(None), None);
-        assert_eq!(parse_retry_after(Some("not-a-date")), None);
+        assert_eq!(retry_after_wait_from(Some("0"), None, 3), Duration::ZERO);
+        assert_eq!(retry_after_wait_from(Some("17"), None, 0), Duration::from_secs(17));
+        assert_eq!(retry_after_wait_from(Some("999"), None, 0), MAX_RETRY_WAIT);
+        assert_eq!(retry_after_wait_from(Some("9999999999999999999999999999"), None, 0), MAX_RETRY_WAIT);
+        assert_eq!(parse_retry_after(None, None), None);
+        assert_eq!(parse_retry_after(Some("not-a-date"), None), None);
+        // HTTP-date measured against skewed server Date header (independent of local clock).
+        let server_now = SystemTime::from(chrono::DateTime::parse_from_rfc2822("Mon, 01 Jan 2024 00:00:00 GMT").unwrap());
+        assert_eq!(
+            parse_retry_after(Some("Mon, 01 Jan 2024 00:00:25 GMT"), Some(server_now)),
+            Some(Duration::from_secs(25))
+        );
         let future = chrono::DateTime::<chrono::Utc>::from(SystemTime::now() + Duration::from_secs(10));
         let rfc2822 = future.to_rfc2822();
         let imf = future.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
         for s in [rfc2822, imf] {
-            let parsed = retry_after_wait_from(Some(&s), 0);
+            let parsed = retry_after_wait_from(Some(&s), None, 0);
             assert!(parsed >= Duration::from_secs(5) && parsed <= Duration::from_secs(15), "unexpected date wait for {s}: {parsed:?}");
         }
-        assert_eq!(retry_after_wait_from(None, 0), Duration::from_secs(1));
-        assert_eq!(retry_after_wait_from(Some("not-a-date"), 2), Duration::from_secs(4));
+        assert_eq!(retry_after_wait_from(None, None, 0), Duration::from_secs(1));
+        assert_eq!(retry_after_wait_from(Some("not-a-date"), None, 2), Duration::from_secs(4));
     }
 
     #[test]
@@ -1488,6 +1532,84 @@ mod tests {
         let mut dav = test_dav(port);
         let got = dav.read_range("/stream.bin", 1, 0, 4, &|| true).unwrap();
         assert_eq!(got, b"abcd");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn written_since_does_not_retry_429() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let handle = std::thread::spawn(move || {
+            let mut sock = server.accept().unwrap().0;
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut r = BufReader::new(sock.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = r.read_line(&mut line);
+            let mut len = 0usize;
+            loop {
+                let mut h = String::new();
+                if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = h.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; len];
+            let _ = r.read_exact(&mut body);
+            let _ = sock.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        });
+        let dav = test_dav(port);
+        let started = Instant::now();
+        let res = dav.written_since("/cancelled.bin", started);
+        assert!(res.is_err(), "429 should fail immediately");
+        assert!(started.elapsed() < Duration::from_secs(1), "written_since waited {:?}", started.elapsed());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn download_file_returns_429_after_head_retries_without_get_fallback() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let methods = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let methods_srv = Arc::clone(&methods);
+        let handle = std::thread::spawn(move || {
+            for _ in 0..5 {
+                let mut sock = server.accept().unwrap().0;
+                let mut r = BufReader::new(sock.try_clone().unwrap());
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                let method = line.split_whitespace().next().unwrap_or("").to_string();
+                methods_srv.lock().unwrap().push(method);
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                        break;
+                    }
+                }
+                sock.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            }
+        });
+        let mut dav = test_dav(port);
+        let tmp_path = std::env::temp_dir().join(format!("oe-dav-head-429-{}", std::process::id()));
+        let file = std::fs::OpenOptions::new().create(true).truncate(true).read(true).write(true).open(&tmp_path).unwrap();
+        let cfg = segmented::Config { pieces: 2, ..segmented::Config::default_with(CANCELLED) };
+        let err = dav.download_file_with("/busy.bin", &file, true, 1, cfg, &mut |_| true).unwrap_err();
+        assert!(err.contains("429"), "unexpected error: {err}");
+        let seen = methods.lock().unwrap().clone();
+        assert_eq!(seen, vec!["HEAD"; 5], "expected 5 HEAD attempts and 0 GET fallbacks");
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
         handle.join().unwrap();
     }
 }
