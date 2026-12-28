@@ -1788,14 +1788,18 @@ fn drive_new_folder_places_without_relist_and_auto_selects() {
 
 #[test]
 fn server_and_encrypted_new_folder_arm_reveal_and_select_after_reload() {
+    // Keep a local silent listener open so the reload triggered by `Msg::Done` stays pending
+    // (instead of failing immediately with ECONNREFUSED and racing the synthetic `Msg::Listed`),
+    // and hold an empty in-memory secret so the test never queries the OS credential store.
+    let hold = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let nas = openexplorer_remote::Server {
         id: "srv-auto-sel".into(),
         name: "NAS".into(),
-        protocol: openexplorer_remote::Protocol::Sftp,
+        protocol: openexplorer_remote::Protocol::Dav,
         brand: None,
         host: "127.0.0.1".into(),
-        port: 1,
-        user: "u".into(),
+        port: hold.local_addr().unwrap().port(),
+        user: String::new(),
         root: "/srv".into(),
         key: None,
         host_key: None,
@@ -1806,6 +1810,7 @@ fn server_and_encrypted_new_folder_arm_reveal_and_select_after_reload() {
         base_path: Vec::new(),
         base: None,
     };
+    openexplorer_remote::store::hold(&nas.id, "");
     let loc = Location::Server { server: Box::new(nas.clone()), path: Vec::new(), find: None };
     let mut s = init();
     s.cache = cache::Cache::memory_only();
@@ -1826,15 +1831,18 @@ fn server_and_encrypted_new_folder_arm_reveal_and_select_after_reload() {
         step(&mut rt, &mut now);
     }
 
+    let req_before = rt.state.live[0].load(Ordering::Relaxed);
     rt.update(|s, _| {
         s.outbox.send(Msg::RevealOnDone(PendingReveal { pane: 0, loc: loc.clone(), id: "zzz_srv".into(), name: "zzz_srv".into() })).unwrap();
         s.outbox.send(Msg::Done { reload: vec![loc.clone()], result: Ok("Created".into()) }).unwrap();
     });
     step(&mut rt, &mut now);
+    assert_eq!(rt.state.live[0].load(Ordering::Relaxed), req_before + 1, "server create reloads the pane");
     assert_eq!(rt.state.panes[0].reveal, Some(("zzz_srv".into(), "zzz_srv".into())));
     assert!(!rt.state.panes[0].pending_scroll_restore);
 
-    let req = rt.state.live[0].load(Ordering::Relaxed);
+    // Bump `live[0]` so any later answer from the background `servers::load` thread is ignored.
+    let req = rt.state.live[0].fetch_add(1, Ordering::Relaxed) + 1;
     let mut entries: Vec<Entry> = (0..100).map(|i| dir_entry(&format!("{i:03}_dir"), &format!("{i:03}_dir"))).collect();
     entries.push(dir_entry("zzz_srv", "zzz_srv"));
     rt.update(|s, _| {
@@ -1875,6 +1883,7 @@ fn server_and_encrypted_new_folder_arm_reveal_and_select_after_reload() {
     assert_eq!(s.pending_reveals.len(), 1);
     poll(&mut s, 0.1, &mut Tx::default());
     assert_eq!(s.panes[0].reveal, Some(("Cofre".into(), "Cofre".into())));
+    drop(hold);
     let _ = std::fs::remove_dir_all(&dir_path);
 }
 
