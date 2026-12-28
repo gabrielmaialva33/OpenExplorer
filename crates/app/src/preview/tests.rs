@@ -3245,3 +3245,38 @@ fn stepping_prefetches_adjacent_local_images_and_bounds_cache() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn encode_rgba_for_cache_preserves_straight_alpha_and_falls_back_to_png() {
+    let pixels: [[u8; 4]; 6] = [
+        [10, 20, 30, 0],
+        [200, 100, 50, 128],
+        [12, 34, 56, 255],
+        [0, 0, 0, 0],
+        [255, 0, 128, 255],
+        [64, 192, 32, 200],
+    ];
+    let raw: Vec<u8> = pixels.iter().flatten().copied().collect();
+
+    let bmp = encode_rgba_for_cache(3, 2, &raw, 122 + raw.len()).unwrap();
+    assert!(bmp.starts_with(b"BM"), "expected BMP header");
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let img = cache.load(bmp);
+    let _ = img.wait().expect("BMP V4 decodes through ImageCache");
+    let (w, h, got) = img.to_rgba().expect("decoded RGBA");
+    assert_eq!((w, h), (3, 2));
+    for (i, &want) in pixels.iter().enumerate() {
+        let px = &got[i * 4..i * 4 + 4];
+        assert_eq!(px[3], want[3], "pixel {i} alpha must match exactly (no zero-alpha promotion)");
+        if want[3] == 255 {
+            assert_eq!(px, &want, "opaque pixel {i} must match verbatim");
+        } else if want[3] > 0 {
+            for c in 0..3 {
+                assert!((px[c] as i32 - want[c] as i32).abs() <= 2, "pixel {i} ch {c}: got {} want {}", px[c], want[c]);
+            }
+        }
+    }
+
+    let png = encode_rgba_for_cache(3, 2, &raw, 122 + raw.len() - 1).unwrap();
+    assert!(png.starts_with(b"\x89PNG"), "expected PNG fallback when raw BMP exceeds cap");
+}

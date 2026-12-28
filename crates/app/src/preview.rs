@@ -47,8 +47,10 @@ mod tiff;
 pub use lightbox::layer;
 use media::start_media;
 pub use media::{arrived_media, arrived_stream};
+use tiff::decode_tiff_for_cache;
+#[cfg(test)]
 use tiff::decode_tiff_to_png;
-pub(crate) use tiff::{is_tiff_bytes, is_tiff_path, load_tiff_bytes, load_tiff_file};
+pub(crate) use tiff::{encode_rgba_for_cache, is_tiff_bytes, is_tiff_path, load_tiff_bytes, load_tiff_file};
 
 /// The most bytes read of an image in a cloud or on a server (or a file here this big), or of a
 /// PDF anywhere: past it, the preview says it's too large instead. A text file's is
@@ -433,16 +435,17 @@ fn prepare_remote_image_bytes(
     is_svg_item: bool,
     limits: ImageLimits,
 ) -> Result<Arc<[u8]>, rune::ImageError> {
+    let max_encoded = usize::try_from(limits.max_encoded_bytes()).unwrap_or(usize::MAX);
     if is_tiff_bytes(&bytes) {
         let wide = too_wide(&imagesize::blob_size(&bytes));
         return if wide {
-            decode_tiff_to_png(&bytes, 1 << 20, 1 << 30, Some(MAX_SIDE as u32))
+            decode_tiff_for_cache(&bytes, 1 << 20, 1 << 30, Some(MAX_SIDE as u32), max_encoded)
         } else {
-            decode_tiff_to_png(&bytes, MAX_SIDE as u32, (MAX_SIDE * MAX_SIDE) as u64, None)
+            decode_tiff_for_cache(&bytes, MAX_SIDE as u32, (MAX_SIDE * MAX_SIDE) as u64, None, max_encoded)
         };
     }
     if (is_svg_item && crate::preview_svg::is_svg_bytes(&bytes)) || crate::preview_svg::is_svg_xml_bytes(&bytes) {
-        return crate::preview_svg::rasterize_svg_png(&bytes, max_side, text_font, limits);
+        return crate::preview_svg::rasterize_svg_for_cache(&bytes, max_side, text_font, limits, max_encoded);
     }
     Ok(Arc::from(bytes))
 }

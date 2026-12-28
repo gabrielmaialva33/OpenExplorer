@@ -9,10 +9,10 @@
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use fontique::{Collection, CollectionOptions, FontInfo, FontStyle, Script};
-use rune::{Image, ImageCache, ImageError, ImageLimits, SvgRasterOptions, encode_png_rgba8, svg_rgba_with_options};
+use rune::{Image, ImageCache, ImageError, ImageLimits, SvgRasterOptions, svg_rgba_with_options};
 use sha2::{Digest, Sha256};
 
 use crate::model::Entry;
@@ -332,26 +332,75 @@ pub fn raster_options(max_side: u32, text_font: TextFont, limits: ImageLimits) -
     app_font_bundle(text_font).apply(opts)
 }
 
+static INSTALLED_SVG_FONT: Mutex<Option<TextFont>> = Mutex::new(None);
+
+/// Installs the cached app font bundle as Rune's process-wide default SVG font set once per
+/// `TextFont`. Only call from background worker closures because `app_font_bundle` scans fonts.
+fn sync_default_svg_fonts(text_font: TextFont) -> bool {
+    let mut guard = INSTALLED_SVG_FONT.lock().unwrap_or_else(|e| e.into_inner());
+    if *guard == Some(text_font) {
+        return true;
+    }
+    let opts = app_font_bundle(text_font).apply(SvgRasterOptions::new(0));
+    match ImageCache::set_default_svg_fonts(&opts) {
+        Ok(()) => {
+            *guard = Some(text_font);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn rasterize_svg_rgba(
+    bytes: &[u8],
+    max_side: u32,
+    text_font: TextFont,
+    limits: ImageLimits,
+) -> Result<(u32, u32, Vec<u8>), ImageError> {
+    if sync_default_svg_fonts(text_font) {
+        let (w, h, _, rgba) = rune::image::native_svg::svg_rgba_with_size_and_limits(bytes, max_side, limits)?;
+        return Ok((w, h, rgba));
+    }
+    let opts = raster_options(max_side, text_font, limits);
+    svg_rgba_with_options(bytes, &opts)
+}
+
 /// Rasterizes an SVG/SVGZ byte slice into PNG bytes using explicit `opts`, suitable for
 /// [`ImageCache::fetch_keyed_with_limits`].
+#[cfg(test)]
 pub fn rasterize_svg_png_with_options(
     bytes: &[u8],
     opts: &SvgRasterOptions,
 ) -> Result<Arc<[u8]>, ImageError> {
     let (w, h, rgba) = svg_rgba_with_options(bytes, opts)?;
-    let png = encode_png_rgba8(w, h, &rgba)?;
+    let png = rune::encode_png_rgba8(w, h, &rgba)?;
     Ok(Arc::from(png))
 }
 
 /// Rasterizes an SVG/SVGZ byte slice into PNG bytes with the app's font bundle for `text_font`.
+#[cfg(test)]
 pub fn rasterize_svg_png(
     bytes: &[u8],
     max_side: u32,
     text_font: TextFont,
     limits: ImageLimits,
 ) -> Result<Arc<[u8]>, ImageError> {
-    let opts = raster_options(max_side, text_font, limits);
-    rasterize_svg_png_with_options(bytes, &opts)
+    let (w, h, rgba) = rasterize_svg_rgba(bytes, max_side, text_font, limits)?;
+    let png = rune::encode_png_rgba8(w, h, &rgba)?;
+    Ok(Arc::from(png))
+}
+
+/// Rasterizes an SVG/SVGZ byte slice into Rune's cache without PNG DEFLATE round-trip when it fits
+/// inside `max_encoded_bytes`, falling back to PNG for oversized rasters.
+pub fn rasterize_svg_for_cache(
+    bytes: &[u8],
+    max_side: u32,
+    text_font: TextFont,
+    limits: ImageLimits,
+    max_encoded_bytes: usize,
+) -> Result<Arc<[u8]>, ImageError> {
+    let (w, h, rgba) = rasterize_svg_rgba(bytes, max_side, text_font, limits)?;
+    crate::preview::encode_rgba_for_cache(w, h, &rgba, max_encoded_bytes)
 }
 
 /// Loads in-memory SVG/SVGZ bytes via [`ImageCache::fetch_keyed_with_limits`] using isolated app
@@ -372,8 +421,8 @@ pub fn load_svg_bytes(
     }]);
     hasher.update(&bytes);
     let key: [u8; 32] = hasher.finalize().into();
-    images.fetch_keyed_with_limits(key, limits, move |_| {
-        rasterize_svg_png(&bytes, max_side, text_font, limits)
+    images.fetch_keyed_with_limits(key, limits, move |max_bytes| {
+        rasterize_svg_for_cache(&bytes, max_side, text_font, limits, max_bytes)
     })
 }
 
@@ -413,7 +462,7 @@ pub fn load_svg_file(
         if bytes.len() > max_bytes {
             return Err(ImageError("SVG exceeds decoded pixel budget".into()));
         }
-        rasterize_svg_png(&bytes, max_side, text_font, limits)
+        rasterize_svg_for_cache(&bytes, max_side, text_font, limits, max_bytes)
     })
 }
 

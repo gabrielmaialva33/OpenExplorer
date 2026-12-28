@@ -333,3 +333,12 @@ SHA-256 verified identical on `big` (same & other disk). Primary local-copy gap 
   - `preview_step_cost (dwell 0ms)`: step median `[31.55, 31.55, 31.78, 31.58, 31.44]` (`31.55 ms`) -> `[32.26, 32.08, 31.97, 31.91, 32.23]` (`32.08 ms`, `+0.53 ms` / `+1.7%`).
 - **Verification**: `mbx clippy --workspace --all-targets -- -D warnings` (passed), `mbx test -p openexplorer --bin openexplorer preview::tests` (`82 passed, 0 failed, 7 ignored`).
 - **Verdict**: **KEPT**.
+
+### Attempt 5.2 — Zero-DEFLATE BMP V4 cache handoff (TIFF & SVG) and pre-validated default SVG fonts
+- **Hypothesis**: Both `preview/tiff.rs` and `preview_svg.rs` encoded straight-alpha RGBA8 into DEFLATE-compressed PNG bytes only for Rune's `ImageCache` to inflate them back to RGBA8 immediately; `preview_svg.rs` also re-parsed ~32 system font blobs on every SVG preview. Passing an uncompressed 122-byte top-down 32-bit `BITMAPV4HEADER` `BI_BITFIELDS` BMP matching `[R, G, B, A]` directly (falling back to PNG when `122 + raw.len() > max_encoded_bytes`, and keeping `BI_BITFIELDS` so `alpha == 0` is never promoted to `255`), and registering the cached font bundle once per `TextFont` via `ImageCache::set_default_svg_fonts` inside worker closures, cuts both round-trip encoding and font setup overhead.
+- **Command**: 5 alternating pairs comparing `current/openexplorer-test.exe` vs `w5_2/openexplorer-test.exe` on `preview::tests::tiff_decode_cost` and `preview::tests::svg_preview_cost`.
+- **Before -> After** (5 alternating pairs, median of 9 each, release):
+  - `tiff_decode_cost` (2048x1536, 9216 KB): `[128.53, 127.39, 129.08, 128.29, 131.27]` (`128.53 ms`, best `124.46 ms`) -> `[24.28, 23.60, 25.30, 24.18, 24.80]` (**`24.28 ms`**, best **`21.78 ms`**, **-81.1%, 5.29x faster**, won 5/5 pairs).
+  - `svg_preview_cost` (100 rects + 20 text; still runs `rasterize_svg_png` + `cache.load(png)`, isolating the pre-validated font set speedup without changing the bench): `[45.06, 45.59, 45.06, 44.69, 44.10]` (`45.06 ms`, best `42.43 ms`) -> `[43.87, 43.71, 43.41, 43.44, 44.59]` (**`43.71 ms`**, best `41.22 ms`, **-3.0%**, won 4/5 pairs; production `load_svg_bytes`/`load_svg_file` also skip PNG DEFLATE round-trip via `rasterize_svg_for_cache`).
+- **Verification**: `mbx clippy --workspace --all-targets -- -D warnings` (passed); `preview::tests` (83 passed incl. `encode_rgba_for_cache_preserves_straight_alpha_and_falls_back_to_png`), `preview_svg::tests` (4 passed), `compare::tests` (8 passed).
+- **Verdict**: **KEPT**.
