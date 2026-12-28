@@ -296,3 +296,16 @@ SHA-256 verified identical on `big` (same & other disk). Primary local-copy gap 
     - `save`: `1.96 ms` → `1.95 ms` (flat)
 - **Verification**: `mbx clippy --workspace --all-targets -- -D warnings` (passed), `mbx test -p openexplorer-index` (`12/12 passed`), `git ls-files --eol` (`w/crlf`).
 - **Verdict**: **KEPT** (`Tree::load` only; `fold.rs` `is_ascii()` reverted).
+
+### Attempt 4.2 — Galloping slot lookup, ancestor cache, and thread threshold in `Tree::search`
+- **Hypothesis**: Replacing full-slice `partition_point` with exponential/galloping advance, memoizing ancestor walks in a 64-entry direct-mapped cache inside `search_slots` (checking leaf hiddenness first), bypassing `std::thread::scope` for single-threaded searches, and raising the spawn threshold from `n / 20_000 + 1` to `n / 250_000 + 1` cuts both per-hit work and OS thread-spawn overhead on interactive queries while keeping parallelism for 1M+ file volumes.
+- **Command**: 5 alternating pairs comparing `current/index-test.exe` vs `w4_2/index-test.exe` on `tree::tests::index_tree_bench` (`cmd /c "<exe>" --ignored --exact --nocapture tree::tests::index_tree_bench`).
+- **Before → After** (5 alternating pairs, median, release, 202,220 items, 6 queries):
+  - Intermediate (gallop + parent cache only, `n / 20_000 + 1`): `all 1t` `6.95 → 2.57 ms` (**−63.0%**), `within 1t` `7.04 → 2.50 ms` (**−64.5%**), `all 16t` `3.40 → 3.08 ms` (`−9.4%`, slower than 1t due to spawning 11 threads/query).
+  - Final (gallop + parent cache + `threads <= 1` fast path + `n / 250_000 + 1`):
+    - `search (all, 1t)`: `[6.93, 7.34, 6.91, 7.65, 7.27]` (`7.27 ms`) → `[1.83, 1.87, 1.97, 1.90, 1.82]` (**`1.87 ms`**, **−74.3%, 3.89× faster**, won 5/5 pairs)
+    - `search (all, 16t)`: `[3.25, 3.44, 3.20, 3.57, 3.40]` (`3.40 ms`) → `[1.83, 2.02, 2.07, 1.82, 2.03]` (**`2.02 ms`**, **−40.6%, 1.68× faster**, won 5/5 pairs)
+    - `search (within, 1t)`: `[6.86, 6.96, 7.01, 7.16, 6.82]` (`6.96 ms`) → `[1.81, 1.80, 1.96, 1.86, 1.97]` (**`1.86 ms`**, **−73.3%, 3.74× faster**, won 5/5 pairs)
+    - `search (within, 16t)`: `[3.32, 3.65, 3.36, 3.41, 3.37]` (`3.37 ms`) → `[1.81, 1.81, 1.82, 1.92, 1.92]` (**`1.82 ms`**, **−46.0%, 1.85× faster**, won 5/5 pairs)
+- **Verification**: `mbx test -p openexplorer-index` (`13/13 passed` including new `search_parent_cache_and_gallop_edge_cases`), `git ls-files --eol` (`w/crlf`).
+- **Verdict**: **KEPT**.

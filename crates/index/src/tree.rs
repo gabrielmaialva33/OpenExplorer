@@ -388,14 +388,9 @@ impl Tree {
         None
     }
 
-    /// Whether `record` sits somewhere under the folder `dir`, and reaches the root; with
-    /// `skip_hidden`, also that neither it nor a folder between it and `dir` is hidden.
-    fn is_under(&self, record: u32, dir: u32, skip_hidden: bool) -> bool {
-        let Some(n) = self.nodes.get(record as usize) else { return false };
-        if skip_hidden && self.hidden(n) {
-            return false;
-        }
-        let mut r = n.parent;
+    /// Whether `r` sits at or under `dir`, walking parents up to `MAX_DEPTH`; with
+    /// `skip_hidden`, neither `r` nor any folder between it and `dir` may be hidden.
+    fn is_under_dir(&self, mut r: u32, dir: u32, skip_hidden: bool) -> bool {
         for _ in 0..MAX_DEPTH {
             if r == dir {
                 return true;
@@ -409,6 +404,17 @@ impl Tree {
             }
         }
         false
+    }
+
+    /// Whether `record` sits somewhere under the folder `dir`, and reaches the root; with
+    /// `skip_hidden`, also that neither it nor a folder between it and `dir` is hidden.
+    #[cfg(test)]
+    fn is_under(&self, record: u32, dir: u32, skip_hidden: bool) -> bool {
+        let Some(n) = self.nodes.get(record as usize) else { return false };
+        if skip_hidden && self.hidden(n) {
+            return false;
+        }
+        self.is_under_dir(n.parent, dir, skip_hidden)
     }
 
     /// Hidden by its attribute, or a dotfile.
@@ -450,7 +456,13 @@ impl Tree {
     /// out, as a listing without hidden files would.
     pub fn search(&self, q: &Query, within: Option<u32>, skip_hidden: bool, limit: usize, threads: usize, out: &mut Vec<u32>) -> usize {
         let n = self.slots.len();
-        let threads = threads.clamp(1, 64).min(n / 20_000 + 1);
+        let threads = threads.clamp(1, 64).min(n / 250_000 + 1);
+        if threads <= 1 {
+            let (total, hits) = self.search_slots(q, within, skip_hidden, limit, 0, n);
+            let room = limit.saturating_sub(out.len());
+            out.extend(hits.into_iter().take(room));
+            return total;
+        }
         let parts: Vec<(usize, Vec<u32>)> = std::thread::scope(|scope| {
             let jobs: Vec<_> = (0..threads).map(|t| (n * t / threads, n * (t + 1) / threads)).map(|(a, b)| scope.spawn(move || self.search_slots(q, within, skip_hidden, limit, a, b))).collect();
             jobs.into_iter().map(|j| j.join().unwrap_or_default()).collect()
@@ -479,19 +491,43 @@ impl Tree {
         // Past the name of the last hit: a name counts once, however many times it holds a word.
         let mut skip = 0;
         let mut at = a;
+        let target = within.unwrap_or(ROOT);
+        let mut parent_cache = [(NONE, false); 64];
         for pos in finder.find_iter(&self.folded[lo..hi]) {
             let p = lo + pos;
             if p < skip {
                 continue;
             }
-            at += self.slots[at..b].partition_point(|s| s.folded as usize <= p) - 1;
+            at = find_slot(&self.slots, at, b, p);
             let s = self.slots[at];
             skip = s.folded as usize + s.folded_len as usize;
             if s.record == NONE {
                 continue;
             }
             let name = &self.folded[s.folded as usize..skip];
-            if !others.iter().all(|f| f.find(name).is_some()) || !self.is_under(s.record, within.unwrap_or(ROOT), skip_hidden) {
+            if !others.iter().all(|f| f.find(name).is_some()) {
+                continue;
+            }
+            let Some(n) = self.nodes.get(s.record as usize) else {
+                continue;
+            };
+            if skip_hidden && self.hidden(n) {
+                continue;
+            }
+            let parent = n.parent;
+            let ok = if parent == target {
+                true
+            } else {
+                let slot = &mut parent_cache[(parent as usize) & 63];
+                if slot.0 == parent {
+                    slot.1
+                } else {
+                    let ok = self.is_under_dir(parent, target, skip_hidden);
+                    *slot = (parent, ok);
+                    ok
+                }
+            };
+            if !ok {
                 continue;
             }
             count += 1;
@@ -501,6 +537,19 @@ impl Tree {
         }
         (count, hits)
     }
+}
+
+/// Finds the last slot index in `slots[at..b]` whose `folded` offset is `<= p`, using exponential
+/// (galloping) advance followed by a narrow binary search.
+fn find_slot(slots: &[Slot], at: usize, b: usize, p: usize) -> usize {
+    let mut lo = at;
+    let mut step = 1usize;
+    while lo + step < b && slots[lo + step].folded as usize <= p {
+        lo += step;
+        step = step.saturating_mul(2);
+    }
+    let hi = (lo + step).min(b);
+    lo + slots[lo..hi].partition_point(|s| s.folded as usize <= p) - 1
 }
 
 /// What a saved tree starts with, and its layout's version.
@@ -770,6 +819,48 @@ mod tests {
         let sevens = (0..100_000u32).filter(|i| i.to_string().contains("777")).count();
         assert_eq!(t.search(&Query::new("arquivo 777").unwrap(), None, false, usize::MAX, 8, &mut out), sevens);
         assert_eq!(out.len(), sevens);
+    }
+
+    #[test]
+    fn search_parent_cache_and_gallop_edge_cases() {
+        let mut t = Tree::new("C:\\");
+        t.set(10, ROOT, "visible", DIR, 0, 0);
+        t.set(11, 10, "hit_first_hit.txt", 0, 1, 1); // first slot + repeated word
+        t.set(12, 10, ".hidden_hit", 0, 1, 1); // hidden leaf inside visible dir
+        t.set(13, 10, "dead_hit.txt", 0, 1, 1); // will be removed
+        t.set(14, 10, "visible_hit.txt", 0, 1, 1); // visible sibling after hidden leaf
+        t.set(20, ROOT, "hidden_dir", DIR | HIDDEN, 0, 0);
+        t.set(21, 20, "inside_hidden_hit_a.txt", 0, 1, 1);
+        t.set(22, 20, "inside_hidden_hit_b.txt", 0, 1, 1);
+        t.set(30, 999, "orphan_hit.txt", 0, 1, 1); // missing parent
+        // Parent cycle: 40 <-> 41, with child 42.
+        t.set(40, 41, "cycle_a", DIR, 0, 0);
+        t.set(41, 40, "cycle_b", DIR, 0, 0);
+        t.set(42, 40, "cycle_hit.txt", 0, 1, 1);
+        t.set(50, 10, "last_slot_hit.txt", 0, 1, 1);
+        t.remove(13);
+
+        // Ensure leaf hiddenness is checked before ancestor cache.
+        let mut out = Vec::new();
+        let total = t.search(&Query::new("hit").unwrap(), None, true, usize::MAX, 1, &mut out);
+        assert_eq!(total, 3);
+        let mut names: Vec<&str> = out.iter().map(|&r| t.name(r).unwrap()).collect();
+        names.sort();
+        assert_eq!(names, ["hit_first_hit.txt", "last_slot_hit.txt", "visible_hit.txt"]);
+
+        // Searching directly under a hidden folder keeps its non-hidden children.
+        out.clear();
+        assert_eq!(t.search(&Query::new("hit").unwrap(), Some(20), true, usize::MAX, 1, &mut out), 2);
+
+        // Orphan and cycle records return false without hanging.
+        assert!(!t.is_under(30, ROOT, false));
+        assert!(!t.is_under(42, ROOT, false));
+
+        // Direct unit check on find_slot for first, middle, and last slots.
+        let n = t.slots.len();
+        assert_eq!(find_slot(&t.slots, 0, n, t.slots[0].folded as usize), 0);
+        assert_eq!(find_slot(&t.slots, 0, n, t.slots[n - 1].folded as usize), n - 1);
+        assert_eq!(find_slot(&t.slots, 0, n, t.slots[n - 1].folded as usize + 1), n - 1);
     }
 
     #[test]
