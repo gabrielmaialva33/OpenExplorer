@@ -118,6 +118,14 @@ jobs:
           cargo build --release --locked -p openexplorer --target aarch64-apple-darwin
           cargo build --release --locked -p openexplorer --target x86_64-apple-darwin
 
+      # Cache rune-cli matching Cargo.lock's pinned Rune commit so releases skip recompiling it.
+      - name: Cache rune-cli (Windows)
+        if: runner.os == 'Windows' && env.CACHE_ONLY != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/rune-cli
+          key: rune-cli-${{ runner.os }}-d9b1726dee64
+
       # Three downloads: Inno Setup (per-machine Program Files, Start menu, PATH, search service),
       # Rune native per-user setup (`win-setup`), and the standalone portable .exe. One .exe is
       # the app and also the search service (`openexplorer index`).
@@ -132,8 +140,10 @@ jobs:
           & $iscc /Q "/DAppVersion=$env:VERSION" "/DSourceExe=$PWD\target\release\openexplorer.exe" "/DLauncherExe=$PWD\target\release\openexplorer-cli.exe" "/DOutputName=$env:PKG-setup" installer/openexplorer.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $runeRoot = Join-Path $env:RUNNER_TEMP "rune-cli"
-          cargo install --git https://github.com/anomalyco/rune --rev 0dedb5283e48ad569c500814c9ad8050afffd8c0 rune-cli --locked --root $runeRoot
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path "$runeRoot\bin\rune.exe")) {
+            cargo install --git https://github.com/anomalyco/rune --rev d9b1726dee640a7468fb1bc678c6d8ba3331fc0b rune-cli --locked --root $runeRoot
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           $stage = Join-Path $env:RUNNER_TEMP "rune-bundle"
           New-Item -ItemType Directory -Force $stage | Out-Null
           & "$runeRoot\bin\rune.exe" bundle --manifest-path crates/app/Cargo.toml --format win-setup --bin-path target/release/openexplorer.exe --resource "$PWD\target\release\openexplorer-cli.exe:openexplorer-cli.exe" --out-dir $stage --version $env:VERSION
@@ -173,12 +183,22 @@ jobs:
           if ($pathGone -contains $app) { throw "machine PATH still contains $app after uninstall" }
           "installed, CLI and PATH verified, search service added, all removed"
 
+      # Cache rune-cli matching Cargo.lock's pinned Rune commit so releases skip recompiling it.
+      - name: Cache rune-cli (Linux)
+        if: runner.os == 'Linux' && env.CACHE_ONLY != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/rune-cli
+          key: rune-cli-${{ runner.os }}-d9b1726dee64
+
       # Three downloads: a .tar.gz keeping executable permissions, a .deb package, and an .AppImage.
       - name: Package (Linux)
         if: runner.os == 'Linux' && env.CACHE_ONLY != 'true'
         run: |
           rune_root="$RUNNER_TEMP/rune-cli"
-          cargo install --git https://github.com/anomalyco/rune --rev 0dedb5283e48ad569c500814c9ad8050afffd8c0 rune-cli --locked --root "$rune_root"
+          if [[ ! -x "$rune_root/bin/rune" ]]; then
+            cargo install --git https://github.com/anomalyco/rune --rev d9b1726dee640a7468fb1bc678c6d8ba3331fc0b rune-cli --locked --root "$rune_root"
+          fi
           mkdir -p "$RUNNER_TEMP/bin"
           curl -fsSL -o "$RUNNER_TEMP/bin/appimagetool" \
             "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
