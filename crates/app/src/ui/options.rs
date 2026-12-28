@@ -1123,25 +1123,12 @@ pub(super) fn options_dialog(s: &State, k: &Kit, opt: &crate::settings::OptionsV
                 .child(opt_group(k, Some(t!("ui.file_list")), visual_card, None))
         }
         OptionsTab::Experimental => {
-            let banner = row()
-                .key("exp-banner")
-                .w_full()
-                .px(14.0)
-                .py(11.0)
-                .gap(10.0)
-                .center_y()
-                .radius(10.0)
-                .fill(k.alpha(k.c.warning.fg, if k.dark { 0.10 } else { 0.07 }))
-                .child(rune_kit::Badge::new("Experimental").variant(rune_kit::BadgeVariant::Accent).build(k))
-                .child(
-                    text(t!("ui.features_being_tried_out_and_advanced_options"))
-                        .font(k.ty.text_xsmall)
-                        .color(k.c.text_muted)
-                        .wrap()
-                        .grow(1.0)
-                        .w(0.0)
-                        .min_w(0.0),
-                );
+            let banner = rune_kit::Callout::warning()
+                .title("Experimental")
+                .description(t!("ui.features_being_tried_out_and_advanced_options"))
+                .description_font(k.ty.text_xsmall)
+                .build(k)
+                .key("exp-banner");
 
             let render_desc = if cfg!(windows) {
                 t!("ui.switches_between_vector_smoothing_on")
@@ -1325,8 +1312,78 @@ pub(super) fn options_dialog(s: &State, k: &Kit, opt: &crate::settings::OptionsV
         OptionsTab::Cache => cache_page(k, &opt.cache),
         OptionsTab::Plugins => plugins_page(s, k, opt, &mut menus),
         OptionsTab::Logs => {
-            let visible = opt.filtered_logs();
+            static EMPTY_LOG: std::sync::LazyLock<rune_kit::AnsiLog> = std::sync::LazyLock::new(rune_kit::AnsiLog::new);
+            let query = opt.log_filter.text.trim();
+            let matches = opt.log_ansi.find_matches(query, false);
+            let active_idx = (!matches.is_empty()).then(|| opt.log_match_idx.min(matches.len() - 1));
+            let active_pos = active_idx.map(|i| (matches[i].line, matches[i].range.start));
             let size_badge = if opt.log_bytes > 0 { format_size(opt.log_bytes) } else { t!("ui.empty").into() };
+
+            let toggle_chip = |key: &'static str, label: &'static str, on: bool, flip: fn(&mut crate::settings::OptionsView)| {
+                let fill = if on {
+                    k.alpha(k.c.text_accent, if k.dark { 0.20 } else { 0.12 })
+                } else {
+                    k.alpha(k.c.text_base, if k.dark { 0.06 } else { 0.04 })
+                };
+                let border = if on {
+                    k.alpha(k.c.text_accent, if k.dark { 0.36 } else { 0.26 })
+                } else {
+                    k.alpha(k.c.text_base, if k.dark { 0.10 } else { 0.08 })
+                };
+                row()
+                    .key(key)
+                    .role("button")
+                    .label(label)
+                    .checked(on)
+                    .focusable(true)
+                    .focus_ring(2.0, 1.0, k.c.border_focus)
+                    .h(24.0)
+                    .px(9.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(fill)
+                    .border(1.0, border)
+                    .hover_fill(if on { fill } else { k.alpha(k.c.text_base, 0.08) })
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut State| {
+                        if let Some(Dialog::Options(opt)) = &mut s.dialog {
+                            flip(opt);
+                        }
+                    })
+                    .child(text(label).font(k.ty.text_xsmall_medium).color(if on { k.c.text_accent } else { k.c.text_muted }))
+            };
+
+            let copy_btn = rune_kit::CopyButton::on_press_tx(|s: &mut State, tx: &mut Tx| {
+                let Some(Dialog::Options(opt)) = &s.dialog else { return };
+                let log = opt.log_ansi.plain_text();
+                let log = log.trim_end_matches('\n').to_owned();
+                #[cfg(test)]
+                {
+                    s.last_copied = Some(log.clone());
+                }
+                tx.copy_then(log, |s: &mut State, result: Result<(), rune::CopyError>, tx: &mut Tx| match result {
+                    Ok(()) => {
+                        if let Some(Dialog::Options(opt)) = &mut s.dialog {
+                            opt.log_copy.trigger_tx(rune_kit::CopyButton::DEFAULT_DURATION, tx);
+                        }
+                        s.status = t!("ui.log_copied_to_the_clipboard").into();
+                    }
+                    Err(rune::CopyError::Superseded) => {}
+                    Err(e) => {
+                        openexplorer_gdrive::log(&format!("copiar para a área de transferência: {e:?}"));
+                        s.status = t!("actions.couldnt_copy_another_program_is").into();
+                    }
+                });
+            })
+            .show_label(true)
+            .label(t!("common.copy"))
+            .copied_label(t!("ui.copied"))
+            .variant(ButtonVariant::Neutral)
+            .disabled(opt.log_ansi.is_empty())
+            .copied(opt.log_copy.is_copied())
+            .build(k)
+            .cursor(Cursor::Pointer)
+            .key("log-copy");
 
             let tools = row()
                 .key("log-tools")
@@ -1347,18 +1404,7 @@ pub(super) fn options_dialog(s: &State, k: &Kit, opt: &crate::settings::OptionsV
                         })
                         .build(k).cursor(Cursor::Pointer),
                 )
-                .child(
-                    Button::new(t!("common.copy"))
-                        .variant(ButtonVariant::Neutral)
-                        .disabled(visible.is_empty())
-                        .on_press(|s: &mut State, tx: &mut Tx| {
-                            // Joined on the press, not on every frame the tab is drawn.
-                            let Some(Dialog::Options(opt)) = &s.dialog else { return };
-                            let log = opt.filtered_logs().join("\n");
-                            actions::copy_and_say(s, tx, log, t!("ui.log_copied_to_the_clipboard"));
-                        })
-                        .build(k).cursor(Cursor::Pointer),
-                )
+                .child(copy_btn)
                 .child(
                     Button::new(t!("ui.open_folder"))
                         .variant(ButtonVariant::Neutral)
@@ -1374,7 +1420,7 @@ pub(super) fn options_dialog(s: &State, k: &Kit, opt: &crate::settings::OptionsV
                 .child(
                     Button::new(t!("common.clear"))
                         .variant(ButtonVariant::Danger)
-                        .disabled(opt.log_lines.is_empty())
+                        .disabled(opt.log_ansi.is_empty())
                         .on_press(|s: &mut State| match openexplorer_gdrive::clear_log() {
                             Ok(()) => {
                                 if let Some(Dialog::Options(opt)) = &mut s.dialog {
@@ -1387,61 +1433,72 @@ pub(super) fn options_dialog(s: &State, k: &Kit, opt: &crate::settings::OptionsV
                         .build(k).cursor(Cursor::Pointer),
                 );
 
-            let mut filter_input = rune_kit::TextInput::new(&opt.log_filter)
-                .width(None)
+            let mut find_bar = rune_kit::FindBar::new(&opt.log_filter)
+                .appearance(rune_kit::FindBarAppearance::Inline)
+                .boxed_input(true)
                 .label(t!("ui.filter_log"))
-                .leading_icon(&icons::SEARCH)
-                .placeholder(t!("ui.filter_log_entries_e_g"))
+                .placeholder(t!("ui.filter_log_entries_e_g"));
+            if !query.is_empty() {
+                find_bar = find_bar.matches(active_idx, matches.len());
+            }
+            let find_bar = find_bar
+                .option(toggle_chip("log-toggle-numbers", t!("ui.log_line_numbers"), opt.log_line_numbers, |o| o.log_line_numbers = !o.log_line_numbers))
+                .option(toggle_chip("log-toggle-wrap", t!("ui.log_wrap_lines"), opt.log_wrap, |o| o.log_wrap = !o.log_wrap))
                 .on_edit(|s: &mut State| match &mut s.dialog {
                     Some(Dialog::Options(opt)) => &mut opt.log_filter,
                     _ => &mut s.name_edit,
-                });
-            if !opt.log_filter.text.is_empty() {
-                filter_input = filter_input.clear_button().on_action(|s: &mut State, _: &mut Tx| {
+                })
+                .on_change(|s: &mut State, tx: &mut Tx| {
+                    let Some(Dialog::Options(opt)) = &mut s.dialog else { return };
+                    opt.log_match_idx = 0;
+                    let q = opt.log_filter.text.trim();
+                    if let Some(m) = opt.log_ansi.find_matches(q, false).first()
+                        && let Some(key) = opt.log_ansi.row_key(m.line)
+                    {
+                        tx.scroll_into_view_in("log-box", key);
+                    }
+                })
+                .on_step(|s: &mut State, forward: bool, tx: &mut Tx| {
+                    let Some(Dialog::Options(opt)) = &mut s.dialog else { return };
+                    let q = opt.log_filter.text.trim();
+                    let found = opt.log_ansi.find_matches(q, false);
+                    let count = found.len();
+                    if count == 0 {
+                        return;
+                    }
+                    let cur = opt.log_match_idx.min(count - 1);
+                    let next = if forward { (cur + 1) % count } else { (cur + count - 1) % count };
+                    opt.log_match_idx = next;
+                    if let Some(key) = opt.log_ansi.row_key(found[next].line) {
+                        tx.scroll_into_view_in("log-box", key);
+                    }
+                })
+                .on_close(|s: &mut State, _: &mut Tx| {
                     if let Some(Dialog::Options(opt)) = &mut s.dialog {
                         opt.log_filter = rune::TextEdit::new("");
-                        opt.log_filter.focused = true;
+                        opt.log_match_idx = 0;
                     }
-                });
-            }
+                })
+                .build(k)
+                .key("log-find");
 
-            let viewer: El = if visible.is_empty() {
-                let empty_msg = if opt.log_lines.is_empty() {
-                    t!("ui.nothing_logged_in_openexplorer_log")
-                } else {
-                    t!("ui.no_log_line_matches_the")
-                };
+            let viewer: El = if opt.log_ansi.is_empty() {
                 opt_surface(k, col().key("log-empty").w_full().grow(1.0).center().padding(20.0))
-                    .child(text(empty_msg).font(k.ty.text_small).color(k.c.text_muted).align(Align::Center))
+                    .child(text(t!("ui.nothing_logged_in_openexplorer_log")).font(k.ty.text_small).color(k.c.text_muted).align(Align::Center))
             } else {
-                let mut lines_col = col().key("log-lines").w_full().padding(10.0).pr(18.0).gap(4.0);
-                // Newest entries at the top so recent activity is visible immediately.
-                for (idx, line) in visible.iter().rev().enumerate() {
-                    let lower = line.to_lowercase();
-                    let is_err = lower.contains("erro") || lower.contains("falha") || lower.contains("pânico") || lower.contains("error") || lower.contains("failed") || lower.contains("panic") || lower.contains("http 4") || lower.contains("http 5");
-                    let (stamp, rest) = match line.split_once(' ') {
-                        Some((ts, msg)) if ts.contains(':') => (ts, msg),
-                        _ => ("", *line),
-                    };
-                    let mut entry = row().key(format!("log-{idx}")).w_full().gap(10.0).items_start();
-                    if !stamp.is_empty() {
-                        entry = entry.child(text(stamp.to_string()).font(k.ty.mono).color(k.c.text_faint).w(90.0));
-                    }
-                    entry = entry.child(
-                        text(rest.to_string())
-                            .font(k.ty.mono)
-                            .color(if is_err { k.c.danger.fg } else { k.c.text_base })
-                            .selectable(true)
-                            .selection_color(k.selection())
-                            .wrap_anywhere()
-                            .grow(1.0)
-                            .w(0.0)
-                            .min_w(0.0),
-                    );
-                    lines_col = lines_col.child(entry);
-                }
-                opt_surface(k, col().key("log-box").w_full().grow(1.0).min_h(0.0))
-                    .child(crate::scrollbars::v_bar(k, "log-scroll", col().key("log-scroll").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(lines_col)).w_full().h_full())
+                rune_kit::LogView::new(|s: &State| match &s.dialog {
+                    Some(Dialog::Options(opt)) => &opt.log_ansi,
+                    _ => &EMPTY_LOG,
+                })
+                .line_numbers(opt.log_line_numbers)
+                .wrap(opt.log_wrap)
+                .stick_bottom(true)
+                .search_query(query)
+                .active_match_at(active_pos)
+                .scroll_bar_styled(bar_style(k))
+                .label("Logs")
+                .build(s, k)
+                .key("log-box")
             };
 
             col()
@@ -1450,7 +1507,7 @@ pub(super) fn options_dialog(s: &State, k: &Kit, opt: &crate::settings::OptionsV
                 .h_full()
                 .gap(12.0)
                 .child(tools)
-                .child(filter_input.build(k))
+                .child(find_bar)
                 .child(viewer)
         }
     };
@@ -1730,50 +1787,83 @@ fn cache_page(k: &Kit, page: &crate::caches::Page) -> El {
         .child(actions);
 
     let note = t!("ui.local_copies_of_google_drive");
-    let mut out = opt_page(k, "page-cache", "Cache").child(opt_group(k, None, card, Some(note)));
+    let mut out = opt_page(k, "page-cache", "Cache");
+    if let Some(u) = usage.filter(|u| u.total() > 0) {
+        let mut bars: Vec<(&str, f32)> = [
+            (t!("ui.google_drive_listings"), u.drive),
+            (t!("ui.mega_accounts"), u.mega),
+            (t!("ui.dropbox_accounts"), u.dropbox),
+            (t!("ui.backblaze_b2_listings"), u.b2),
+            (t!("ui.onedrive_accounts"), u.onedrive),
+            (t!("ui.telegram_accounts"), u.telegram),
+            (t!("ui.seafile_accounts"), u.seafile),
+        ]
+        .into_iter()
+        .filter(|&(_, b)| b > 0)
+        .map(|(label, b)| (label, b as f32))
+        .collect();
+        bars.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let chart = rune_kit::BarChart::new("cache-chart")
+            .horizontal()
+            .label(t!("ui.cache_by_provider"))
+            .color(k.c.text_accent)
+            .bars(bars)
+            .format(|v| format_size(v.max(0.0) as u64))
+            .hovered(page.hovered)
+            .on_hover(|s: &mut State, idx| {
+                if let Some(Dialog::Options(opt)) = &mut s.dialog {
+                    opt.cache.hovered = idx;
+                }
+            })
+            .build(k);
+        let chart_card = opt_surface(k, col().key("card-cache-chart").w_full().px(16.0).py(14.0).child(chart));
+        out = out.child(opt_group(k, Some(t!("ui.cache_by_provider")), chart_card, None));
+    }
+    out = out.child(opt_group(k, None, card, Some(note)));
 
     if page.confirming {
-        let ask = col()
-            .key("cache-confirm")
+        let cancel_btn = Button::new(t!("common.cancel"))
+            .variant(ButtonVariant::Neutral)
+            .on_press(|s: &mut State| crate::caches::confirm(s, false))
+            .build(k)
+            .cursor(Cursor::Pointer)
+            .key("cache-cancel");
+        let clear_yes_btn = Button::new(t!("ui.clear_cache"))
+            .variant(ButtonVariant::Danger)
+            .on_press(crate::caches::clear)
+            .build(k)
+            .cursor(Cursor::Pointer)
+            .key("cache-clear-yes");
+        let ask = rune_kit::Callout::warning()
             .role("alertdialog")
             .label(t!("ui.clear_the_cache"))
-            .w_full()
-            .px(16.0)
-            .py(13.0)
-            .gap(10.0)
-            .radius(10.0)
-            .fill(k.alpha(k.c.warning.fg, if k.dark { 0.10 } else { 0.07 }))
-            .child(text(t!("ui.clear_the_cache")).font(k.ty.text_small_medium).color(k.c.text_base))
-            .child(
-                text(t!("ui.cloud_folders_and_accounts_will"))
-                .font(k.ty.caption())
-                .color(k.c.text_muted)
-                .wrap()
-                .w_full()
-                .min_w(0.0),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .child(el().grow(1.0))
-                    .child(Button::new(t!("common.cancel")).variant(ButtonVariant::Neutral).on_press(|s: &mut State| crate::caches::confirm(s, false)).build(k).cursor(Cursor::Pointer).key("cache-cancel"))
-                    .child(Button::new(t!("ui.clear_cache")).variant(ButtonVariant::Danger).on_press(crate::caches::clear).build(k).cursor(Cursor::Pointer).key("cache-clear-yes")),
-            );
+            .title(t!("ui.clear_the_cache"))
+            .description(t!("ui.cloud_folders_and_accounts_will"))
+            .description_font(k.ty.caption())
+            .description_color(k.c.text_muted)
+            .action(cancel_btn)
+            .action(clear_yes_btn)
+            .build(k)
+            .key("cache-confirm");
         out = out.child(ask);
     }
 
     if let Some(e) = &page.error {
         out = out.child(
-            row()
-                .key("cache-error")
+            rune_kit::Callout::danger()
                 .role("alert")
-                .w_full()
-                .px(16.0)
-                .py(11.0)
-                .radius(10.0)
-                .fill(k.alpha(k.c.danger.fg, if k.dark { 0.10 } else { 0.06 }))
-                .child(text(e.clone()).font(k.ty.caption()).color(k.c.danger.fg).selectable(true).selection_color(k.selection()).wrap_anywhere().w_full().min_w(0.0)),
+                .child(
+                    text(e.clone())
+                        .font(k.ty.caption())
+                        .color(k.c.danger.fg)
+                        .selectable(true)
+                        .selection_color(k.selection())
+                        .wrap_anywhere()
+                        .w_full()
+                        .min_w(0.0),
+                )
+                .build(k)
+                .key("cache-error"),
         );
     }
     out

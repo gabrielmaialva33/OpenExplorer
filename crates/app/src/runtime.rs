@@ -763,6 +763,9 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.tasks.editor.is_some() {
         changed |= tips::poll(&mut s.tasks.tip, now, tx);
     }
+    if let Some(actions::Dialog::Options(opt)) = &mut s.dialog {
+        changed |= opt.log_copy.poll(now);
+    }
     // Smooth Ctrl+wheel / pinch zoom, keyboard selection glide, and sort row reorder animations.
     let mut anim_wake = false;
     for p in 0..MAX_PANES {

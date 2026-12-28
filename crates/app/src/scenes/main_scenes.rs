@@ -426,7 +426,12 @@ pub(crate) const MAIN: &[Scene] = &[
     // Opções › Cache with fixed sizes (not the real folders'), as measured, asking to
     // clear, and after a clear that left a file in use.
     ("options-cache", |s| cache_scene(s, |_| {})),
-    ("options-cache-confirm", |s| cache_scene(s, |p| p.confirming = true)),
+    ("options-cache-confirm", |s| {
+        cache_scene(s, |p| p.confirming = true);
+        if let Some(actions::Dialog::Options(v)) = &mut s.dialog {
+            v.at_end = true;
+        }
+    }),
     ("options-cache-error", |s| {
         cache_scene(s, |p| {
             p.usage = Some(caches::Usage { drive: 0, mega: 48_211_968, dropbox: 0, b2: 0, onedrive: 0, telegram: 0, seafile: 0 });
@@ -436,14 +441,17 @@ pub(crate) const MAIN: &[Scene] = &[
     ("options-logs", |s| {
         let mut v = settings::OptionsView::open(settings::OptionsTab::Logs, &s.settings);
         if v.log_lines.is_empty() {
-            v.log_lines = vec![
-                "22:14:03.118 conta Google conectada: voce@gmail.com".into(),
-                "22:14:04.402 list root: 248 ms (42 itens)".into(),
-                "22:15:19.084 servidor salvo: Nextcloud (cloud.exemplo.com) (https://ana@cloud.exemplo.com)".into(),
-                "22:16:40.911 operação: Enviado: 3 itens.".into(),
-                "22:18:02.330 erro: 192.168.0.10 recusou o usuário ou a senha.".into(),
-            ];
-            v.log_bytes = 412;
+            v.set_logs(
+                vec![
+                    "22:14:03.118 conta Google conectada: voce@gmail.com".into(),
+                    "22:14:04.402 list root: 248 ms (42 itens)".into(),
+                    "22:15:19.084 servidor salvo: Nextcloud (cloud.exemplo.com) (https://ana@cloud.exemplo.com)".into(),
+                    "22:16:08.510 aviso: HTTP 429 recebido em files.get; tentativa 2 em 1,5 s".into(),
+                    "22:16:40.911 operação: Enviado: 3 itens (Relatorio_Anual_2026_Final_Revisado_Cliente_Sul_v4.pdf).".into(),
+                    "22:18:02.330 erro: 192.168.0.10 recusou o usuário ou a senha.".into(),
+                ],
+                612,
+            );
         }
         s.dialog = Some(actions::Dialog::Options(Box::new(v)));
     }),

@@ -1194,3 +1194,206 @@ fn zoom_steps_at_240hz_without_stalling_near_end() {
     assert!(advances >= 35, "expected smooth 240 Hz progression across 180 ms, got {advances} advancing frames");
     assert_ne!(rt.next_wake(), Some(std::time::Duration::ZERO), "settled zoom must stop requesting Duration::ZERO");
 }
+
+#[test]
+fn options_switch_stretches_on_hover_and_restores_on_leave() {
+    let mut s = init();
+    let view = settings::OptionsView::open(settings::OptionsTab::General, &s.settings);
+    s.dialog = Some(actions::Dialog::Options(Box::new(view)));
+    let mut rt = rune::Runtime::new(s, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    let thumb_rect = |rt: &rune::Runtime<State>| -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.path.ends_with("sw-opt-open-at-login/thumb"))
+            .expect("opt-open-at-login switch thumb")
+            .rect
+    };
+
+    let [sx, sy, sw, sh] = rt.presented("sw-opt-open-at-login").expect("sw-opt-open-at-login").0;
+    let r0 = thumb_rect(&rt);
+    assert!((r0[2] - 16.0).abs() < 0.1, "resting knob width should be 16 pt, got {}", r0[2]);
+    assert!(((r0[0] - sx) - 2.0).abs() < 0.2, "OFF knob should sit 2 pt from left edge, got {}", r0[0] - sx);
+    assert!(((r0[1] - sy) - 2.0).abs() < 0.2, "knob should sit 2 pt from top edge, got {}", r0[1] - sy);
+
+    rt.pointer_move(sx + sw * 0.5, sy + sh * 0.5);
+    for _ in 0..40 {
+        rt.frame(1.0 / 60.0);
+    }
+    let rh = thumb_rect(&rt);
+    assert!(rh[2] > 16.5 && rh[2] <= 19.2, "hovered knob should stretch toward 19 pt, got {}", rh[2]);
+
+    rt.pointer_move(10.0, 10.0);
+    for _ in 0..40 {
+        rt.frame(1.0 / 60.0);
+    }
+    let rl = thumb_rect(&rt);
+    assert!((rl[2] - 16.0).abs() < 0.2, "knob should return to 16 pt after leave, got {}", rl[2]);
+
+    // Turned on: resting 16 pt knob pins 2 pt from the right edge of the 36 pt track (`x = 18`).
+    rt.update(|s, _| s.settings.open_at_login = true);
+    for _ in 0..40 {
+        rt.frame(1.0 / 60.0);
+    }
+    let r_on = thumb_rect(&rt);
+    assert!(((r_on[0] - sx) - 18.0).abs() < 0.2, "ON knob should sit 2 pt from right edge, got {}", r_on[0] - sx);
+}
+
+#[test]
+fn options_cache_renders_bar_chart_and_callouts() {
+    let mut s = init();
+    cache_scene(&mut s, |p| {
+        p.usage = Some(caches::Usage {
+            drive: 3_565_158,
+            mega: 48_211_968,
+            dropbox: 0,
+            b2: 0,
+            onedrive: 0,
+            telegram: 0,
+            seafile: 0,
+        });
+        p.confirming = true;
+        p.error = Some("Erro de teste ao limpar cache".into());
+    });
+    let mut rt = rune::Runtime::new(s, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.presented("cache-chart").is_some(), "BarChart should render when cache usage > 0");
+    let chart_texts: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| !e.exiting && e.path.contains("cache-chart"))
+        .filter_map(|e| e.text)
+        .collect();
+    let mega_pos = chart_texts.iter().position(|x| x == t!("ui.mega_accounts")).expect("MEGA bar label");
+    let drive_pos = chart_texts.iter().position(|x| x == t!("ui.google_drive_listings")).expect("Drive bar label");
+    assert!(mega_pos < drive_pos, "bars should be sorted descending: {chart_texts:?}");
+    assert!(!chart_texts.iter().any(|x| x == t!("ui.dropbox_accounts")), "zero-byte providers should be omitted");
+
+    let confirm_texts: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| !e.exiting && e.path.contains("cache-confirm"))
+        .filter_map(|e| e.text)
+        .collect();
+    assert!(confirm_texts.iter().any(|x| x == t!("ui.clear_the_cache")), "confirm Callout title missing: {confirm_texts:?}");
+    let err_texts: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| !e.exiting && e.path.contains("cache-error"))
+        .filter_map(|e| e.text)
+        .collect();
+    assert!(err_texts.iter().any(|x| x == "Erro de teste ao limpar cache"), "error Callout text missing: {err_texts:?}");
+}
+
+#[test]
+fn options_logs_sanitizes_untrusted_ansi_and_control_sequences() {
+    let s = init();
+    let mut view = settings::OptionsView::open(settings::OptionsTab::Logs, &s.settings);
+    view.set_logs(
+        vec![
+            "10:00:01.000 \x1b[2Kerro: \x1b[8msegredo\x1b[0m \x1bPpayload-swallow".into(),
+            "10:00:02.000 aviso: HTTP 429 retry\rspoof".into(),
+            "10:00:03.000 erro: falha após tentativa 3".into(),
+        ],
+        200,
+    );
+    assert_eq!(view.log_ansi.line_count(), 3, "DCS/StringSeq must not swallow later lines");
+    let plain = view.log_ansi.plain_text();
+    assert!(!plain.contains('\x1b'), "plain text must not contain ESC");
+    assert!(!plain.contains('\r'), "plain text must not contain CR");
+    assert!(plain.contains("10:00:01.000"), "CSI 2K must not erase timestamp");
+    assert!(plain.contains("segredo"), "SGR 8 must not hide text");
+    assert!(plain.contains("10:00:02.000"), "second line must survive");
+    assert!(plain.contains("10:00:03.000"), "third line must survive");
+    // Error line containing "tentativa" must still be styled red (31/error, bold), not yellow warning.
+    // The first run is the dim timestamp; check the styled message run.
+    let err_line = view.log_ansi.line(2).unwrap();
+    assert!(
+        err_line.runs().first().is_some_and(|r| r.style.dim),
+        "timestamp run should be dim"
+    );
+    assert!(
+        err_line
+            .runs()
+            .iter()
+            .any(|r| r.style.fg == Some(rune_kit::AnsiColor::Indexed(1)) && r.style.bold),
+        "error containing tentativa should stay bold red: {:?}",
+        err_line.runs()
+    );
+    let warn_line = view.log_ansi.line(1).unwrap();
+    assert!(
+        warn_line
+            .runs()
+            .iter()
+            .any(|r| r.style.fg == Some(rune_kit::AnsiColor::Indexed(3))),
+        "HTTP 429 warning should be amber/yellow: {:?}",
+        warn_line.runs()
+    );
+}
+
+#[test]
+fn options_logs_uses_log_view_find_bar_and_copy_button() {
+    let mut s = init();
+    let mut view = settings::OptionsView::open(settings::OptionsTab::Logs, &s.settings);
+    view.set_logs(
+        vec![
+            "10:00:01.000 conta Google conectada: voce@gmail.com".into(),
+            "10:00:02.000 aviso: HTTP 429 recebido; tentativa 2".into(),
+            "10:00:03.000 erro: HTTP 500 falha no servidor".into(),
+        ],
+        200,
+    );
+    view.log_filter = rune::TextEdit::new("HTTP");
+    s.dialog = Some(actions::Dialog::Options(Box::new(view)));
+
+    let mut rt = rune::Runtime::new(s, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+    let clip = rune::clipboard::memory();
+    rt.use_clipboard(&clip);
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    assert!(rt.presented("log-box").is_some(), "LogView should mount");
+    assert!(rt.presented("log-find").is_some(), "FindBar should mount");
+    assert!(rt.presented("log-copy").is_some(), "CopyButton should mount");
+
+    let [nx, ny, nw, nh] = rt.presented("log-toggle-numbers").expect("line numbers toggle").0;
+    press_at(&mut rt, nx + nw * 0.5, ny + nh * 0.5);
+    assert!(matches!(&rt.state.dialog, Some(actions::Dialog::Options(opt)) if !opt.log_line_numbers));
+
+    let [wx, wy, ww, wh] = rt.presented("log-toggle-wrap").expect("wrap toggle").0;
+    press_at(&mut rt, wx + ww * 0.5, wy + wh * 0.5);
+    assert!(matches!(&rt.state.dialog, Some(actions::Dialog::Options(opt)) if !opt.log_wrap));
+
+    // Step to next FindBar match.
+    let next = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.path.ends_with("log-find/next"))
+        .expect("FindBar next button");
+    let [bx, by, bw, bh] = next.rect;
+    press_at(&mut rt, bx + bw * 0.5, by + bh * 0.5);
+    assert!(matches!(&rt.state.dialog, Some(actions::Dialog::Options(opt)) if opt.log_match_idx == 1));
+
+    // Copy button captures trimmed plain text via tx.copy_then, flips CopyButtonState in the Ok(()) callback, and resets through runtime::poll.
+    let expected = "10:00:01.000 conta Google conectada: voce@gmail.com\n10:00:02.000 aviso: HTTP 429 recebido; tentativa 2\n10:00:03.000 erro: HTTP 500 falha no servidor";
+    let [cx, cy, cw, ch] = rt.presented("log-copy").expect("log-copy").0;
+    press_at(&mut rt, cx + cw * 0.5, cy + ch * 0.5);
+    rt.frame(0.0);
+    assert_eq!(clip.content().map(|c| c.text().to_owned()).as_deref(), Some(expected));
+    assert_eq!(rt.state.last_copied.as_deref(), Some(expected));
+    assert!(
+        matches!(&rt.state.dialog, Some(actions::Dialog::Options(opt)) if opt.log_copy.is_copied()),
+        "tx.copy_then Ok(()) callback should mark CopyButton copied"
+    );
+    rt.update(|s, tx| {
+        let now = s.now + rune_kit::CopyButton::DEFAULT_DURATION + 0.5;
+        assert!(runtime::poll(s, now, tx), "runtime::poll should expire CopyButtonState");
+        assert!(matches!(&s.dialog, Some(actions::Dialog::Options(opt)) if !opt.log_copy.is_copied()));
+    });
+}

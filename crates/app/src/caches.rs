@@ -62,6 +62,8 @@ pub struct Page {
     pub clearing: bool,
     /// Limpar cache was pressed: its confirmation shows.
     pub confirming: bool,
+    /// Bar chart category under the pointer, if any.
+    pub hovered: Option<usize>,
     /// What the last clear couldn't delete.
     pub error: Option<String>,
 }
@@ -111,7 +113,7 @@ pub fn clear(s: &mut State) {
         return;
     }
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    *page = Page { usage: page.usage, waiting: id, clearing: true, confirming: false, error: None };
+    *page = Page { usage: page.usage, waiting: id, clearing: true, confirming: false, hovered: None, error: None };
     let drive = s.cache.clear();
     openexplorer_gdrive::log("cache: limpando as listagens do Google Drive e as árvores do MEGA");
     crate::background(s, move |emit| {
@@ -142,6 +144,7 @@ pub fn arrived(s: &mut State, answer: Answer) {
             page.usage = Some(usage);
             page.waiting = 0;
             page.clearing = false;
+            page.hovered = None;
             if let Some(Err(e)) = &cleared {
                 page.error = Some(e.clone());
             }
