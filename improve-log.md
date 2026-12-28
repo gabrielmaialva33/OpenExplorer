@@ -239,3 +239,12 @@ SHA-256 verified identical on `big` (same & other disk). Primary local-copy gap 
 - **Notes**: `openexplorer` never calls `rune::text::set_language`, so Rune always passes a null locale name to `CompareStringEx`; Attempt 2.3 passes `std::ptr::null()` to match Rune verbatim on all Windows locales (no `settings.rs` change, zero `Cargo.lock` diff — only `"Win32_Globalization"` added to `windows-sys` features).
 - **Verification**: `mbx clippy --workspace --all-targets -- -D warnings` (passed), `model::tests::natural_sort_keys_match_rune_natural_cmp` (520 tricky entries × 4 cols × asc/desc, passed in `0.01s`), `pwsh tools/mac-check.ps1 -Package openexplorer` (passed in `8.09s`), `git ls-files --eol` (`w/crlf`).
 - **Verdict**: **KEPT**.
+
+### Attempt 2.4 — Avoid redundant allocations and hashing in `sysicons::keys_of`
+- **Hypothesis**: `sysicons::keys_of` runs on the UI thread each time a pane lists a folder and previously called `key_for` + `HashSet::insert(k.clone())` per entry, allocating `String` extensions even for duplicates and probing `HashSet` for `IconKey::Folder` on every directory entry (31k times on `WinSxS`). Fast-pathing `Location::Computer`, extracting `local_dir` once, tracking `seen_folder: bool`, and deduplicating ASCII extensions `<= 8` bytes via stack-keyed `HashSet<([u8; 8], u8)>` eliminates almost all redundant work.
+- **Command**: 5 alternating pairs comparing `current/openexplorer-test.exe` vs `w2_4/openexplorer-test.exe` on `sysicons::tests::keys_of_cost` (`cmd /c "<exe>" --ignored --exact --nocapture sysicons::tests::keys_of_cost`).
+- **Before → After** (5 alternating pairs, median, release):
+  - `C:\Windows\WinSxS` (31,024 entries, 31,022 folders): `[8.425, 7.102, 8.688, 8.228, 9.568]` (`8.425 ms`) → `[6.990, 6.879, 7.354, 6.327, 7.653]` (**`6.990 ms`**, **−17.0%, 1.21× faster**, won 5/5 pairs)
+  - `C:\Windows\System32` (5,048 entries, 182 folders): `[0.715, 0.684, 0.715, 0.740, 0.682]` (`0.715 ms`) → `[0.389, 0.403, 0.388, 0.470, 0.391]` (**`0.391 ms`**, **−45.3%, 1.83× faster**, won 5/5 pairs)
+- **Verification**: `mbx clippy --workspace --all-targets -- -D warnings` (passed), `sysicons::tests` (5/5 passed including new `keys_of_matches_key_for_reference`, which caught and fixed `to_lowercase` vs `to_ascii_lowercase` parity for non-ASCII extensions).
+- **Verdict**: **KEPT**.
