@@ -126,6 +126,12 @@ pub fn changes(records: &[UsnRecord]) -> Vec<Change> {
         .collect()
 }
 
+fn stat_path(r: u32, p: &str) -> Option<(u32, u64, u32)> {
+    let m = std::fs::symlink_metadata(p).ok()?;
+    let modified = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs().min(u32::MAX as u64) as u32);
+    Some((r, if m.is_dir() { 0 } else { m.len() }, modified))
+}
+
 /// Applies `changes` to `t`. Sizes and dates aren't in the journal: once the names and folders
 /// are in (a file can sit in a folder made in the same batch), each changed file is looked at by
 /// its path, without holding `t`, so searches don't wait on the disk.
@@ -151,18 +157,39 @@ pub fn apply(t: &std::sync::RwLock<Tree>, changes: Vec<Change>) {
         let tree = t.read().unwrap();
         touched.into_iter().filter_map(|r| tree.path(r).map(|p| (r, p))).collect()
     };
-    let stats: Vec<(u32, u64, u32)> = paths
-        .into_iter()
-        .filter_map(|(r, p)| {
-            let m = std::fs::symlink_metadata(&p).ok()?;
-            let modified = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs().min(u32::MAX as u64) as u32);
-            Some((r, if m.is_dir() { 0 } else { m.len() }, modified))
-        })
-        .collect();
+    let stats = collect_stats(&paths);
     let mut tree = t.write().unwrap();
     for (r, size, modified) in stats {
         tree.touch(r, size, modified);
     }
+}
+
+fn collect_stats(paths: &[(u32, String)]) -> Vec<(u32, u64, u32)> {
+    if paths.len() < 64 {
+        return paths.iter().filter_map(|(r, p)| stat_path(*r, p)).collect();
+    }
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 8));
+    if workers <= 1 {
+        return paths.iter().filter_map(|(r, p)| stat_path(*r, p)).collect();
+    }
+    let chunk_size = paths.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = paths
+            .chunks(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk.iter().filter_map(|(r, p)| stat_path(*r, p)).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut out = Vec::with_capacity(paths.len());
+        for h in handles {
+            if let Ok(part) = h.join() {
+                out.extend(part);
+            }
+        }
+        out
+    })
 }
 
 /// The NTFS volumes on fixed disks, by letter.
@@ -180,4 +207,73 @@ pub fn volumes() -> Vec<char> {
             unsafe { GetDriveTypeW(&root) == DRIVE_FIXED && GetVolumeInformationW(&root, None, None, None, None, Some(&mut fs)).is_ok() && String::from_utf16_lossy(&fs).trim_end_matches('\0') == "NTFS" }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::RwLock;
+
+    #[test]
+    fn apply_populates_metadata_for_large_batch() {
+        let dir = std::env::temp_dir().join(format!("oe-ntfs-apply-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = format!("{}\\", dir.display());
+        let tree = RwLock::new(Tree::new(&root));
+        let mut batch = Vec::with_capacity(100);
+        for i in 0..100u32 {
+            let name = format!("f_{i:03}.dat");
+            let data = vec![b'x'; (i as usize + 1) * 10];
+            std::fs::write(dir.join(&name), data).unwrap();
+            batch.push(Change::Now { record: 100 + i, parent: tree::ROOT, name, flags: 0 });
+        }
+        apply(&tree, batch);
+        let guard = tree.read().unwrap();
+        for i in 0..100u32 {
+            let (size, modified) = guard.meta(100 + i).expect("meta populated");
+            assert_eq!(size, (i as u64 + 1) * 10);
+            assert!(modified > 0);
+        }
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn ntfs_apply_bench() {
+        let dir = std::env::temp_dir().join(format!("oe-ntfs-bench-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut paths = Vec::with_capacity(2000);
+        for i in 0..2000u32 {
+            let p = dir.join(format!("f_{i:04}.dat"));
+            std::fs::write(&p, b"hello").unwrap();
+            paths.push((100 + i, p.to_string_lossy().into_owned()));
+        }
+        let mut serial_ms = Vec::with_capacity(5);
+        let mut par_ms = Vec::with_capacity(5);
+        for pair in 0..5 {
+            let order = if pair % 2 == 0 { [false, true] } else { [true, false] };
+            for parallel in order {
+                let t = std::time::Instant::now();
+                let res = if parallel {
+                    collect_stats(&paths)
+                } else {
+                    paths.iter().filter_map(|(r, p)| stat_path(*r, p)).collect()
+                };
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(res.len(), 2000);
+                if parallel {
+                    par_ms.push(ms);
+                } else {
+                    serial_ms.push(ms);
+                }
+            }
+        }
+        serial_ms.sort_by(f64::total_cmp);
+        par_ms.sort_by(f64::total_cmp);
+        println!("ntfs_apply_bench (2000 files): serial {:.2} ms, parallel {:.2} ms [median of 5 alt pairs]", serial_ms[2], par_ms[2]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

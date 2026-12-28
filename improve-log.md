@@ -309,3 +309,16 @@ SHA-256 verified identical on `big` (same & other disk). Primary local-copy gap 
     - `search (within, 16t)`: `[3.32, 3.65, 3.36, 3.41, 3.37]` (`3.37 ms`) → `[1.81, 1.81, 1.82, 1.92, 1.92]` (**`1.82 ms`**, **−46.0%, 1.85× faster**, won 5/5 pairs)
 - **Verification**: `mbx test -p openexplorer-index` (`13/13 passed` including new `search_parent_cache_and_gallop_edge_cases`), `git ls-files --eol` (`w/crlf`).
 - **Verdict**: **KEPT**.
+
+### Attempt 4.3 — `FindFirstFileExW` in `walk.rs` and parallel `ntfs::apply` metadata lookups
+- **Hypothesis**: On Windows, `walk.rs` can skip 8.3 short names via `FindFirstFileExW(FindExInfoBasic)` and avoid `PathBuf` allocations for non-directory files; `ntfs::apply` can parallelize `std::fs::symlink_metadata` across up to 8 threads for batches of `>= 64` paths. (`ntfs_reader::NtfsFileName` keeps `data` `pub(crate)` and allocates inside `Display`, so `ntfs::add` name allocation is upstream-bounded and left untouched.)
+- **Command**: `cmd /c "w4_3/index-test.exe --ignored --exact --nocapture walk::tests::walk_bench"` (with `OE_BENCH_WALK_DIR`), `ntfs::tests::ntfs_apply_bench` (5 alt pairs), and 5 alt pairs of `index_timing.exe`.
+- **Before → After** (release):
+  - `walk_bench` with `FIND_FIRST_EX_LARGE_FETCH` on `index-tree` (500 dirs × 100 files): `std` `10.39 ms` vs `win` `12.44 ms` (**+19.7% slower** due to per-directory large buffer allocation across many small concurrent folders).
+  - `walk_bench` with `FIND_FIRST_EX_FLAGS(0)` (`FindExInfoBasic` only):
+    - `index-tree` (50,500 items, 3 runs): `std` best `11.81 / 14.49 / 10.83 ms` → `win` best **`11.11 / 11.59 / 10.09 ms`** (**−6% to −20%**)
+    - `C:\Windows\System32` (23,759 items recursive, 2 runs): `std` median `22.08 / 21.16 ms` (best `20.41 / 18.92`) → `win` median **`20.05 / 20.33 ms`** (best **`17.58 / 17.82 ms`**, **−4% to −14%**)
+  - `ntfs_apply_bench` (2,000 files, 5 alt pairs): serial `41.00 ms` → parallel **`8.46 ms`** (**−79.4%, 4.85× faster**)
+  - `index_timing.exe` wall time (5 alt pairs, includes Attempt 4.2): `76.9 ms` → **`68.3 ms`** (**−11.2%**)
+- **Verification**: `mbx clippy --workspace --all-targets -- -D warnings` (passed), `mbx test -p openexplorer-index` (`15/15 passed` incl. `walk_win_matches_std` & `apply_populates_metadata_for_large_batch`), `pwsh tools/mac-check.ps1 -Package openexplorer-index` (passed in `7.51s`), zero `Cargo.lock` diff.
+- **Verdict**: **KEPT** (`FindExInfoBasic` + `FIND_FIRST_EX_FLAGS(0)` + parallel `ntfs::apply`).
