@@ -146,6 +146,7 @@ impl History {
     pub fn push(&mut self, r: Record) {
         self.keep(r);
         self.undone.clear();
+        self.offer = None;
     }
 
     fn keep(&mut self, r: Record) {

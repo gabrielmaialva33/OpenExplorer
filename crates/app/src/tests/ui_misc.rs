@@ -1397,3 +1397,305 @@ fn options_logs_uses_log_view_find_bar_and_copy_button() {
         assert!(matches!(&s.dialog, Some(actions::Dialog::Options(opt)) if !opt.log_copy.is_copied()));
     });
 }
+
+#[test]
+fn toast_stack_caps_at_three_evicts_oldest_and_sets_roles_and_countdown() {
+    let mut s = init();
+    let mut said = Vec::new();
+    let mut push = |s: &mut State, msg: &str, err: bool, t: f64| {
+        if err {
+            fail(s, msg.into());
+        } else {
+            s.status = msg.into();
+        }
+        runtime::notice(s, t, &mut |text, how| said.push((text, how)));
+    };
+    push(&mut s, "Aviso 1", false, 0.0);
+    push(&mut s, "Falha 2", true, 0.5);
+    push(&mut s, "Aviso 3", false, 1.0);
+    push(&mut s, "Aviso 4", false, 1.5);
+
+    assert_eq!(s.notices.entries().len(), 3, "stack must stay bounded at VISIBLE (3)");
+    let msgs: Vec<&str> = s.notices.entries().iter().map(|e| e.options.message.as_str()).collect();
+    assert_eq!(msgs, vec!["Falha 2", "Aviso 3", "Aviso 4"], "oldest toast should be evicted");
+    assert_eq!(said.len(), 4, "each of the 4 distinct notices should be announced once");
+    assert_eq!(said[1], ("Falha 2".to_string(), LiveRegion::Assertive));
+    assert_eq!(said[2], ("Aviso 3".to_string(), LiveRegion::Polite));
+
+    let ids: Vec<u64> = s.notices.entries().iter().map(|e| e.id).collect();
+    let mut rt = rune::Runtime::new(s, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    let elems = rt.elements();
+    let region = elems
+        .iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some("toast-region"))
+        .expect("toast-region mounted");
+    assert_eq!(region.label.as_deref(), Some(t!("notify.group_label")));
+    for (i, id) in ids.iter().enumerate() {
+        let key = format!("notice-{id}");
+        let toast_el = elems
+            .iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some(key.as_str()))
+            .unwrap_or_else(|| panic!("missing toast {key}"));
+        let expected_role = if i == 0 { "alert" } else { "status" };
+        assert_eq!(toast_el.role, expected_role, "wrong role on {key}");
+        assert!(
+            elems.iter().any(|e| !e.exiting && e.path.contains(&key) && e.key.as_deref() == Some("progress-fill")),
+            "toast {key} should render its countdown bar fill"
+        );
+    }
+}
+
+#[test]
+fn toast_stack_pauses_on_hover_and_focus_and_resumes_cleanly() {
+    let mut s = init();
+    s.status = "Primeiro aviso".into();
+    runtime::notice(&mut s, 0.0, &mut |_, _| {});
+    s.status = "Segundo aviso".into();
+    runtime::notice(&mut s, 1.0, &mut |_, _| {});
+    let first_id = s.notices.entries()[0].id;
+    let second_id = s.notices.entries()[1].id;
+
+    let mut tx = Tx::default();
+    let main = runtime::NoticeWindow::Main;
+    runtime::set_notice_hovered(&mut s, main, true, &mut tx);
+    assert!(s.notices.is_paused());
+    assert!(
+        s.notices.entries().iter().all(|e| matches!(e.timer, rune_kit::ToastTimer::Paused { .. })),
+        "hovering must pause every running timer"
+    );
+    // Past NOTICE_SECS while hovered: nothing expires.
+    assert!(!runtime::notice(&mut s, 20.0, &mut |_, _| {}));
+    assert_eq!(s.notices.entries().len(), 2);
+
+    // Dismissing 1 of 2 while hovered must keep the remaining toast paused.
+    runtime::dismiss_notice(&mut s, main, first_id);
+    assert_eq!(s.notices.entries().len(), 1);
+    assert!(s.notices.is_paused(), "last toast must stay paused while pointer remains inside");
+    assert!(!runtime::notice(&mut s, 30.0, &mut |_, _| {}));
+
+    // Focus-within also keeps timers paused after pointer leaves.
+    runtime::set_notice_focused(&mut s, main, true, &mut tx);
+    runtime::set_notice_hovered(&mut s, main, false, &mut tx);
+    assert!(s.notices.is_paused(), "focus within must keep timer paused");
+    assert!(!runtime::notice(&mut s, 40.0, &mut |_, _| {}));
+
+    // Leaving focus resumes the timer with remaining time (Segundo aviso was due at 6.0 and
+    // bare Tx::default() has clock()=0.0, so pausing stored left=6.0 and leaving sets due=6.0).
+    runtime::set_notice_focused(&mut s, main, false, &mut tx);
+    assert!(!s.notices.is_paused());
+    let due = s.notices.next_due().expect("resumed toast must have a due time");
+    assert!((due - 6.0).abs() < 0.01, "expected ~6 s remaining from tx.clock()=0, got due={due}");
+    assert!(runtime::notice(&mut s, due, &mut |_, _| {}));
+    assert!(s.notices.entries().is_empty());
+
+    // Dismissing the last toast while hovered resets hover state so the next toast runs normally.
+    s.status = "Terceiro aviso".into();
+    runtime::notice(&mut s, 50.0, &mut |_, _| {});
+    let third_id = s.notices.entries()[0].id;
+    assert_ne!(third_id, second_id);
+    runtime::set_notice_hovered(&mut s, main, true, &mut tx);
+    runtime::dismiss_notice(&mut s, main, third_id);
+    assert!(!s.notices.is_paused());
+    s.status = "Quarto aviso".into();
+    runtime::notice(&mut s, 51.0, &mut |_, _| {});
+    assert!(!s.notices.is_paused(), "new toast after empty stack must run normally");
+    assert!(s.notices.next_due().is_some());
+
+    // Drive hover/leave through rune::Runtime without pre-calling notice() so stale s.now cannot
+    // reset or immediately expire the toast (L1/D3), and confirm a wake deadline is scheduled.
+    let mut s_rt = init();
+    s_rt.status = "Hover via Runtime".into();
+    let mut rt = rune::Runtime::new(s_rt, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+    rt.update(|s, _| {
+        runtime::notice(s, 0.0, &mut |_, _| {});
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    let [rx, ry, rw, rh] = rt.presented("toast-region").expect("toast-region").0;
+    rt.frame(2.0);
+    rt.pointer_move(rx + rw * 0.5, ry + rh * 0.5);
+    rt.frame(0.0);
+    assert!(rt.state.notices.is_paused(), "pointer entering toast-region must pause timer");
+    rt.frame(3.0);
+    rt.pointer_move(10.0, 10.0);
+    rt.frame(0.0);
+    assert!(!rt.state.notices.is_paused(), "pointer leaving toast-region must resume timer");
+    // Hover entered at t=2.05 (left=2.95 s), left at t=5.05 (due=~8.0 s, wake=~2.95 s).
+    // If stale s.now (0.0) were used, left would reset to 5.0 s and wake would be ~5.0 s.
+    let due = rt.state.notices.next_due().expect("resumed toast must keep a valid future due time");
+    assert!((due - 8.0).abs() < 0.15, "expected resumed due near 8.0 s, got {due}");
+    assert!(
+        rt.next_wake().is_some_and(|d| d > std::time::Duration::from_secs(2) && d < std::time::Duration::from_secs(4)),
+        "leaving hover must schedule ~2.95 s wake, got {:?}",
+        rt.next_wake()
+    );
+}
+
+#[test]
+fn toast_stack_close_and_undo_act_per_toast_and_clear_status_dismisses_front() {
+    let mut s = init();
+    let dir = std::env::temp_dir().join(format!("oe-toast-undo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let renamed = dir.join("nota.txt");
+    std::fs::write(&renamed, "ok").unwrap();
+    let steps = vec![undo::Step::Move { from: dir.join("notas.txt"), to: renamed }];
+    let record = undo::Record { what: "renomear".into(), steps, reload: vec![Location::Local(dir.clone())] };
+    let said = "Renomeado para \"nota.txt\".".to_string();
+    undo::arrived(&mut s, undo::Answer::Did { record: Some(record), reload: Vec::new(), result: Ok(said.clone()) });
+    s.status = said.clone();
+    runtime::notice(&mut s, 0.0, &mut |_, _| {});
+    s.status = "Outro aviso".into();
+    runtime::notice(&mut s, 0.5, &mut |_, _| {});
+    s.status = "Terceiro aviso".into();
+    runtime::notice(&mut s, 1.0, &mut |_, _| {});
+    assert_eq!(s.notices.entries().len(), 3);
+    let mid_id = s.notices.entries()[1].id;
+    let front_id = s.notices.entries()[2].id;
+
+    // Clearing s.status dismisses only the matching front toast ("Terceiro aviso") and must
+    // NOT resurrect an older stacked toast back into s.status / s.status_seen.
+    s.status.clear();
+    runtime::notice(&mut s, 1.1, &mut |_, _| {});
+    assert!(s.status.is_empty(), "clearing s.status must not resurrect older stacked toasts");
+    assert!(s.status_seen.is_empty(), "clearing s.status must leave s.status_seen empty");
+    assert_eq!(s.notices.entries().len(), 2);
+    assert_ne!(s.notices.front().unwrap().id, front_id);
+    assert_eq!(s.notices.front().map(|e| e.options.message.as_str()), Some("Outro aviso"));
+
+    let undo_id = s.notices.entries()[0].id;
+    let mut rt = rune::Runtime::new(s, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    // Click the close (×) button on the second toast ("Outro aviso") and confirm the undo toast stays.
+    let mid_key = format!("notice-{mid_id}");
+    let close_btn = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.path.contains(&mid_key) && e.key.as_deref() == Some("close"))
+        .expect("close button on non-undo toast");
+    let [cx, cy, cw, ch] = close_btn.rect;
+    press_at(&mut rt, cx + cw * 0.5, cy + ch * 0.5);
+    assert_eq!(rt.state.notices.entries().len(), 1);
+    assert_eq!(rt.state.notices.front().map(|e| e.id), Some(undo_id));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    let undo_key = format!("notice-{undo_id}");
+    let undo_btn = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.path.contains(&undo_key) && e.role == "button" && e.label.as_deref() == Some(t!("common.undo")))
+        .or_else(|| {
+            let elems = rt.elements();
+            let text_el = elems.iter().find(|e| !e.exiting && e.path.contains(&undo_key) && e.text.as_deref() == Some(t!("common.undo")))?;
+            elems.iter().find(|e| !e.exiting && e.role == "button" && text_el.path.starts_with(&e.path)).cloned()
+        })
+        .expect("undo button on toast");
+    let [ux, uy, uw, uh] = undo_btn.rect;
+    press_at(&mut rt, ux + uw * 0.5, uy + uh * 0.5);
+    assert!(
+        !rt.state.notices.entries().iter().any(|e| e.id == undo_id),
+        "pressing Undo should dismiss its toast"
+    );
+    assert_eq!(rt.state.status, tr!("undo.undoing_what", what = "renomear"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn toast_stack_new_folder_clears_earlier_toast_undo_offer() {
+    let mut s = init();
+    let dir = std::env::temp_dir().join(format!("oe-toast-x1-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let renamed = dir.join("b.txt");
+    std::fs::write(&renamed, "ok").unwrap();
+    let r1 = undo::Record {
+        what: "renomear".into(),
+        steps: vec![undo::Step::Move { from: dir.join("a.txt"), to: renamed }],
+        reload: vec![Location::Local(dir.clone())],
+    };
+    let rename_msg = "Renomeado para \"b.txt\".".to_string();
+    undo::arrived(&mut s, undo::Answer::Did { record: Some(r1), reload: Vec::new(), result: Ok(rename_msg.clone()) });
+    s.status = rename_msg.clone();
+    runtime::notice(&mut s, 0.0, &mut |_, _| {});
+    assert_eq!(s.undo.offers(&rename_msg), Some(false));
+
+    // Direct push (same path as actions::mutate::new_folder) must clear the earlier toast's offer.
+    let folder = dir.join("Nova pasta");
+    std::fs::create_dir(&folder).unwrap();
+    s.undo.push(undo::Record {
+        what: "criar pasta".into(),
+        steps: vec![undo::Step::RemoveDir { path: folder }],
+        reload: vec![Location::Local(dir.clone())],
+    });
+    s.status = "Pasta \"Nova pasta\" criada.".into();
+    runtime::notice(&mut s, 0.5, &mut |_, _| {});
+
+    assert_eq!(s.undo.offers(&rename_msg), None, "earlier toast must not keep stale Desfazer offer");
+    let first_id = s.notices.entries()[0].id;
+    let first_key = format!("notice-{first_id}");
+    let mut rt = rune::Runtime::new(s, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        !rt.elements().iter().any(|e| !e.exiting && e.path.contains(&first_key) && e.text.as_deref() == Some(t!("common.undo"))),
+        "earlier stacked toast must not render a Desfazer button after a newer direct undo push"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn toast_stack_poll_preserves_status_alert_after_handle_msg() {
+    let mut s = init();
+    s.outbox
+        .send(Msg::Reached { pane: 0, moves: s.panes[0].moves, result: Err("Falha ao abrir pasta.".into()) })
+        .unwrap();
+    let mut tx = Tx::default();
+    runtime::poll(&mut s, 1.0, &mut tx);
+    assert_eq!(s.status_alert, "Falha ao abrir pasta.", "non-headless poll() callers read status_alert after poll()");
+    assert_eq!(s.notices.front().map(|e| e.options.alert), Some(true), "alert toast should appear immediately");
+
+    // A later non-error status clears status_alert.
+    s.status = "Pasta aberta.".into();
+    runtime::notice(&mut s, 1.5, &mut |_, _| {});
+    assert!(s.status_alert.is_empty());
+}
+
+#[test]
+fn toast_stack_picker_clock_and_close_preserve_main_deadlines() {
+    let mut s = init();
+    s.notices.record_main_clock(60.0);
+    s.now = 60.0;
+    s.status = "Aviso no seletor".into();
+    let (changed, notice_now) = runtime::notice_picker(&mut s, 0.0, &mut |_, _| {});
+    assert!(changed);
+    assert!(notice_now >= 60.0, "picker notice must use main timeline, got {notice_now}");
+    assert_eq!(s.now, 60.0, "picker poll must not overwrite main s.now");
+    let due = s.notices.next_due().expect("picker toast deadline");
+    assert!(due >= 64.9, "deadline must be on main timeline (~65 s), got {due}");
+    assert!(!runtime::notice(&mut s, 60.5, &mut |_, _| {}));
+    assert_eq!(s.notices.entries().len(), 1);
+
+    let mut tx = Tx::default();
+    s.notices.set_hovered(runtime::NoticeWindow::Picker, true, 0.5, &mut tx);
+    assert!(s.notices.is_paused());
+    assert!(s.notices.clear_window(runtime::NoticeWindow::Picker, 60.5));
+    assert!(!s.notices.is_paused(), "closing picker must resume pause held only by picker");
+
+    // When Main still holds hover, closing Picker must keep the stack paused until Main releases.
+    s.notices.set_hovered(runtime::NoticeWindow::Picker, true, 0.6, &mut tx);
+    s.notices.set_hovered(runtime::NoticeWindow::Main, true, 60.6, &mut tx);
+    assert!(!s.notices.clear_window(runtime::NoticeWindow::Picker, 60.7));
+    assert!(s.notices.is_paused(), "pause held by main must survive picker close");
+    s.notices.set_hovered(runtime::NoticeWindow::Main, false, 60.8, &mut tx);
+    assert!(!s.notices.is_paused(), "releasing main must resume pause");
+}

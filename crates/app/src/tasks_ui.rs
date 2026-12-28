@@ -1495,7 +1495,7 @@ pub fn picker_window_view(s: &State, cx: &mut rune::Cx<State>) -> El {
         ui::dialog(s, &k, window, false, false, &mut layer);
     }
     let pane = ui::pane(s, &k, crate::layout::PICKER_PANE, false, &mut layer);
-    ui::notice_toast(s, &k, &mut layer);
+    ui::notice_toast(s, &k, crate::runtime::NoticeWindow::Picker, &mut layer);
 
     let chosen = sync::browse_chosen(s);
     let place = SyncLocation::from_location(&chosen).filter(|l| l.reachable(s));

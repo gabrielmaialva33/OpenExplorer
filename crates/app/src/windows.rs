@@ -15,7 +15,7 @@ use crate::model::{Location, MockDrive, Pane};
 use crate::{
     AUTOSTARTED, MainTab, Msg, STARTUP_UPDATE_NOTICE, State, actions, adapt_shown, background,
     batch_rename, bring_into_view, cache, compare, fail, history, in_scene, lasso, layout, layouts,
-    model, mounts, notice, open_panes_on, places, preview, refresh_with_scroll,
+    model, mounts, open_panes_on, places, preview, refresh_with_scroll,
     rule_editor, rules_meta, scenes, servers, settings, shell_new, switch, sync,
     sync_plugin_roots, sync_ui, sysicons, tabs, tasks_os, tasks_ui, telegram, tips, tray_memory,
     tree, tree_bookmarks, ui, updater, work,
@@ -295,7 +295,7 @@ impl State {
             power: Default::default(),
             status: String::new(),
             status_seen: String::new(),
-            status_until: 0.0,
+            notices: crate::runtime::Notices::default(),
             status_alert: String::new(),
             now: 0.0,
             temp: PathBuf::new(),
@@ -523,6 +523,9 @@ impl State {
     /// account is watched for it, the main window's pane active again, and its size kept.
     fn picker_left(&mut self) {
         let p = PICKER_PANE;
+        if self.notices.clear_window(crate::runtime::NoticeWindow::Picker, self.now) {
+            self.main_dirty = true;
+        }
         self.sync.browse = None;
         self.tasks.browse = None;
         if self.menu.as_ref().is_some_and(|(mp, _)| *mp == p) {
@@ -1096,10 +1099,9 @@ pub(crate) fn poll_picker_window(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.picker_aux.sync(&s.settings, tx);
     let mut changed = std::mem::take(&mut s.picker_dirty);
     // What its actions say shows here too, and goes when its time is up.
-    changed |= notice(s, now, &mut |text, how| tx.announce(text, how));
-    if !s.status.is_empty() && now < s.status_until {
-        tx.wake_at(s.status_until);
-    }
+    let (notice_changed, notice_now) = crate::runtime::notice_picker(s, now, &mut |text, how| tx.announce(text, how));
+    changed |= notice_changed;
+    s.notices.schedule_wake(notice_now, tx);
     changed |= bring_into_view(s, PICKER_PANE, tx);
     if s.lasso.as_ref().is_some_and(|l| l.pane == PICKER_PANE) {
         changed |= lasso::step(s, now, tx);

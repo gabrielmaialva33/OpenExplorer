@@ -118,6 +118,24 @@ pub(crate) const MAIN: &[Scene] = &[
         // Said at once, as the one frame drawn may come before `poll` reads the inbox.
         s.status = said;
     }),
+    // A 3-toast stack paused at distinct remaining fractions (error, info, undoable rename).
+    ("toasts", |s| {
+        let dir = std::env::temp_dir().join("openexplorer-toasts-scene");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("notas.txt"), "txt");
+        switch(s, 0, Location::Local(dir.clone()));
+        let steps = vec![undo::Step::Move { from: dir.join("notas.txt"), to: dir.join("nota.txt") }];
+        let record = undo::Record { what: "renomear “nota.txt” para “notas.txt”".into(), steps, reload: vec![Location::Local(dir)] };
+        let said = "Renomeado para \"notas.txt\".".to_string();
+        undo::arrived(s, undo::Answer::Did { record: Some(record), reload: Vec::new(), result: Ok(said.clone()) });
+        let now = s.now;
+        s.notices.push_scene_paused("Falha no SFTP: nas.local recusou a conexão.".into(), true, crate::runtime::NOTICE_SECS, 1.6, now);
+        s.notices.push_scene_paused("4 arquivos movidos para Projetos.".into(), false, crate::runtime::NOTICE_SECS, 3.0, now);
+        s.notices.push_scene_paused(said.clone(), false, crate::runtime::NOTICE_SECS, 4.3, now);
+        s.status = said.clone();
+        s.status_seen = said;
+    }),
     // This computer's own shared folders (as the network shows them) and WSL's
     // distributions, read only.
     ("network", |s| {

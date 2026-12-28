@@ -140,7 +140,7 @@ pub(crate) use pane_keys::{key, main_key_capture, reveal};
 pub(crate) use pane_keys::pane_keys_anywhere;
 pub(crate) use runtime::{
     background, bring_into_view, catch_panic, fail, main_focus, main_image_gpu_budget,
-    main_memory_warning, main_power, notice, poll, poll_wait,
+    main_memory_warning, main_power, poll, poll_wait,
 };
 #[cfg(test)]
 pub(crate) use scenes::{
@@ -622,9 +622,9 @@ struct State {
     /// What the last action said ("Copiado: 3 itens.", an error...), shown for a few seconds
     /// in a notice at the bottom right.
     status: String,
-    /// The message the notice was last started for, and when it goes (app clock, seconds).
+    /// The message the notice was last started for, and the active stacked toasts.
     status_seen: String,
-    status_until: f64,
+    notices: runtime::Notices,
     /// The error `status` shows, when it shows one: a screen reader says it at once rather
     /// than when it's idle. Kept as the text, so a later message isn't taken for an error.
     status_alert: String,
