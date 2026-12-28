@@ -1050,7 +1050,7 @@ mod batches {
     }
 
     #[test]
-    fn a_folder_cancelled_between_its_batches_goes_away_whole() {
+    fn a_folder_cancelled_between_its_batches_keeps_what_finished() {
         let (fake, sv, mut s) = on_fake("cancelar");
         let local = local_tree("cancelar");
         for i in 0..300 {
@@ -1071,10 +1071,12 @@ mod batches {
         settle(&mut s);
         fake.delay(0);
         assert_eq!(stages(&s, 1), [Stage::Cancelled], "{}", s.status);
-        // The first batch committed, none after it, and what arrived taken away with the folder.
+        // The first batch committed, none after it, and what already finished stays in the folder.
         assert_eq!(fake.batch_sizes("files/upload_session/append_batch"), [250]);
         assert_eq!(fake.batch_sizes("files/upload_session/finish_batch_v2"), [250]);
-        assert!(!fake.has("/V/Grande"));
+        assert!(fake.has("/V/Grande"));
+        let arrived = (0..300).filter(|i| fake.has(&format!("/V/Grande/g{i:03}.bin"))).count();
+        assert_eq!(arrived, 250);
         let _ = std::fs::remove_dir_all(local);
     }
 }

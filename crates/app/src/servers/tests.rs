@@ -82,11 +82,97 @@ fn a_count_that_goes_back_neither_wraps_nor_counts_twice() {
     std::fs::write(&local, [0u8; 30]).unwrap();
     let server = Server { id: "s".into(), name: "S".into(), protocol: Protocol::Dav, brand: None, host: "127.0.0.1".into(), port: 8080, user: String::new(), root: "/".into(), key: None, host_key: None, cert: None, connections: 1, implicit: false, base_id: String::new(), base_path: Vec::new(), base: None };
     let p = Progress::new(None);
-    send(&mut Resends(vec![10, 20, 5, 30]), &server, &local, "/x.bin", false, "", &Resolver::fixed(conflict::Choice::Replace), &mut false, &p).unwrap();
+    send(&mut Resends(vec![10, 20, 5, 30]), &server, &local, "/x.bin", false, "", &Resolver::fixed(conflict::Choice::Replace), &mut false, &mut false, &p).unwrap();
     assert_eq!(p.bytes.load(Ordering::Relaxed), 30);
     let p = Progress::new(None);
     fetch(&mut Resends(vec![10, 20, 5, 30]), &server, "/x.bin", false, None, &dir.join("y.bin"), true, "", None, &mut false, false, &p, 0).unwrap();
     assert_eq!(p.bytes.load(Ordering::Relaxed), 30);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cancelled_folder_upload_keeps_completed_files_and_removes_empty_folder() {
+    struct CancelOn {
+        cancel_after: usize,
+        uploaded: Vec<String>,
+        removed_files: Vec<String>,
+        removed_dirs: Vec<String>,
+        progress: Option<Arc<Progress>>,
+    }
+    impl Conn for CancelOn {
+        fn list(&mut self, _: &str) -> remote::Result<Vec<Item>> {
+            Ok(Vec::new())
+        }
+        fn stat(&mut self, _: &str) -> remote::Result<Option<Item>> {
+            Ok(None)
+        }
+        fn mkdir(&mut self, _: &str) -> remote::Result<()> {
+            Ok(())
+        }
+        fn rename(&mut self, _: &str, _: &str) -> remote::Result<()> {
+            Ok(())
+        }
+        fn remove_file(&mut self, path: &str) -> remote::Result<()> {
+            self.removed_files.push(path.into());
+            Ok(())
+        }
+        fn remove_dir(&mut self, path: &str) -> remote::Result<()> {
+            self.removed_dirs.push(path.into());
+            Ok(())
+        }
+        fn download(&mut self, _: &str, _: &mut dyn std::io::Write, _: remote::Progress) -> remote::Result<()> {
+            Ok(())
+        }
+        fn upload(&mut self, path: &str, _: &mut dyn std::io::Read, _: u64, _: remote::Progress) -> remote::Result<()> {
+            self.uploaded.push(path.into());
+            if self.uploaded.len() > self.cancel_after {
+                if let Some(p) = &self.progress {
+                    p.cancel();
+                }
+                return Err(remote::CANCELLED.into());
+            }
+            Ok(())
+        }
+        fn home(&mut self) -> remote::Result<String> {
+            Ok("/".into())
+        }
+        fn is_link(&mut self, _: &str) -> remote::Result<bool> {
+            Ok(false)
+        }
+        fn alive(&mut self) -> bool {
+            true
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("oe-servers-cancel-folder-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.bin"), b"1").unwrap();
+    std::fs::write(dir.join("b.bin"), b"2").unwrap();
+    let server = Server { id: "s".into(), name: "S".into(), protocol: Protocol::Dav, brand: None, host: "127.0.0.1".into(), port: 8080, user: String::new(), root: "/".into(), key: None, host_key: None, cert: None, connections: 1, implicit: false, base_id: String::new(), base_path: Vec::new(), base: None };
+    let resolver = Resolver::fixed(conflict::Choice::Replace);
+
+    // First file uploads, second cancels: folder and completed file stay, only the cancelled file is removed.
+    let p = Arc::new(Progress::new(None));
+    let mut conn = CancelOn { cancel_after: 1, uploaded: Vec::new(), removed_files: Vec::new(), removed_dirs: Vec::new(), progress: Some(Arc::clone(&p)) };
+    let mut wrote = false;
+    let res = send(&mut conn, &server, &dir, "/to", false, "", &resolver, &mut false, &mut wrote, &p);
+    assert_eq!(res, Err(CANCELLED.into()));
+    assert!(wrote);
+    assert_eq!(conn.uploaded.len(), 2);
+    assert_eq!(conn.removed_files, [conn.uploaded[1].clone()]);
+    assert!(conn.removed_dirs.is_empty());
+
+    // First file cancels before anything finishes: empty folder is removed.
+    let p = Arc::new(Progress::new(None));
+    let mut conn = CancelOn { cancel_after: 0, uploaded: Vec::new(), removed_files: Vec::new(), removed_dirs: Vec::new(), progress: Some(Arc::clone(&p)) };
+    let mut wrote = false;
+    let res = send(&mut conn, &server, &dir, "/to", false, "", &resolver, &mut false, &mut wrote, &p);
+    assert_eq!(res, Err(CANCELLED.into()));
+    assert!(!wrote);
+    assert_eq!(conn.removed_files, [conn.uploaded[0].clone()]);
+    assert_eq!(conn.removed_dirs, ["/to"]);
+
     let _ = std::fs::remove_dir_all(dir);
 }
 
