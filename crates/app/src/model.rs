@@ -813,6 +813,14 @@ pub fn read_local_each(dir: &Path, show_hidden: bool, mut each: impl FnMut(Entry
         crate::network::shares(&server)?.into_iter().map(folder).for_each(|entry| each(entry, false));
         return Ok(());
     }
+    #[cfg(windows)]
+    if let Some(res) = read_local_each_win(dir, show_hidden, &mut each) {
+        return res;
+    }
+    read_local_each_std(dir, show_hidden, &mut each)
+}
+
+fn read_local_each_std(dir: &Path, show_hidden: bool, each: &mut impl FnMut(Entry, bool)) -> std::io::Result<()> {
     for item in std::fs::read_dir(dir)? {
         let Ok(item) = item else { continue };
         let name = item.file_name().to_string_lossy().into_owned();
@@ -838,6 +846,127 @@ pub fn read_local_each(dir: &Path, show_hidden: bool, mut each: impl FnMut(Entry
         each(entry, folder_link);
     }
     Ok(())
+}
+
+/// Fast Windows directory listing using `FindFirstFileExW` with `FindExInfoBasic` (skips 8.3
+/// short names) and `FIND_FIRST_EX_LARGE_FETCH` (larger kernel buffer per syscall).
+/// Returns `None` to fall back to [`read_local_each_std`] for long non-extended paths.
+#[cfg(windows)]
+fn read_local_each_win(dir: &Path, show_hidden: bool, each: &mut impl FnMut(Entry, bool)) -> Option<std::io::Result<()>> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::time::UNIX_EPOCH;
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
+        FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic, FindExSearchNameMatch,
+        FindFirstFileExW, FindNextFileW, WIN32_FIND_DATAW,
+    };
+
+    const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
+
+    let mut pattern: Vec<u16> = dir.as_os_str().encode_wide().collect();
+    if pattern.is_empty() {
+        return None;
+    }
+    let has_verbatim = pattern.len() >= 4
+        && pattern[0] == b'\\' as u16
+        && pattern[1] == b'\\' as u16
+        && pattern[2] == b'?' as u16
+        && pattern[3] == b'\\' as u16;
+    let last = *pattern.last().unwrap_or(&0);
+    if last != b'\\' as u16 && last != b'/' as u16 {
+        pattern.push(b'\\' as u16);
+    }
+    pattern.push(b'*' as u16);
+    // Keep non-extended paths safely under MAX_PATH; fall back to std::fs::read_dir otherwise.
+    if !has_verbatim && pattern.len() >= 248 {
+        return None;
+    }
+    pattern.push(0);
+
+    struct FindGuard(HANDLE);
+    impl Drop for FindGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a valid non-invalid search handle from `FindFirstFileExW`.
+            unsafe {
+                FindClose(self.0);
+            }
+        }
+    }
+
+    // SAFETY: `pattern` is NUL-terminated UTF-16 and `data` is initialized with the right size.
+    let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    let handle = unsafe {
+        FindFirstFileExW(
+            pattern.as_ptr(),
+            FindExInfoBasic,
+            (&raw mut data).cast(),
+            FindExSearchNameMatch,
+            std::ptr::null(),
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
+            return Some(Ok(()));
+        }
+        return Some(Err(err));
+    }
+    let _guard = FindGuard(handle);
+
+    loop {
+        let len = data.cFileName.iter().position(|&c| c == 0).unwrap_or(data.cFileName.len());
+        let wide = &data.cFileName[..len];
+        let is_dot = wide == [b'.' as u16] || wide == [b'.' as u16, b'.' as u16];
+        if !is_dot && !wide.is_empty() {
+            let attrs = data.dwFileAttributes;
+            let hidden = wide[0] == b'.' as u16 || (attrs & FILE_ATTRIBUTE_HIDDEN) != 0;
+            if show_hidden || !hidden {
+                let name = String::from_utf16_lossy(wide);
+                let is_symlink = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                    && matches!(data.dwReserved0, IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT);
+                let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 && !is_symlink;
+                let folder_link = is_symlink && std::fs::metadata(dir.join(&name)).is_ok_and(|m| m.is_dir());
+                let size = if is_dir {
+                    None
+                } else {
+                    Some((u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow))
+                };
+                let ticks = (u64::from(data.ftLastWriteTime.dwHighDateTime) << 32)
+                    | u64::from(data.ftLastWriteTime.dwLowDateTime);
+                let modified = if ticks == 0 {
+                    None
+                } else if ticks >= EPOCH_DIFF_100NS {
+                    let delta = ticks - EPOCH_DIFF_100NS;
+                    UNIX_EPOCH.checked_add(Duration::new(delta / 10_000_000, ((delta % 10_000_000) * 100) as u32))
+                } else {
+                    let delta = EPOCH_DIFF_100NS - ticks;
+                    UNIX_EPOCH.checked_sub(Duration::new(delta / 10_000_000, ((delta % 10_000_000) * 100) as u32))
+                };
+                let entry = Entry {
+                    id: name.clone(),
+                    name,
+                    is_dir,
+                    size,
+                    modified,
+                    target: None,
+                    mime: None,
+                    md5: None,
+                    starred: false,
+                    drive_origin: None,
+                };
+                each(entry, folder_link);
+            }
+        }
+        // SAFETY: `handle` is open and guarded; `data` is valid for writing.
+        if unsafe { FindNextFileW(handle, &raw mut data) } == 0 {
+            break;
+        }
+    }
+    Some(Ok(()))
 }
 
 /// A Google Drive stand-in held in memory, to try the panes without an account.
@@ -1623,5 +1752,81 @@ mod tests {
         }
         samples.sort_by(f64::total_cmp);
         println!("entry_ext_kind_cost: 50000 items, {:.2} ms best, {:.2} ms median of 9 (acc={})", samples[0], samples[4], std::hint::black_box(acc));
+    }
+
+    #[test]
+    fn read_local_each_matches_std_read_dir() {
+        let dir = std::env::temp_dir().join(format!("oe-read-local-parity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::create_dir_all(dir.join(".dotdir")).unwrap();
+        std::fs::write(dir.join("hello.txt"), b"hello world").unwrap();
+        std::fs::write(dir.join("empty.bin"), b"").unwrap();
+        std::fs::write(dir.join(".dotfile"), b"secret").unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, SetFileAttributesW};
+            let hidden = dir.join("win_hidden.txt");
+            std::fs::write(&hidden, b"hidden").unwrap();
+            let wide: Vec<u16> = hidden.as_os_str().encode_wide().chain([0]).collect();
+            unsafe {
+                SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_HIDDEN);
+            }
+        }
+        let collect = |show_hidden: bool, via_std: bool| {
+            let mut out = Vec::new();
+            let res = if via_std {
+                read_local_each_std(&dir, show_hidden, &mut |e, link| out.push((e, link)))
+            } else {
+                read_local_each(&dir, show_hidden, |e, link| out.push((e, link)))
+            };
+            res.unwrap();
+            out.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+            out
+        };
+        for show_hidden in [false, true] {
+            let a = collect(show_hidden, false);
+            let b = collect(show_hidden, true);
+            assert_eq!(a, b, "mismatch for show_hidden={show_hidden}");
+        }
+        let empty = dir.join("sub");
+        assert!(read_local(&empty, true).unwrap().is_empty());
+        assert!(read_local(&dir.join("does_not_exist"), true).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "benchmark"]
+    fn read_local_windows_cost() {
+        for path in [r"C:\Windows\System32", r"C:\Windows\WinSxS"] {
+            let dir = Path::new(path);
+            let mut warm = 0usize;
+            read_local_each(dir, true, |_, _| warm += 1).unwrap();
+            read_local_each_std(dir, true, &mut |_, _| warm += 1).unwrap();
+            let mut win_ms = Vec::with_capacity(9);
+            let mut std_ms = Vec::with_capacity(9);
+            let (mut win_n, mut std_n) = (0usize, 0usize);
+            for r in 0..9 {
+                let first_win = r % 2 == 0;
+                for is_win in [first_win, !first_win] {
+                    let mut n = 0usize;
+                    let t = std::time::Instant::now();
+                    if is_win {
+                        read_local_each(dir, true, |_, _| n += 1).unwrap();
+                        win_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                        win_n = n;
+                    } else {
+                        read_local_each_std(dir, true, &mut |_, _| n += 1).unwrap();
+                        std_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                        std_n = n;
+                    }
+                }
+            }
+            win_ms.sort_by(f64::total_cmp);
+            std_ms.sort_by(f64::total_cmp);
+            println!("read_local_windows_cost {path}: win {win_n} entries {:.2} ms (best {:.2}) vs std {std_n} entries {:.2} ms (best {:.2}) [warm={warm}]", win_ms[4], win_ms[0], std_ms[4], std_ms[0]);
+        }
     }
 }

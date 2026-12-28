@@ -216,3 +216,14 @@ SHA-256 verified identical on `big` (same & other disk). Primary local-copy gap 
   - `mbx clippy --workspace --all-targets -- -D warnings` & `mbx test -p openexplorer --bin openexplorer` (`1112 passed`): exit `0`.
   - GitHub Actions CI run `52386211683` (Wave 1 `66d1e6c`): **success** on `windows-x64`, `linux-x64`, and `macos-arm64`.
 - **Verdict**: **KEPT**.
+
+### Attempt 2.2 — `FindFirstFileExW` (`FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`) in `read_local_each` on Windows
+- **Hypothesis**: Skipping 8.3 short-name generation (`FindExInfoBasic`) and using a larger kernel fetch buffer (`FIND_FIRST_EX_LARGE_FETCH`), plus checking `.`/hidden before allocating `String`, reduces syscalls and allocations when opening large Windows folders.
+- **Command**: 5 alternating pairs on `model::tests::read_local_cost` (`current` vs `w2_2`) + 4×9 alternating rounds on `model::tests::read_local_windows_cost` (`C:\Windows\System32`, `C:\Windows\WinSxS`).
+- **Before → After** (release):
+  - `C:\Windows\System32` (5,048 entries): `std` `[2.02, 1.95, 1.85, 1.91]` (med `1.93 ms`) → `FindFirstFileExW` `[1.53, 1.55, 1.54, 1.62]` (med **`1.55 ms`**, **−19.7%**)
+  - `C:\Windows\WinSxS` (31,024 entries): `std` `[32.04, 31.80, 32.93, 32.61]` (med `32.33 ms`) → `FindFirstFileExW` `[26.73, 26.63, 26.28, 27.78]` (med **`26.68 ms`**, **−17.5%**)
+  - `read_local_cost` (5,200 synthetic temp entries): `2.50 ms` → `2.49 ms` (flat; OS buffer dominates tiny uniform names).
+  - Parity: `read_local_each_matches_std_read_dir` passed (normal files, dirs, dotfiles, `FILE_ATTRIBUTE_HIDDEN`, empty dir, missing dir error).
+  - `mbx clippy --workspace --all-targets -- -D warnings` & `pwsh tools/mac-check.ps1 -Package openexplorer`: passed.
+- **Verdict**: **KEPT**. Consistent 17–20% speedup on real Windows system folders (`System32`, `WinSxS`) with verified parity and clean fallback for long non-extended paths.
