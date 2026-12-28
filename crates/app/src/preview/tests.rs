@@ -3280,3 +3280,66 @@ fn encode_rgba_for_cache_preserves_straight_alpha_and_falls_back_to_png() {
     let png = encode_rgba_for_cache(3, 2, &raw, 122 + raw.len() - 1).unwrap();
     assert!(png.starts_with(b"\x89PNG"), "expected PNG fallback when raw BMP exceeds cap");
 }
+
+#[test]
+fn remote_media_stream_prefetches_tail_and_reads_ahead_sequentially() {
+    use std::collections::HashMap;
+    let block_size = 4096usize;
+    let total_blocks = 16usize;
+    let data: Arc<Vec<u8>> = Arc::new((0..(total_blocks * block_size)).map(|i| (i.wrapping_mul(37) ^ (i >> 5)) as u8).collect());
+    let fetches: Arc<Mutex<HashMap<u64, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let latest = Arc::new(AtomicU64::new(1));
+    let (data_srv, fetches_srv) = (data.clone(), fetches.clone());
+    let stream = RemoteMediaStream::new(
+        MediaRangeSource::Custom(Arc::new(move |start, end, keep_going| {
+            if !keep_going() {
+                return Err(openexplorer_remote::CANCELLED.into());
+            }
+            *fetches_srv.lock().unwrap().entry(start / block_size as u64).or_default() += 1;
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            Ok(data_srv[start as usize..end as usize].to_vec())
+        })),
+        data.len() as u64,
+        "mp4".into(),
+        latest.clone(),
+        1,
+        block_size as u64,
+        16,
+    );
+
+    // 1. Reading block 0 overlaps prefetch of tail block (15) in parallel.
+    let mut buf = vec![0u8; 512];
+    let t0 = std::time::Instant::now();
+    assert_eq!(stream.read_at(0, &mut buf).unwrap(), 512);
+    assert_eq!(&buf[..], &data[0..512]);
+    let tail_off = ((total_blocks - 1) * block_size) as u64;
+    assert_eq!(stream.read_at(tail_off, &mut buf).unwrap(), 512);
+    assert_eq!(&buf[..], &data[tail_off as usize..tail_off as usize + 512]);
+    let probe_ms = t0.elapsed().as_millis();
+    assert!(probe_ms < 36, "expected head+tail overlap under 2 RTTs (40 ms), got {probe_ms} ms");
+
+    // 2. Sequential reads across blocks 2..6 return exact bytes with zero duplicate RPCs.
+    for i in 0..8usize {
+        let off = 2 * block_size + i * (block_size / 2);
+        let mut sbuf = vec![0u8; block_size / 2];
+        assert_eq!(stream.read_at(off as u64, &mut sbuf).unwrap(), sbuf.len());
+        assert_eq!(&sbuf[..], &data[off..off + sbuf.len()]);
+        std::thread::sleep(std::time::Duration::from_millis(12));
+    }
+    // Give any final background read-ahead a moment to settle before inspecting fetch counts.
+    std::thread::sleep(std::time::Duration::from_millis(35));
+    {
+        let map = fetches.lock().unwrap();
+        assert_eq!(map.get(&0).copied(), Some(1), "block 0 fetched once");
+        assert_eq!(map.get(&15).copied(), Some(1), "tail block 15 fetched once");
+        for (&blk, &cnt) in map.iter() {
+            assert_eq!(cnt, 1, "block {blk} fetched {cnt} times");
+        }
+        assert!(map.contains_key(&6), "read-ahead prefetched block 6 ahead of block 5");
+    }
+
+    // 3. Changing `latest` cancels subsequent reads cleanly.
+    latest.store(2, Ordering::Relaxed);
+    let err = stream.read_at(10 * block_size as u64, &mut buf).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+}

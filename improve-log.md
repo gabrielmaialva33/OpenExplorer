@@ -342,3 +342,21 @@ SHA-256 verified identical on `big` (same & other disk). Primary local-copy gap 
   - `svg_preview_cost` (100 rects + 20 text; still runs `rasterize_svg_png` + `cache.load(png)`, isolating the pre-validated font set speedup without changing the bench): `[45.06, 45.59, 45.06, 44.69, 44.10]` (`45.06 ms`, best `42.43 ms`) -> `[43.87, 43.71, 43.41, 43.44, 44.59]` (**`43.71 ms`**, best `41.22 ms`, **-3.0%**, won 4/5 pairs; production `load_svg_bytes`/`load_svg_file` also skip PNG DEFLATE round-trip via `rasterize_svg_for_cache`).
 - **Verification**: `mbx clippy --workspace --all-targets -- -D warnings` (passed); `preview::tests` (83 passed incl. `encode_rgba_for_cache_preserves_straight_alpha_and_falls_back_to_png`), `preview_svg::tests` (4 passed), `compare::tests` (8 passed).
 - **Verdict**: **KEPT**.
+
+### Attempt 5.3 — Disable sub-mip generation on thumbnails (`with_mips(false)`)
+- **Hypothesis**: Adding `.with_mips(false)` to `thumbnails::image_limits()` skips linear-light sub-mip generation after downscaling thumbnails to `scaled_px`.
+- **Command**: 5 alternating pairs comparing `current/openexplorer-test.exe` vs `w5_3/openexplorer-test.exe` on `thumbnails::tests::thumbnails_batch_cost`.
+- **Before -> After** (5 alternating pairs, median of 5 each, release, 32 x 1600x1200 PNG -> 160px):
+  - `old`: `[175.8, 175.3, 178.8, 178.4, 178.0]` (`178.0 ms`, best `168.9 ms`)
+  - `new`: `[174.6, 173.9, 178.0, 185.9, 175.8]` (`175.8 ms`, best `169.3 ms`, `-1.2%` median, flat)
+- **Reason**: PNG decode and resampling from 1600x1200 dominate thumbnail time; generating sub-mips on a 160px output is below measurement noise. Local thumbnails also cannot be moved onto Rune's `FETCHING` pool (`fetch_persistent*`) without violating strict `DECODING`/`FETCHING` pool isolation.
+- **Verdict**: **REVERTED** (`crates/app/src/thumbnails.rs` restored). Wave 5 closed cleanly (Attempts 5.1 and 5.2 kept; Attempt 5.3 reverted).
+
+### Attempt 6.1 — Parallel head+tail metadata prefetch and bounded async read-ahead in `RemoteMediaStream`
+- **Hypothesis**: Fetching block 0 and the tail block (`moov`/cues for MP4/MOV/M4V/M4A/MKV/WebM/AVI) in parallel on the first read eliminates one full RTT during startup probe; adding bounded sequential read-ahead (up to 2 blocks ahead, in-flight deduplication via `Condvar`, gated off for tiny caches or 1-connection servers, and cancelled immediately on drop or `latest != seq`) hides network RTT behind frame decode during sequential playback. (`media_plan`'s `CAP = 64 MiB` threshold is intentionally left unchanged to preserve the contract tested by `provider_routing_over_and_under_cap`.)
+- **Command**: 5 alternating pairs comparing `current/openexplorer-test.exe` vs `w6_1/openexplorer-test.exe` on `preview::tests::remote_media_stream_cost`.
+- **Before -> After** (5 alternating pairs, median of 5 each, release, RTT=15ms, decode=5ms):
+  - `probe` (0 + tail `moov` + 64 KiB): `[31.0, 30.9, 30.9, 30.9, 30.9]` (`30.9 ms`, 2 RPCs) -> `[15.8, 15.8, 15.6, 15.8, 15.6]` (**`15.8 ms`**, 2 RPCs, **-48.9%, 1.96x faster**, won 5/5 pairs).
+  - `seq_4MiB` (64 x 64 KiB): `[463.4, 463.6, 465.2, 463.7, 462.8]` (`463.6 ms`, 8 RPCs) -> `[357.5, 356.1, 358.2, 358.7, 356.8]` (**`357.5 ms`**, 10 RPCs including 2 prefetched ahead, **-22.9%, 1.30x faster**, won 5/5 pairs).
+- **Verification**: `mbx clippy --workspace --all-targets -- -D warnings` (passed), `preview::tests` (`84 passed, 0 failed`, incl. new `remote_media_stream_prefetches_tail_and_reads_ahead_sequentially` and all existing `RemoteMediaStream` tests).
+- **Verdict**: **KEPT**.
