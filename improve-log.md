@@ -248,3 +248,14 @@ SHA-256 verified identical on `big` (same & other disk). Primary local-copy gap 
   - `C:\Windows\System32` (5,048 entries, 182 folders): `[0.715, 0.684, 0.715, 0.740, 0.682]` (`0.715 ms`) → `[0.389, 0.403, 0.388, 0.470, 0.391]` (**`0.391 ms`**, **−45.3%, 1.83× faster**, won 5/5 pairs)
 - **Verification**: `mbx clippy --workspace --all-targets -- -D warnings` (passed), `sysicons::tests` (5/5 passed including new `keys_of_matches_key_for_reference`, which caught and fixed `to_lowercase` vs `to_ascii_lowercase` parity for non-ASCII extensions).
 - **Verdict**: **KEPT**.
+
+### Attempt 3.1 — Remove per-tick `poll()` allocations, add `queue-rows` `virtual_rows_version`, and short-circuit `loc_can_expand`
+- **Hypothesis**: `poll()` allocated a `Vec<Look>` via `transfers::looks` every tick and `sync_plugin_roots` allocated two `Vec<PathBuf>` + clones on every `poll()` and `ui::view()`; `queue-rows` lacked `.virtual_rows_version(...)`; `ui/list.rs` scanned `pane.entries` even for non-expandable locations. Replacing these with in-place `transfers::sync_looks` (tracking `queue_version` with row-pointer identity), slice-based `sync_roots` with an empty-plugins fast path, `queue-rows` versioning, and `expand::loc_can_expand` cuts per-tick churn and fixes virtual row invalidation.
+- **Command**: `& .\bench\test-ab.ps1 -Old current/openexplorer-test.exe -New w3_1/openexplorer-test.exe -Rounds 5 -Tests @('tests::layout_views::hover_sweep_cost','tests::layout_views::focus_switch_cost','tests::layout_views::tab_switch_cost','tests::layout_views::list_view_progress_cost','tests::listing_transfers::queue_progress_cost','tests::layout_views::wheel_rows_entering_cost')` (`bench/results/test-ab-2026-12-28_1858`).
+- **Before → After** (5 alternating rounds, medians):
+  - `queue_progress_cost`: `1498 µs` (`1417` best) → **`1369 µs`** (`1322` best, **−8.6%** median; note quiet rounds `1378–1388` → `1359–1374 µs`, **~−1%** steady-state, won 4/5 pairs and tied 1/5)
+  - `list_view_progress_cost`: `1503 µs` → **`1450 µs`** (**−3.5%** median; quiet rounds ~flat to −1%)
+  - `wheel_rows_entering_cost`: Fast `2827 → 2720 µs` (**−3.8%**), Smooth `2958 → 2740 µs` (**−7.4%**), Off `2716 → 2713 µs` (flat)
+  - `focus_switch_cost`: `3476 → 3449 µs` (`−0.8%`), `tab_switch_cost`: `14035 → 13940 µs` (`−0.7%`), `hover_sweep_cost`: `1028 → 1056 µs` (`+2.7%`, within run noise — `old` had spikes in r4/r5, `new` in r4)
+- **Verification**: `mbx clippy --workspace --all-targets -- -D warnings` (passed), `mbx test -p openexplorer --bin openexplorer` (`1115 passed, 0 failed`).
+- **Verdict**: **KEPT** (modest steady-state gain + eliminated per-tick allocations + fixed missing `queue-rows` `virtual_rows_version`).

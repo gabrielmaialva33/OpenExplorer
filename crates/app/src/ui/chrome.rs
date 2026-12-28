@@ -181,12 +181,17 @@ pub(super) fn transfers(s: &State, k: &Kit) -> El {
         .children(grips);
     // Only the rows in view are built: copying a 5,000-file folder makes 5,000 rows.
     let kit = k.clone();
-    let rows = col().key("queue-rows").w_full().growth(GrowthSpec::default()).virtual_rows(
-        s.transfers.len(),
-        QUEUE_ROW_H,
-        |s: &State, i| Cow::Owned(format!("t-{:p}", std::sync::Arc::as_ptr(&s.transfers[i].progress))),
-        move |s: &State, i| queue_row(s, &kit, &s.transfers[i]),
-    );
+    let rows = col()
+        .key("queue-rows")
+        .w_full()
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+            s.transfers.len(),
+            QUEUE_ROW_H,
+            |s: &State, i| Cow::Owned(format!("t-{:p}", std::sync::Arc::as_ptr(&s.transfers[i].progress))),
+            move |s: &State, i| queue_row(s, &kit, &s.transfers[i]),
+        )
+        .virtual_rows_version((s.queue_version, s.layout.queue_cols.map(f32::to_bits)));
     // One viewport scrolls both ways, as the file list's: sideways when the columns are wider
     // than the window, with the header stuck to the top.
     let table = col().key("queue-table").w_full().min_w(total).child(header).child(rows);

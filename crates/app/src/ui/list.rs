@@ -704,7 +704,8 @@ pub(super) fn list(s: &State, k: &Kit, p: usize) -> El {
             let show_chevrons = s.settings.expandable_folders
                 && (use_tree_rows
                     || pane.expand.has_expandable_root
-                    || pane.entries.iter().any(|e| crate::expand::is_expandable(&pane.loc, e)));
+                    || (crate::expand::loc_can_expand(&pane.loc)
+                        && pane.entries.iter().any(|e| crate::expand::is_expandable(&pane.loc, e))));
             let style = DetailsStyle {
                 w,
                 total,

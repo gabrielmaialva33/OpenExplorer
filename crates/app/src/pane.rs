@@ -348,25 +348,27 @@ pub(crate) fn set_pane_layout(s: &mut State, layout: settings::PaneLayout) {
 /// Keeps plugin filesystem confinement aligned with the local folders whose plugin views are
 /// currently visible on screen.
 pub(crate) fn sync_plugin_roots(s: &State) {
-    let (view_roots, open_local_roots) = if s.main_tab == MainTab::Explore {
-        let count = s.settings.pane_layout.count();
-        let mut views = Vec::new();
-        let mut locals = Vec::new();
-        for p in 0..count {
-            if !s.tabs[p].is_picker()
-                && let Location::Local(dir) = &s.panes[p].loc
-            {
-                locals.push(dir.clone());
-                if s.panes[p].has_active_plugin_view() {
-                    views.push(dir.clone());
-                }
+    if !s.plugins.has_plugins() {
+        return;
+    }
+    if s.main_tab != MainTab::Explore {
+        s.plugins.sync_roots(&[], &[]);
+        return;
+    }
+    let count = s.settings.pane_layout.count();
+    let mut views: Vec<&std::path::Path> = Vec::new();
+    let mut locals: Vec<&std::path::Path> = Vec::new();
+    for p in 0..count {
+        if !s.tabs[p].is_picker()
+            && let Location::Local(dir) = &s.panes[p].loc
+        {
+            locals.push(dir.as_path());
+            if s.panes[p].has_active_plugin_view() {
+                views.push(dir.as_path());
             }
         }
-        (views, locals)
-    } else {
-        (Vec::new(), Vec::new())
-    };
-    s.plugins.sync_roots(view_roots, &open_local_roots);
+    }
+    s.plugins.sync_roots(&views, &locals);
 }
 
 /// Sets how pane `p` shows its items (Details, List, or Cards or Grid at a size), picked by hand:
