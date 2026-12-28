@@ -536,45 +536,55 @@ impl Run<'_> {
         if let (SyncLocation::Local(src_base), SyncLocation::Local(dst_base)) = (src_root, dst_root) {
             let from = local_join_rel(src_base, rel_path);
             let to = local_join_rel(dst_base, rel_path);
-            if let Some(parent) = to.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
             let failed = |e| tr!("sync.failed_to_copy_rel_path", rel_path, error = e);
+            let known_size = src_meta.and_then(|m| m.size);
             // A big file, or one that replaces another, through a part file: a run cut short leaves
             // the old file whole, never a short one the next comparison could take for done (a
             // scheduled task runs unseen). A small new one is over in a moment, and written into, as
             // the rename would cost as much as its copy. A link is written through, as before,
             // whatever the size: the rename would put a file in its place.
             let link = std::fs::symlink_metadata(&to).is_ok_and(|m| m.file_type().is_symlink());
-            if !link && (dst_meta.is_some() || std::fs::metadata(&from).is_ok_and(|m| m.len() >= crate::ops::PART_FROM)) {
-                // Cancelar stops it between chunks, as it does the app's own copies.
-                let prog = crate::ops::Progress::new(None);
-                if self.cancel.load(Ordering::Relaxed) {
-                    prog.cancel();
-                }
-                let done = AtomicBool::new(false);
-                std::thread::scope(|s| {
-                    s.spawn(|| {
-                        while !done.load(Ordering::Relaxed) {
-                            if self.cancel.load(Ordering::Relaxed) {
-                                prog.cancel();
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(20));
-                        }
-                    });
-                    let copied = crate::ops::copy_file_to(&from, &keep_name(to), true, &prog);
-                    done.store(true, Ordering::Relaxed);
-                    copied
-                })
-                .map_err(failed)?;
-            } else {
-                std::fs::copy(&from, &to).map_err(failed)?;
+            let needs_part = !link
+                && (dst_meta.is_some()
+                    || known_size.map_or_else(
+                        || std::fs::metadata(&from).is_ok_and(|m| m.len() >= crate::ops::PART_FROM),
+                        |n| n >= crate::ops::PART_FROM,
+                    ));
+            let copy_plain = || -> std::io::Result<()> {
+                std::fs::copy(&from, &to)?;
                 // Windows copies a file with its date; elsewhere the copy is dated now, and would
                 // read as newer than what it was copied from.
                 #[cfg(not(windows))]
                 crate::ops::keep_date(&to, std::fs::metadata(&from).and_then(|m| m.modified()).ok());
-            }
+                Ok(())
+            };
+            let do_copy = || -> std::io::Result<()> {
+                if needs_part {
+                    let prog = crate::ops::Progress::new(None);
+                    crate::ops::copy_file_to_stoppable(&from, &keep_name(to.clone()), true, known_size, &prog, Some(self.cancel))
+                } else if !link && dst_meta.is_none() {
+                    let prog = crate::ops::Progress::new(None);
+                    match crate::ops::copy_file_to_stoppable(&from, &to, false, known_size, &prog, Some(self.cancel)) {
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => copy_plain(),
+                        other => other,
+                    }
+                } else {
+                    copy_plain()
+                }
+            };
+            let copied = match do_copy() {
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        && to.parent().is_some_and(|p| !p.exists()) =>
+                {
+                    if let Some(parent) = to.parent() {
+                        std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+                    }
+                    do_copy()
+                }
+                other => other,
+            };
+            copied.map_err(failed)?;
             return Ok(());
         }
 

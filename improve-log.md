@@ -369,3 +369,16 @@ SHA-256 verified identical on `big` (same & other disk). Primary local-copy gap 
   - `new`: `[1.56, 1.47, 1.75, 1.72, 1.44]` (**`1.56 ms`** / **`41,094 MB/s`**, best **`1.27 ms`**, **-75.2%, 4.04x faster**, won 5/5 pairs).
 - **Verification**: `mbx clippy --workspace --all-targets -- -D warnings` (passed), `relay::tests` (`4 passed, 0 failed`, incl. new `pipe_recycles_buffers_and_propagates_errors`).
 - **Verdict**: **KEPT**.
+
+### Attempt 7.2 — Eliminate Sync copy polling thread, per-file `create_dir_all`, and extra `same_bytes` EOF syscalls
+- **Hypothesis**: Sync's Local->Local copy called `create_dir_all` on every file, checked `metadata(&from)` unconditionally, and spawned a `std::thread::scope` polling `self.cancel` every 20 ms for overwrites and files `>= PART_FROM` (holding back 16 MB transfers by up to 20 ms per file). Adding `ops::copy_file_to_stoppable` (passing `known_size` and `self.cancel` directly), using `CopyFile2` on small new files, skipping `create_dir_all` unless `NotFound`, trimming `CONTENT_CHUNK` from 1 MiB to 256 KiB with early `n < chunk` EOF return in `same_bytes`, raising `same_content_rows` worker cap from 8 to 16, and replacing `wait_telling`'s 5 ms sleep loop with a `Condvar` removes polling latency, redundant syscalls, and memory churn.
+- **Command**: 5 alternating pairs on `sync::tests::compare_cost` and 3 alternating pairs (18 sub-runs per workload) on `sync::tests::run_cost` comparing `current/openexplorer-test.exe` vs `w7_2/openexplorer-test.exe`.
+- **Before -> After** (release, medians):
+  - `compare_cost` (101,020 rows, 5 alt pairs):
+    - `by content` compare: `[1.57, 1.40, 1.46, 1.45, 1.46]` (`1.46 s`, total `1.53 s`) -> `[1.04, 1.08, 1.06, 0.99, 1.02]` (**`1.04 s`**, total **`1.11 s`**, **-28.8%, 1.40x faster**, won 5/5 pairs).
+    - `no filter`: `0.13 -> 0.12 s` (flat); `4 name filters`: `0.14 -> 0.15 s` (flat).
+  - `run_cost` (3 alt pairs, 18 sub-runs per workload):
+    - `20,000 files of 4 KB`: `1t` `13.23/12.77 -> 10.38/10.25 s` (**-21.5% / -19.7%**), `2t` `8.43 -> 6.75 s` (**-19.9%**), `4t` (default) `6.39/6.28 -> 5.48/5.50 s` (**-14.2% / -12.4%**), `8t` `6.86 -> 6.09 s` (**-11.2%**), won 3/3 pairs at every concurrency.
+    - `40 files of 16 MB`: warm `1t` `0.83 -> 0.21 s` (**-74.7%, 3.95x faster**), `2t` `0.43 -> 0.13 s` (**-69.8%, 3.31x faster**), `4t` (default) `0.23/0.24 -> 0.10/0.09 s` (**-56.5% / -62.5%, 2.3-2.7x faster**), `8t` `0.15 -> 0.08 s` (**-46.7%, 1.88x faster**), won 3/3 pairs on every warm concurrency. (Cold 1st `1t` was `1.26 -> 1.67 s`, OS cache noise.)
+- **Verification**: `mbx clippy --workspace --all-targets -- -D warnings` (passed), `sync::tests` (`49 passed, 0 failed` incl. new `same_bytes_handles_short_exact_chunk_and_tail_differences` and `local_copy_item_cancels_immediately_without_polling`), `ops::tests` (`40 passed, 0 failed`).
+- **Verdict**: **KEPT**.

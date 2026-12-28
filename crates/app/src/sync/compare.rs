@@ -362,28 +362,58 @@ pub(super) fn scan_both_inner(left: &SyncLocation, right: &SyncLocation, ctx: &S
     let reading = || tell(ctx.seen.load(Ordering::Relaxed));
     let failed = || Err::<Scanned, String>(t!("sync.internal_error_reading_the_folder").into());
     let one_server = matches!((left, right), (SyncLocation::Server { server_id: a, .. }, SyncLocation::Server { server_id: b, .. }) if a == b);
+    let done = (Mutex::new(if one_server { 1usize } else { 2usize }), Condvar::new());
     let (l, r) = std::thread::scope(|sc| {
         if one_server {
-            let both = sc.spawn(|| (scan(left), scan(right)));
-            wait_telling(|| both.is_finished(), reading);
+            let both = sc.spawn(|| {
+                let _g = DoneGuard(&done);
+                (scan(left), scan(right))
+            });
+            wait_telling(&done, reading);
             both.join().unwrap_or_else(|_| (failed(), failed()))
         } else {
-            let (l, r) = (sc.spawn(|| scan(left)), sc.spawn(|| scan(right)));
-            wait_telling(|| l.is_finished() && r.is_finished(), reading);
+            let (l, r) = (
+                sc.spawn(|| {
+                    let _g = DoneGuard(&done);
+                    scan(left)
+                }),
+                sc.spawn(|| {
+                    let _g = DoneGuard(&done);
+                    scan(right)
+                }),
+            );
+            wait_telling(&done, reading);
             (l.join().unwrap_or_else(|_| failed()), r.join().unwrap_or_else(|_| failed()))
         }
     });
     Ok((l?, r?))
 }
 
-/// Waits until `done` says so, calling `tell` a few times a second meanwhile.
-fn wait_telling(done: impl Fn() -> bool, tell: impl Fn()) {
+struct DoneGuard<'a>(&'a (Mutex<usize>, Condvar));
+
+impl Drop for DoneGuard<'_> {
+    fn drop(&mut self) {
+        let mut left = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+        *left = left.saturating_sub(1);
+        if *left == 0 {
+            self.0.1.notify_all();
+        }
+    }
+}
+
+/// Waits until `done` reaches zero, waking immediately when the last worker finishes and calling
+/// `tell` every ~150 ms meanwhile.
+fn wait_telling(done: &(Mutex<usize>, Condvar), tell: impl Fn()) {
     let mut told = std::time::Instant::now();
-    while !done() {
-        std::thread::sleep(Duration::from_millis(5));
-        if told.elapsed() >= Duration::from_millis(150) {
+    let mut left = done.0.lock().unwrap_or_else(|e| e.into_inner());
+    while *left > 0 {
+        let (next, _) = done.1.wait_timeout(left, Duration::from_millis(150)).unwrap_or_else(|e| e.into_inner());
+        left = next;
+        if *left > 0 && told.elapsed() >= Duration::from_millis(150) {
+            drop(left);
             tell();
             told = std::time::Instant::now();
+            left = done.0.lock().unwrap_or_else(|e| e.into_inner());
         }
     }
 }
@@ -631,7 +661,7 @@ pub(super) fn scan_server_dir_limited(
 }
 
 /// How much of a file is read at a time to compare its content.
-const CONTENT_CHUNK: usize = 1 << 20;
+const CONTENT_CHUNK: usize = 256 << 10;
 
 /// Reads until `buf` is full or the file ends.
 fn fill(file: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -676,12 +706,13 @@ fn resolve_md5(loc: &SyncLocation, rel_path: &str, meta: &SideMeta, buf: &mut [u
 /// reading stops at the first difference, so no hash is worked out.
 fn same_bytes(a: &Path, b: &Path, bufs: &mut (Vec<u8>, Vec<u8>), cancel: &AtomicBool) -> std::io::Result<bool> {
     let (mut a, mut b) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
+    let chunk = bufs.0.len();
     loop {
         let (n, m) = (fill(&mut a, &mut bufs.0)?, fill(&mut b, &mut bufs.1)?);
         if n != m || bufs.0[..n] != bufs.1[..m] || cancel.load(Ordering::Relaxed) {
             return Ok(false);
         }
-        if n == 0 {
+        if n < chunk {
             return Ok(true);
         }
     }
@@ -734,11 +765,19 @@ fn same_content_rows(
             done.fetch_add(1, Ordering::Relaxed);
         }
     };
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8).min(which.len());
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16).min(which.len());
     let mut out = vec![false; which.len()];
+    let left = (Mutex::new(threads), Condvar::new());
     std::thread::scope(|sc| {
-        let workers: Vec<_> = (0..threads).map(|_| sc.spawn(check)).collect();
-        wait_telling(|| workers.iter().all(|w| w.is_finished()), || progress(done.load(Ordering::Relaxed), which.len()));
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                sc.spawn(|| {
+                    let _g = DoneGuard(&left);
+                    check()
+                })
+            })
+            .collect();
+        wait_telling(&left, || progress(done.load(Ordering::Relaxed), which.len()));
         for i in workers.into_iter().flat_map(|w| w.join().unwrap_or_default()) {
             out[i] = true;
         }
