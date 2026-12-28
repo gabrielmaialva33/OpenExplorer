@@ -272,7 +272,7 @@ pub fn run(d: &Drive, batch: &Batch, items: &[Item], parent: &str, remove: bool,
                                     queue.add(more);
                                 })
                             }
-                            Work::File { path, name, parent, replace, .. } => send(d, path, name, parent, replace.as_deref(), p),
+                            Work::File { path, name, parent, replace, .. } => send(d, path, name, parent, replace.as_deref(), p, false),
                         };
                         match result {
                             Ok(()) => {}
@@ -353,7 +353,13 @@ fn open_folder(d: &Drive, row: usize, dir: &Path, name: &str, parent: &str, into
 
 /// Sends one file, as a new file or a new version of `replace`, keeping its row's bar in
 /// step: bytes resent after a dropped connection are taken back first.
-fn send(d: &Drive, path: &Path, name: &str, parent: &str, replace: Option<&str>, p: &Progress) -> Result<(), String> {
+fn send(d: &Drive, path: &Path, name: &str, parent: &str, replace: Option<&str>, p: &Progress, skip_symlinks: bool) -> Result<(), String> {
+    if skip_symlinks {
+        let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(openexplorer_i18n::t!("plugins.err_symlink_upload").into());
+        }
+    }
     let mut reported = 0u64;
     let mut sent = |done: u64| {
         if done > reported {
@@ -423,8 +429,29 @@ pub fn run_with_conflict(
     ticket: &crate::work::SlotTicket,
     resolver: Option<&Resolver>,
 ) -> Result<String, String> {
+    let named: Vec<(PathBuf, Option<String>)> = sources.iter().map(|p| (p.clone(), None)).collect();
+    run_with_conflict_named(d, email, batch, &named, parent, dst_place, initial_existing, remove, at_once, ticket, resolver, false)
+}
+
+/// Like [`run_with_conflict`], allowing per-item Drive target names (while always passing the
+/// original local `PathBuf` to `finish`) and optional symlink/junction skipping during walks.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_conflict_named(
+    d: &Drive,
+    email: &str,
+    batch: &Batch,
+    sources: &[(PathBuf, Option<String>)],
+    parent: &str,
+    dst_place: &str,
+    initial_existing: Option<Vec<Existing>>,
+    remove: bool,
+    at_once: usize,
+    ticket: &crate::work::SlotTicket,
+    resolver: Option<&Resolver>,
+    skip_symlinks: bool,
+) -> Result<String, String> {
     let rows = batch.rows();
-    for (p, src) in rows.iter().zip(sources) {
+    for (p, (src, _)) in rows.iter().zip(sources) {
         p.size(ops::measure(src, &|| p.cancelled()));
     }
     if !ticket.wait_turn(|| batch.all_stopped()) {
@@ -432,17 +459,32 @@ pub fn run_with_conflict(
     }
     let existing = match initial_existing {
         Some(list) => list,
-        None => listing(d, parent)?,
+        None => match listing(d, parent) {
+            Ok(list) => list,
+            Err(err) => {
+                for row in rows {
+                    row.end(Err(err.clone()));
+                }
+                return Err(err);
+            }
+        },
     };
     let mut there: HashMap<String, Existing> = HashMap::new();
     for e in existing {
         there.entry(e.name.clone()).or_insert(e);
     }
+    let target_name_of = |(src, rename): &(PathBuf, Option<String>)| -> String {
+        rename
+            .as_deref()
+            .map(str::to_string)
+            .or_else(|| src.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_default()
+    };
     let taken = Arc::new(Mutex::new(
         there
             .keys()
             .cloned()
-            .chain(sources.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())))
+            .chain(sources.iter().map(target_name_of))
             .collect::<HashSet<String>>(),
     ));
 
@@ -458,9 +500,29 @@ pub fn run_with_conflict(
         .collect();
 
     let mut first = VecDeque::new();
-    for (row, src) in sources.iter().enumerate() {
-        let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let is_dir = src.is_dir();
+    for (row, entry) in sources.iter().enumerate() {
+        let src = &entry.0;
+        let name = target_name_of(entry);
+        let is_dir = if skip_symlinks {
+            match std::fs::symlink_metadata(src) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    rows[row].end(Err(openexplorer_i18n::t!("plugins.err_symlink_upload").into()));
+                    continue;
+                }
+                Ok(m) if m.is_dir() => true,
+                Ok(m) if m.is_file() => false,
+                Ok(_) => {
+                    rows[row].end(Err(openexplorer_i18n::t!("plugins.err_symlink_upload").into()));
+                    continue;
+                }
+                Err(e) => {
+                    rows[row].end(Err(e.to_string()));
+                    continue;
+                }
+            }
+        } else {
+            src.is_dir()
+        };
         if is_dir {
             match there.get(&name) {
                 Some(ex) if ex.kind == Kind::Folder => {
@@ -475,12 +537,22 @@ pub fn run_with_conflict(
                     });
                 }
                 Some(ex) => {
+                    if skip_symlinks {
+                        let bad = match std::fs::symlink_metadata(src) {
+                            Ok(m) => m.file_type().is_symlink() || !m.is_dir(),
+                            Err(_) => true,
+                        };
+                        if bad {
+                            rows[row].end(Err(openexplorer_i18n::t!("plugins.err_symlink_upload").into()));
+                            continue;
+                        }
+                    }
                     let decision = if let Some(res) = resolver {
                         let free = {
                             let g = taken.lock().unwrap_or_else(|e| e.into_inner());
                             numbered(&name, true, &g)
                         };
-                        let src_info = FileInfo::local(src).unwrap_or_else(|| FileInfo {
+                        let mut src_info = FileInfo::local(src).unwrap_or_else(|| FileInfo {
                             name: name.clone(),
                             place: src.parent().map(|p| p.display().to_string()).unwrap_or_default(),
                             is_dir: true,
@@ -488,6 +560,10 @@ pub fn run_with_conflict(
                             modified: None,
                             kind: conflict::kind_of(&name, true, None),
                         });
+                        if src_info.name != name {
+                            src_info.name = name.clone();
+                            src_info.kind = conflict::kind_of(&name, src_info.is_dir, None);
+                        }
                         res.resolve(src_info, ex.to_file_info(dst_place.to_string()), free, || rows[row].cancelled())
                     } else {
                         Decision::KeepBoth
@@ -570,54 +646,72 @@ pub fn run_with_conflict(
                                 st.skipped.store(true, Ordering::Relaxed);
                                 do_send = false;
                             } else if let Some(ex) = existing {
-                                let decision = if let Some(res) = resolver {
-                                    let free = {
-                                        let g = taken.lock().unwrap_or_else(|e| e.into_inner());
-                                        numbered(&name, false, &g)
+                                if skip_symlinks {
+                                    let bad = match std::fs::symlink_metadata(&path) {
+                                        Ok(m) => m.file_type().is_symlink() || !m.is_file(),
+                                        Err(_) => true,
                                     };
-                                    let src_info = FileInfo::local(&path).unwrap_or_else(|| FileInfo {
-                                        name: name.clone(),
-                                        place: path.parent().map(|p| p.display().to_string()).unwrap_or_default(),
-                                        is_dir: false,
-                                        size: None,
-                                        modified: None,
-                                        kind: conflict::kind_of(&name, false, None),
-                                    });
-                                    let src_ref = Some(crate::compare::CompareRef::Local(path.clone()));
-                                    let dst_ref = ex
-                                        .file
-                                        .as_ref()
-                                        .filter(|_| ex.kind != Kind::Folder && !email.is_empty())
-                                        .map(|f| crate::compare::CompareRef::Drive {
-                                            email: email.to_string(),
-                                            file: f.clone(),
-                                        });
-                                    res.resolve_with_refs(src_info, ex.to_file_info(dst_place), src_ref, dst_ref, free, skip)
-                                } else {
-                                    Decision::KeepBoth
-                                };
-                                match decision {
-                                    Decision::Cancel => {
-                                        st.skipped.store(true, Ordering::Relaxed);
-                                        do_send = false;
-                                    }
-                                    Decision::Skip => {
-                                        if is_top {
-                                            st.row_skipped.store(true, Ordering::Relaxed);
-                                        } else {
-                                            st.kept.store(true, Ordering::Relaxed);
-                                            p.unsize(ops::measure(&path, &|| p.cancelled()));
+                                    if bad {
+                                        if let Ok(mut first) = st.error.lock() {
+                                            first.get_or_insert_with(|| openexplorer_i18n::t!("plugins.err_symlink_upload").into());
                                         }
                                         do_send = false;
                                     }
-                                    Decision::Replace if ex.kind == Kind::File => {
-                                        replace = Some(ex.id);
-                                    }
-                                    Decision::KeepBoth | Decision::Replace => {
-                                        let mut g = taken.lock().unwrap_or_else(|e| e.into_inner());
-                                        let free = numbered(&name, false, &g);
-                                        g.insert(free.clone());
-                                        name = free;
+                                }
+                                if do_send {
+                                    let decision = if let Some(res) = resolver {
+                                        let free = {
+                                            let g = taken.lock().unwrap_or_else(|e| e.into_inner());
+                                            numbered(&name, false, &g)
+                                        };
+                                        let mut src_info = FileInfo::local(&path).unwrap_or_else(|| FileInfo {
+                                            name: name.clone(),
+                                            place: path.parent().map(|p| p.display().to_string()).unwrap_or_default(),
+                                            is_dir: false,
+                                            size: None,
+                                            modified: None,
+                                            kind: conflict::kind_of(&name, false, None),
+                                        });
+                                        if src_info.name != name {
+                                            src_info.name = name.clone();
+                                            src_info.kind = conflict::kind_of(&name, src_info.is_dir, None);
+                                        }
+                                        let src_ref = Some(crate::compare::CompareRef::Local(path.clone()));
+                                        let dst_ref = ex
+                                            .file
+                                            .as_ref()
+                                            .filter(|_| ex.kind != Kind::Folder && !email.is_empty())
+                                            .map(|f| crate::compare::CompareRef::Drive {
+                                                email: email.to_string(),
+                                                file: f.clone(),
+                                            });
+                                        res.resolve_with_refs(src_info, ex.to_file_info(dst_place), src_ref, dst_ref, free, skip)
+                                    } else {
+                                        Decision::KeepBoth
+                                    };
+                                    match decision {
+                                        Decision::Cancel => {
+                                            st.skipped.store(true, Ordering::Relaxed);
+                                            do_send = false;
+                                        }
+                                        Decision::Skip => {
+                                            if is_top {
+                                                st.row_skipped.store(true, Ordering::Relaxed);
+                                            } else {
+                                                st.kept.store(true, Ordering::Relaxed);
+                                                p.unsize(ops::measure(&path, &|| p.cancelled()));
+                                            }
+                                            do_send = false;
+                                        }
+                                        Decision::Replace if ex.kind == Kind::File => {
+                                            replace = Some(ex.id);
+                                        }
+                                        Decision::KeepBoth | Decision::Replace => {
+                                            let mut g = taken.lock().unwrap_or_else(|e| e.into_inner());
+                                            let free = numbered(&name, false, &g);
+                                            g.insert(free.clone());
+                                            name = free;
+                                        }
                                     }
                                 }
                             }
@@ -630,7 +724,7 @@ pub fn run_with_conflict(
                                     if p.stage() == Stage::Waiting {
                                         p.begin();
                                     }
-                                    match send(d, &path, &name, &parent, replace.as_deref(), p) {
+                                    match send(d, &path, &name, &parent, replace.as_deref(), p, skip_symlinks) {
                                         Ok(()) => {}
                                         Err(e) if e == CANCELLED => st.skipped.store(true, Ordering::Relaxed),
                                         Err(e) => {
@@ -652,7 +746,7 @@ pub fn run_with_conflict(
                                 if p.stage() == Stage::Waiting {
                                     p.begin();
                                 }
-                                match open_folder_conflict(d, row, &dir, &name, &parent, into.as_deref(), &dst_place, resolver, p, st) {
+                                match open_folder_conflict(d, row, &dir, &name, &parent, into.as_deref(), &dst_place, resolver, p, st, skip_symlinks) {
                                     Ok(more) => {
                                         st.left.fetch_add(more.len(), Ordering::Relaxed);
                                         p.add_items(more.len() as u64);
@@ -679,7 +773,7 @@ pub fn run_with_conflict(
                             p.end(match error {
                                 Some(e) => Err(e),
                                 None if st.skipped.load(Ordering::Relaxed) => Err(CANCELLED.into()),
-                                None => finish(&sources[row], remove && !st.kept.load(Ordering::Relaxed)),
+                                None => finish(&sources[row].0, remove && !st.kept.load(Ordering::Relaxed)),
                             });
                         }
                     }
@@ -688,6 +782,43 @@ pub fn run_with_conflict(
         }
     });
     batch.summary()
+}
+
+type FolderItem = (PathBuf, String, bool);
+
+fn read_folder_items(dir: &Path, skip_symlinks: bool) -> Result<(Vec<FolderItem>, bool), String> {
+    if skip_symlinks {
+        let meta = std::fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(openexplorer_i18n::t!("plugins.err_symlink_upload").into());
+        }
+    }
+    let mut items = Vec::new();
+    let mut skipped_any = false;
+    for item in std::fs::read_dir(dir)
+        .map_err(|e| openexplorer_i18n::tr!("uploads.couldnt_read_dir_error", dir = dir.display(), error = e))?
+        .flatten()
+    {
+        let path = item.path();
+        let is_dir = if skip_symlinks {
+            match std::fs::symlink_metadata(&path) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    skipped_any = true;
+                    continue;
+                }
+                Ok(m) if m.is_dir() => true,
+                Ok(m) if m.is_file() => false,
+                _ => {
+                    skipped_any = true;
+                    continue;
+                }
+            }
+        } else {
+            path.is_dir()
+        };
+        items.push((path, item.file_name().to_string_lossy().into_owned(), is_dir));
+    }
+    Ok((items, skipped_any))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -702,20 +833,24 @@ fn open_folder_conflict(
     resolver: Option<&Resolver>,
     p: &Progress,
     st: &CRow,
+    skip_symlinks: bool,
 ) -> Result<Vec<CWork>, String> {
+    if skip_symlinks {
+        let meta = std::fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(openexplorer_i18n::t!("plugins.err_symlink_upload").into());
+        }
+    }
     let (id, existing) = match into {
         Some(id) => (id.to_string(), listing(d, id)?),
         None => (d.create_folder(name, parent)?.id, Vec::new()),
     };
-    let items: Vec<(PathBuf, String, bool)> = std::fs::read_dir(dir)
-        .map_err(|e| openexplorer_i18n::tr!("uploads.couldnt_read_dir_error", dir = dir.display(), error = e))?
-        .flatten()
-        .map(|item| {
-            let path = item.path();
-            let is_dir = path.is_dir();
-            (path, item.file_name().to_string_lossy().into_owned(), is_dir)
-        })
-        .collect();
+    let (items, skipped_any) = read_folder_items(dir, skip_symlinks)?;
+    if skipped_any {
+        // Never follow links/junctions inside plugin-uploaded folders, and keep the
+        // parent folder on disk so the link target is never silently trashed.
+        st.kept.store(true, Ordering::Relaxed);
+    }
     let mut there: HashMap<String, Existing> = HashMap::new();
     for e in existing {
         there.entry(e.name.clone()).or_insert(e);
@@ -742,6 +877,15 @@ fn open_folder_conflict(
                     });
                 }
                 Some(ex) => {
+                    if skip_symlinks {
+                        let bad = match std::fs::symlink_metadata(&path) {
+                            Ok(m) => m.file_type().is_symlink() || !m.is_dir(),
+                            Err(_) => true,
+                        };
+                        if bad {
+                            return Err(openexplorer_i18n::t!("plugins.err_symlink_upload").into());
+                        }
+                    }
                     let decision = if let Some(res) = resolver {
                         let free = {
                             let g = taken.lock().unwrap_or_else(|e| e.into_inner());
@@ -985,5 +1129,42 @@ mod tests {
         assert_eq!(Existing::of_entry(&e("image/jpeg", false)).kind, Kind::File);
         assert_eq!(Existing::of_entry(&e("application/vnd.google-apps.document", false)).kind, Kind::Other);
         assert_eq!(Existing::of_entry(&e("application/vnd.google-apps.shortcut", true)).kind, Kind::Other);
+    }
+
+    #[test]
+    fn read_folder_items_skips_links_and_flags_kept() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let tmp = std::env::temp_dir().join(format!("oe-uploads-link-{}-{stamp}", std::process::id()));
+        let folder = tmp.join("Show");
+        let outside = tmp.join("Outside");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(folder.join("ep01.mkv"), b"ok").unwrap();
+        std::fs::write(outside.join("secret.mkv"), b"no").unwrap();
+
+        let link = folder.join("linked_dir");
+        #[cfg(windows)]
+        {
+            let res = std::os::windows::fs::symlink_dir(&outside, &link);
+            if res.is_err() {
+                let out = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&link)
+                    .arg(&outside)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "mklink /J failed");
+            }
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        let (items, skipped) = read_folder_items(&folder, true).expect("read_folder_items");
+        assert!(skipped, "link/junction must set skipped_any=true so parent is not trashed");
+        let names: Vec<&str> = items.iter().map(|(_, n, _)| n.as_str()).collect();
+        assert_eq!(names, ["ep01.mkv"]);
+        assert!(read_folder_items(&link, true).is_err(), "link/junction passed directly must be rejected");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

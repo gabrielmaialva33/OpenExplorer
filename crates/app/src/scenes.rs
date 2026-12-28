@@ -23,7 +23,7 @@ pub(crate) use media::tone_wav;
 #[cfg(test)]
 pub(crate) use plugins::{
     plugins_flatten_confirm_scene, plugins_options_scene, plugins_permissions_scene,
-    plugins_settings_scene,
+    plugins_settings_scene, plugins_transfer_confirm_scene,
 };
 
 /// A release's body as GitHub serves it, for the `update-available` scene: part of 0.7.0's

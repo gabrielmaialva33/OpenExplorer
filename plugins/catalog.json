@@ -50,6 +50,35 @@
           "sha256": "e79e552da1851ebce70e20b57531d37af1c2c2d1875d053cfad67ff8cece5f18"
         }
       ]
+    },
+    {
+      "id": "media-organizer",
+      "name": "Media Organizer",
+      "version": "1.0",
+      "author": "Open Explorer",
+      "official": true,
+      "kind": "view",
+      "description": "Organize downloaded movies, TV shows, and anime into TMDB/AniList-tagged Google Drive folders",
+      "descriptions": {
+        "pt-BR": "Organiza filmes, séries, desenhos, novelas e animes baixados em pastas do Google Drive identificáveis pelo TMDB e AniList"
+      },
+      "size_bytes": 78710,
+      "permissions": {
+        "writeRemote": true,
+        "network": [
+          "api.themoviedb.org",
+          "graphql.anilist.co",
+          "image.tmdb.org",
+          "s4.anilist.co"
+        ]
+      },
+      "files": [
+        {
+          "path": "init.js",
+          "url": "https://raw.githubusercontent.com/orezraey/OpenExplorer/main/plugins/media-organizer/init.js",
+          "sha256": "b1eead674608346b9ad0c021c5d82584cc989ed841d9687653ab641bfc69753c"
+        }
+      ]
     }
   ]
 }

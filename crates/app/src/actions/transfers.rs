@@ -857,6 +857,7 @@ pub fn answer_conflict(s: &mut State, choice: Option<Choice>) {
     }
     next_conflict(s);
     next_plugin_move(s);
+    next_plugin_transfer(s);
 }
 
 /// Opens the next queued conflict prompt once no dialog is open (skipping stale ones).
@@ -885,8 +886,7 @@ pub fn enqueue_plugin_move(s: &mut State, prompt: crate::plugins::MovePrompt) {
 pub fn confirm_plugin_move(s: &mut State) {
     let Some(Dialog::PluginMove(mut prompt)) = s.dialog.take() else { return };
     if prompt.is_stale() {
-        next_conflict(s);
-        next_plugin_move(s);
+        advance_prompts(s);
         return;
     }
     let raw_sources = std::mem::take(&mut prompt.sources);
@@ -909,8 +909,7 @@ pub fn confirm_plugin_move(s: &mut State) {
     } else {
         prompt.settle_queued(0);
     }
-    next_conflict(s);
-    next_plugin_move(s);
+    advance_prompts(s);
 }
 
 /// Cancels the open plugin move dialog, settles its JS Promise with `{ cancelled: true }`, and
@@ -918,8 +917,7 @@ pub fn confirm_plugin_move(s: &mut State) {
 pub fn cancel_plugin_move(s: &mut State) {
     let Some(Dialog::PluginMove(mut prompt)) = s.dialog.take() else { return };
     prompt.settle_cancelled();
-    next_conflict(s);
-    next_plugin_move(s);
+    advance_prompts(s);
 }
 
 /// Opens the next queued plugin move prompt once no dialog is open (skipping stale ones).
@@ -930,6 +928,251 @@ pub fn next_plugin_move(s: &mut State) {
             s.dialog = Some(Dialog::PluginMove(Box::new(prompt)));
         }
     }
+}
+
+/// Resolves every host-issued Drive destination token in `prompt` and opens
+/// `Dialog::PluginTransfer` immediately if no dialog is open, else queues it.
+pub fn enqueue_plugin_transfer(s: &mut State, mut prompt: crate::plugins::TransferPrompt) {
+    if prompt.is_stale() {
+        return;
+    }
+    if !s.plugins.is_plugin_enabled(&prompt.plugin_id) {
+        prompt.settle_err("plugin is disabled");
+        return;
+    }
+    if !s.plugins.plugin_allows_write_remote(&prompt.plugin_id) {
+        prompt.settle_err("permission required: writeRemote");
+        return;
+    }
+    if prompt.groups.is_empty() {
+        prompt.settle_err("invalid or unknown destination");
+        return;
+    }
+    for group in &mut prompt.groups {
+        let Some(dest) = s
+            .plugins
+            .resolve_drive_destination(&prompt.plugin_id, &group.destination_token)
+        else {
+            prompt.settle_err("invalid or unknown destination");
+            return;
+        };
+        if !dest.reachable(s) {
+            prompt.settle_err("Google Drive account is not connected");
+            return;
+        }
+        group.destination_label = dest.display_label();
+        group.resolved_dest = Some(dest);
+    }
+    if s.dialog.is_none() {
+        s.dialog = Some(Dialog::PluginTransfer(Box::new(prompt)));
+    } else {
+        s.plugin_transfer_waiting.push_back(prompt);
+    }
+}
+
+/// Starts the confirmed plugin Google Drive upload/move (single or multi-folder batch),
+/// resolves its JS Promise with `{ queued: n }`, and advances any waiting dialog.
+pub fn confirm_plugin_transfer(s: &mut State) {
+    let Some(Dialog::PluginTransfer(mut prompt)) = s.dialog.take() else { return };
+    if prompt.is_stale() {
+        advance_prompts(s);
+        return;
+    }
+    if !s.plugins.is_plugin_enabled(&prompt.plugin_id) {
+        prompt.settle_err("plugin is disabled");
+        advance_prompts(s);
+        return;
+    }
+    if !s.plugins.plugin_allows_write_remote(&prompt.plugin_id) {
+        prompt.settle_err("permission required: writeRemote");
+        advance_prompts(s);
+        return;
+    }
+
+    // Validate every destination and connected account before queueing any group (all-or-nothing).
+    let mut ready_groups = Vec::with_capacity(prompt.groups.len());
+    for mut group in std::mem::take(&mut prompt.groups) {
+        let Some(dest_sync) = group.resolved_dest.take() else {
+            prompt.settle_err("invalid or unknown destination");
+            advance_prompts(s);
+            return;
+        };
+        let Some(dest_loc) = crate::plugins::drive_sync_to_location(&dest_sync) else {
+            prompt.settle_err("invalid or unknown destination");
+            advance_prompts(s);
+            return;
+        };
+        let Some((email, parent)) = drive_folder(&dest_loc) else {
+            prompt.settle_err("invalid or unknown destination");
+            advance_prompts(s);
+            return;
+        };
+        if !s.accounts.iter().any(|a| a.email == email) {
+            prompt.settle_err("Google Drive account is not connected");
+            advance_prompts(s);
+            return;
+        }
+        ready_groups.push((email, parent, dest_loc, group.subfolders, group.items));
+    }
+
+    let remove = prompt.remove_local;
+    let base_reload = std::mem::take(&mut prompt.reload);
+    let roots = s.plugins.roots_for_plugin(&prompt.plugin_id);
+    let at_once = s.settings.uploads.into();
+    s.upload_slots.set_limit(at_once);
+    let mut total_queued = 0usize;
+    let mut under_way_total = 0usize;
+
+    for (email, parent, dest_loc, subfolders, items) in ready_groups {
+        let mut reload = base_reload.clone();
+        if !reload.contains(&dest_loc) {
+            reload.push(dest_loc.clone());
+        }
+        let shared_drive = drive_shared_id(&dest_loc);
+        let mut dest_end = End::drive(&dest_loc, None);
+        if !subfolders.is_empty() {
+            let suffix = subfolders.join(crate::model::SHOWN_SEP);
+            let account_tag = format!(" [{email}]");
+            let base_text = dest_end
+                .text
+                .strip_suffix(&account_tag)
+                .unwrap_or(&dest_end.text);
+            let joined = if base_text.is_empty() {
+                suffix
+            } else {
+                format!("{base_text}{}{suffix}", crate::model::SHOWN_SEP)
+            };
+            dest_end.text = format!("{joined}{account_tag}");
+        }
+        let raw_paths: Vec<PathBuf> = items.iter().map(|i| i.path.clone()).collect();
+        let (allowed_paths, under_way) =
+            crate::transfers::not_under_way(&s.transfers, raw_paths, &dest_end);
+        under_way_total += under_way;
+        let allowed_set: std::collections::HashSet<PathBuf> =
+            allowed_paths.into_iter().collect();
+        let allowed_items: Vec<crate::plugins::TransferItem> = items
+            .into_iter()
+            .filter(|i| allowed_set.contains(&i.path))
+            .collect();
+        let queued = allowed_items.len();
+        if queued == 0 {
+            continue;
+        }
+        total_queued += queued;
+        let op = if remove { Op::Move } else { Op::Upload };
+        let batch = crate::transfers::queue(
+            &mut s.transfers,
+            s.waker.clone(),
+            op,
+            allowed_items.iter().map(|i| (End::local(&i.path), dest_end.clone())),
+        );
+        let ticket = s.upload_slots.register();
+        let may_have_more = allowed_items.len() > 1 || allowed_items.iter().any(|i| i.is_dir);
+        let resolver = make_resolver(s, op, may_have_more, &batch);
+        let dst_place = dest_end.text.clone();
+        let email_job = email.clone();
+        let roots_job = roots.clone();
+        drive_job(s, &email, reload, move |d| {
+            let live_items = match crate::plugins::revalidate_items(&allowed_items, &roots_job) {
+                Ok(v) if v.len() == batch.rows().len() => v,
+                Ok(_) => {
+                    let err = "transfer item count changed during validation".to_string();
+                    for row in batch.rows() {
+                        row.end(Err(err.clone()));
+                    }
+                    return Err(err);
+                }
+                Err(err) => {
+                    for row in batch.rows() {
+                        row.end(Err(err.clone()));
+                    }
+                    return Err(err);
+                }
+            };
+            let named_sources: Vec<(PathBuf, Option<String>)> = live_items
+                .into_iter()
+                .map(|i| (i.path, i.rename_to))
+                .collect();
+            let all_cancelled = || batch.rows().iter().all(|r| r.cancelled());
+            let target_parent = match crate::plugins::ensure_drive_subfolders(
+                d,
+                &email_job,
+                &parent,
+                shared_drive.as_deref(),
+                &subfolders,
+                &all_cancelled,
+            ) {
+                Ok(id) => id,
+                Err(err) => {
+                    for row in batch.rows() {
+                        row.end(Err(err.clone()));
+                    }
+                    return Err(err);
+                }
+            };
+            crate::uploads::run_with_conflict_named(
+                d,
+                &email_job,
+                &batch,
+                &named_sources,
+                &target_parent,
+                &dst_place,
+                None,
+                remove,
+                at_once,
+                &ticket,
+                Some(&resolver),
+                true,
+            )
+        });
+    }
+    if under_way_total > 0 {
+        s.status = tn!("transfers.already_under_way", under_way_total);
+    }
+    prompt.settle_queued(total_queued);
+    advance_prompts(s);
+}
+
+/// Cancels the open plugin Drive transfer dialog, settles its JS Promise with
+/// `{ cancelled: true }`, and advances any waiting dialog.
+pub fn cancel_plugin_transfer(s: &mut State) {
+    let Some(Dialog::PluginTransfer(mut prompt)) = s.dialog.take() else { return };
+    prompt.settle_cancelled();
+    advance_prompts(s);
+}
+
+/// Opens the next queued plugin Drive transfer prompt once no dialog is open (skipping stale ones).
+pub fn next_plugin_transfer(s: &mut State) {
+    while s.dialog.is_none() {
+        let Some(mut prompt) = s.plugin_transfer_waiting.pop_front() else { break };
+        if prompt.is_stale() {
+            continue;
+        }
+        if !s.plugins.is_plugin_enabled(&prompt.plugin_id) {
+            prompt.settle_err("plugin is disabled");
+            continue;
+        }
+        if !s.plugins.plugin_allows_write_remote(&prompt.plugin_id) {
+            prompt.settle_err("permission required: writeRemote");
+            continue;
+        }
+        if prompt.groups.is_empty()
+            || !prompt
+                .groups
+                .iter()
+                .all(|g| g.resolved_dest.as_ref().is_some_and(|d| d.reachable(s)))
+        {
+            prompt.settle_err("Google Drive account is not connected");
+            continue;
+        }
+        s.dialog = Some(Dialog::PluginTransfer(Box::new(prompt)));
+    }
+}
+
+fn advance_prompts(s: &mut State) {
+    next_conflict(s);
+    next_plugin_move(s);
+    next_plugin_transfer(s);
 }
 
 /// What a pane showing Drive folder `to` lists, for an upload into it to check names against

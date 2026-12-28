@@ -840,7 +840,9 @@ pub(crate) const MAIN: &[Scene] = &[
         s.dialog = Some(actions::Dialog::Update);
     }),
     ("plugins-games", plugins_games_scene),
+    ("plugins-media-organizer", plugins_media_organizer_scene),
     ("plugins-flatten-confirm", plugins_flatten_confirm_scene),
+    ("plugins-transfer-confirm", plugins_transfer_confirm_scene),
     ("grid-medium", |s| grid_scene(s, model::ViewMode::Grid(0))),
     ("grid-large", |s| grid_scene(s, model::ViewMode::Grid(2))),
     ("preview-svg-text", preview_svg_text_scene),

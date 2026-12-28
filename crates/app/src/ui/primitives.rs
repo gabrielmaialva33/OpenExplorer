@@ -400,6 +400,19 @@ pub(crate) fn opt_switch(k: &Kit, key: String, title: &str, on: bool, toggle: im
 
 /// [`opt_switch`] variant whose toggle callback also receives [`Tx`].
 pub(crate) fn opt_switch_tx(k: &Kit, key: String, title: &str, on: bool, toggle: impl Fn(&mut State, &mut Tx) + 'static) -> El {
+    opt_switch_tx_disabled(k, key, title, on, false, toggle)
+}
+
+/// [`opt_switch_tx`] with optional disabled styling and empty-key handling so callers (such as
+/// plugin host nodes) can attach their own key without colliding.
+pub(crate) fn opt_switch_tx_disabled(
+    k: &Kit,
+    key: String,
+    title: &str,
+    on: bool,
+    disabled: bool,
+    toggle: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
     // Custom high-contrast toggle switch so the OFF track stands out clearly on the cards in
     // both light and dark themes.
     let track_bg = if on { k.c.text_accent } else { k.alpha(k.c.text_base, if k.dark { 0.22 } else { 0.16 }) };
@@ -410,26 +423,31 @@ pub(crate) fn opt_switch_tx(k: &Kit, key: String, title: &str, on: bool, toggle:
         .fill(k.c.white)
         .box_shadow(rune::Shadow { y: 1.0, blur: 2.0, color: k.dark_a(0.25), ..Default::default() });
     let mut sw = row()
-        .key(key)
         .role("switch")
         .label(title.to_string())
         .checked(on)
-        .focusable(true)
-        .focus_ring(2.0, 1.0, k.c.border_focus)
         .w(36.0)
         .h(20.0)
         .px(2.0)
         .center_y()
         .radius(10.0)
         .fill(track_bg)
-        .border(1.0, track_border)
-        .cursor(Cursor::Pointer)
-        .token_motion(k.motion.control)
-        .on_press(toggle);
+        .border(1.0, track_border);
+    if !key.is_empty() {
+        sw = sw.key(key);
+    }
     if on {
         sw = sw.justify_end();
     }
-    sw.child(knob)
+    if disabled {
+        return sw.disabled(true).opacity(0.45).cursor(Cursor::Default).child(knob);
+    }
+    sw.focusable(true)
+        .focus_ring(2.0, 1.0, k.c.border_focus)
+        .cursor(Cursor::Pointer)
+        .token_motion(k.motion.control)
+        .on_press(toggle)
+        .child(knob)
 }
 
 /// The picture leading an Opções row: a 32-point tile holding the icon of what the row sets,

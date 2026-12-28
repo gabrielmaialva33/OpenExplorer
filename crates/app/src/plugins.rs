@@ -6,9 +6,19 @@
 
 mod fetch;
 mod host;
+mod remote;
 mod sandbox;
+mod ui_nodes;
 #[cfg(test)]
 mod tests;
+
+pub use remote::{PluginBrowse, TransferGroup, TransferItem, TransferPrompt};
+pub(crate) use remote::{
+    drive_sync_to_location, ensure_drive_subfolders, picker_title, picker_window_view,
+    revalidate_items,
+};
+#[cfg(test)]
+pub(crate) use remote::ensure_subfolders_with;
 
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::hash_map::DefaultHasher;
@@ -58,6 +68,7 @@ pub enum CommandScope {
 pub struct PluginPermissions {
     pub read_files: bool,
     pub open_files: bool,
+    pub write_remote: bool,
     pub network: Vec<String>,
 }
 
@@ -75,16 +86,20 @@ impl PluginPermissions {
         Self {
             read_files: self.read_files,
             open_files: self.open_files,
+            write_remote: self.write_remote,
             network: net,
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        !self.read_files && !self.open_files && self.network.is_empty()
+        !self.read_files && !self.open_files && !self.write_remote && self.network.is_empty()
     }
 
     pub fn count(&self) -> usize {
-        usize::from(self.read_files) + usize::from(self.open_files) + self.network.len()
+        usize::from(self.read_files)
+            + usize::from(self.open_files)
+            + usize::from(self.write_remote)
+            + self.network.len()
     }
 
     /// Capabilities in `self` that are not currently granted in `granted`.
@@ -93,6 +108,7 @@ impl PluginPermissions {
         Self {
             read_files: self.read_files && !granted.read_files,
             open_files: self.open_files && !granted.open_files,
+            write_remote: self.write_remote && !granted.write_remote,
             network: self
                 .network
                 .iter()
@@ -108,6 +124,7 @@ impl PluginPermissions {
         Self {
             read_files: self.read_files && granted.read_files,
             open_files: self.open_files && granted.open_files,
+            write_remote: self.write_remote && granted.write_remote,
             network: self
                 .network
                 .iter()
@@ -344,6 +361,8 @@ struct StoredPluginState {
     granted: HashMap<String, PluginPermissions>,
     settings: HashMap<String, BTreeMap<String, String>>,
     folder_views: BTreeMap<String, (String, String)>,
+    remote_destinations: HashMap<String, BTreeMap<String, crate::sync::SyncLocation>>,
+    next_dest_seq: u64,
 }
 
 fn folder_view_key(dir: &Path) -> Option<String> {
@@ -437,6 +456,10 @@ impl StoredPluginState {
             }
         }
         loaded.folder_views = clean_views;
+        let (clean_dests, max_seq) =
+            remote::sanitize_remote_destinations(std::mem::take(&mut loaded.remote_destinations));
+        loaded.remote_destinations = clean_dests;
+        loaded.next_dest_seq = loaded.next_dest_seq.max(max_seq);
         loaded
     }
 
@@ -518,7 +541,7 @@ impl Plugin {
     }
 }
 
-/// Host navigation / open action sent from `@openexplorer.navigate` / `@openexplorer.open`.
+/// Host navigation / open / folder-picker action sent from `@openexplorer`.
 pub(crate) enum PluginAction {
     Navigate {
         plugin_id: String,
@@ -532,18 +555,29 @@ pub(crate) enum PluginAction {
         completer: Option<Completer>,
         guard: Option<PendingGuard>,
     },
+    PickFolder {
+        plugin_id: String,
+        title: Option<String>,
+        initial_token: Option<String>,
+        completer: Option<Completer>,
+        guard: Option<PendingGuard>,
+    },
 }
 
 impl PluginAction {
     pub(crate) fn plugin_id(&self) -> &str {
         match self {
-            PluginAction::Navigate { plugin_id, .. } | PluginAction::Open { plugin_id, .. } => plugin_id,
+            PluginAction::Navigate { plugin_id, .. }
+            | PluginAction::Open { plugin_id, .. }
+            | PluginAction::PickFolder { plugin_id, .. } => plugin_id,
         }
     }
 
     pub(crate) fn is_live(&self) -> bool {
         match self {
-            PluginAction::Navigate { completer, .. } | PluginAction::Open { completer, .. } => {
+            PluginAction::Navigate { completer, .. }
+            | PluginAction::Open { completer, .. }
+            | PluginAction::PickFolder { completer, .. } => {
                 completer.as_ref().is_none_or(Completer::is_live)
             }
         }
@@ -551,9 +585,16 @@ impl PluginAction {
 
     pub(crate) fn settle_ok(&mut self) {
         match self {
-            PluginAction::Navigate { completer, guard, .. } | PluginAction::Open { completer, guard, .. } => {
+            PluginAction::Navigate { completer, guard, .. }
+            | PluginAction::Open { completer, guard, .. } => {
                 if let Some(c) = completer.take() {
                     c.complete(Data::Bool(true));
+                }
+                let _ = guard.take();
+            }
+            PluginAction::PickFolder { completer, guard, .. } => {
+                if let Some(c) = completer.take() {
+                    c.complete(move_result_cancelled());
                 }
                 let _ = guard.take();
             }
@@ -562,7 +603,9 @@ impl PluginAction {
 
     pub(crate) fn settle_err(&mut self, err: &str) {
         match self {
-            PluginAction::Navigate { completer, guard, .. } | PluginAction::Open { completer, guard, .. } => {
+            PluginAction::Navigate { completer, guard, .. }
+            | PluginAction::Open { completer, guard, .. }
+            | PluginAction::PickFolder { completer, guard, .. } => {
                 if let Some(c) = completer.take() {
                     c.reject(err);
                 }
@@ -570,6 +613,27 @@ impl PluginAction {
             }
         }
     }
+
+    pub(crate) fn take_pick_folder(&mut self) -> Option<PickFolderParts> {
+        match self {
+            PluginAction::PickFolder { plugin_id, title, initial_token, completer, guard } => Some(PickFolderParts {
+                plugin_id: std::mem::take(plugin_id),
+                title: title.take(),
+                initial_token: initial_token.take(),
+                completer: completer.take(),
+                guard: guard.take(),
+            }),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) struct PickFolderParts {
+    pub(crate) plugin_id: String,
+    pub(crate) title: Option<String>,
+    pub(crate) initial_token: Option<String>,
+    pub(crate) completer: Option<Completer>,
+    pub(crate) guard: Option<PendingGuard>,
 }
 
 impl Drop for PluginAction {
@@ -671,9 +735,15 @@ pub struct Plugins {
     image_cache_root: Option<PathBuf>,
     state: StoredPluginState,
     pending_dir: Option<PathBuf>,
+    pending_scene_plugin: Option<&'static str>,
+    pending_scene_state: Option<PathBuf>,
     pending_ops: Arc<AtomicUsize>,
     pending_images: Rc<RefCell<Vec<Image>>>,
     last_error: Arc<Mutex<Option<String>>>,
+    /// Native `TextEdit` state backing `ui.input` nodes, owned directly on `Plugins` so
+    /// `rune_kit::TextInput::on_edit_opt` can return `&mut TextEdit` tied to `&mut State`.
+    pub(crate) input_edits: HashMap<String, rune::TextEdit>,
+    input_sync: Rc<RefCell<remote::PluginInputSync>>,
 }
 
 /// Mock installed plugin entry for headless Opções scenes without touching disk or VMs.
@@ -727,6 +797,20 @@ impl Plugins {
     /// Sets a custom plugins directory to load during [`setup`](crate::setup) (used by scenes).
     pub fn set_dir(&mut self, dir: PathBuf) {
         self.pending_dir = Some(dir);
+        self.pending_scene_plugin = None;
+        self.pending_scene_state = None;
+    }
+
+    /// Configures a headless scene plugin directory, target plugin ID, and optional state file.
+    pub fn set_scene(&mut self, dir: PathBuf, plugin_id: &'static str, state_path: Option<PathBuf>) {
+        self.pending_dir = Some(dir);
+        self.pending_scene_plugin = Some(plugin_id);
+        self.pending_scene_state = state_path;
+    }
+
+    /// Returns the plugin ID requested by [`set_scene`](Self::set_scene), clearing the override.
+    pub fn take_scene_plugin(&mut self) -> Option<&'static str> {
+        self.pending_scene_plugin.take()
     }
 
     #[cfg(test)]
@@ -794,7 +878,7 @@ impl Plugins {
         outbox: Option<Sender<crate::Msg>>,
     ) {
         let dir = if let Some(custom) = self.pending_dir.take() {
-            self.state_path = None;
+            self.state_path = self.pending_scene_state.take();
             self.image_cache_root = None;
             custom
         } else {
@@ -836,6 +920,10 @@ impl Plugins {
             p.alive.store(false, Ordering::Release);
         }
         self.plugins.clear();
+        self.input_edits.clear();
+        self.input_sync.borrow_mut().snapshot.clear();
+        self.input_sync.borrow_mut().last_js_value.clear();
+        self.input_sync.borrow_mut().pending_resets.clear();
         *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if !dir.is_dir() {
             return;
@@ -1017,6 +1105,7 @@ impl Plugins {
             storage_path: self.storage_file(&plugin.id),
             image_cache_dir: self.image_cache_dir(&plugin.id),
             last_error: self.last_error.clone(),
+            input_sync: self.input_sync.clone(),
         }
     }
 
@@ -1231,6 +1320,7 @@ impl Plugins {
                 }
             };
             self.state.meta.insert(id.to_string(), cached);
+            self.clear_plugin_inputs(id);
             self.verify_ver.fetch_add(1, Ordering::Release);
             self.save_state();
             return Ok(());
@@ -1359,6 +1449,8 @@ impl Plugins {
         self.state.granted.remove(id);
         self.state.settings.remove(id);
         self.state.folder_views.retain(|_, (pid, _)| pid != id);
+        self.state.remote_destinations.remove(id);
+        self.clear_plugin_inputs(id);
         if let Some(sf) = self.storage_file(id) {
             let _ = std::fs::remove_file(sf);
         }
@@ -1607,6 +1699,126 @@ impl Plugins {
         })
     }
 
+    /// Whether plugin `id` is currently enabled and holds effective `writeRemote` permission.
+    pub fn plugin_allows_write_remote(&self, id: &str) -> bool {
+        self.index_of(id).is_some_and(|pi| {
+            let p = &self.plugins[pi];
+            p.enabled && effective_perms(&p.declared_perms, &p.granted_perms).write_remote
+        })
+    }
+
+    /// Registers a `SyncLocation::Drive` chosen by the user for `plugin_id` and returns an opaque
+    /// host-side token. Reuses the existing token if the exact destination is already stored.
+    pub(crate) fn register_drive_destination(
+        &mut self,
+        plugin_id: &str,
+        loc: crate::sync::SyncLocation,
+    ) -> Option<String> {
+        if !is_safe_plugin_folder_name(plugin_id) || !matches!(loc, crate::sync::SyncLocation::Drive { .. }) {
+            return None;
+        }
+        let map = self
+            .state
+            .remote_destinations
+            .entry(plugin_id.to_string())
+            .or_default();
+        if let Some((tok, _)) = map.iter().find(|(_, existing)| *existing == &loc) {
+            return Some(tok.clone());
+        }
+        while map.len() >= remote::MAX_DESTINATIONS_PER_PLUGIN {
+            let oldest = map
+                .keys()
+                .min_by_key(|k| remote::parse_dest_token_seq(k).unwrap_or(u64::MAX))
+                .cloned();
+            let Some(oldest) = oldest else { break };
+            map.remove(&oldest);
+        }
+        self.state.next_dest_seq = self.state.next_dest_seq.saturating_add(1);
+        let token = format!("dest-{}", self.state.next_dest_seq);
+        map.insert(token.clone(), loc);
+        self.save_state();
+        Some(token)
+    }
+
+    /// Resolves an opaque destination token previously issued to `plugin_id`.
+    pub(crate) fn resolve_drive_destination(
+        &self,
+        plugin_id: &str,
+        token: &str,
+    ) -> Option<crate::sync::SyncLocation> {
+        if !remote::is_valid_dest_token(token) {
+            return None;
+        }
+        match self.state.remote_destinations.get(plugin_id)?.get(token)? {
+            loc @ crate::sync::SyncLocation::Drive { .. } => Some(loc.clone()),
+            _ => None,
+        }
+    }
+
+    /// Clears `ui.input` edits and sync state belonging to `plugin_id`.
+    fn clear_plugin_inputs(&mut self, plugin_id: &str) {
+        let prefix = remote::input_prefix(plugin_id);
+        self.input_edits.retain(|k, _| !k.starts_with(&prefix));
+        self.input_sync.borrow_mut().clear_prefix(&prefix);
+    }
+
+    /// Prepares `input_edits` for editing key `full_key` inside `plugin_id`, applying any queued
+    /// programmatic reset and enforcing the per-plugin input cap.
+    pub(crate) fn input_edit_mut(&mut self, plugin_id: &str, full_key: &str) -> Option<&mut rune::TextEdit> {
+        let prefix = remote::input_prefix(plugin_id);
+        if !full_key.starts_with(&prefix)
+            || !self.index_of(plugin_id).is_some_and(|i| self.plugins[i].enabled)
+        {
+            return None;
+        }
+        {
+            let mut sync = self.input_sync.borrow_mut();
+            sync.apply_reset_for(full_key, &mut self.input_edits);
+        }
+        if !self.input_edits.contains_key(full_key) {
+            let count = self.input_edits.keys().filter(|k| k.starts_with(&prefix)).count();
+            if count >= remote::MAX_PLUGIN_INPUTS_PER_PLUGIN {
+                return None;
+            }
+            let init = self
+                .input_sync
+                .borrow()
+                .last_js_value
+                .get(full_key)
+                .cloned()
+                .unwrap_or_default();
+            self.input_edits.insert(full_key.to_string(), rune::TextEdit::new(init));
+        }
+        self.input_edits.get_mut(full_key)
+    }
+
+    /// Records the latest user-edited value for `full_key` so subsequent renders won't overwrite it.
+    pub(crate) fn record_input_value(&mut self, full_key: &str) -> String {
+        self.input_sync
+            .borrow_mut()
+            .apply_reset_for(full_key, &mut self.input_edits);
+        let Some(ed) = self.input_edits.get_mut(full_key) else {
+            self.verify_ver.fetch_add(1, Ordering::Release);
+            return String::new();
+        };
+        if ed.text.len() > remote::MAX_INPUT_TEXT_BYTES {
+            let clamped = remote::clamp_input_text(&ed.text);
+            *ed = rune::TextEdit::new(clamped);
+        }
+        let val = ed.text.clone();
+        self.input_sync
+            .borrow_mut()
+            .last_js_value
+            .insert(full_key.to_string(), val.clone());
+        self.verify_ver.fetch_add(1, Ordering::Release);
+        val
+    }
+
+    /// Bumps the plugin render version counter (used by `ui.input` callbacks).
+    pub(crate) fn bump_verify_ver(&self) {
+        self.verify_ver.fetch_add(1, Ordering::Release);
+    }
+
     /// Collects permitted roots for a specific plugin (`allowed_roots` + its own `action_roots`).
     pub fn roots_for_plugin(&self, id: &str) -> Vec<PathBuf> {
         let mut roots = self.allowed_roots.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -1800,6 +2012,7 @@ impl Plugins {
 
     /// Advances plugin timers and async host completions; returns `true` when any script changed.
     pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
+        self.input_sync.borrow_mut().flush_resets(&mut self.input_edits);
         self.pending_images.borrow_mut().retain(|img| !img.is_ready());
         let cur_verify = self.verify_ver.load(Ordering::Acquire);
         let mut changed = cur_verify != self.polled_verify_ver;
@@ -1865,6 +2078,16 @@ impl Plugins {
             Data::String(folder.to_string_lossy().into_owned()),
             Data::Integer(i64::try_from(listing_ver).unwrap_or(i64::MAX)),
         ];
+        {
+            let prefix = remote::input_prefix(&plugin.id);
+            let mut sync = self.input_sync.borrow_mut();
+            sync.snapshot.retain(|k, _| !k.starts_with(&prefix));
+            for (k, v) in &self.input_edits {
+                if k.starts_with(&prefix) {
+                    sync.snapshot.insert(k.clone(), v.clone());
+                }
+            }
+        }
         match script.render_fn::<State>(&id, ver, dark, &view_fn, &args) {
             Ok(Some(rendered)) => wrap_pane_el(p, has_zoom, rendered),
             Ok(None) => el().w_full().grow(1.0),

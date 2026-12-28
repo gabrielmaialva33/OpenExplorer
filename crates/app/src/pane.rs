@@ -1578,6 +1578,38 @@ pub(crate) fn handle_plugin_action(s: &mut State, mut action: plugins::PluginAct
                 Err(e) => action.settle_err(&e),
             }
         }
+        plugins::PluginAction::PickFolder { .. } => {
+            if !s.plugins.plugin_allows_write_remote(&plugin_id) {
+                action.settle_err("permission required: writeRemote");
+                return;
+            }
+            if s.sync.browse.is_some() || s.tasks.browse.is_some() || s.plugin_browse.is_some() {
+                action.settle_err("folder picker is busy");
+                return;
+            }
+            let Some(parts) = action.take_pick_folder() else {
+                return;
+            };
+            let initial_loc = parts
+                .initial_token
+                .as_deref()
+                .and_then(|tok| s.plugins.resolve_drive_destination(&parts.plugin_id, tok))
+                .filter(|loc| loc.reachable(s))
+                .and_then(|loc| plugins::drive_sync_to_location(&loc))
+                .or_else(|| {
+                    s.accounts
+                        .first()
+                        .map(|a| Location::drive(a.email.clone(), crate::model::Space::MyDrive))
+                })
+                .unwrap_or(Location::Computer);
+            s.plugin_browse = Some(Box::new(plugins::PluginBrowse::new(
+                parts.plugin_id,
+                parts.title,
+                parts.completer,
+                parts.guard,
+            )));
+            s.open_picker(initial_loc);
+        }
     }
 }
 

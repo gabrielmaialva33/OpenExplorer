@@ -229,6 +229,9 @@ impl PermissionsDialog {
         if to_preselect.open_files {
             draft.open_files = true;
         }
+        if to_preselect.write_remote {
+            draft.write_remote = true;
+        }
         for host in &to_preselect.network {
             if !draft.is_network_allowed(host) {
                 draft.network.push(host.clone());
@@ -1071,6 +1074,7 @@ module.exports = {
             crate::plugins::PluginPermissions {
                 read_files: true,
                 open_files: false,
+                write_remote: false,
                 network: vec!["store.steampowered.com".into()],
             },
         );
@@ -1243,6 +1247,7 @@ module.exports = {
             permissions: crate::plugins::PluginPermissions {
                 read_files: true,
                 open_files: true,
+                write_remote: false,
                 network: vec!["api.example.com".into()],
             },
             files: vec![CatalogFile {
@@ -1254,6 +1259,7 @@ module.exports = {
         let prev_declared = crate::plugins::PluginPermissions {
             read_files: true,
             open_files: false,
+            write_remote: false,
             network: Vec::new(),
         };
         let prev_granted = crate::plugins::PluginPermissions::default();

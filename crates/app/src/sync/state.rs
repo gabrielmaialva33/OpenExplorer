@@ -980,6 +980,7 @@ pub fn toggle_row(s: &mut State, row_id: usize) {
 /// top, picked from the menu of Procurar.
 pub fn open_browse_at(s: &mut State, pair_id: u64, side: Side, loc: Location) {
     s.sync.open_menu = None;
+    s.plugin_browse = None;
     s.sync.browse = Some(Box::new(BrowseDialog { pair_id, side, error: None }));
     s.open_picker(loc);
 }
