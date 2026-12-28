@@ -156,6 +156,8 @@ pub struct Lightbox {
     rotated_cache: (u64, [Option<Image>; 3]),
     /// Whether the Save WebP dialog checked "Open after saving".
     open_after_save: bool,
+    /// Bounded (`<= 2`) adjacent local images prefetched after the active image lands.
+    prefetch: Vec<(usize, Image)>,
 }
 
 enum Shown {
@@ -370,6 +372,7 @@ pub fn open(s: &mut State, p: usize) -> bool {
         transform: crate::preview_svg::PreviewTransform::new(),
         rotated_cache: (0, [None, None, None]),
         open_after_save: false,
+        prefetch: Vec::new(),
     };
     let current_loc = lightbox.loc.clone();
     let current_entry = lightbox.items[lightbox.at].clone();
@@ -484,6 +487,77 @@ fn start_cloud_image(s: &mut State, e: Entry, loc: Location, seq: u64) {
     }
 }
 
+fn load_local_image(
+    images: &ImageCache,
+    e: &Entry,
+    path: PathBuf,
+    text_font: crate::settings::TextFont,
+) -> Image {
+    if is_tiff_path(&path) {
+        load_tiff_file(
+            images,
+            path,
+            e.size.unwrap_or(0),
+            entry_modified_secs(e),
+            MAX_SIDE as u32,
+            (MAX_SIDE * MAX_SIDE) as u64,
+            None,
+            ImageLimits::new(),
+        )
+    } else if crate::preview_svg::is_svg_path(&path) || crate::preview_svg::is_svg_entry(e) {
+        let (side, scale) = VIEWPORT.with(Cell::get);
+        let max_side = (side * scale).round().clamp(1.0, 4096.0) as u32;
+        crate::preview_svg::load_svg_file(
+            images,
+            path,
+            e.size.unwrap_or(0),
+            entry_modified_secs(e),
+            max_side,
+            text_font,
+            ImageLimits::new(),
+        )
+    } else {
+        let (side, scale) = VIEWPORT.with(Cell::get);
+        images.file(path, side, scale)
+    }
+}
+
+fn prefetch_neighbors(s: &mut State) {
+    let Some(images) = s.previews.images.as_ref() else { return };
+    let Some(lb) = &mut s.preview else { return };
+    let n = lb.items.len();
+    if n < 2 || !matches!(lb.loc, Location::Local(_) | Location::Found(_)) {
+        lb.prefetch.clear();
+        return;
+    }
+    let next_idx = (lb.at + 1) % n;
+    let prev_idx = (lb.at + n - 1) % n;
+    let targets = [next_idx, prev_idx];
+    let count = if next_idx == prev_idx { 1 } else { 2 };
+    let text_font = s.settings.font;
+    let heif_unavailable = s.previews.heif_unavailable;
+    let avif_unavailable = s.previews.avif_unavailable;
+    let old = std::mem::take(&mut lb.prefetch);
+    let mut kept = Vec::with_capacity(count);
+    for &idx in &targets[..count] {
+        let e = &lb.items[idx];
+        if e.kind() != Kind::Image
+            || !decodes(e)
+            || (heif_unavailable && is_heif(e))
+            || (avif_unavailable && is_avif(e))
+            || e.size.is_some_and(|sz| sz > CAP)
+        {
+            continue;
+        }
+        if let Some(pos) = old.iter().position(|(i, _)| *i == idx) {
+            kept.push((idx, old[pos].1.clone()));
+        } else if let Some(path) = lb.loc.local_path(e) {
+            kept.push((idx, load_local_image(images, e, path, text_font)));
+        }
+    }
+    lb.prefetch = kept;
+}
+
 /// Asks for the file the preview is on: an image from its path on this computer, read from its
 /// cloud or server via `ImageCache::fetch_keyed_with_limits`; a text file or a PDF read wherever
 /// it is; a video or an audio file played. Before `setup` there's no decoder yet, nor a waker for
@@ -551,32 +625,9 @@ pub fn start(s: &mut State) {
                         return;
                     }
                     from_shell(s, path, seq);
-                } else if is_tiff_path(&path) {
-                    lb.shown = Shown::Image(load_tiff_file(
-                        images,
-                        path,
-                        e.size.unwrap_or(0),
-                        entry_modified_secs(&e),
-                        MAX_SIDE as u32,
-                        (MAX_SIDE * MAX_SIDE) as u64,
-                        None,
-                        ImageLimits::new(),
-                    ));
-                } else if crate::preview_svg::is_svg_path(&path) || crate::preview_svg::is_svg_entry(&e) {
-                    let (side, scale) = VIEWPORT.with(Cell::get);
-                    let max_side = (side * scale).round().clamp(1.0, 4096.0) as u32;
-                    lb.shown = Shown::Image(crate::preview_svg::load_svg_file(
-                        images,
-                        path,
-                        e.size.unwrap_or(0),
-                        entry_modified_secs(&e),
-                        max_side,
-                        s.settings.font,
-                        ImageLimits::new(),
-                    ));
                 } else {
-                    let (side, scale) = VIEWPORT.with(Cell::get);
-                    lb.shown = Shown::Image(images.file(path, side, scale));
+                    let cached = lb.prefetch.iter().find(|(i, _)| *i == lb.at).map(|(_, img)| img.clone());
+                    lb.shown = Shown::Image(cached.unwrap_or_else(|| load_local_image(images, &e, path, s.settings.font)));
                 }
             }
         }
@@ -1357,18 +1408,27 @@ pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         return true;
     }
     let mut changed = false;
+    let mut landed_ok = false;
     let image_error = if let Shown::Image(image) = &lb.shown
         && !lb.landed
         && image.is_ready()
     {
         lb.landed = true;
         changed = true;
-        image.error().map(|e| (is_heif_unavailable(&e.0), is_avif_unavailable(&e.0), is_over_budget(&e.0)))
+        match image.error() {
+            Some(e) => Some((is_heif_unavailable(&e.0), is_avif_unavailable(&e.0), is_over_budget(&e.0))),
+            None => {
+                landed_ok = true;
+                None
+            }
+        }
     } else {
         None
     };
     if let Some((no_heif, no_avif, over_budget)) = image_error {
         handle_image_error(s, no_heif, no_avif, over_budget);
+    } else if landed_ok {
+        prefetch_neighbors(s);
     }
     // A PDF asks for what its pages lack at the zoom shown (it changed, or the window did),
     // and keeps its place through a zoom.

@@ -322,3 +322,14 @@ SHA-256 verified identical on `big` (same & other disk). Primary local-copy gap 
   - `index_timing.exe` wall time (5 alt pairs, includes Attempt 4.2): `76.9 ms` → **`68.3 ms`** (**−11.2%**)
 - **Verification**: `mbx clippy --workspace --all-targets -- -D warnings` (passed), `mbx test -p openexplorer-index` (`15/15 passed` incl. `walk_win_matches_std` & `apply_populates_metadata_for_large_batch`), `pwsh tools/mac-check.ps1 -Package openexplorer-index` (passed in `7.51s`), zero `Cargo.lock` diff.
 - **Verdict**: **KEPT** (`FindExInfoBasic` + `FIND_FIRST_EX_FLAGS(0)` + parallel `ntfs::apply`).
+
+- **CI (Wave 4, `37a295a`)**: GitHub Actions run `52400728015` **PASSED** on all 3 platforms (`linux-x64` 3m42s, `windows-x64` 7m03s, `macos-arm64` 5m59s).
+
+### Attempt 5.1 — Prefetch adjacent local images in Quick Preview (`preview.rs`)
+- **Hypothesis**: When Quick Preview settles on a local image, prefetching the immediate neighbor images (`at + 1` and `at - 1`, bounded to 2 handles, local only, `<= CAP`) into Rune's `ImageCache` eliminates decode latency when stepping through a folder of photos.
+- **Command**: 5 alternating pairs comparing `current/openexplorer-test.exe` vs `w5_1/openexplorer-test.exe` on `preview::tests::preview_step_cost` (`cargo test --release -p openexplorer --bin openexplorer -- --ignored --exact --nocapture preview::tests::preview_step_cost`).
+- **Before -> After** (5 alternating pairs, median, release, 12 x 1600x1200 PNGs):
+  - `preview_step_cost (dwell 150ms)`: step median `[31.64, 31.75, 31.65, 31.64, 31.54]` (`31.64 ms`) -> `[1.11, 1.12, 1.08, 1.08, 1.07]` (**`1.08 ms`**, **-96.6%, 29.3x faster**, won 5/5 pairs); total `1820.7 -> 1514.1 ms`.
+  - `preview_step_cost (dwell 0ms)`: step median `[31.55, 31.55, 31.78, 31.58, 31.44]` (`31.55 ms`) -> `[32.26, 32.08, 31.97, 31.91, 32.23]` (`32.08 ms`, `+0.53 ms` / `+1.7%`).
+- **Verification**: `mbx clippy --workspace --all-targets -- -D warnings` (passed), `mbx test -p openexplorer --bin openexplorer preview::tests` (`82 passed, 0 failed, 7 ignored`).
+- **Verdict**: **KEPT**.

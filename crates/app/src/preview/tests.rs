@@ -3196,3 +3196,52 @@ fn remote_media_stream_cost() {
     seq_ms.sort_by(f64::total_cmp);
     println!("remote_media_stream_cost: probe {:.1} ms ({probe_rpcs} RPCs), seq_4MiB {:.1} ms ({seq_rpcs} RPCs) [median of 5, RTT=15ms, decode=5ms]", probe_ms[2], seq_ms[2]);
 }
+
+#[test]
+fn stepping_prefetches_adjacent_local_images_and_bounds_cache() {
+    let dir = std::env::temp_dir().join(format!("oe-prefetch-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let rgba = [10u8, 20, 30, 255].repeat(16 * 16);
+    let png = rune::encode_png_rgba8(16, 16, &rgba).unwrap();
+    for name in ["a.png", "b.png", "c.png", "d.png"] {
+        std::fs::write(dir.join(name), &png).unwrap();
+    }
+
+    let mut s = opened_here(dir.clone(), "a.png");
+    pump(&mut s);
+    let (prefetched_ids, next_id) = {
+        let lb = s.preview.as_ref().unwrap();
+        assert_eq!(lb.prefetch.len(), 2);
+        let idxs: Vec<usize> = lb.prefetch.iter().map(|(i, _)| *i).collect();
+        let next = lb.prefetch.iter().find(|(i, _)| *i == 1).unwrap().1.id();
+        (idxs, next)
+    };
+    assert_eq!(prefetched_ids, vec![1, 3]);
+
+    step(&mut s, 1);
+    let current_id = match &s.preview.as_ref().unwrap().shown {
+        Shown::Image(im) => im.id(),
+        other => panic!("expected image, got {}", matches!(other, Shown::Failed(_))),
+    };
+    assert_eq!(current_id, next_id, "step reuses prefetched image handle");
+    pump(&mut s);
+    let idxs_after: Vec<usize> = s.preview.as_ref().unwrap().prefetch.iter().map(|(i, _)| *i).collect();
+    assert_eq!(idxs_after, vec![2, 0]);
+
+    // Oversized neighbors (> CAP) are not prefetched.
+    s.preview.as_mut().unwrap().items[2].size = Some(CAP + 1);
+    s.preview.as_mut().unwrap().prefetch.clear();
+    prefetch_neighbors(&mut s);
+    let idxs_capped: Vec<usize> = s.preview.as_ref().unwrap().prefetch.iter().map(|(i, _)| *i).collect();
+    assert_eq!(idxs_capped, vec![0]);
+
+    // Non-local locations never prefetch.
+    let mut mock_s = state_on(0, &["a.png", "b.png", "c.png"], "a.png");
+    mock_s.previews.start(ImageCache::new(Arc::new(|| {})));
+    assert!(open(&mut mock_s, 0));
+    prefetch_neighbors(&mut mock_s);
+    assert!(mock_s.preview.as_ref().unwrap().prefetch.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
