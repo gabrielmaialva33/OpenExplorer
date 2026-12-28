@@ -1477,4 +1477,123 @@ mod tests {
         let ids: Vec<&str> = p.entries.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, ["d1", "f2", "f3", "f1"]);
     }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn read_local_cost() {
+        let dir = std::env::temp_dir().join(format!("oe-bench-read-local-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for d in 0..200 {
+            std::fs::create_dir(dir.join(format!("dir_{d:03}"))).unwrap();
+        }
+        for i in 0..5_000 {
+            std::fs::write(dir.join(format!("file_{i:04}.txt")), b"x").unwrap();
+        }
+        // Warm up OS directory cache once.
+        let _ = read_local(&dir, true).unwrap();
+        let mut samples = Vec::with_capacity(9);
+        let mut count = 0;
+        for _ in 0..9 {
+            let t = std::time::Instant::now();
+            count = read_local(&dir, true).unwrap().len();
+            samples.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        samples.sort_by(f64::total_cmp);
+        println!("read_local_cost: {count} entries, {:.2} ms best, {:.2} ms median of 9", samples[0], samples[4]);
+        assert_eq!(count, 5_200);
+    }
+
+    fn bench_entries_50k() -> Vec<Entry> {
+        let exts = ["jpg", "mp4", "pdf", "rs", "zip", "png", "txt", "mkv", "docx", "xlsx"];
+        let bases = ["Foto_Férias", "relatório", "IMG", "Arquivo", "Vídeo", "planilha", "nota", "Backup", "Cópia", "módulo"];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let now = SystemTime::now();
+        (0..50_000usize)
+            .map(|i| {
+                let r = next();
+                let is_dir = i % 10 == 0;
+                let base = bases[(r as usize) % bases.len()];
+                let name = if is_dir {
+                    format!("{base} {}", r % 10_000)
+                } else {
+                    let ext = exts[((r >> 8) as usize) % exts.len()];
+                    format!("{base}_{}.{ext}", r % 50_000)
+                };
+                Entry {
+                    id: name.clone(),
+                    name,
+                    is_dir,
+                    size: if is_dir { None } else { Some(r % 50_000_000) },
+                    modified: Some(now - Duration::from_secs(r % 10_000_000)),
+                    target: None,
+                    mime: None,
+                    md5: None,
+                    starred: false,
+                    drive_origin: None,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn sort_entries_cost() {
+        let template = bench_entries_50k();
+        let loc = Location::Local(PathBuf::from("C:\\bench"));
+        for col in [SortCol::Name, SortCol::Size, SortCol::Modified, SortCol::Kind] {
+            // Warm up once.
+            let mut warm = template.clone();
+            sort_entries(&loc, (col, true), &mut warm);
+            let mut samples = Vec::with_capacity(9);
+            for round in 0..9u64 {
+                let mut data = template.clone();
+                // Deterministic Fisher-Yates shuffle so we never sort already-sorted data.
+                let mut s = 0x1234_5678_9abc_def0u64.wrapping_add(round.wrapping_mul(0x9e37_79b9));
+                for i in (1..data.len()).rev() {
+                    s ^= s << 13;
+                    s ^= s >> 7;
+                    s ^= s << 17;
+                    let j = (s as usize) % (i + 1);
+                    data.swap(i, j);
+                }
+                let t = std::time::Instant::now();
+                sort_entries(&loc, (col, true), &mut data);
+                samples.push(t.elapsed().as_secs_f64() * 1000.0);
+                std::hint::black_box(&data);
+            }
+            samples.sort_by(f64::total_cmp);
+            println!("sort_entries_cost ({col:?}): 50000 items, {:.2} ms best, {:.2} ms median of 9", samples[0], samples[4]);
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn entry_ext_kind_cost() {
+        let data = bench_entries_50k();
+        // Warm up once.
+        let mut acc = 0usize;
+        for e in &data {
+            acc += e.kind() as usize + e.kind_label().len();
+        }
+        let mut samples = Vec::with_capacity(9);
+        for _ in 0..9 {
+            let t = std::time::Instant::now();
+            let mut s = 0usize;
+            for e in &data {
+                s += e.kind() as usize + e.kind_label().len();
+            }
+            samples.push(t.elapsed().as_secs_f64() * 1000.0);
+            acc = acc.wrapping_add(s);
+        }
+        samples.sort_by(f64::total_cmp);
+        println!("entry_ext_kind_cost: 50000 items, {:.2} ms best, {:.2} ms median of 9 (acc={})", samples[0], samples[4], std::hint::black_box(acc));
+    }
 }

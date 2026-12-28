@@ -16,9 +16,9 @@ param(
     [Parameter(Mandatory)] [string] $New,
     [int] $Rounds = 6,
     [string[]] $Tests = @(
-        'tests::hover_sweep_cost', 'tests::wheel_rows_entering_cost', 'tests::focus_switch_cost',
-        'tests::tab_switch_cost', 'tests::turn_swap_cost', 'tests::list_view_progress_cost',
-        'tests::queue_progress_cost', 'sync_ui::tests::compare_table_cost',
+        'tests::layout_views::hover_sweep_cost', 'tests::layout_views::wheel_rows_entering_cost', 'tests::layout_views::focus_switch_cost',
+        'tests::layout_views::tab_switch_cost', 'tests::layout_views::turn_swap_cost', 'tests::layout_views::list_view_progress_cost',
+        'tests::listing_transfers::queue_progress_cost', 'sync_ui::tests::compare_table_cost',
         'batch_rename::tests::batch_rename_cost_window', 'preview::tests::text_preview_timings',
         'preview::tests::pdf_preview_timings'
     ),

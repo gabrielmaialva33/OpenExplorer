@@ -754,4 +754,93 @@ mod tests {
         assert_eq!(t.search(&Query::new("arquivo 777").unwrap(), None, false, usize::MAX, 8, &mut out), sevens);
         assert_eq!(out.len(), sevens);
     }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn index_tree_bench() {
+        let names = [
+            "IMG_0001.jpg", "relatorio_2026_01.pdf", "windows_system32_helper.dll",
+            "notes_042.txt", "backup_007.zip", "clip_012.mp4", "data_005.csv",
+            "module_009.rs", "sheet_003.xlsx", "archive_011.tar.gz",
+        ];
+        let build = || {
+            let mut t = Tree::new("C:\\");
+            t.reserve(202_500, 202_500 * 24);
+            let mut rec = 100u32;
+            let mut target_sub = ROOT;
+            for l1 in 0..20u32 {
+                let d1 = rec;
+                rec += 1;
+                t.set(d1, ROOT, &format!("top_{l1:02}"), DIR, 0, 1);
+                for l2 in 0..10u32 {
+                    let d2 = rec;
+                    rec += 1;
+                    t.set(d2, d1, &format!("mid_{l2:02}"), DIR, 0, 1);
+                    for l3 in 0..10u32 {
+                        let d3 = rec;
+                        rec += 1;
+                        t.set(d3, d2, &format!("leaf_{l3:02}"), DIR, 0, 1);
+                        if l1 == 3 && l2 == 4 && l3 == 5 {
+                            target_sub = d3;
+                        }
+                        for f in 0..100usize {
+                            let r = rec;
+                            rec += 1;
+                            t.set(r, d3, names[f % names.len()], 0, (f * 1024) as u64, 1_700_000_000);
+                        }
+                    }
+                }
+            }
+            (t, target_sub)
+        };
+        let mut build_ms = Vec::with_capacity(5);
+        let (mut tree, mut sub) = (Tree::new("C:\\"), ROOT);
+        for _ in 0..5 {
+            let t0 = std::time::Instant::now();
+            let built = build();
+            build_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            tree = built.0;
+            sub = built.1;
+        }
+        build_ms.sort_by(f64::total_cmp);
+        println!("index_tree_bench build: {} items, {} MB, {:.2} ms median of 5", tree.len(), tree.memory() >> 20, build_ms[2]);
+
+        let queries = ["a", "pdf", "relatorio", "windows system32", ".dll", "xyzzy"];
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        for (scope_name, within) in [("all", None), ("within", Some(sub))] {
+            for threads in [1, cores] {
+                let mut total_ms = Vec::with_capacity(5);
+                for _ in 0..5 {
+                    let t0 = std::time::Instant::now();
+                    let mut hits = 0usize;
+                    for q in queries {
+                        let query = Query::new(q).unwrap();
+                        let mut out = Vec::new();
+                        hits += tree.search(&query, within, false, 1000, threads, &mut out);
+                    }
+                    total_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                    std::hint::black_box(hits);
+                }
+                total_ms.sort_by(f64::total_cmp);
+                println!("index_tree_bench search ({scope_name}, {threads}t, 6 queries): {:.2} ms median of 5", total_ms[2]);
+            }
+        }
+
+        let mut save_ms = Vec::with_capacity(5);
+        let mut load_ms = Vec::with_capacity(5);
+        let mut blob = Vec::new();
+        for _ in 0..5 {
+            blob.clear();
+            let t0 = std::time::Instant::now();
+            tree.save(&mut blob).unwrap();
+            save_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            let t1 = std::time::Instant::now();
+            let loaded = Tree::load(&mut blob.as_slice()).unwrap();
+            load_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(loaded.len(), tree.len());
+        }
+        save_ms.sort_by(f64::total_cmp);
+        load_ms.sort_by(f64::total_cmp);
+        println!("index_tree_bench save: {:.2} ms ({} MB), load: {:.2} ms [median of 5]", save_ms[2], blob.len() >> 20, load_ms[2]);
+    }
 }

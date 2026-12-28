@@ -1569,4 +1569,43 @@ mod tests {
         let (trashed_concurrent, seen_concurrent) = fake_drive_up_trashed("a.txt", r#"{"files":[{"id":"other","name":"other.txt","mimeType":"text/plain"}]}"#);
         assert!(trashed_concurrent.is_empty(), "folder with concurrent file must not be trashed; seen={seen_concurrent:?}");
     }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn relay_pipe_cost() {
+        const TOTAL: usize = 64 << 20;
+        const CHUNK: usize = 64 << 10;
+        let payload = vec![0x5Au8; CHUNK];
+        let run_once = || {
+            let (tx, rx) = sync_channel(16);
+            let t0 = std::time::Instant::now();
+            let writer = std::thread::spawn({
+                let payload = payload.clone();
+                move || {
+                    let mut p = PipeIn(tx);
+                    for _ in 0..(TOTAL / CHUNK) {
+                        p.write_all(&payload).unwrap();
+                    }
+                }
+            });
+            let mut reader = PipeOut { rx, chunk: Vec::new(), at: 0 };
+            let mut buf = vec![0u8; CHUNK];
+            let mut got = 0usize;
+            loop {
+                let n = reader.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                got += n;
+            }
+            writer.join().unwrap();
+            assert_eq!(got, TOTAL);
+            t0.elapsed().as_secs_f64() * 1000.0
+        };
+        let _ = run_once();
+        let mut samples: Vec<f64> = (0..9).map(|_| run_once()).collect();
+        samples.sort_by(f64::total_cmp);
+        let med = samples[4];
+        println!("relay_pipe_cost: 64 MiB in 64 KiB chunks, {:.2} ms median ({:.0} MB/s), {:.2} ms best", med, 64.0 / (med / 1000.0), samples[0]);
+    }
 }

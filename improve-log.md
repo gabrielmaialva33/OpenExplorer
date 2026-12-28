@@ -1,0 +1,150 @@
+# Open Explorer — Performance Optimization Log
+
+Branch: `comprehensive_performance_optimization`
+Base commit (`origin/main`): `952130a6014a48718e2a8457a79d4b3a917cf2a7`
+Pinned Rune commit: `d9b1726dee640a7468fb1bc678c6d8ba3331fc0b`
+Rust toolchain: `rustc 1.99.1 (58cf8f9c3 2026-10-13)`, LLVM `23.1.1`, `x86_64-pc-windows-msvc`
+Hardware: `AMD Ryzen 7 9700X 8-Core Processor` (8C/16T), `31.1 GB RAM`
+OS: `Microsoft Windows NT 10.0.26300.0` (Defender real-time protection: `True`)
+Disks (`bench/local-copy.ps1`): `C:\` (`KINGSTON SNV3S1000G`, NVMe SSD), `D:\` (`NE-256`, NVMe SSD)
+
+Saved baseline binaries (`C:\Users\Cauã\.gemini\antigravity\brain\841f03c1-113a-4584-aa61-1982462d221a\scratch\baseline\`):
+- `openexplorer-release.exe` (`90,192,384` bytes / `86.0 MiB`)
+- `openexplorer-test.exe` (`94,298,624` bytes) — before Wave 0 new ignored benches
+- `openexplorer-tooling.exe` (`94,483,456` bytes / `90.1 MiB`) — built with `--features rune/tooling`
+- `openexplorer-test-w0.exe` — after Wave 0 new ignored benches
+- `index-test-w0.exe` — `openexplorer-index` release test binary
+- `cargo-timing-20261228T185231882Z-02b725ad6ee926b1.html` — full cold release timings
+- `duplicates.txt` — full `cargo tree --duplicates --edges normal`
+
+---
+
+## Wave 0 — Baseline Measurements
+
+### 1. Build Timings & Binary Size
+| Command | Wall Time | Output Size |
+|---|---|---|
+| `mbx build --release -p openexplorer --timings` (cold) | `593.49 s` (`9m 52s`) | `90,192,384 B` (`86.0 MiB`) |
+| `mbx test --release -p openexplorer --bin openexplorer --no-run` (1st) | `540.66 s` (`9m 00s`) | `94,298,624 B` |
+| `mbx build --release -p openexplorer --features rune/tooling` | `357.20 s` (`5m 56s`) | `94,483,456 B` (`90.1 MiB`) |
+| `mbx test --release -p openexplorer --bin openexplorer --no-run` (4-file rebuild) | `374 s` (`6m 14s`) | — |
+| `mbx clippy --workspace --all-targets -- -D warnings && mbx test --workspace` | `181 s` (`3m 01s`) | exit `0` |
+
+Total cold units: `562` (`3860.2` CPU-sec). Top 20 slowest units:
+| # | Crate | Version | Target | Duration (s) | Start (s) |
+|---:|---|---|---|---:|---:|
+| 1 | `openexplorer` | `1.0.0-rc.3` | bin | `285.2` | `307.7` |
+| 2 | `rune-runtime` | `0.0.1` | lib | `83.3` | `175.8` |
+| 3 | `rune-text` | `0.0.1` | lib | `72.9` | `136.5` |
+| 4 | `psychoscript` | `0.9.0` | lib | `71.5` | `179.4` |
+| 5 | `rune-el` | `0.0.1` | lib | `57.2` | `135.8` |
+| 6 | `syn` | `3.0.9` | lib | `55.4` | `8.4` |
+| 7 | `syn` | `2.0.119` | lib | `52.3` | `8.7` |
+| 8 | `rune-kit-core` | `0.0.1` | lib | `51.4` | `256.3` |
+| 9 | `windows` | `0.62.2` | lib | `48.0` | `98.7` |
+| 10 | `rune-render-core` | `0.0.1` | lib | `42.0` | `127.2` |
+| 11 | `read-fonts` | `0.46.0` | lib | `40.9` | `105.0` |
+| 12 | `rune-media-av` | `0.0.1` | lib | `39.9` | `135.9` |
+| 13 | `thiserror-impl` | `2.0.21` | proc-macro | `33.9` | `67.6` |
+| 14 | `grammers-tl-types` | `0.12.0` | lib | `33.0` | `55.5` |
+| 15 | `yoke-derive` | `0.8.4` | proc-macro | `30.7` | `65.4` |
+| 16 | `rune-render-fx` | `0.0.1` | lib | `30.1` | `146.0` |
+| 17 | `rune-runtime-paint` | `0.0.1` | lib | `30.1` | `214.8` |
+| 18 | `futures-macro` | `0.3.34` | proc-macro | `28.8` | `73.0` |
+| 19 | `rune-text-raster` | `0.0.1` | lib | `28.1` | `127.1` |
+| 20 | `oxc_ast_macros` | `0.159.0` | proc-macro | `27.8` | `69.9` |
+
+Duplicate crates (`cargo tree --duplicates --edges normal --depth 0`):
+`base64` (0.22.1/0.23.1), `block-buffer` (0.10.4/0.12.1), `cpufeatures` (0.2.17/0.3.1), `crypto-common` (0.1.7/0.2.2), `digest` (0.10.7/0.11.3), `fearless_simd` (0.7.0/1.3.0), `generic-array` (0.14.7/1.4.5), `getrandom` (0.2.17/0.3.4/0.4.3), `hashbrown` (0.14.5/0.17.1), `jiff` (0.2.46/1.0.0), `jiff-core` (0.1.8/1.0.0), `memchr` (2.8.3 ×2), `miniz_oxide` (0.8.9/0.9.1), `phf` (0.13.1/0.14.0 ×2), `phf_generator` (0.13.1/0.14.0), `phf_macros` (0.13.1/0.14.0), `phf_shared` (0.13.1/0.14.0), `read-fonts` (0.41.0/0.46.0), `sha1` (0.10.7/0.11.0), `sha2` (0.10.9/0.11.1), `skrifa` (0.44.0/0.49.0), `syn` (2.0.119/3.0.9), `windows-sys` (0.59.0/0.60.2/0.61.2), `windows-targets` (0.52.6/0.53.5), `windows_x86_64_msvc` (0.52.6/0.53.1), `zerocopy` (0.7.35/0.8.63), `zerocopy-derive` (0.7.35/0.8.63).
+
+### 2. UI Headless Benchmark Suite (`bench/test-ab.ps1`, 6 rounds, baseline vs baseline noise floor)
+Note: `bench/test-ab.ps1` default `$Tests` list was updated in Wave 0 from stale `tests::*` paths to `tests::layout_views::*` and `tests::listing_transfers::queue_progress_cost`.
+
+| Test | Metric | Old Median | New Median | Noise Δ |
+|---|---|---:|---:|---:|
+| `hover_sweep_cost` | median µs (best) | `1018.5` (`1000.5`) | `1029.5` (`998`) | `1.1%` |
+| `wheel_rows_entering_cost` | Fast median µs (other) | `2629` (`1369.5`) | `2618` (`1362.5`) | `0.4%` |
+| `wheel_rows_entering_cost` | Smooth median µs (other) | `2730.5` (`1342.5`) | `2709` (`1349`) | `0.8%` |
+| `wheel_rows_entering_cost` | Off median µs (other) | `2733` (`8`) | `2750` (`8`) | `0.6%` |
+| `focus_switch_cost` | median µs (best) | `4313.5` (`3245`) | `4293.5` (`3193`) | `0.5%` |
+| `tab_switch_cost` | median µs (best) | `17778.5` (`13376`) | `17731.5` (`13383`) | `0.3%` |
+| `turn_swap_cost` | µs / turn | `3.42` | `3.26` | `4.7%` |
+| `list_view_progress_cost` | median µs (best) | `1466` (`1421.5`) | `1470` (`1415`) | `0.3%` |
+| `queue_progress_cost` | median µs (best) | `1350` (`1286.5`) | `1339` (`1296`) | `0.8%` |
+| `compare_table_cost` | 100k first / next ms | `23.95` / `1.61` | `23.45` / `1.55` | `2.1%` / `3.7%` |
+| `compare_table_cost` | fling / jump ms | `5.6` / `7.2` | `5.76` / `7.3` | `2.9%` / `1.4%` |
+| `compare_table_cost` | action filter / search ms | `7.43` / `3.17` | `7.86` / `3.45` | `5.8%` / `8.8%` |
+| `batch_rename_cost_window` | 55k first / change ms | `66` / `54.65` | `66.5` / `52.85` | `0.8%` / `3.3%` |
+| `text_preview_timings` | `big.rs` thread / 1st ms | `22.2` / `17.75` | `22.45` / `18.1` | `1.1%` / `2.0%` |
+| `text_preview_timings` | `min.json` thread / 1st ms | `17.05` / `9.65` | `17` / `9.75` | `0.3%` / `1.0%` |
+| `text_preview_timings` | `doc.md` thread / 1st ms | `2.5` / `63.85` | `2.7` / `64.25` | `8.0%` / `0.6%` |
+| `text_preview_timings` | `table.md` thread / 1st ms | `128` / `160.5` | `126.65` / `158.25` | `1.1%` / `1.4%` |
+| `text_preview_timings` | `long.md` thread / 1st ms | `19.35` / `27.3` | `19.45` / `27.25` | `0.5%` / `0.2%` |
+| `text_preview_timings` | `blank.txt` thread / 1st ms | `14.95` / `101.05` | `14.85` / `102.1` | `0.7%` / `1.0%` |
+| `pdf_preview_timings` | opened / 1st / PgDn p50 / ready p50 ms | `25` / `40.5` / `6.7` / `11` | `26` / `42.5` / `6.8` / `11` | `1.5–4.9%` |
+
+### 3. Headless Memory & CPU (`bench/headless-memory.ps1`, 5 pairs, baseline vs baseline)
+| Scene | WS MB (before/after) | Priv MB (before/after) | CPU s (before/after) | Wall s (before/after) |
+|---|---:|---:|---:|---:|
+| `pasta-50mil-abrir` | `202.1` / `201.9` | `214.9` / `214.1` | `0.59` / `0.59` | `0.42` / `0.42` |
+| `pasta-50mil-rolar` | `211.7` / `211.2` | `222.5` / `223.1` | `1.48` / `1.45` | `1.07` / `1.07` |
+| `imagem` | `191.8` / `192.0` | `221.8` / `222.4` | `0.66` / `0.70` | `0.38` / `0.39` |
+| `texto-codigo` | `174.0` / `173.9` | `184.0` / `184.7` | `0.56` / `0.55` | `0.38` / `0.38` |
+| `pdf` | `177.0` / `177.5` | `195.3` / `195.2` | `0.62` / `0.58` | `0.38` / `0.38` |
+
+### 4. Local Copy (`bench/local-copy.ps1`, 3 rounds, `-Robocopy`)
+| Set | Target | OE Old (engine) | OE New (engine) | `robocopy /MT:16` |
+|---|---|---:|---:|---:|
+| `small` | same disk | `1.486 s` (`1.466 s`) | `1.501 s` (`1.480 s`) | `2.619 s` |
+| `small` | other disk | `1.215 s` (`1.187 s`) | `1.133 s` (`1.108 s`) | `1.478 s` |
+| `tree` | same disk | `1.398 s` (`1.362 s`) | `1.430 s` (`1.394 s`) | `2.412 s` |
+| `tree` | other disk | `1.324 s` (`1.303 s`) | `1.150 s` (`1.126 s`) | `1.531 s` |
+| `uneven` | same disk | `1.564 s` (`1.543 s`) | `1.555 s` (`1.531 s`) | `2.496 s` |
+| `uneven` | other disk | `1.217 s` (`1.195 s`) | `1.191 s` (`1.166 s`) | `1.479 s` |
+| `flat` | same disk | `0.527 s` (`0.501 s`) | `0.553 s` (`0.528 s`) | `0.540 s` |
+| `flat` | other disk | `0.298 s` (`0.272 s`) | `0.282 s` (`0.257 s`) | `0.292 s` |
+| `mixed` | same disk | `0.166 s` (`0.142 s`) | `0.167 s` (`0.143 s`) | **`0.135 s`** |
+| `mixed` | other disk | `0.131 s` (`0.109 s`) | `0.139 s` (`0.114 s`) | **`0.115 s`** |
+| `big` (4 GB) | same disk | `1.290 s` (`1.268 s`) | `1.540 s` (`1.519 s`) | `1.320 s` |
+| `big` (4 GB) | other disk | `3.845 s` (`3.824 s`) | `4.259 s` (`4.238 s`) | `7.772 s` |
+| `merge` | same disk | `1.205 s` (`1.184 s`) | `1.385 s` (`1.364 s`) | `2.258 s` |
+| `merge` | other disk | `1.162 s` (`1.140 s`) | `0.984 s` (`0.963 s`) | `1.257 s` |
+| `deep` | same disk | `0.828 s` (`0.808 s`) | `0.823 s` (`0.802 s`) | `1.088 s` |
+| `deep` | other disk | `0.636 s` (`0.615 s`) | `0.626 s` (`0.605 s`) | `0.878 s` |
+
+SHA-256 verified identical on `big` (same & other disk). Primary local-copy gap vs robocopy: **`mixed`** (~14–23% slower).
+
+### 5. Existing Ignored Benchmarks
+- `sysicons::tests::keys_of_cost`: `C:\Windows\WinSxS` (31,024 entries, 31,022 folders) `7.166 ms`; `C:\Windows\System32` (5,048 entries, 182 folders) `0.678 ms`
+- `sync::tests::compare_cost` (101,020 rows): no filter `0.13 s` (read `0.08 s`, compare `0.06 s`); 4 name filters `0.15 s`; by content `1.54 s` (compare `1.46 s`); sequential read `0.14 s`; `248 B`/row before strings
+- `sync::tests::run_cost`: 20k × 4 KB: 1t `13.60 s`, 2t `8.32 s`, 4t `6.29 s`, 8t `6.87 s`; 40 × 16 MB: 1t `1.18 s`, 2t `0.42 s`, 4t `0.21 s`, 8t `0.15 s`
+- `batch_rename::tests::batch_rename_cost_chain` (10k files): `fs::rename` `1.7 s`, batch `2.1 s`, chain through temp names `5.1 s`
+- `model::tests::absorbing_a_big_search`: `110,000` items in `702 ms`, worst page `9.0 ms`
+- Pre-existing failure (ignored test, not modified): `batch_rename::tests::batch_rename_cost_preview` (`crates/app/src/batch_rename/tests.rs:691:17`, `left: 10000, right: 0`)
+
+### 6. Index Benchmarks
+- `index_timing` (synthetic 50,500 items, 500 dirs, 3 MB, 3 runs median): walk `0.0–0.1 s`; queries (1t / 16t): `a` `0.9`/`0.4 ms`, `pdf` `0.4`/`0.3 ms`, `relatorio` `0.4`/`0.3 ms`, `windows system32` `0.4`/`0.3 ms`, `.dll` `0.4`/`0.3 ms`, `xyzzy` `0.1`/`0.2 ms`
+- `tree::tests::index_tree_bench` (202,220 items, 17 MB, median of 5): build `9.03 ms`; search 6 queries all `7.27 ms` (1t) / `3.36 ms` (16t); search 6 queries within `7.06 ms` (1t) / `3.29 ms` (16t); `save` `8.42 ms` (`13 MB`), `load` `6.80 ms`
+
+### 7. New Wave 0 Microbenchmarks (`#[ignore = "benchmark"]`)
+| Benchmark | Baseline Median | Best | Command |
+|---|---:|---:|---|
+| `model::tests::read_local_cost` (5,200 entries) | `2.45 ms` | `2.34 ms` | `openexplorer-test-w0.exe --ignored --exact --nocapture model::tests::read_local_cost` |
+| `model::tests::sort_entries_cost` (`Name`, 50k) | `97.79 ms` | `94.54 ms` | `... model::tests::sort_entries_cost` |
+| `model::tests::sort_entries_cost` (`Size`, 50k) | `19.81 ms` | `19.08 ms` | `... model::tests::sort_entries_cost` |
+| `model::tests::sort_entries_cost` (`Modified`, 50k) | `13.46 ms` | `12.62 ms` | `... model::tests::sort_entries_cost` |
+| `model::tests::sort_entries_cost` (`Kind`, 50k) | `96.09 ms` | `94.06 ms` | `... model::tests::sort_entries_cost` |
+| `model::tests::entry_ext_kind_cost` (50k) | `8.34 ms` | `7.71 ms` | `... model::tests::entry_ext_kind_cost` |
+| `preview::tests::tiff_decode_cost` (2048×1536, 9,216 KB) | `137.64 ms` | `132.22 ms` | `... preview::tests::tiff_decode_cost` |
+| `preview::tests::svg_preview_cost` (100 rects + 20 text) | `43.53 ms` | `41.72 ms` | `... preview::tests::svg_preview_cost` |
+| `preview::tests::preview_step_cost` (dwell `0 ms`, 10 steps) | `31.76 ms`/step (`317.6 ms` total) | `30.86 ms` | `... preview::tests::preview_step_cost` |
+| `preview::tests::preview_step_cost` (dwell `150 ms`, 10 steps) | `31.64 ms`/step (`1819.8 ms` total) | `31.23 ms` | `... preview::tests::preview_step_cost` |
+| `thumbnails::tests::thumbnails_batch_cost` (32× 1600×1200 PNG → 160px) | `176.0 ms` | `172.8 ms` | `... thumbnails::tests::thumbnails_batch_cost` |
+| `preview::tests::remote_media_stream_cost` (probe, RTT=15ms) | `31.1 ms` (`2` RPCs) | — | `... preview::tests::remote_media_stream_cost` |
+| `preview::tests::remote_media_stream_cost` (seq 4 MiB, decode=5ms) | `461.6 ms` (`8` RPCs) | — | `... preview::tests::remote_media_stream_cost` |
+| `relay::tests::relay_pipe_cost` (64 MiB / 64 KiB chunks) | `10.11 ms` (`6332 MB/s`) | `6.04 ms` | `... relay::tests::relay_pipe_cost` |
+
+---
+
+## Attempt Log
+(Wave 1–8 entries will be appended below in strict Improve Lane format.)
