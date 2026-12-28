@@ -136,7 +136,7 @@ fn capture_for_pane(
                 crate::tabs::store_anchors_for_tab(s, pane, id, anchors);
             } else if let Some(target) = s.panes.get_mut(pane) {
                 target.scroll_anchors = anchors;
-                if !target.scroll_anchors.is_empty() {
+                if !target.scroll_anchors.is_empty() && target.reveal.is_none() {
                     target.pending_scroll_restore = true;
                 }
             }
@@ -153,7 +153,9 @@ fn capture_for_pane(
                 crate::tabs::store_fallback_xy_for_tab(s, pane, id, pos.offset);
             } else if let Some(target) = s.panes.get_mut(pane) {
                 target.scroll_fallback_xy = [pos.offset[0].max(0.0), pos.offset[1].max(0.0)];
-                target.pending_scroll_restore = true;
+                if target.reveal.is_none() {
+                    target.pending_scroll_restore = true;
+                }
             }
         }
         let should_restore = sync_listing
@@ -177,6 +179,12 @@ pub fn capture_for_refresh_with_sync(
     sync_listing: bool,
     tx: &mut Tx,
 ) {
+    if let Some(p) = s.panes.get_mut(pane)
+        && p.reveal.is_some()
+    {
+        p.pending_scroll_restore = false;
+        return;
+    }
     let tab_id = crate::tabs::active_tab_id(s, pane);
     capture_for_pane(s, pane, tab_id, sync_listing, tx);
 }
@@ -215,6 +223,11 @@ pub struct SyncAnchor {
 /// mutation of `s.panes[p].entries`.
 pub fn capture_sync(s: &State, p: usize, survives: impl Fn(&str) -> bool) -> Option<SyncAnchor> {
     let pane = s.panes.get(p)?;
+    if pane.reveal.is_some()
+        || s.pending_reveals.iter().any(|r| r.pane == p && r.loc == pane.loc)
+    {
+        return None;
+    }
     if pane.is_miller_split()
         || (pane.shown_mode() == ViewMode::Details && pane.expand.has_expanded())
     {
@@ -297,6 +310,10 @@ pub fn restore_on_listing(
 ) -> bool {
     let Some(p) = s.panes.get_mut(pane) else { return false };
     if !p.pending_scroll_restore {
+        return false;
+    }
+    if p.reveal.is_some() {
+        p.pending_scroll_restore = false;
         return false;
     }
     if p.entries.is_empty() && (is_cached || more || p.loading) {
@@ -730,5 +747,27 @@ mod tests {
             y_of(&rt, &neighbor_id)
         );
         assert!((rt.state.views[0].scroll.get().y - (scroll_before - row_h)).abs() < 1e-2);
+    }
+
+    #[test]
+    fn reveal_cancels_scroll_anchor_capture_and_restore() {
+        let mut s = crate::State::placeholder();
+        s.panes[0] = Pane::new(Location::Mock(Vec::new()));
+        s.panes[0].entries = vec![entry("a"), entry("b"), entry("c")];
+        s.panes[0].scroll_anchors = vec![ScrollAnchor::new("r:b", 5.0)];
+        s.panes[0].scroll_fallback_xy = [0.0, 22.0];
+        s.panes[0].pending_scroll_restore = true;
+
+        s.panes[0].set_reveal(Some(("c".into(), "c".into())));
+        assert!(!s.panes[0].pending_scroll_restore);
+
+        let mut tx = Tx::default();
+        s.panes[0].pending_scroll_restore = true;
+        capture_for_refresh_with_sync(&mut s, 0, true, &mut tx);
+        assert!(!s.panes[0].pending_scroll_restore);
+
+        s.panes[0].pending_scroll_restore = true;
+        assert!(!restore_on_listing(&mut s, 0, false, false, &mut tx));
+        assert!(!s.panes[0].pending_scroll_restore);
     }
 }

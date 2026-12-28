@@ -65,7 +65,7 @@ pub struct Unlock {
 pub enum Answer {
     /// `folder` was made where it's kept: it's kept now, with its password, and the panes
     /// showing `reload` read again, saying `said`.
-    Made { folder: Box<Server>, secret: String, remember: bool, reload: Vec<Location>, said: String },
+    Made { pane: usize, folder: Box<Server>, secret: String, remember: bool, reload: Vec<Location>, said: String },
     /// Password check `attempt` ended: `true` when the folder holds nothing it could be
     /// checked against.
     Checked { attempt: u64, result: Result<bool, String> },
@@ -254,7 +254,7 @@ pub fn submit_create(s: &mut State) {
     background(s, move |emit| {
         let said = tr!("common.folder_name_created", name);
         match catch_panic(t!("common.work_on_the_server"), || servers::with(&pool, &base, |c| c.mkdir(&to))) {
-            Ok(()) => emit(Msg::Encrypted(Answer::Made { folder: Box::new(folder), secret, remember, reload, said })),
+            Ok(()) => emit(Msg::Encrypted(Answer::Made { pane: c.pane, folder: Box::new(folder), secret, remember, reload, said })),
             Err(e) => emit(Msg::Done { reload, result: Err(e) }),
         }
     });
@@ -569,7 +569,7 @@ pub fn rerooted(s: &mut State, old: &Server, new: &Server) {
 
 pub fn arrived(s: &mut State, answer: Answer) {
     match answer {
-        Answer::Made { mut folder, secret, remember, reload, said } => {
+        Answer::Made { pane, mut folder, secret, remember, reload, said } => {
             // Kept on its account as it is now; with the account removed meanwhile, not kept.
             let Some(base) = s.servers.list.iter().find(|sv| sv.id == folder.base_id) else {
                 let _ = s.outbox.send(Msg::Done { reload, result: Err(t!("remote.crypt_base_missing").into()) });
@@ -578,6 +578,16 @@ pub fn arrived(s: &mut State, answer: Answer) {
             folder.base = Some(Box::new(base.clone()));
             // Not kept, it's a plain folder: said so, never as made.
             let result = keep(s, &folder, &secret, remember, true).map(|_| said);
+            if result.is_ok()
+                && let Some(loc) = reload.first().cloned()
+            {
+                s.pending_reveals.push(crate::PendingReveal {
+                    pane,
+                    loc,
+                    id: folder.name.clone(),
+                    name: crate::model::shown(&folder.name),
+                });
+            }
             let _ = s.outbox.send(Msg::Done { reload, result });
         }
         Answer::Checked { attempt, result } => {
@@ -826,7 +836,7 @@ mod tests {
         s.servers.store.save(nas.clone(), None).unwrap();
         s.servers.list = vec![nas.clone()];
         let made = folder_on(&nas, segs(&["Docs", "Cofre"]), "Cofre".into());
-        arrived(&mut s, Answer::Made { folder: Box::new(made.clone()), secret: "s3nha".into(), remember: false, reload: Vec::new(), said: String::new() });
+        arrived(&mut s, Answer::Made { pane: 0, folder: Box::new(made.clone()), secret: "s3nha".into(), remember: false, reload: Vec::new(), said: String::new() });
         // Its Done, answered at once, is no job's.
         while s.inbox.try_recv().is_ok() {}
         (s, dir_path, nas, made)
@@ -943,7 +953,7 @@ mod tests {
         let at_path = |s: &State, path: &[&str]| s.servers.list.iter().filter(|f| f.protocol == Protocol::Crypt && f.base_path == segs(path)).map(|f| f.id.clone()).collect::<Vec<_>>();
         let ids = |dir_path: &std::path::Path| kept(dir_path).into_iter().map(|f| f.id).collect::<Vec<_>>();
         let make = |s: &mut State, f: &Server| {
-            arrived(s, Answer::Made { folder: Box::new(f.clone()), secret: "outra".into(), remember: false, reload: Vec::new(), said: String::new() });
+            arrived(s, Answer::Made { pane: 0, folder: Box::new(f.clone()), secret: "outra".into(), remember: false, reload: Vec::new(), said: String::new() });
             assert!(settle(s).is_ok());
         };
         // Made again at the same place.
@@ -1222,13 +1232,13 @@ mod tests {
         let changed = Server { host: "127.0.0.2".into(), ..nas.clone() };
         s.servers.list[0] = changed.clone();
         let made = folder_on(&nas, segs(&["Outro"]), "Outro".into());
-        arrived(&mut s, Answer::Made { folder: Box::new(made.clone()), secret: "s3nha".into(), remember: false, reload: Vec::new(), said: String::new() });
+        arrived(&mut s, Answer::Made { pane: 0, folder: Box::new(made.clone()), secret: "s3nha".into(), remember: false, reload: Vec::new(), said: String::new() });
         assert!(settle(&mut s).is_ok());
         let kept_now = s.servers.list.iter().find(|f| f.id == made.id).expect("kept");
         assert_eq!(kept_now.base.as_deref(), Some(&changed));
         s.servers.list.retain(|sv| sv.id != nas.id);
         let orphan = folder_on(&nas, segs(&["Mais"]), "Mais".into());
-        arrived(&mut s, Answer::Made { folder: Box::new(orphan.clone()), secret: "s3nha".into(), remember: false, reload: Vec::new(), said: String::new() });
+        arrived(&mut s, Answer::Made { pane: 0, folder: Box::new(orphan.clone()), secret: "s3nha".into(), remember: false, reload: Vec::new(), said: String::new() });
         assert_eq!(settle(&mut s), Err(t!("remote.crypt_base_missing").to_string()));
         assert!(!s.servers.list.iter().any(|f| f.id == orphan.id));
         assert!(!kept(&dir_path).iter().any(|f| f.id == orphan.id));

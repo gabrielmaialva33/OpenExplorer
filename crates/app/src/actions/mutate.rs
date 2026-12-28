@@ -673,7 +673,7 @@ pub fn ask_new_folder(s: &mut State, p: usize, tx: &mut Tx) {
                     crate::refresh(s, p);
                 }
                 if p < s.panes.len() && s.panes[p].loc == loc {
-                    s.panes[p].reveal = Some((name.clone(), name));
+                    s.panes[p].set_reveal(Some((name.clone(), name)));
                     s.panes[p].rename_after_reveal = true;
                 }
                 for q in 0..s.panes.len() {
@@ -947,7 +947,7 @@ pub fn submit_new_file(s: &mut State) {
                 s.status = tr!("actions.file_shown_name_created", shown_name = &raw);
                 crate::refresh(s, pane);
                 if pane < s.panes.len() && s.panes[pane].loc == loc {
-                    s.panes[pane].reveal = Some((raw.clone(), raw));
+                    s.panes[pane].set_reveal(Some((raw.clone(), raw)));
                 }
             }
             Err(why) => {
@@ -1088,18 +1088,26 @@ pub fn apply_name_in(s: &mut State, pane: usize, loc: Location, item: Option<Ent
         (Location::Local(_) | Location::Found(_), Some(item)) => {
             let Some(from) = loc.local_path(&item) else { return };
             let what = tr!("common.rename_name_to_new_name", name = item.name, new_name = name);
+            let (tell, here) = (teller(s), loc.clone());
             undo::local_job(s, vec![loc.clone()], move |_| what, move |rec| {
                 let to = ops::rename(&from, &name)?;
+                let id = to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| name.clone());
                 rec.add([Step::Move { from: to, to: from }]);
+                if !here.finds() {
+                    tell(Msg::RevealOnDone(crate::PendingReveal { pane, loc: here, id, name: name.clone() }));
+                }
                 Ok(tr!("common.renamed_to_name", name))
             });
         }
         (Location::Local(dir), None) => {
             let dir = dir.clone();
             let what = tr!("common.create_the_folder_name", name);
+            let (tell, here) = (teller(s), loc.clone());
             undo::local_job(s, vec![loc.clone()], move |_| what, move |rec| {
                 let path = ops::new_folder(&dir, &name)?;
+                let id = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| name.clone());
                 rec.add([Step::RemoveDir { path }]);
+                tell(Msg::RevealOnDone(crate::PendingReveal { pane, loc: here, id, name: name.clone() }));
                 Ok(tr!("common.folder_name_created", name))
             });
         }
@@ -1113,7 +1121,11 @@ pub fn apply_name_in(s: &mut State, pane: usize, loc: Location, item: Option<Ent
             let (who, tell, here) = (email.clone(), teller(s), loc.clone());
             undo::drive_job(s, &email, account_panes_and(s, &email, &loc), move |_| what, move |d, rec| {
                 let file = d.rename(&item.id, &name)?;
+                let id = file.id.clone();
                 rec.add([Step::DriveRename { email: who, id: item.id.clone(), from: file.name.clone(), to: item.name.clone() }]);
+                if !here.is_drive_search() {
+                    tell(Msg::RevealOnDone(crate::PendingReveal { pane, loc: here.clone(), id, name: shown_name.clone() }));
+                }
                 tell(renamed_on_drive(&here, &item, file));
                 if let Some(msg) = rename_settled(&here) {
                     tell(msg);
@@ -1124,15 +1136,20 @@ pub fn apply_name_in(s: &mut State, pane: usize, loc: Location, item: Option<Ent
         (Location::Drive { .. }, None) => {
             let Some((email, folder)) = drive_folder(&loc) else { return not_here(s, pane) };
             let what = tr!("actions.create_the_folder_shown_name", shown_name);
-            let who = email.clone();
+            let (who, tell, here) = (email.clone(), teller(s), loc.clone());
             undo::drive_job(s, &email, vec![loc.clone()], move |_| what, move |d, rec| {
                 let made = d.create_folder(&name, &folder)?;
-                rec.add([Step::DriveTrash { email: who, id: made.id, name: made.name, empty: true }]);
+                rec.add([Step::DriveTrash { email: who, id: made.id.clone(), name: made.name.clone(), empty: true }]);
+                let entry = crate::entry_of(made);
+                let id = entry.id.clone();
+                tell(Msg::RevealOnDone(crate::PendingReveal { pane, loc: here.clone(), id, name: shown_name.clone() }));
+                tell(Msg::Placed(Box::new(Placed { left: None, arrived: Some((here.clone(), entry)) })));
+                tell(Msg::Settled(vec![here.clone()]));
                 Ok(tr!("actions.folder_shown_name_created", shown_name))
             });
         }
-        (Location::Server { find: None, .. }, None) => crate::servers::name(s, &loc, None, name),
-        (Location::Server { .. }, Some(item)) => crate::servers::name(s, &loc, Some(item), name),
+        (Location::Server { find: None, .. }, None) => crate::servers::name(s, pane, &loc, None, name),
+        (Location::Server { .. }, Some(item)) => crate::servers::name(s, pane, &loc, Some(item), name),
         (Location::Computer | Location::Mock(_) | Location::Found(_) | Location::DriveSearch(_) | Location::Server { .. }, _) => not_here(s, pane),
     }
 }

@@ -171,6 +171,15 @@ use model::{Entry, Location, MockDrive, Pane};
 
 const ROW_H: f32 = 22.0;
 
+/// An item created or renamed by a background job, waiting to be selected and scrolled into view
+/// on `pane` when its [`Msg::Done`] arrives.
+pub(crate) struct PendingReveal {
+    pub(crate) pane: usize,
+    pub(crate) loc: Location,
+    pub(crate) id: String,
+    pub(crate) name: String,
+}
+
 enum Msg {
     /// Part of a folder listing. `at`, on a Drive listing's last part: where in the change log
     /// it's valid (see [`cache::Pos`]).
@@ -209,6 +218,10 @@ enum Msg {
     /// A Drive job's folders, every change of which the panes took as it happened (see
     /// [`placed`]): the [`Msg::Done`] that follows doesn't read them again.
     Settled(Vec<Location>),
+    /// An item created or renamed by a background job, to select and scroll into view on
+    /// `pane` when its [`Msg::Done`] arrives (so `bring_into_view` never drops it while the
+    /// job is still finishing or before the reload starts).
+    RevealOnDone(PendingReveal),
     /// Something Propriedades number `id` was waiting for.
     Prop { id: u64, update: actions::PropUpdate },
     /// Windows' icon for a file type, a folder or a drive.
@@ -429,6 +442,8 @@ struct State {
     /// Folders a pane was still reading when a Drive job's change arrived ([`Msg::Placed`]):
     /// that reading may predate the change, so the next [`Msg::Done`] reads them again.
     relist: Vec<Location>,
+    /// Items created or renamed by background jobs, promoted to `Pane::reveal` on [`Msg::Done`].
+    pub(crate) pending_reveals: Vec<PendingReveal>,
     /// Where each pane is in the window, in points: a drag of Drive or server items, which
     /// Rune's drop routing doesn't see, is let go over the one it lands in.
     #[cfg_attr(not(windows), allow(dead_code))]

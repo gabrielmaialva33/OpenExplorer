@@ -278,7 +278,7 @@ pub fn apply_action(s: &mut State, action: UriAction, tx: &mut Tx) {
             {
                 let name = name.to_string_lossy().into_owned();
                 open_location(s, p, Location::Local(parent.to_path_buf()), new_tab);
-                s.panes[p].reveal = Some((name.clone(), name));
+                s.panes[p].set_reveal(Some((name.clone(), name)));
                 tx.focus(crate::pane_key(p), true);
                 return;
             }

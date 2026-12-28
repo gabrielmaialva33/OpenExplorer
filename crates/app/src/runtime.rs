@@ -306,6 +306,7 @@ pub(crate) fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed
         Msg::Placed(what) => placed(s, *what, tx),
         Msg::LeftMany(lefts) => crate::pane::remove_many(s, lefts, tx),
         Msg::Settled(folders) => s.settled.extend(folders),
+        Msg::RevealOnDone(pending) => s.pending_reveals.push(pending),
         Msg::Done { reload, result } => {
             changed_here(s, &reload);
             let ok = result.is_ok();
@@ -324,6 +325,7 @@ pub(crate) fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed
                 s.renamed.clear();
                 s.settled.retain(|l| !reload.contains(l));
                 s.relist.clear();
+                s.pending_reveals.retain(|r| !reload.contains(&r.loc));
                 return;
             }
             for (parent, from, to) in std::mem::take(&mut s.renamed) {
@@ -333,6 +335,13 @@ pub(crate) fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed
                     tabs::repoint(s, &from, Some(&to));
                 }
             }
+            for r in std::mem::take(&mut s.pending_reveals) {
+                if !reload.contains(&r.loc) {
+                    s.pending_reveals.push(r);
+                } else if ok {
+                    arm_reveal(s, r.pane, &r.loc, r.id, r.name);
+                }
+            }
             for p in 0..MAX_PANES {
                 // A folder whose panes took every change as Google answered it isn't read
                 // again, unless a listing of it was still coming in (it may predate them).
@@ -340,8 +349,12 @@ pub(crate) fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed
                 let reloaded_pane =
                     reload.contains(&loc) && (s.panes[p].loading || !s.settled.contains(&loc)) || s.relist.contains(&loc);
                 if reloaded_pane {
-                    let sync_listing = is_sync_listing(s, &loc);
-                    scroll_anchor::capture_for_refresh_with_sync(s, p, sync_listing, tx);
+                    if s.panes[p].reveal.is_some() {
+                        s.panes[p].pending_scroll_restore = false;
+                    } else {
+                        let sync_listing = is_sync_listing(s, &loc);
+                        scroll_anchor::capture_for_refresh_with_sync(s, p, sync_listing, tx);
+                    }
                     load(s, p);
                 }
                 for target in &reload {
@@ -969,15 +982,18 @@ pub(crate) fn bring_into_view(s: &mut State, p: usize, tx: &mut Tx) -> bool {
         changed = true;
     }
     // Mostrar na pasta: the item is selected and brought into view once its folder lists it.
-    let pane = &mut s.panes[p];
-    if let Some((id, name)) = pane.reveal.clone() {
-        if let Some(i) = pane.index_of(&id) {
+    let reveal_target = s.panes[p].reveal.clone();
+    if let Some((id, name)) = reveal_target {
+        if let Some(i) = s.panes[p].index_of(&id) {
+            let pane = &mut s.panes[p];
             let start_rename = std::mem::take(&mut pane.rename_after_reveal);
             let entry_for_rename = start_rename.then(|| pane.entries[i].clone());
             pane.reveal = None;
+            pane.pending_scroll_restore = false;
             pane.selected = [id.clone()].into();
             pane.cursor = Some(id.clone());
             pane.anchor = Some(id.clone());
+            s.kbd_sel[p].stop();
             if pane.is_miller_split() {
                 let active_col = pane.miller.active_col;
                 if let Some(col) = pane.miller.cols.get_mut(active_col) {
@@ -995,9 +1011,17 @@ pub(crate) fn bring_into_view(s: &mut State, p: usize, tx: &mut Tx) -> bool {
                 s.renaming_loc = Some(s.panes[p].loc.clone());
                 s.renaming_key = None;
                 s.renaming = Some((p, entry));
+            } else if s.dialog.is_none()
+                && s.renaming.is_none()
+                && s.address[p].is_none()
+                && ((s.main_tab == MainTab::Explore && s.active == p) || p == PICKER_PANE)
+                && !tx.text_focused()
+            {
+                tx.focus(crate::pane_key(p), false);
             }
             changed = true;
-        } else if !pane.loading {
+        } else if !s.panes[p].loading {
+            let pane = &mut s.panes[p];
             pane.reveal = None;
             pane.rename_after_reveal = false;
             if pane.error.is_none() {
@@ -1017,6 +1041,22 @@ pub(crate) fn bring_into_view(s: &mut State, p: usize, tx: &mut Tx) -> bool {
     changed
 }
 
+/// Arms `pane.reveal` when a background create/rename finishes on `pane` while it still shows `loc`.
+fn arm_reveal(s: &mut State, pane: usize, loc: &Location, id: String, name: String) {
+    if pane >= MAX_PANES || s.panes[pane].loc != *loc {
+        return;
+    }
+    if loc.finds() || loc.is_drive_search() {
+        return;
+    }
+    if !s.settings.show_hidden && name.starts_with('.') && (loc.is_local() || matches!(loc, Location::Server { .. })) {
+        return;
+    }
+    let target = &mut s.panes[pane];
+    target.set_reveal(Some((id, name)));
+    target.rename_after_reveal = false;
+}
+
 /// Sincronizar's Procurar pasta window: placed and sized as it opens, its pane's views kept in
 /// Invalidates the cache for `loc`, refreshes all panes showing it, and optionally sets status,
 /// reveal target, and `rename_after_reveal` on `pane`.
@@ -1032,7 +1072,7 @@ fn finish_created_item(
         s.status = tr!("actions.file_shown_name_created", shown_name = &name);
         if pane < MAX_PANES && s.panes[pane].loc == *loc {
             refresh(s, pane);
-            s.panes[pane].reveal = Some((reveal_id, name));
+            s.panes[pane].set_reveal(Some((reveal_id, name)));
             if let Some(should_rename) = rename_after_reveal {
                 s.panes[pane].rename_after_reveal = should_rename;
             }

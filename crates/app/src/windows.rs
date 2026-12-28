@@ -214,6 +214,7 @@ impl State {
             views: Default::default(),
             settled: Vec::new(),
             relist: Vec::new(),
+            pending_reveals: Vec::new(),
             pane_rects: Default::default(),
             zoom: Default::default(),
             kbd_sel: Default::default(),

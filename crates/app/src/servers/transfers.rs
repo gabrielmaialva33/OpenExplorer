@@ -1380,9 +1380,10 @@ pub(super) fn delete_each(c: &mut dyn Conn, paths: &[(String, bool)], gone: &cra
 }
 
 /// Renames `item` of `loc` to `name`, or with no item makes folder `name` in the folder shown.
-pub fn name(s: &mut State, loc: &Location, item: Option<Entry>, name: String) {
+pub fn name(s: &mut State, pane: usize, loc: &Location, item: Option<Entry>, name: String) {
     let Location::Server { server, path, .. } = loc else { return };
     let reload = vec![loc.clone()];
+    let shown_name = shown(&name);
     match item {
         Some(item) => {
             let Some(from) = path_of(loc, &item) else { return };
@@ -1393,6 +1394,9 @@ pub fn name(s: &mut State, loc: &Location, item: Option<Entry>, name: String) {
             undo::server_job(s, server, reload, move |_| what, move |c, rec| {
                 c.rename(&from, &to)?;
                 rec.add([undo::Step::ServerMove { server: at, from: to, to: from }]);
+                if !here.finds() {
+                    tell(Msg::RevealOnDone(crate::PendingReveal { pane, loc: here.clone(), id: name.clone(), name: shown_name }));
+                }
                 tell(renamed_on_server(&here, &item, &name));
                 if let Some(msg) = rename_settled(&here) {
                     tell(msg);
@@ -1403,9 +1407,11 @@ pub fn name(s: &mut State, loc: &Location, item: Option<Entry>, name: String) {
         None => {
             let to = child(&server.path(path), &name);
             let (what, at) = (tr!("common.create_the_folder_name", name), Server::clone(server));
+            let (tell, here) = (crate::actions::teller(s), loc.clone());
             undo::server_job(s, server, reload, move |_| what, move |c, rec| {
                 c.mkdir(&to)?;
                 rec.add([undo::Step::ServerRemoveDir { server: at, path: to }]);
+                tell(Msg::RevealOnDone(crate::PendingReveal { pane, loc: here, id: name.clone(), name: shown_name }));
                 Ok(tr!("common.folder_name_created", name))
             });
         }

@@ -1448,3 +1448,467 @@ fn template_created_message_reveals_and_honors_should_rename() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+fn dir_entry(id: &str, name: &str) -> Entry {
+    Entry {
+        id: id.into(),
+        name: name.into(),
+        is_dir: true,
+        size: None,
+        modified: None,
+        target: None,
+        mime: None,
+        md5: None,
+        starred: false,
+        drive_origin: None,
+    }
+}
+
+fn inside_rect(inner: [f32; 4], outer: [f32; 4], margin_top: f32) -> bool {
+    let top = outer[1] + margin_top;
+    let bottom = outer[1] + outer[3];
+    let left = outer[0];
+    let right = outer[0] + outer[2];
+    inner[1] >= top - 1.5
+        && inner[1] + inner[3] <= bottom + 1.5
+        && inner[0] >= left - 1.5
+        && inner[0] + inner[2] <= right + 1.5
+}
+
+#[test]
+fn new_folder_and_rename_auto_select_and_scroll_in_details_grid_and_list() {
+    let root = std::env::temp_dir().join(format!("oe-auto-sel-local-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    for i in 0..100 {
+        std::fs::create_dir(root.join(format!("{i:03}_dir"))).unwrap();
+    }
+
+    let mut s = init();
+    s.cache = cache::Cache::memory_only();
+    s.settings.pane_layout = settings::PaneLayout::One;
+    s.active = 0;
+    s.panes[0].go(Location::Local(root.clone()));
+    s.panes[0].load_now(&s.mock, false);
+    assert_eq!(s.panes[0].entries.len(), 100);
+
+    let mut rt = rune::Runtime::new(s, ui::view, (900.0, 520.0), rune::Env::new(false, 1.0));
+    let mut now = 0.0;
+    let step = |rt: &mut rune::Runtime<State>, now: &mut f64| {
+        *now += 1.0 / 60.0;
+        let at = *now;
+        rt.update_if(|s, tx| poll(s, at, tx));
+        rt.frame(1.0 / 60.0);
+    };
+    for _ in 0..6 {
+        step(&mut rt, &mut now);
+    }
+
+    // 1. Details: instant inline new folder appears selected, enters rename, and is visible.
+    let new_name = t!("common.new_folder").to_string();
+    rt.update(|s, tx| actions::ask_new_folder(s, 0, tx));
+    for _ in 0..12 {
+        step(&mut rt, &mut now);
+    }
+    assert!(root.join(&new_name).is_dir());
+    assert_eq!(rt.state.panes[0].selected, [new_name.clone()].into());
+    assert_eq!(rt.state.panes[0].cursor.as_deref(), Some(new_name.as_str()));
+    assert_eq!(rt.state.panes[0].anchor.as_deref(), Some(new_name.as_str()));
+    assert!(matches!(&rt.state.renaming, Some((0, e)) if e.name == new_name && e.is_dir));
+    let vp = rt.presented("viewport-0").expect("viewport-0").0;
+    let created_row = rt.presented(&format!("viewport-0/table/rows/{}", row_key(&new_name))).expect("new folder row").0;
+    assert!(inside_rect(created_row, vp, ui::HEADER_H), "new folder row {created_row:?} outside viewport {vp:?}");
+
+    // Commit inline rename to `zzz_created`: sorts to the very bottom below the fold.
+    rt.update(|s, _| {
+        s.name_edit = rune::TextEdit::new("zzz_created");
+        actions::commit_rename(s);
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        step(&mut rt, &mut now);
+        if rt.state.panes[0].entries.iter().any(|e| e.id == "zzz_created")
+            && rt.state.panes[0].reveal.is_none()
+            && rt.state.pending_reveals.is_empty()
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    for _ in 0..12 {
+        step(&mut rt, &mut now);
+    }
+    assert_eq!(rt.state.panes[0].selected, ["zzz_created".to_string()].into());
+    assert_eq!(rt.state.panes[0].cursor.as_deref(), Some("zzz_created"));
+    assert_eq!(rt.state.panes[0].anchor.as_deref(), Some("zzz_created"));
+    let vp = rt.presented("viewport-0").expect("viewport-0").0;
+    let zzz_row = rt.presented("viewport-0/table/rows/r:zzz_created").expect("zzz_created row in Details").0;
+    assert!(inside_rect(zzz_row, vp, ui::HEADER_H), "Details zzz_created {zzz_row:?} outside viewport {vp:?}");
+    let mut focused = None;
+    rt.update(|_, tx| focused = tx.focused().map(str::to_string));
+    assert_eq!(focused.as_deref(), Some("pane-0"));
+
+    // 2. Grid: rename back to `zzz_grid` while scrolled to top; reveals in Grid viewport.
+    rt.update(|s, tx| {
+        s.panes[0].view_mode = model::ViewMode::Grid(0);
+        tx.scroll_to_instant("viewport-0", 0.0, 0.0);
+    });
+    for _ in 0..6 {
+        step(&mut rt, &mut now);
+    }
+    rt.update(|s, tx| {
+        s.panes[0].selected = ["zzz_created".to_string()].into();
+        s.panes[0].cursor = Some("zzz_created".into());
+        s.panes[0].anchor = Some("zzz_created".into());
+        actions::ask_rename(s, 0, tx);
+        s.name_edit = rune::TextEdit::new("zzz_grid");
+        actions::commit_rename(s);
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        step(&mut rt, &mut now);
+        if rt.state.panes[0].entries.iter().any(|e| e.id == "zzz_grid")
+            && rt.state.panes[0].reveal.is_none()
+            && rt.state.pending_reveals.is_empty()
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    for _ in 0..12 {
+        step(&mut rt, &mut now);
+    }
+    assert_eq!(rt.state.panes[0].selected, ["zzz_grid".to_string()].into());
+    assert_eq!(rt.state.panes[0].cursor.as_deref(), Some("zzz_grid"));
+    assert_eq!(rt.state.panes[0].anchor.as_deref(), Some("zzz_grid"));
+    let vp = rt.presented("viewport-0").expect("viewport-0").0;
+    let grid_row = rt.presented("viewport-0/table/rows-grid/r:zzz_grid").expect("zzz_grid tile in Grid").0;
+    assert!(inside_rect(grid_row, vp, 0.0), "Grid zzz_grid {grid_row:?} outside viewport {vp:?}");
+
+    // 3. Horizontal List: add enough folders to overflow horizontally and scroll to a brand-new
+    // rightmost column when `zzz_list` is created via modal Dialog::NewFolder.
+    for i in 100..140 {
+        std::fs::create_dir(root.join(format!("{i:03}_dir"))).unwrap();
+    }
+    rt.update(|s, tx| {
+        s.panes[0].view_mode = model::ViewMode::List;
+        s.panes[0].load_now(&s.mock, false);
+        tx.scroll_to_instant("viewport-0", 0.0, 0.0);
+    });
+    for _ in 0..6 {
+        step(&mut rt, &mut now);
+    }
+    rt.update(|s, _| {
+        s.name_edit = rune::TextEdit::new("zzz_list");
+        s.dialog = Some(actions::Dialog::NewFolder { pane: 0, loc: Location::Local(root.clone()), error: None });
+        actions::submit_name(s);
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        step(&mut rt, &mut now);
+        if rt.state.panes[0].entries.iter().any(|e| e.id == "zzz_list")
+            && rt.state.panes[0].reveal.is_none()
+            && rt.state.pending_reveals.is_empty()
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    for _ in 0..12 {
+        step(&mut rt, &mut now);
+    }
+    assert_eq!(rt.state.panes[0].selected, ["zzz_list".to_string()].into());
+    assert_eq!(rt.state.panes[0].cursor.as_deref(), Some("zzz_list"));
+    assert_eq!(rt.state.panes[0].anchor.as_deref(), Some("zzz_list"));
+    let vp = rt.presented("viewport-0").expect("viewport-0").0;
+    let list_item = rt.presented("r:zzz_list").expect("zzz_list item in horizontal List").0;
+    assert!(inside_rect(list_item, vp, 0.0), "List zzz_list {list_item:?} outside viewport {vp:?}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn modal_new_folder_in_picker_auto_selects_and_scrolls() {
+    let root = std::env::temp_dir().join(format!("oe-auto-sel-picker-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    for i in 0..80 {
+        std::fs::create_dir(root.join(format!("{i:03}_dir"))).unwrap();
+    }
+
+    let mut s = init();
+    s.cache = cache::Cache::memory_only();
+    s.main_tab = MainTab::Sync;
+    let pair = s.sync.pairs[0].id;
+    sync::open_browse_at(&mut s, pair, sync::Side::Left, Location::Local(root.clone()));
+
+    let mut rt = rune::Runtime::new(s, sync_ui::picker_window_view, (900.0, 520.0), rune::Env::new(false, 1.0));
+    let mut now = 0.0;
+    let step = |rt: &mut rune::Runtime<State>, now: &mut f64| {
+        *now += 1.0 / 60.0;
+        let at = *now;
+        rt.update_if(|s, tx| poll(s, at, tx) | poll_picker_window(s, at, tx));
+        rt.frame(1.0 / 60.0);
+    };
+    for _ in 0..10 {
+        step(&mut rt, &mut now);
+    }
+
+    rt.update(|s, tx| {
+        actions::ask_new_folder(s, PICKER_PANE, tx);
+        s.name_edit = rune::TextEdit::new("zzz_picker");
+        actions::submit_name(s);
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        step(&mut rt, &mut now);
+        if rt.state.panes[PICKER_PANE].entries.iter().any(|e| e.id == "zzz_picker")
+            && rt.state.panes[PICKER_PANE].reveal.is_none()
+            && rt.state.pending_reveals.is_empty()
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    for _ in 0..12 {
+        step(&mut rt, &mut now);
+    }
+    assert_eq!(rt.state.panes[PICKER_PANE].selected, ["zzz_picker".to_string()].into());
+    assert_eq!(rt.state.panes[PICKER_PANE].cursor.as_deref(), Some("zzz_picker"));
+    assert_eq!(rt.state.panes[PICKER_PANE].anchor.as_deref(), Some("zzz_picker"));
+    let vp = rt.presented(&format!("viewport-{PICKER_PANE}")).expect("picker viewport").0;
+    let row = rt.presented(&format!("viewport-{PICKER_PANE}/table/rows/r:zzz_picker")).expect("zzz_picker row").0;
+    assert!(inside_rect(row, vp, ui::HEADER_H), "Picker zzz_picker {row:?} outside viewport {vp:?}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn drive_new_folder_places_without_relist_and_auto_selects() {
+    let loc = Location::Drive { email: "ana@gmail.com".into(), space: Space::MyDrive, path: Vec::new() };
+    let other_loc = Location::Drive { email: "ana@gmail.com".into(), space: Space::Starred, path: Vec::new() };
+
+    let mut s = init();
+    s.cache = cache::Cache::memory_only();
+    s.settings.pane_layout = settings::PaneLayout::One;
+    s.active = 0;
+    s.accounts.push(StoredAccount { email: "ana@gmail.com".into(), name: "Ana".into(), client_id: String::new() });
+    s.panes[0].go(loc.clone());
+    s.panes[0].set_entries(Ok((0..100).map(|i| dir_entry(&format!("id-{i:03}"), &format!("{i:03}_dir"))).collect()));
+
+    let mut rt = rune::Runtime::new(s, ui::view, (900.0, 520.0), rune::Env::new(false, 1.0));
+    let mut now = 0.0;
+    let step = |rt: &mut rune::Runtime<State>, now: &mut f64| {
+        *now += 1.0 / 60.0;
+        let at = *now;
+        rt.update_if(|s, tx| poll(s, at, tx));
+        rt.frame(1.0 / 60.0);
+    };
+    for _ in 0..6 {
+        step(&mut rt, &mut now);
+    }
+
+    let req_before = rt.state.live[0].load(Ordering::Relaxed);
+    let created = dir_entry("id-zzz", "zzz_drive");
+    rt.update(|s, _| {
+        s.outbox.send(Msg::RevealOnDone(PendingReveal { pane: 0, loc: loc.clone(), id: "id-zzz".into(), name: "zzz_drive".into() })).unwrap();
+        s.outbox.send(Msg::Placed(Box::new(actions::Placed { left: None, arrived: Some((loc.clone(), created.clone())) }))).unwrap();
+        s.outbox.send(Msg::Settled(vec![loc.clone()])).unwrap();
+        s.outbox.send(Msg::Done { reload: vec![loc.clone()], result: Ok("Created".into()) }).unwrap();
+    });
+    for _ in 0..12 {
+        step(&mut rt, &mut now);
+    }
+    assert_eq!(rt.state.live[0].load(Ordering::Relaxed), req_before, "Drive create must not trigger a full re-list");
+    assert!(rt.state.panes[0].entries.iter().any(|e| e.id == "id-zzz"));
+    assert_eq!(rt.state.panes[0].selected, ["id-zzz".to_string()].into());
+    assert_eq!(rt.state.panes[0].cursor.as_deref(), Some("id-zzz"));
+    assert_eq!(rt.state.panes[0].anchor.as_deref(), Some("id-zzz"));
+    let vp = rt.presented("viewport-0").expect("viewport-0").0;
+    let row = rt.presented("viewport-0/table/rows/r:id-zzz").expect("zzz_drive row").0;
+    assert!(inside_rect(row, vp, ui::HEADER_H), "Drive zzz_drive {row:?} outside viewport {vp:?}");
+
+    // Mid-scrolled pane: a new folder sorting above the fold (`000_top`) must not be overridden
+    // by `pane::placed`'s synchronous scroll anchor (`capture_sync` / `restore_sync`).
+    rt.update(|_, tx| {
+        tx.scroll_to_instant(ui::list_key(0), 0.0, 500.0);
+    });
+    for _ in 0..6 {
+        step(&mut rt, &mut now);
+    }
+    rt.update(|s, _| {
+        s.outbox.send(Msg::RevealOnDone(PendingReveal { pane: 0, loc: loc.clone(), id: "id-top".into(), name: "000_top".into() })).unwrap();
+        s.outbox.send(Msg::Placed(Box::new(actions::Placed { left: None, arrived: Some((loc.clone(), dir_entry("id-top", "000_top"))) }))).unwrap();
+        s.outbox.send(Msg::Settled(vec![loc.clone()])).unwrap();
+        s.outbox.send(Msg::Done { reload: vec![loc.clone()], result: Ok("Created top".into()) }).unwrap();
+    });
+    for _ in 0..12 {
+        step(&mut rt, &mut now);
+    }
+    assert_eq!(rt.state.panes[0].selected, ["id-top".to_string()].into());
+    assert_eq!(rt.state.panes[0].cursor.as_deref(), Some("id-top"));
+    let vp = rt.presented("viewport-0").expect("viewport-0").0;
+    let top_row = rt.presented("viewport-0/table/rows/r:id-top").expect("000_top row").0;
+    assert!(inside_rect(top_row, vp, ui::HEADER_H), "Drive 000_top {top_row:?} outside viewport {vp:?}");
+
+    // Split-poll case: RevealOnDone arrives before Done; status must not say "no longer in".
+    rt.update(|s, _| {
+        s.outbox.send(Msg::RevealOnDone(PendingReveal { pane: 0, loc: loc.clone(), id: "id-late".into(), name: "zzz_late".into() })).unwrap();
+    });
+    step(&mut rt, &mut now);
+    assert!(rt.state.panes[0].reveal.is_none());
+    assert_eq!(rt.state.pending_reveals.len(), 1);
+    assert!(!rt.state.status.contains("zzz_late"));
+    rt.update(|s, _| {
+        s.outbox.send(Msg::Placed(Box::new(actions::Placed { left: None, arrived: Some((loc.clone(), dir_entry("id-late", "zzz_late"))) }))).unwrap();
+        s.outbox.send(Msg::Settled(vec![loc.clone()])).unwrap();
+        s.outbox.send(Msg::Done { reload: vec![loc.clone()], result: Ok("Created late".into()) }).unwrap();
+    });
+    for _ in 0..8 {
+        step(&mut rt, &mut now);
+    }
+    assert_eq!(rt.state.panes[0].selected, ["id-late".to_string()].into());
+    assert_eq!(rt.state.panes[0].cursor.as_deref(), Some("id-late"));
+
+    // Navigated-away case: Done for old folder must not touch selection in new folder.
+    rt.update(|s, _| {
+        s.panes[0].go(other_loc.clone());
+        s.panes[0].set_entries(Ok(vec![dir_entry("stay", "Stay")]));
+        s.panes[0].selected = ["stay".to_string()].into();
+        s.panes[0].cursor = Some("stay".into());
+        s.outbox.send(Msg::RevealOnDone(PendingReveal { pane: 0, loc: loc.clone(), id: "id-other".into(), name: "Other".into() })).unwrap();
+        s.outbox.send(Msg::Done { reload: vec![loc.clone()], result: Ok("Created old".into()) }).unwrap();
+    });
+    step(&mut rt, &mut now);
+    assert!(rt.state.panes[0].reveal.is_none());
+    assert!(rt.state.pending_reveals.is_empty());
+    assert_eq!(rt.state.panes[0].selected, ["stay".to_string()].into());
+    assert_eq!(rt.state.panes[0].cursor.as_deref(), Some("stay"));
+}
+
+#[test]
+fn server_and_encrypted_new_folder_arm_reveal_and_select_after_reload() {
+    let nas = openexplorer_remote::Server {
+        id: "srv-auto-sel".into(),
+        name: "NAS".into(),
+        protocol: openexplorer_remote::Protocol::Sftp,
+        brand: None,
+        host: "127.0.0.1".into(),
+        port: 1,
+        user: "u".into(),
+        root: "/srv".into(),
+        key: None,
+        host_key: None,
+        cert: None,
+        connections: 2,
+        implicit: false,
+        base_id: String::new(),
+        base_path: Vec::new(),
+        base: None,
+    };
+    let loc = Location::Server { server: Box::new(nas.clone()), path: Vec::new(), find: None };
+    let mut s = init();
+    s.cache = cache::Cache::memory_only();
+    s.settings.pane_layout = settings::PaneLayout::One;
+    s.servers.list = vec![nas.clone()];
+    s.panes[0].go(loc.clone());
+    s.panes[0].set_entries(Ok((0..100).map(|i| dir_entry(&format!("{i:03}_dir"), &format!("{i:03}_dir"))).collect()));
+
+    let mut rt = rune::Runtime::new(s, ui::view, (900.0, 520.0), rune::Env::new(false, 1.0));
+    let mut now = 0.0;
+    let step = |rt: &mut rune::Runtime<State>, now: &mut f64| {
+        *now += 1.0 / 60.0;
+        let at = *now;
+        rt.update_if(|s, tx| poll(s, at, tx));
+        rt.frame(1.0 / 60.0);
+    };
+    for _ in 0..6 {
+        step(&mut rt, &mut now);
+    }
+
+    rt.update(|s, _| {
+        s.outbox.send(Msg::RevealOnDone(PendingReveal { pane: 0, loc: loc.clone(), id: "zzz_srv".into(), name: "zzz_srv".into() })).unwrap();
+        s.outbox.send(Msg::Done { reload: vec![loc.clone()], result: Ok("Created".into()) }).unwrap();
+    });
+    step(&mut rt, &mut now);
+    assert_eq!(rt.state.panes[0].reveal, Some(("zzz_srv".into(), "zzz_srv".into())));
+    assert!(!rt.state.panes[0].pending_scroll_restore);
+
+    let req = rt.state.live[0].load(Ordering::Relaxed);
+    let mut entries: Vec<Entry> = (0..100).map(|i| dir_entry(&format!("{i:03}_dir"), &format!("{i:03}_dir"))).collect();
+    entries.push(dir_entry("zzz_srv", "zzz_srv"));
+    rt.update(|s, _| {
+        s.outbox.send(Msg::Listed { pane: 0, request: req, part: Part::WHOLE, result: Ok(entries), at: None }).unwrap();
+    });
+    for _ in 0..12 {
+        step(&mut rt, &mut now);
+    }
+    assert_eq!(rt.state.panes[0].selected, ["zzz_srv".to_string()].into());
+    assert_eq!(rt.state.panes[0].cursor.as_deref(), Some("zzz_srv"));
+    assert_eq!(rt.state.panes[0].anchor.as_deref(), Some("zzz_srv"));
+    let vp = rt.presented("viewport-0").expect("viewport-0").0;
+    let row = rt.presented("viewport-0/table/rows/r:zzz_srv").expect("zzz_srv row").0;
+    assert!(inside_rect(row, vp, ui::HEADER_H), "Server zzz_srv {row:?} outside viewport {vp:?}");
+
+    // Encrypted folder creation arms pending_reveals and promotes it in Msg::Done.
+    let mut s = init();
+    s.cache = cache::Cache::memory_only();
+    let dir_path = std::env::temp_dir().join(format!("oe-auto-sel-crypt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir_path);
+    std::fs::create_dir_all(&dir_path).unwrap();
+    s.servers.store = openexplorer_remote::Store::at(dir_path.join("servers.json"));
+    s.servers.store.save(nas.clone(), None).unwrap();
+    s.servers.list = vec![nas.clone()];
+    s.panes[0].go(loc.clone());
+    let crypt = encrypted::folder_on(&nas, vec!["Cofre".into()], "Cofre".into());
+    encrypted::arrived(
+        &mut s,
+        encrypted::Answer::Made {
+            pane: 0,
+            folder: Box::new(crypt),
+            secret: "pw".into(),
+            remember: false,
+            reload: vec![loc.clone()],
+            said: "Created crypt".into(),
+        },
+    );
+    assert_eq!(s.pending_reveals.len(), 1);
+    poll(&mut s, 0.1, &mut Tx::default());
+    assert_eq!(s.panes[0].reveal, Some(("Cofre".into(), "Cofre".into())));
+    let _ = std::fs::remove_dir_all(&dir_path);
+}
+
+#[test]
+fn hidden_dot_folder_skips_reveal_when_hidden_off() {
+    let root = std::env::temp_dir().join(format!("oe-auto-sel-hidden-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let mut s = init();
+    s.cache = cache::Cache::memory_only();
+    s.settings.show_hidden = false;
+    let loc = Location::Local(root.clone());
+    s.panes[0].go(loc.clone());
+    s.panes[0].load_now(&s.mock, false);
+
+    s.name_edit = rune::TextEdit::new(".hidden_dir");
+    s.dialog = Some(actions::Dialog::NewFolder { pane: 0, loc: loc.clone(), error: None });
+    actions::submit_name(&mut s);
+
+    let mut tx = Tx::default();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        poll(&mut s, 0.1, &mut tx);
+        if root.join(".hidden_dir").is_dir() && s.pending_reveals.is_empty() && !s.status.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(root.join(".hidden_dir").is_dir());
+    assert!(s.panes[0].reveal.is_none());
+    let expected = tr!("common.folder_name_created", name = ".hidden_dir");
+    assert_eq!(s.status, expected);
+    assert_ne!(s.status, tr!("main.name_is_no_longer_in", name = ".hidden_dir"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}

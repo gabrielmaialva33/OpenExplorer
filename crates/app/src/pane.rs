@@ -821,7 +821,7 @@ pub(crate) fn placed(s: &mut State, what: actions::Placed, tx: &mut Tx) {
     let mut folders = Vec::new();
     // The panes where what left was selected, or had the keyboard: a renamed server item
     // arrives under another id in the same pane, and keeps both.
-    let mut held: Vec<(usize, bool, bool)> = Vec::new();
+    let mut held: Vec<(usize, bool, bool, bool)> = Vec::new();
     let left_info = what.left.as_ref().map(|(l, id)| (l.clone(), id.clone()));
     let arrived_info = what.arrived.as_ref().map(|(l, e)| (l.clone(), e.clone()));
     let left_at = what.left.as_ref().map(|(loc, _)| places_showing(s, loc));
@@ -845,7 +845,12 @@ pub(crate) fn placed(s: &mut State, what: actions::Placed, tx: &mut Tx) {
         let mut was_dir = false;
         for &p in &at {
             let pane = &mut s.panes[p];
-            held.push((p, pane.selected.contains(&id), pane.cursor.as_deref() == Some(id.as_str())));
+            held.push((
+                p,
+                pane.selected.contains(&id),
+                pane.cursor.as_deref() == Some(id.as_str()),
+                pane.anchor.as_deref() == Some(id.as_str()),
+            ));
             was_dir |= pane.entry(&id).is_some_and(|e| e.is_dir);
             pane.entries.retain(|e| e.id != id);
             pane.version += 1;
@@ -864,12 +869,15 @@ pub(crate) fn placed(s: &mut State, what: actions::Placed, tx: &mut Tx) {
             let pane = &mut s.panes[p];
             pane.entries.retain(|e| e.id != entry.id);
             pane.append_entries(vec![entry.clone()]);
-            if let Some(&(_, selected, cursor)) = held.iter().find(|h| h.0 == p) {
+            if let Some(&(_, selected, cursor, anchor)) = held.iter().find(|h| h.0 == p) {
                 if selected {
                     pane.selected.insert(entry.id.clone());
                 }
                 if cursor {
                     pane.cursor = Some(entry.id.clone());
+                }
+                if anchor {
+                    pane.anchor = Some(entry.id.clone());
                 }
             }
             if pane.shown_mode() == model::ViewMode::Details {
