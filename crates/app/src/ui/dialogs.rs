@@ -201,7 +201,8 @@ pub(crate) fn dialog(s: &State, k: &Kit, window: Option<[f32; 2]>, backdrop: boo
             let go = danger_button(k, "confirm", t!("ui.remove_account"), actions::confirm_remove_account).default_button();
             small_dialog(k, "remove-account", &title, &note, &icons::TAB_ACCOUNTS, k.c.icon_muted, Vec::new(), el(), vec![cancel, go], 400.0, close, layer);
         }
-        Dialog::NewFolder { error, loc, .. } | Dialog::NewFile { error, loc, .. } | Dialog::Rename { error, loc, .. } => {
+        Dialog::NewFolder { error, loc, pane, .. } | Dialog::NewFile { error, loc, pane, .. } | Dialog::Rename { error, loc, pane, .. } => {
+            let target_pane = *pane;
             let is_rename = matches!(d, Dialog::Rename { .. });
             let is_new_file = matches!(d, Dialog::NewFile { .. });
             let display_error = match d {
@@ -232,7 +233,12 @@ pub(crate) fn dialog(s: &State, k: &Kit, window: Option<[f32; 2]>, backdrop: boo
                     }
                     &mut s.name_edit
                 })
-                .on_submit(|s: &mut State, _: &mut Tx| actions::submit_name(s))
+                .on_submit(move |s: &mut State, tx: &mut Tx| {
+                    actions::submit_name(s);
+                    if s.dialog.is_none() {
+                        tx.focus(crate::pane_key(target_pane), false);
+                    }
+                })
                 .autofocus();
             let input = row()
                 .key("name")
@@ -253,7 +259,17 @@ pub(crate) fn dialog(s: &State, k: &Kit, window: Option<[f32; 2]>, backdrop: boo
             let note = if is_new_file { t!("actions.new_file_hint") } else { "" };
             let glyph = if is_rename { &icons::M_RENAME } else if is_new_file { &icons::M_FILE_PLUS } else { &icons::M_NEW_FOLDER };
             let cancel = Button::new(t!("common.cancel")).variant(ButtonVariant::Neutral).on_press(close).build(k).cursor(Cursor::Pointer);
-            let act = Button::new(act_label).variant(ButtonVariant::Submit).on_press(actions::submit_name).build(k).default_button().cursor(Cursor::Pointer);
+            let act = Button::new(act_label)
+                .variant(ButtonVariant::Submit)
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    actions::submit_name(s);
+                    if s.dialog.is_none() {
+                        tx.focus(crate::pane_key(target_pane), false);
+                    }
+                })
+                .build(k)
+                .default_button()
+                .cursor(Cursor::Pointer);
             small_dialog(k, "name", modal_title, note, glyph, k.c.text_accent, extra, el(), vec![cancel, act], 400.0, close, layer);
         }
         Dialog::NewEncrypted(c) => crate::encrypted::create_dialog(k, c, layer),
@@ -684,11 +700,23 @@ pub(super) fn rename_field(s: &State, look: RenameLook) -> El {
         .color(look.ink)
         .caret(look.ink, look.selection)
         .on_edit(|s: &mut State| &mut s.name_edit)
-        .on_submit(|s: &mut State, _: &mut Tx| actions::commit_rename(s))
+        .on_submit(|s: &mut State, tx: &mut Tx| {
+            let pane = s.renaming.as_ref().map(|(p, _)| *p);
+            actions::commit_rename(s);
+            if s.renaming.is_none()
+                && let Some(p) = pane
+            {
+                tx.focus(crate::pane_key(p), false);
+            }
+        })
         // A field's own key hook runs before Esc dismisses the modal around it.
-        .on_input_key(|s: &mut State, ev: &KeyEvent, _: &mut Tx| {
+        .on_input_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
             if ev.key == rune::Key::Escape {
+                let pane = s.renaming.as_ref().map(|(p, _)| *p);
                 actions::cancel_rename(s);
+                if let Some(p) = pane {
+                    tx.focus(crate::pane_key(p), false);
+                }
                 true
             } else {
                 false

@@ -570,6 +570,15 @@ impl Pane {
         self.entries.iter().find(|e| e.id == id)
     }
 
+    /// Marks `(id, name)` to be selected and scrolled into view once listed, cancelling any
+    /// pending old-position scroll restore on this pane.
+    pub fn set_reveal(&mut self, reveal: Option<(String, String)>) {
+        self.reveal = reveal;
+        if self.reveal.is_some() {
+            self.pending_scroll_restore = false;
+        }
+    }
+
     /// Moves to `loc`, forgetting the selection.
     pub fn go(&mut self, loc: Location) {
         self.loc = loc;

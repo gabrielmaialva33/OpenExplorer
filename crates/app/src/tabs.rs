@@ -364,7 +364,7 @@ fn pane_for_tab_mut(s: &mut State, pane: usize, tab_id: u64) -> Option<&mut Pane
 pub fn store_anchors_for_tab(s: &mut State, pane: usize, tab_id: u64, anchors: Vec<rune::ScrollAnchor>) {
     let Some(target) = pane_for_tab_mut(s, pane, tab_id) else { return };
     target.scroll_anchors = anchors;
-    if !target.scroll_anchors.is_empty() {
+    if !target.scroll_anchors.is_empty() && target.reveal.is_none() {
         target.pending_scroll_restore = true;
     }
 }
@@ -376,7 +376,9 @@ pub fn store_fallback_xy_for_tab(s: &mut State, pane: usize, tab_id: u64, xy: [f
     let x = if xy[0].is_finite() { xy[0].max(0.0) } else { 0.0 };
     let y = if xy[1].is_finite() { xy[1].max(0.0) } else { 0.0 };
     target.scroll_fallback_xy = [x, y];
-    target.pending_scroll_restore = true;
+    if target.reveal.is_none() {
+        target.pending_scroll_restore = true;
+    }
 }
 
 /// Stashes the currently active `s.panes[p]` back into its `TabSlot`, returning its tab `id`.

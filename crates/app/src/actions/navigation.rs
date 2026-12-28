@@ -202,7 +202,7 @@ pub fn open_found_folder(s: &mut State, p: usize, e: &Entry) {
 /// listed.
 pub fn arrive(s: &mut State, p: usize, to: Reached) {
     crate::navigate(s, p, to.loc);
-    s.panes[p].reveal = to.reveal;
+    s.panes[p].set_reveal(to.reveal);
 }
 
 /// Looks for where pane `p` goes with `email`'s Drive in the background; the pane goes there

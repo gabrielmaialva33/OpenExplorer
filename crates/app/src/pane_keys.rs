@@ -815,8 +815,25 @@ pub(crate) fn reveal(s: &State, p: usize, i: usize, id: &str, tx: &mut Tx) {
     let flow = s.views[p].flow.get();
     if flow.rows {
         tx.scroll_into_view_in(pane_key(p), flow.reveal_key(i, row_key(id)));
-    } else if let (_, Some([x, y])) = lasso::menu_point(&s.views[p], Some(i)) {
-        tx.scroll_to_instant(ui::list_key(p), x, y);
+    } else {
+        let view = &s.views[p];
+        let w = view.rect[2];
+        if w > 0.0 {
+            let scroll = view.scroll.get();
+            let [left, _] = flow.at(i);
+            let item_w = flow.item[0];
+            let left_edge = (left - flow.origin[0]).max(0.0);
+            let to_x = if left < scroll.x {
+                left_edge
+            } else if left + item_w + flow.origin[0] > scroll.x + w {
+                (left + item_w + flow.origin[0] - w).min(left_edge).max(0.0)
+            } else {
+                scroll.x
+            };
+            if (to_x - scroll.x).abs() > 0.5 {
+                tx.scroll_to_instant(ui::list_key(p), to_x, 0.0);
+            }
+        }
     }
 }
 
