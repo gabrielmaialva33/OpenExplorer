@@ -277,6 +277,9 @@ pub fn parse_list_objects_v2(xml: &str) -> Result<ListPage> {
     if !saw_root {
         return Err(t!("s3.unexpected_answer").into());
     }
+    if page.is_truncated && page.next_continuation_token.is_none() {
+        return Err(t!("s3.unexpected_answer").into());
+    }
 
     // Decode Key and CommonPrefixes only when `<EncodingType>url</EncodingType>` was specified
     // (safe even if `<EncodingType>` appeared after `<Contents>` in an unusual response).
@@ -480,5 +483,17 @@ mod tests {
         );
         assert!(parse_list_objects_v2("<ListBucketResult/>").unwrap().contents.is_empty());
         assert!(parse_list_buckets("<ListAllMyBucketsResult/>").unwrap().is_empty());
+    }
+
+    #[test]
+    fn list_objects_v2_rejects_truncated_page_without_continuation_token() {
+        let missing = "<ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>a</Key></Contents></ListBucketResult>";
+        let empty = "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken></NextContinuationToken><Contents><Key>a</Key></Contents></ListBucketResult>";
+        let valid = "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>tok2</NextContinuationToken><Contents><Key>a</Key></Contents></ListBucketResult>";
+        assert!(parse_list_objects_v2(missing).is_err());
+        assert!(parse_list_objects_v2(empty).is_err());
+        let page = parse_list_objects_v2(valid).unwrap();
+        assert!(page.is_truncated);
+        assert_eq!(page.next_continuation_token.as_deref(), Some("tok2"));
     }
 }
