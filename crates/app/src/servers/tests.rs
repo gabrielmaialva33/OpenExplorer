@@ -369,6 +369,31 @@ fn server(protocol: Protocol, host: &str, root: &str) -> Server {
     Server { id: format!("{host}{root}"), name: host.into(), protocol, brand: None, host: host.into(), port: protocol.default_port(), user: "ana".into(), root: root.into(), key: None, host_key: None, cert: None, connections: 4, implicit: false, base_id: String::new(), base_path: Vec::new(), base: None }
 }
 
+/// A server edited into one of another kind, by an address pasted over the old one, is in one
+/// list only: in both, it would come back after being removed.
+#[test]
+fn a_server_edited_into_a_shared_folder_changes_lists() {
+    let dir = std::env::temp_dir().join(format!("oe-servers-kind-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let nas = server(Protocol::Sftp, "nas", "/");
+    let shared = Server { protocol: Protocol::Smb, port: 445, root: "/Fotos".into(), ..nas.clone() };
+    let mut s = crate::init();
+    s.cache = crate::cache::Cache::memory_only();
+    s.servers.store = Store::at(dir.join("servers.json"));
+    s.servers.store.save(nas.clone(), None).unwrap();
+    s.servers.list = vec![nas.clone()];
+    for (from, to) in [(&nas, &shared), (&shared, &nas)] {
+        let mut f = Form::of(from);
+        f.checking = Some(7);
+        s.account_form = Some(Box::new(f));
+        checked(&mut s, 7, Ok(to.clone()), None);
+        assert_eq!(s.servers.store_of(to).servers(), std::slice::from_ref(to));
+        assert!(s.servers.store_of(from).servers().is_empty());
+        assert_eq!(s.servers.list, std::slice::from_ref(to));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An encrypted folder is saved to and removed from `crypt.json` alone, `servers.json` left
 /// as it was. It's listed with the server it's kept on, takes that server's edits, and goes
 /// with it, password and all.

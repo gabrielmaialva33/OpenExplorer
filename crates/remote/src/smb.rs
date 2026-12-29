@@ -220,12 +220,23 @@ impl Smb {
             return Ok(true);
         }
         // This is the folder itself if the server says every other one is a link.
-        for other in same.iter().filter(|o| *o != path) {
+        let own = same.iter().find(|o| *o == path).or_else(|| same.iter().find(|o| o.to_lowercase() == path.to_lowercase()));
+        for other in same.iter().filter(|o| Some(*o) != own) {
             if self.told_link(other)? == Some(false) {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// What the folder `path`, listed in `parent`, holds, or `None` when it is or may be a link.
+    fn unless_away(&mut self, path: &str, parent: &Folder) -> Result<Option<Folder>> {
+        match self.folder(path) {
+            Ok(inside) => Ok((!self.leads_away(path, parent, &inside)?).then_some(inside)),
+            // What it pointed to is gone, maybe just now, with the rest of the folder being deleted.
+            Err(_) if self.told_link(path)? == Some(true) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// What the folder `path` holds, or `None` when it is or may be a link.
@@ -234,8 +245,7 @@ impl Smb {
             return Ok(None);
         }
         let parent = self.folder(split(path).0)?;
-        let inside = self.folder(path)?;
-        Ok((!self.leads_away(path, &parent, &inside)?).then_some(inside))
+        self.unless_away(path, &parent)
     }
 
     /// Removes the link at `path`, leaving what it points to.
@@ -255,8 +265,10 @@ impl Smb {
             if e.is_link() {
                 self.remove_link(&at)?;
             } else if e.is_directory {
-                let inside = self.folder(&at)?;
-                if self.leads_away(&at, &folder, &inside)? { self.remove_link(&at)? } else { self.remove_tree(&at, inside)? }
+                match self.unless_away(&at, &folder)? {
+                    Some(inside) => self.remove_tree(&at, inside)?,
+                    None => self.remove_link(&at)?,
+                }
             } else {
                 let Smb { rt, client, tree, .. } = self;
                 rt.block_on(client.delete_file(tree, &at)).map_err(said)?;
@@ -286,12 +298,9 @@ impl Conn for Smb {
             Some((_, parent)) => parent,
             None => self.folder(above)?.folders(),
         };
-        let inside = self.folder(&path)?;
-        let link = self.leads_away(&path, &parent, &inside)?;
+        let inside = self.unless_away(&path, &parent)?;
         self.way.push((above.to_string(), parent));
-        if link {
-            return Ok(None);
-        }
+        let Some(inside) = inside else { return Ok(None) };
         let items = inside.shown();
         self.way.push((path, inside.folders()));
         Ok(Some(items))
@@ -304,7 +313,8 @@ impl Conn for Smb {
         match rt.block_on(client.stat(tree, &path)) {
             // A link shows as what it points to, which the server only says in a listing.
             Ok(i) if i.is_link() => {
-                let found = self.folder(split(&path).0)?.items.into_iter().find(|e| e.name == name);
+                let items = self.folder(split(&path).0)?.items;
+                let found = items.iter().find(|e| e.name == name).or_else(|| items.iter().find(|e| e.name.to_lowercase() == name.to_lowercase()));
                 Ok(found.map(|e| item(name, e.is_directory, e.size, e.modified, false)))
             }
             Ok(i) => Ok(Some(item(name, i.is_directory, i.size, i.modified, false))),

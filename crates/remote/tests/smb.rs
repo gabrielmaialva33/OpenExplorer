@@ -221,6 +221,13 @@ fn links_are_never_gone_through() {
         }
         let _ = std::fs::remove_dir_all(s.files.join("album"));
     }
+    // A link to a folder deleted before it.
+    std::fs::create_dir(s.files.join("album")).unwrap();
+    symlink("fotos", s.files.join("album/ao lado")).unwrap();
+    make(&[]);
+    let gone = c.remove(&s.at("album"), true);
+    assert!(gone.is_ok() || std::env::var_os("OE_SMB").is_some(), "{gone:?}");
+    let _ = std::fs::remove_dir_all(s.files.join("album"));
     // The link itself, picked in the pane.
     for (to, at) in [("../originais", "album/atalho"), ("fotos", "album/ao lado")] {
         make(&[(to, at)]);
@@ -237,6 +244,73 @@ fn links_are_never_gone_through() {
     std::fs::remove_dir_all(s.files.join("album")).unwrap();
     make(&[]);
     assert!(!c.is_link(&s.at("album/fotos")).unwrap() && !c.is_link(&s.at("album")).unwrap());
+}
+
+/// The names a server ignores the case of are asked for as they were typed.
+#[test]
+#[ignore = "needs Samba"]
+fn a_link_is_found_whatever_its_case() {
+    let s = serve();
+    std::fs::create_dir_all(s.files.join("album/fotos")).unwrap();
+    std::fs::write(s.files.join("album/fotos/c.jpg"), b"foto").unwrap();
+    std::fs::write(s.files.join("fora.txt"), b"fora").unwrap();
+    symlink("../fora.txt", s.files.join("album/atalho.txt")).unwrap();
+    symlink("fotos", s.files.join("album/ao lado")).unwrap();
+    let mut c = s.connect();
+    assert!(c.stat(&s.at("album/ATALHO.TXT")).unwrap().is_some_and(|i| !i.is_dir && i.size == Some(4)));
+    let is_link = c.is_link(&s.at("album/fotos")).unwrap();
+    assert_eq!(c.is_link(&s.at("album/FOTOS")).unwrap(), is_link);
+    assert!(c.is_link(&s.at("album/AO LADO")).unwrap());
+    if s.smbd.is_some() {
+        assert!(!is_link);
+        c.remove(&s.at("album/FOTOS"), true).unwrap();
+        assert!(!s.files.join("album/fotos").exists() && s.files.join("album/ao lado").is_symlink());
+    }
+}
+
+/// Deleting an encrypted folder leaves what a link in it points to.
+#[test]
+#[ignore = "needs Samba"]
+fn an_encrypted_folder_with_a_link_in_it() {
+    let s = serve();
+    let cofre = Server { id: "cofre".into(), protocol: Protocol::Crypt, base_id: "smb".into(), base: Some(Box::new(s.server.clone())), ..s.server.clone() };
+    openexplorer_remote::store::hold("smb", &s.secret);
+    let mut c = connect(&cofre, Some("senha")).unwrap();
+    // Each stored name, by what it stands for: the ones the server has once made here.
+    let mut stored = |name: &str| {
+        let seen = |at: &std::path::Path| std::fs::read_dir(at).unwrap().map(|e| e.unwrap().file_name()).collect::<std::collections::HashSet<_>>();
+        let before = seen(&s.files);
+        c.mkdir(&format!("/{name}")).unwrap();
+        let new = seen(&s.files).difference(&before).next().unwrap().clone();
+        std::fs::remove_dir(s.files.join(&new)).unwrap();
+        new
+    };
+    let (fora, album, atalho, foto) = (stored("fora"), stored("album"), stored("atalho"), stored("foto"));
+    let make = |strange: bool| {
+        std::fs::create_dir_all(s.files.join(&fora)).unwrap();
+        std::fs::create_dir_all(s.files.join(&album)).unwrap();
+        // An empty file, as rclone stores it.
+        std::fs::write(s.files.join(&fora).join(&foto), [&b"RCLONE\0\0"[..], &[7; 24]].concat()).unwrap();
+        if strange {
+            std::fs::write(s.files.join(&fora).join("estranho.txt"), b"x").unwrap();
+        }
+        symlink(std::path::Path::new("..").join(&fora), s.files.join(&album).join(&atalho)).unwrap();
+    };
+    for strange in [false, true] {
+        make(strange);
+        for at in ["/album/atalho", "/album"] {
+            let gone = c.remove(at, true);
+            assert!(s.files.join(&fora).join(&foto).is_file(), "{at} {strange}: {gone:?}");
+            assert!(gone.is_ok() || std::env::var_os("OE_SMB").is_some(), "{at} {strange}: {gone:?}");
+        }
+        let _ = std::fs::remove_dir_all(s.files.join(&album));
+        make(strange);
+        let gone = c.remove("/album", true);
+        assert!(s.files.join(&fora).join(&foto).is_file(), "{strange}: {gone:?}");
+        assert!(gone.is_ok() || std::env::var_os("OE_SMB").is_some(), "{strange}: {gone:?}");
+        let _ = std::fs::remove_dir_all(s.files.join(&album));
+        std::fs::remove_dir_all(s.files.join(&fora)).unwrap();
+    }
 }
 
 /// A walk tells a link to a folder from a folder, though Samba lists them alike.

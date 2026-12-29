@@ -416,7 +416,8 @@ impl Crypt {
     /// Whether this password reads everything in the stored folder `stored` and its folders,
     /// other programs' files aside (see [`others_file`]). Only lists, one listing per folder.
     fn all_ours(&mut self, stored: &str) -> Result<bool> {
-        for i in self.inner.list(stored)? {
+        let Some(items) = self.inner.list_unless_link(stored)? else { return Ok(true) };
+        for i in items {
             if others_file(&i) {
                 continue;
             }
@@ -440,8 +441,11 @@ impl Crypt {
     /// read (another password's, a plain file) stays, and so does the folder holding it. `false`
     /// when something stayed.
     fn clear(&mut self, stored: &str) -> Result<bool> {
+        let Some(items) = self.inner.list_unless_link(stored)? else {
+            return self.inner.remove(stored, true).map(|()| true);
+        };
         let mut whole = true;
-        for i in self.inner.list(stored)? {
+        for i in items {
             let at = crate::join(stored, std::slice::from_ref(&i.name));
             if others_file(&i) {
                 self.inner.remove_file(&at)?;

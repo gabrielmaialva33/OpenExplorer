@@ -92,6 +92,11 @@ impl Store {
     /// Forgets a server and its password.
     pub fn remove(&self, id: &str) -> Result<()> {
         forget_secret(id);
+        self.take_out(id)
+    }
+
+    /// Takes a server out of this list, its password kept: it's in another list now.
+    pub fn take_out(&self, id: &str) -> Result<()> {
         let mut list = self.servers();
         list.retain(|s| s.id != id);
         self.write(&list)

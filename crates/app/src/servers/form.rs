@@ -1507,7 +1507,11 @@ pub fn checked(s: &mut State, attempt: u64, result: Result<Server, Refusal>, sec
         s.notify_account();
         return;
     }
-    if let Err(e) = s.servers.store_of(&server).save(server.clone(), secret.as_deref()) {
+    let store = s.servers.store_of(&server);
+    // An address pasted over the old one may be of a kind kept in another list.
+    let left = s.servers.list.iter().find(|sv| sv.id == server.id).map(|old| s.servers.store_of(old)).filter(|old| old.file != store.file);
+    let saved = store.save(server.clone(), secret.as_deref()).and_then(|()| left.map_or(Ok(()), |old| old.take_out(&server.id)));
+    if let Err(e) = saved {
         form.error = Some(e);
         s.notify_account();
         return;
