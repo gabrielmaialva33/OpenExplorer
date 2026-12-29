@@ -129,6 +129,8 @@ impl Ends<'_> {
 }
 
 /// Downloads on `a` while uploading on `b`, through a pipe of a few chunks.
+/// Only the upload side waits on pause: the bounded pipe backpressures `a.download` naturally,
+/// and if the upload cancels or errors, `drop(out)` ends `reading` cleanly without hanging.
 fn stream(a: &mut dyn Conn, from: &str, b: &mut dyn Conn, to: &str, len: u64, p: &Progress) -> Result<(), String> {
     let (mut pipe, mut out) = pipe(8);
     std::thread::scope(|scope| {
@@ -142,7 +144,7 @@ fn stream(a: &mut dyn Conn, from: &str, b: &mut dyn Conn, to: &str, len: u64, p:
         let mut last = 0;
         let sent = b.upload(to, &mut out, len, &mut |n| {
             p.reached(&mut last, n);
-            !p.cancelled()
+            p.wait_if_paused()
         });
         // The upload stopping closes the pipe, which stops the download.
         drop(out);
@@ -164,7 +166,7 @@ fn relay(c: &mut dyn Conn, from: &str, to: &str, len: u64, p: &Progress) -> Resu
     let mut last = 0;
     c.download(from, &mut file, &mut |n| {
         p.reached(&mut last, n);
-        !p.cancelled()
+        p.wait_if_paused()
     })
     .map_err(|e| if p.cancelled() { CANCELLED.into() } else { e })?;
     drop(file);
@@ -172,7 +174,7 @@ fn relay(c: &mut dyn Conn, from: &str, to: &str, len: u64, p: &Progress) -> Resu
     let mut last = 0;
     c.upload(to, &mut file, len, &mut |n| {
         p.reached(&mut last, n);
-        !p.cancelled()
+        p.wait_if_paused()
     })
     .map_err(|e| if p.cancelled() { CANCELLED.into() } else { e })
 }
@@ -180,6 +182,28 @@ fn relay(c: &mut dyn Conn, from: &str, to: &str, len: u64, p: &Progress) -> Resu
 fn child_place(place: &str, name: &str) -> String {
     let s = shown(name);
     if place.is_empty() { s } else { format!("{place}{}{s}", crate::model::SHOWN_SEP) }
+}
+
+/// Retries a single-file relay step if it fails across a pause, rewinding any bytes added during
+/// the aborted attempt using the same `pause_epoch` snapshot so progress never double-counts.
+fn retry_file(p: &Progress, mut f: impl FnMut() -> Result<(), String>) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    let before = p.bytes.load(Ordering::Relaxed);
+    loop {
+        if !p.wait_if_paused() {
+            return Err(CANCELLED.into());
+        }
+        let epoch = p.pause_epoch();
+        match f() {
+            Ok(()) => return Ok(()),
+            Err(_) if p.cancelled() => return Err(CANCELLED.into()),
+            Err(_) if p.is_paused() || p.pause_epoch() != epoch => {
+                let now = p.bytes.load(Ordering::Relaxed);
+                p.sub_bytes(now.saturating_sub(before));
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// A file or a folder and all it holds, from `from` to `to`, `depth` folders down.
@@ -204,7 +228,7 @@ fn copy_tree(
     p: &Progress,
     depth: usize,
 ) -> Result<(), String> {
-    if p.cancelled() {
+    if !p.wait_if_paused() {
         return Err(CANCELLED.into());
     }
     if !is_dir {
@@ -226,6 +250,9 @@ fn copy_tree(
     let listed = ends.src().list(from);
     let filled = listed.and_then(|items| {
         for it in items {
+            if !p.wait_if_paused() {
+                return Err(CANCELLED.into());
+            }
             let key = it.name.to_lowercase();
             let (dst_name, child_merge) = match existing.get(&key) {
                 None => {
@@ -408,35 +435,54 @@ pub fn between_servers(s: &mut State, from: &Location, items: Vec<Entry>, to: &L
                 let mut kept = false;
                 let mut wrote = false;
                 if one {
-                    let mut lease = pool.take(&a, secret_a)?;
-                    let done = copy_tree(&mut Ends::One(&mut *lease), &a, &b, at, &to, e.is_dir, size, merge, &child_src, &child_dst, resolver.as_ref(), &mut kept, &mut wrote, p, 0);
-                    if done.is_err() && !e.is_dir && !merge && !replace {
-                        let _ = lease.remove(&to, false);
-                    }
-                    lease.done();
-                    done
-                } else {
-                    let (mut la, mut lb) = pool.take_two((&a, &secret_a), (&b, &secret_b))?;
-                    // Within one WebDAV server, the server copies by itself (when not merging/replacing).
-                    let done = match same && !cut && !merge && !replace {
-                        true => match la.copy(at, &to) {
-                            Ok(true) => {
-                                p.add_bytes(p.total.load(std::sync::atomic::Ordering::Relaxed));
-                                Ok(())
-                            }
-                            Ok(false) => copy_tree(&mut Ends::Two(&mut *la, &mut *lb), &a, &b, at, &to, e.is_dir, size, merge, &child_src, &child_dst, resolver.as_ref(), &mut kept, &mut wrote, p, 0),
-                            Err(e) => Err(e),
-                        },
-                        false => copy_tree(&mut Ends::Two(&mut *la, &mut *lb), &a, &b, at, &to, e.is_dir, size, merge, &child_src, &child_dst, resolver.as_ref(), &mut kept, &mut wrote, p, 0),
+                    let mut run = || {
+                        kept = false;
+                        wrote = false;
+                        let mut lease = pool.take(&a, secret_a)?;
+                        let done = copy_tree(&mut Ends::One(&mut *lease), &a, &b, at, &to, e.is_dir, size, merge, &child_src, &child_dst, resolver.as_ref(), &mut kept, &mut wrote, p, 0);
+                        if done.is_err() && !e.is_dir && !merge && !replace {
+                            let _ = lease.remove(&to, false);
+                        }
+                        lease.done();
+                        done
                     };
-                    if done.is_err() && !e.is_dir && !merge && !replace {
-                        let _ = lb.remove(&to, false);
-                    }
+                    if e.is_dir { run() } else { retry_file(p, run) }
+                } else {
+                    let mut run = || {
+                        kept = false;
+                        wrote = false;
+                        let (mut la, mut lb) = pool.take_two((&a, &secret_a), (&b, &secret_b))?;
+                        // Within one WebDAV server, the server copies by itself (when not merging/replacing).
+                        let done = match same && !cut && !merge && !replace {
+                            true => match la.copy(at, &to) {
+                                Ok(true) => {
+                                    p.add_bytes(p.total.load(std::sync::atomic::Ordering::Relaxed));
+                                    Ok(())
+                                }
+                                Ok(false) => copy_tree(&mut Ends::Two(&mut *la, &mut *lb), &a, &b, at, &to, e.is_dir, size, merge, &child_src, &child_dst, resolver.as_ref(), &mut kept, &mut wrote, p, 0),
+                                Err(e) => Err(e),
+                            },
+                            false => copy_tree(&mut Ends::Two(&mut *la, &mut *lb), &a, &b, at, &to, e.is_dir, size, merge, &child_src, &child_dst, resolver.as_ref(), &mut kept, &mut wrote, p, 0),
+                        };
+                        if done.is_err() && !e.is_dir && !merge && !replace {
+                            let _ = lb.remove(&to, false);
+                        }
+                        la.done();
+                        lb.done();
+                        done
+                    };
+                    let done = if e.is_dir { run() } else { retry_file(p, run) };
                     // Recortar: the original goes once all of it arrived without skipped items.
-                    let done = done.and_then(|_| if cut && !kept { la.remove(at, e.is_dir) } else { Ok(()) });
-                    la.done();
-                    lb.done();
-                    done
+                    done.and_then(|_| {
+                        if cut && !kept {
+                            let mut la = pool.take(&a, secret_a)?;
+                            let removed = la.remove(at, e.is_dir);
+                            la.done();
+                            removed
+                        } else {
+                            Ok(())
+                        }
+                    })
                 }
             };
             let next = std::sync::atomic::AtomicUsize::new(0);
@@ -560,7 +606,7 @@ pub fn server_to_drive(s: &mut State, from: &Location, items: Vec<Entry>, to: &L
         let Some(_slot) = ticket.acquire_unless(|| batch.all_stopped()) else {
             return batch.summary();
         };
-        with(&pool, &server, |c| {
+        let (existing, mut taken, paths) = with(&pool, &server, |c| {
             // Down and then up: the bar counts the bytes twice.
             for ((p, e), path) in batch.rows().iter().zip(&items).zip(&paths) {
                 p.size(2 * if e.is_dir { measure(c, path, &|| p.cancelled()) } else { e.size.unwrap_or(0) });
@@ -572,50 +618,58 @@ pub fn server_to_drive(s: &mut State, from: &Location, items: Vec<Entry>, to: &L
                 existing.entry(f.name.clone()).or_insert(f);
             }
             // Each item as it is now, whatever Recortar does to the others meanwhile.
-            let paths = pin_all(c, &paths);
-            batch.run(|i, p| {
-                let e = &items[i];
-                let (name, into, replace) = match existing.get(&e.name) {
-                    None => {
-                        let chosen = if taken.contains(&e.name.to_lowercase()) { free_name(&e.name, e.is_dir, &taken) } else { e.name.clone() };
-                        taken.insert(chosen.to_lowercase());
-                        (chosen, None, None)
-                    }
-                    Some(ex) if e.is_dir && ex.is_dir => (ex.name.clone(), Some(ex.id.clone()), None),
-                    Some(ex) => {
-                        let renamed = free_name(&e.name, e.is_dir, &taken);
-                        let src_ref = (!e.is_dir).then(|| crate::compare::CompareRef::Server {
-                            server: Box::new(server.clone()),
-                            path: paths[i].clone(),
-                        });
-                        let dst_ref = (!ex.is_dir).then(|| crate::compare::CompareRef::Drive {
-                            email: dst_email.clone(),
-                            file: ex.clone(),
-                        });
-                        match resolver.resolve_with_refs(FileInfo::entry(e, src_place.clone()), FileInfo::drive(ex, dst_place.clone()), src_ref, dst_ref, renamed, || p.cancelled()) {
-                            Decision::Cancel => return Err(CANCELLED.into()),
-                            Decision::Skip => {
-                                p.skip();
-                                return Ok(());
-                            }
-                            Decision::Replace if !e.is_dir && !ex.is_dir && !ex.mime.starts_with("application/vnd.google-apps.") => {
-                                (ex.name.clone(), None, Some(ex.id.clone()))
-                            }
-                            Decision::KeepBoth | Decision::Replace => {
-                                let free = free_name(&e.name, e.is_dir, &taken);
-                                taken.insert(free.to_lowercase());
-                                (free, None, None)
-                            }
+            Ok((existing, taken, pin_all(c, &paths)))
+        })?;
+        // Lease a pooled connection per row so paused rows never pin one.
+        batch.run(|i, p| {
+            let e = &items[i];
+            let (name, into, replace) = match existing.get(&e.name) {
+                None => {
+                    let chosen = if taken.contains(&e.name.to_lowercase()) { free_name(&e.name, e.is_dir, &taken) } else { e.name.clone() };
+                    taken.insert(chosen.to_lowercase());
+                    (chosen, None, None)
+                }
+                Some(ex) if e.is_dir && ex.is_dir => (ex.name.clone(), Some(ex.id.clone()), None),
+                Some(ex) => {
+                    let renamed = free_name(&e.name, e.is_dir, &taken);
+                    let src_ref = (!e.is_dir).then(|| crate::compare::CompareRef::Server {
+                        server: Box::new(server.clone()),
+                        path: paths[i].clone(),
+                    });
+                    let dst_ref = (!ex.is_dir).then(|| crate::compare::CompareRef::Drive {
+                        email: dst_email.clone(),
+                        file: ex.clone(),
+                    });
+                    match resolver.resolve_with_refs(FileInfo::entry(e, src_place.clone()), FileInfo::drive(ex, dst_place.clone()), src_ref, dst_ref, renamed, || p.cancelled()) {
+                        Decision::Cancel => return Err(CANCELLED.into()),
+                        Decision::Skip => {
+                            p.skip();
+                            return Ok(());
+                        }
+                        Decision::Replace if !e.is_dir && !ex.is_dir && !ex.mime.starts_with("application/vnd.google-apps.") => {
+                            (ex.name.clone(), None, Some(ex.id.clone()))
+                        }
+                        Decision::KeepBoth | Decision::Replace => {
+                            let free = free_name(&e.name, e.is_dir, &taken);
+                            taken.insert(free.to_lowercase());
+                            (free, None, None)
                         }
                     }
-                };
-                let mut kept = false;
-                let mut wrote = false;
-                let next_src = if e.is_dir { child_place(&src_place, &e.name) } else { src_place.clone() };
-                let next_dst = if e.is_dir { child_place(&dst_place, &name) } else { dst_place.clone() };
-                up(c, d, &server, &dst_email, &paths[i], e.is_dir, &parent, &name, into.as_deref(), replace.as_deref(), shared.as_deref(), &next_src, &next_dst, &resolver, &mut kept, &mut wrote, p, 0)?;
-                if cut && !kept { c.remove(&paths[i], e.is_dir) } else { Ok(()) }
-            })
+                }
+            };
+            let mut kept = false;
+            let mut wrote = false;
+            let next_src = if e.is_dir { child_place(&src_place, &e.name) } else { src_place.clone() };
+            let next_dst = if e.is_dir { child_place(&dst_place, &name) } else { dst_place.clone() };
+            let mut run = || {
+                kept = false;
+                wrote = false;
+                with(&pool, &server, |c| {
+                    up(c, d, &server, &dst_email, &paths[i], e.is_dir, &parent, &name, into.as_deref(), replace.as_deref(), shared.as_deref(), &next_src, &next_dst, &resolver, &mut kept, &mut wrote, p, 0)
+                })
+            };
+            if e.is_dir { run() } else { retry_file(p, run) }?;
+            if cut && !kept { with(&pool, &server, |c| c.remove(&paths[i], e.is_dir)) } else { Ok(()) }
         })
     };
     drive_task(s, &email, t!("relay.copy_to_drive"), work, move |result| Msg::Done { reload, result });
@@ -644,7 +698,7 @@ fn up(
     p: &Progress,
     depth: usize,
 ) -> Result<(), String> {
-    if p.cancelled() {
+    if !p.wait_if_paused() {
         return Err(CANCELLED.into());
     }
     if is_dir {
@@ -666,6 +720,9 @@ fn up(
         let mut child_wrote = false;
         let filled = c.list(path).and_then(|items| {
             items.iter().try_for_each(|it| {
+                if !p.wait_if_paused() {
+                    return Err(CANCELLED.into());
+                }
                 let at = child(path, &it.name);
                 if it.is_dir && c.passed_over(&at) {
                     return Ok(());
@@ -725,14 +782,14 @@ fn up(
     let mut last = 0;
     c.download(path, &mut file, &mut |n| {
         p.reached(&mut last, n);
-        !p.cancelled()
+        p.wait_if_paused()
     })
     .map_err(|e| if p.cancelled() { CANCELLED.into() } else { e })?;
     drop(file);
     let mut last = 0;
     let mut sent = |n: u64| {
         p.reached(&mut last, n);
-        !p.cancelled()
+        p.wait_if_paused()
     };
     let uploaded = match replace {
         Some(id) => d.upload_version(id, &tmp.0, &mut sent),
@@ -790,76 +847,88 @@ fn drive_to_server_account(s: &mut State, email: &str, from: &Location, items: V
         let Some(_slot) = ticket.acquire_unless(|| batch.all_stopped()) else {
             return batch.summary();
         };
-        with(&pool, &server, |c| {
+        let existing: HashMap<String, Item> = with(&pool, &server, |c| {
             // Down and then up: the bar counts the bytes twice. A folder's size isn't known.
             for (p, f) in batch.rows().iter().zip(&files) {
                 if let (false, Some(size)) = (f.is_dir, f.size) {
                     p.size(2 * size);
                 }
             }
-            let existing: HashMap<String, Item> = c.list(&dir)?.into_iter().map(|i| (i.name.to_lowercase(), i)).collect();
-            let mut taken: HashSet<String> = existing.keys().cloned().collect();
-            batch.run(|i, p| {
-                let f = &files[i];
-                let is_dir = f.is_dir;
-                if !fetchable(f) {
-                    return Err(tr!("relay.name_is_a_google_item", name = f.name));
+            Ok(c.list(&dir)?.into_iter().map(|i| (i.name.to_lowercase(), i)).collect())
+        })?;
+        let mut taken: HashSet<String> = existing.keys().cloned().collect();
+        // Lease a pooled connection per row so paused rows never pin one.
+        batch.run(|i, p| {
+            let f = &files[i];
+            let is_dir = f.is_dir;
+            if !fetchable(f) {
+                return Err(tr!("relay.name_is_a_google_item", name = f.name));
+            }
+            let local_name = shown(&openexplorer_gdrive::download::local_name(f));
+            let (name, merge, replace) = match existing.get(&local_name.to_lowercase()) {
+                None => {
+                    let chosen = if taken.contains(&local_name.to_lowercase()) { free_name(&local_name, is_dir, &taken) } else { local_name };
+                    taken.insert(chosen.to_lowercase());
+                    (chosen, false, false)
                 }
-                let local_name = shown(&openexplorer_gdrive::download::local_name(f));
-                let (name, merge, replace) = match existing.get(&local_name.to_lowercase()) {
-                    None => {
-                        let chosen = if taken.contains(&local_name.to_lowercase()) { free_name(&local_name, is_dir, &taken) } else { local_name };
-                        taken.insert(chosen.to_lowercase());
-                        (chosen, false, false)
-                    }
-                    Some(ex) if is_dir && ex.is_dir => (ex.name.clone(), true, false),
-                    Some(ex) => {
-                        let renamed = free_name(&local_name, is_dir, &taken);
-                        let src_ref = (!is_dir).then(|| crate::compare::CompareRef::Drive {
-                            email: src_email.clone(),
-                            file: f.clone(),
-                        });
-                        let dst_ref = (!ex.is_dir).then(|| crate::compare::CompareRef::Server {
-                            server: Box::new(server.clone()),
-                            path: child(&dir, &ex.name),
-                        });
-                        match resolver.resolve_with_refs(FileInfo::drive(f, src_place.clone()), FileInfo::remote(ex, dst_place.clone()), src_ref, dst_ref, renamed, || p.cancelled()) {
-                            Decision::Cancel => return Err(CANCELLED.into()),
-                            Decision::Skip => {
-                                p.skip();
-                                return Ok(());
-                            }
-                            Decision::Replace if !is_dir && !ex.is_dir => (ex.name.clone(), false, true),
-                            Decision::KeepBoth | Decision::Replace => {
-                                let free = free_name(&local_name, is_dir, &taken);
-                                taken.insert(free.to_lowercase());
-                                (free, false, false)
-                            }
+                Some(ex) if is_dir && ex.is_dir => (ex.name.clone(), true, false),
+                Some(ex) => {
+                    let renamed = free_name(&local_name, is_dir, &taken);
+                    let src_ref = (!is_dir).then(|| crate::compare::CompareRef::Drive {
+                        email: src_email.clone(),
+                        file: f.clone(),
+                    });
+                    let dst_ref = (!ex.is_dir).then(|| crate::compare::CompareRef::Server {
+                        server: Box::new(server.clone()),
+                        path: child(&dir, &ex.name),
+                    });
+                    match resolver.resolve_with_refs(FileInfo::drive(f, src_place.clone()), FileInfo::remote(ex, dst_place.clone()), src_ref, dst_ref, renamed, || p.cancelled()) {
+                        Decision::Cancel => return Err(CANCELLED.into()),
+                        Decision::Skip => {
+                            p.skip();
+                            return Ok(());
+                        }
+                        Decision::Replace if !is_dir && !ex.is_dir => (ex.name.clone(), false, true),
+                        Decision::KeepBoth | Decision::Replace => {
+                            let free = free_name(&local_name, is_dir, &taken);
+                            taken.insert(free.to_lowercase());
+                            (free, false, false)
                         }
                     }
-                };
-                let target = child(&dir, &name);
-                let next_src = if is_dir { child_place(&src_place, &f.name) } else { src_place.clone() };
-                let next_dst = if is_dir { child_place(&dst_place, &name) } else { dst_place.clone() };
-                // A shortcut's target, or an item found in a search, may sit in another shared drive.
-                let item_shared = f.drive_id.as_deref().or(shared.as_deref());
-                let mut wrote = false;
-                let left_out = match down(c, d, &src_email, &server, f, &target, merge, item_shared, &next_src, &next_dst, &resolver, &mut wrote, p, 0) {
-                    Ok(n) => n,
-                    Err(e) => {
-                        if !is_dir && !merge && !replace {
-                            let _ = c.remove(&target, false);
-                        }
-                        return Err(e);
-                    }
-                };
-                match (cut, left_out) {
-                    (true, 0) => d.trash(&f.id).map(|_| ()),
-                    // Recortar keeps the original when something in it couldn't come or was skipped.
-                    (true, _) => Ok(()),
-                    (false, _) => Ok(()),
                 }
-            })
+            };
+            let target = child(&dir, &name);
+            let next_src = if is_dir { child_place(&src_place, &f.name) } else { src_place.clone() };
+            let next_dst = if is_dir { child_place(&dst_place, &name) } else { dst_place.clone() };
+            // A shortcut's target, or an item found in a search, may sit in another shared drive.
+            let item_shared = f.drive_id.as_deref().or(shared.as_deref());
+            let mut wrote = false;
+            let mut left_out = 0usize;
+            let mut run = || {
+                wrote = false;
+                left_out = 0;
+                with(&pool, &server, |c| {
+                    match down(c, d, &src_email, &server, f, &target, merge, item_shared, &next_src, &next_dst, &resolver, &mut wrote, p, 0) {
+                        Ok(n) => {
+                            left_out = n;
+                            Ok(())
+                        }
+                        Err(e) => {
+                            if !is_dir && !merge && !replace {
+                                let _ = c.remove(&target, false);
+                            }
+                            Err(e)
+                        }
+                    }
+                })
+            };
+            if is_dir { run() } else { retry_file(p, run) }?;
+            match (cut, left_out) {
+                (true, 0) => d.trash(&f.id).map(|_| ()),
+                // Recortar keeps the original when something in it couldn't come or was skipped.
+                (true, _) => Ok(()),
+                (false, _) => Ok(()),
+            }
         })
     };
     drive_task(s, &email, t!("relay.copy_from_drive"), work, move |result| Msg::Done { reload, result });
@@ -890,7 +959,7 @@ fn down(
     p: &Progress,
     depth: usize,
 ) -> Result<usize, String> {
-    if p.cancelled() {
+    if !p.wait_if_paused() {
         return Err(CANCELLED.into());
     }
     if f.is_dir {
@@ -909,6 +978,9 @@ fn down(
         let mut child_wrote = false;
         let filled = drive_list(d, &folder, shared).and_then(|kids| {
             for kid in kids {
+                if !p.wait_if_paused() {
+                    return Err(CANCELLED.into());
+                }
                 if !fetchable(&kid) {
                     left_out += 1;
                     continue;
@@ -973,14 +1045,14 @@ fn down(
     let len = d
         .download(f, &tmp.0, false, &mut |n| {
             p.reached(&mut last, n);
-            !p.cancelled()
+            p.wait_if_paused()
         })
         .map_err(|e| if p.cancelled() { CANCELLED.into() } else { e })?;
     let mut file = std::fs::File::open(&tmp.0).map_err(|e| tr!("relay.couldnt_read_the_temporary_file", error = e))?;
     let mut last = 0;
     c.upload(target, &mut file, len, &mut |n| {
         p.reached(&mut last, n);
-        !p.cancelled()
+        p.wait_if_paused()
     })
     .map(|_| {
         *wrote = true;
@@ -1095,7 +1167,12 @@ pub fn drive_to_drive(s: &mut State, src: &str, from: &Location, items: Vec<Entr
             };
             let mut left_out = 0;
             let mut wrote = false;
-            across(&ends, f, &parent, &name, into.as_deref(), replace.as_deref(), &next_src, &next_dst, &resolver, &mut left_out, &mut wrote, p, 0)?;
+            let mut run = || {
+                left_out = 0;
+                wrote = false;
+                across(&ends, f, &parent, &name, into.as_deref(), replace.as_deref(), &next_src, &next_dst, &resolver, &mut left_out, &mut wrote, p, 0)
+            };
+            if f.is_dir { run() } else { retry_file(p, run) }?;
             if cut && left_out == 0 { a.trash(&f.id).map(|_| ()) } else { Ok(()) }
         })
     };
@@ -1135,7 +1212,7 @@ fn across(
     p: &Progress,
     depth: usize,
 ) -> Result<(), String> {
-    if p.cancelled() {
+    if !p.wait_if_paused() {
         return Err(CANCELLED.into());
     }
     let (a, b) = (ends.a, ends.b);
@@ -1162,6 +1239,9 @@ fn across(
         let mut child_wrote = false;
         let filled = drive_list(a, &source, ends.shared_a).and_then(|kids| {
             kids.iter().try_for_each(|kid| {
+                if !p.wait_if_paused() {
+                    return Err(CANCELLED.into());
+                }
                 if !fetchable(kid) {
                     *left_out += 1;
                     return Ok(());
@@ -1227,13 +1307,13 @@ fn across(
     let mut last = 0;
     a.download(f, &tmp.0, false, &mut |n| {
         p.reached(&mut last, n);
-        !p.cancelled()
+        p.wait_if_paused()
     })
     .map_err(|e| if p.cancelled() { CANCELLED.into() } else { e })?;
     let mut last = 0;
     let mut sent = |n: u64| {
         p.reached(&mut last, n);
-        !p.cancelled()
+        p.wait_if_paused()
     };
     let uploaded = match replace {
         Some(id) => b.upload_version(id, &tmp.0, &mut sent),

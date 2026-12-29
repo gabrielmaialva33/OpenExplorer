@@ -344,14 +344,24 @@ pub fn run(
                                             *m = to.clone();
                                         }
                                     }
-                                    let _slot = ticket.acquire_unless(|| skip(row));
-                                    dispatch_done();
-                                    if skip(row) {
-                                        st.skipped.store(true, Ordering::Relaxed);
-                                    } else {
+                                    let mut dispatched = false;
+                                    let mut mark_dispatched = || {
+                                        if !dispatched {
+                                            dispatched = true;
+                                            dispatch_done();
+                                        }
+                                    };
+                                    loop {
+                                        let slot = ticket.acquire_or_wait(p, || skip(row));
+                                        mark_dispatched();
+                                        if slot.is_none() || skip(row) {
+                                            st.skipped.store(true, Ordering::Relaxed);
+                                            break;
+                                        }
                                         if p.stage() == Stage::Waiting {
                                             p.begin();
                                         }
+                                        let epoch = p.pause_epoch();
                                         let result = fetch(d, &file, &to, segmented, p).map(|n| {
                                             // An export's size is known only now.
                                             if known_size(&file) == 0 && n > 0 {
@@ -360,6 +370,11 @@ pub fn run(
                                         });
                                         match result {
                                             Ok(()) => {}
+                                            Err(_) if p.cancelled() => st.skipped.store(true, Ordering::Relaxed),
+                                            Err(_) if p.is_paused() || p.pause_epoch() != epoch => {
+                                                drop(slot);
+                                                continue;
+                                            }
                                             Err(e) if e == CANCELLED => st.skipped.store(true, Ordering::Relaxed),
                                             Err(e) => {
                                                 if let Ok(mut first) = st.error.lock() {
@@ -367,6 +382,7 @@ pub fn run(
                                                 }
                                             }
                                         }
+                                        break;
                                     }
                                 }
                             }
@@ -378,10 +394,11 @@ pub fn run(
                         continue;
                     }
 
-                    let _slot = ticket.acquire_unless(|| skip(work.row()));
+                    let folder_row = work.row();
+                    let slot = ticket.acquire_or_wait(&rows[folder_row], || skip(folder_row));
                     // Other folders waiting are read with this one, in one listing.
                     let mut group = vec![work];
-                    if _slot.is_some() && matches!(group[0], Work::Folder { .. }) {
+                    if slot.is_some() && matches!(group[0], Work::Folder { .. }) {
                         group.extend(queue.take(MANY - 1, |w| matches!(w, Work::Folder { .. })));
                     }
                     let mut to_read = Vec::new();
@@ -393,9 +410,25 @@ pub fn run(
                             to_read.push((k, *row, id.as_str(), dir.as_path(), src_place.as_str()));
                         }
                     }
+                    let mut read_epochs = vec![0u64; group.len()];
+                    for &(k, row, ..) in &to_read {
+                        read_epochs[k] = rows[row].pause_epoch();
+                    }
                     let mut read: Vec<Option<Result<Vec<Work>, String>>> = (0..group.len()).map(|_| None).collect();
                     for ((k, ..), r) in to_read.iter().zip(read_folders(d, &to_read, &names, resolver, &state, &|r| skip(r))) {
                         read[*k] = Some(r);
+                    }
+                    // Release slot before waiting/retrying any folder that failed across a pause.
+                    drop(slot);
+                    for (k, row, id, dir, src_place) in to_read {
+                        let paused_during = rows[row].is_paused() || rows[row].pause_epoch() != read_epochs[k];
+                        if matches!(&read[k], Some(Err(_))) && paused_during && !skip(row) {
+                            let res = {
+                                let _yield = ticket.pause_yield();
+                                rows[row].run_offline_resilient(|| read_folder(d, row, id, dir, src_place, &names, resolver, &state[row], &|| skip(row)))
+                            };
+                            read[k] = Some(res);
+                        }
                     }
                     for (work, listed) in group.into_iter().zip(read) {
                         let row = work.row();
@@ -605,7 +638,7 @@ fn fetch(d: &Drive, file: &DriveFile, to: &Path, segmented: bool, p: &Progress) 
             p.sub_bytes(reported - done);
         }
         reported = done;
-        !p.cancelled()
+        !p.cancelled() && !p.is_paused()
     })
     .inspect_err(|_| p.sub_bytes(reported))
 }

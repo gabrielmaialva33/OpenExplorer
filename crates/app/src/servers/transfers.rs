@@ -111,6 +111,15 @@ fn transfer<P: Send + Sync + 'static>(
             if !ticket.wait_turn(|| batch.all_stopped()) {
                 return batch.summary();
             }
+            if !batch.all_stopped() && batch.rows().iter().all(|p| p.over() || p.cancelled() || p.is_paused()) {
+                let _yield = ticket.pause_yield();
+                while !batch.all_stopped() && batch.rows().iter().all(|p| p.over() || p.cancelled() || p.is_paused()) {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+            if batch.all_stopped() {
+                return batch.summary();
+            }
             let shared = with(&pool, &server, |c| prepare(c, &batch))?;
             let next = std::sync::atomic::AtomicUsize::new(0);
             let held_count = std::sync::atomic::AtomicUsize::new(0);
@@ -189,7 +198,7 @@ pub(super) fn worker<P>(
     };
     let next_row = |at: &std::sync::atomic::AtomicUsize| {
         held_count.fetch_add(1, Ordering::AcqRel);
-        match batch.next(at) {
+        match batch.try_next_unpaused(at) {
             Some(r) => Some(r),
             None => {
                 held_count.fetch_sub(1, Ordering::AcqRel);
@@ -204,16 +213,62 @@ pub(super) fn worker<P>(
     }
     // Nothing left that anyone wants: every row over or cancelled.
     let wanted = || !batch.rows().iter().all(|p| p.over() || p.cancelled());
-    // A row taken that doesn't join the run before it starts the next; and rows that failed
-    // across a sleep, to go again on a new connection.
-    let mut held = None;
+    // A row taken that doesn't join the run before it starts the next; a row encountered while
+    // paused (not yet begun) waits outside `lease()`; and rows that failed across a sleep or
+    // aborted for a pause go again on a new connection.
+    let mut held: Option<(usize, &Progress)> = None;
+    let mut paused_held: Option<(usize, &Progress)> = None;
     let mut redo: Vec<(usize, &Progress)> = Vec::new();
     // The last connection ended for a wake, and how many logins failed since.
     let (mut woke, mut tries) = (false, 0);
     loop {
+        // Wait for paused rows outside both `lease()` and `_slot`, yielding FIFO priority.
+        if let Some((i, p)) = paused_held.take() {
+            let _yield = ticket.pause_yield();
+            if p.wait_if_paused() && p.begin() {
+                held = Some((i, p));
+            } else {
+                p.end(Err(CANCELLED.into()));
+                held_count.fetch_sub(1, Ordering::AcqRel);
+            }
+            maybe_drain();
+            continue;
+        }
+        if !redo.is_empty() && redo.iter().all(|(_, p)| p.is_paused()) {
+            let _yield = ticket.pause_yield();
+            // Poll briefly so resuming *any* row in `redo` wakes the worker, not only `redo[0]`.
+            while redo.iter().all(|(_, p)| p.is_paused() && !p.cancelled()) {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            redo.retain(|(_, p)| {
+                if p.cancelled() {
+                    p.end(Err(CANCELLED.into()));
+                    false
+                } else {
+                    true
+                }
+            });
+            maybe_drain();
+            continue;
+        }
+        if let Some((i, p)) = held
+            && p.is_paused()
+        {
+            let _yield = ticket.pause_yield();
+            if !p.wait_if_paused() {
+                p.end(Err(CANCELLED.into()));
+                held = None;
+                held_count.fetch_sub(1, Ordering::AcqRel);
+            } else {
+                held = Some((i, p));
+            }
+            maybe_drain();
+            continue;
+        }
         // The wake count when the last connection was had: a wake while waiting for one isn't
         // what ended it.
         let mut since = wakes();
+        let mut for_pause = false;
         // Whether to go on over a new connection.
         let ran = lease(&mut |c| {
             since = wakes();
@@ -225,19 +280,58 @@ pub(super) fn worker<P>(
                 return Ok(false);
             };
             if !redo.is_empty() {
-                let rows = std::mem::take(&mut redo);
-                for ((_, p), r) in rows.iter().zip(step(c, shared, &rows, &|| {})) {
-                    if p.stage() != Stage::Skipped {
+                let pending = std::mem::take(&mut redo);
+                let mut ready = Vec::new();
+                for item in pending {
+                    if item.1.cancelled() {
+                        item.1.end(Err(CANCELLED.into()));
+                    } else if item.1.is_paused() {
+                        redo.push(item);
+                    } else {
+                        ready.push(item);
+                    }
+                }
+                if !ready.is_empty() {
+                    let epochs: Vec<u64> = ready.iter().map(|(_, p)| p.pause_epoch()).collect();
+                    for (((i, p), epoch), r) in ready.iter().zip(epochs).zip(step(c, shared, &ready, &|| {})) {
+                        if p.stage() == Stage::Skipped {
+                            continue;
+                        }
+                        if r.is_err() && !p.cancelled() && (p.is_paused() || p.pause_epoch() != epoch) && again(shared, *i) {
+                            p.sub_bytes(p.bytes.load(Ordering::Relaxed));
+                            redo.push((*i, *p));
+                            for_pause = true;
+                            continue;
+                        }
                         p.end(r);
                     }
                 }
                 maybe_drain();
+                if for_pause || (ready.is_empty() && !redo.is_empty()) {
+                    for_pause = true;
+                    return Ok(true);
+                }
             }
             let most = c.batches().0.max(1);
             loop {
-                let Some(first) = held.take().or_else(|| next_row(next)) else {
-                    maybe_drain();
-                    return Ok(false);
+                let first = match held.take() {
+                    Some(f) => f,
+                    None => match next_row(next) {
+                        Some(transfers::NextRow::Ready(i, p)) => (i, p),
+                        Some(transfers::NextRow::Paused(i, p)) => {
+                            paused_held = Some((i, p));
+                            for_pause = true;
+                            return Ok(true);
+                        }
+                        None => {
+                            maybe_drain();
+                            if !redo.is_empty() {
+                                for_pause = true;
+                                return Ok(true);
+                            }
+                            return Ok(false);
+                        }
+                    },
                 };
                 // The system slept since this connection was made: this row and the next go over
                 // a new one (`held_count` already includes `first`).
@@ -248,11 +342,16 @@ pub(super) fn worker<P>(
                 let mut rows = vec![first];
                 while joins(shared, first.0) && rows.len() < most {
                     match next_row(next) {
-                        Some(r) if joins(shared, r.0) => rows.push(r),
-                        other => {
-                            held = other;
+                        Some(transfers::NextRow::Ready(i, p)) if joins(shared, i) => rows.push((i, p)),
+                        Some(transfers::NextRow::Ready(i, p)) => {
+                            held = Some((i, p));
                             break;
                         }
+                        Some(transfers::NextRow::Paused(i, p)) => {
+                            paused_held = Some((i, p));
+                            break;
+                        }
+                        None => break,
                     }
                 }
                 // Drain only after conflict resolution and target-name claiming finish in `step`
@@ -264,12 +363,19 @@ pub(super) fn worker<P>(
                         maybe_drain();
                     }
                 };
+                let epochs: Vec<u64> = rows.iter().map(|(_, p)| p.pause_epoch()).collect();
                 let results = step(c, shared, &rows, &on_dispatched);
                 on_dispatched();
                 let slept = wakes() != since;
                 let mut broken = false;
-                for ((i, p), r) in rows.iter().zip(results) {
+                for (((i, p), epoch), r) in rows.iter().zip(epochs).zip(results) {
                     if p.stage() == Stage::Skipped {
+                        continue;
+                    }
+                    if r.is_err() && !p.cancelled() && (p.is_paused() || p.pause_epoch() != epoch) && again(shared, *i) {
+                        p.sub_bytes(p.bytes.load(Ordering::Relaxed));
+                        redo.push((*i, *p));
+                        for_pause = true;
                         continue;
                     }
                     let lost = r.as_ref().is_err_and(|e| *e != CANCELLED) && !p.cancelled();
@@ -283,12 +389,20 @@ pub(super) fn worker<P>(
                     p.end(r);
                 }
                 maybe_drain();
+                if for_pause || paused_held.is_some() {
+                    for_pause = true;
+                    return Ok(true);
+                }
                 if slept || broken && !c.alive() {
                     return Ok(true);
                 }
             }
         });
         match ran {
+            Ok(true) if for_pause => {
+                woke = false;
+                tries = 0;
+            }
             Ok(true) => (woke, tries) = (wakes() != since, 0),
             Ok(false) => return Ok(()),
             // Just woke: the network may not be back yet. Unless nothing is left to do.
@@ -300,6 +414,10 @@ pub(super) fn worker<P>(
                     p.end(Err(e.clone()));
                 }
                 if let Some((_, p)) = held.take() {
+                    held_count.fetch_sub(1, Ordering::AcqRel);
+                    p.end(Err(e.clone()));
+                }
+                if let Some((_, p)) = paused_held.take() {
                     held_count.fetch_sub(1, Ordering::AcqRel);
                     p.end(Err(e.clone()));
                 }
@@ -474,7 +592,7 @@ pub fn download(s: &mut State, from: &Location, items: Vec<Entry>, dst: PathBuf,
         let place = if e.is_dir { child_place(&src_root, &e.name) } else { src_root.clone() };
         if let Err(err) = fetch(c, &src_server, &paths[i], e.is_dir, e.modified, &local, created, &place, resolver.as_ref(), &mut kept, segmented, p, 0) {
             // What arrived of an item cancelled midway is no use (never remove pre-existing files/folders).
-            if err == CANCELLED && created {
+            if p.cancelled() && created {
                 let _ = if e.is_dir { std::fs::remove_dir_all(&local) } else { std::fs::remove_file(&local) };
             }
             return Err(err);
@@ -516,6 +634,9 @@ pub(super) fn fetch(
     if p.cancelled() {
         return Err(CANCELLED.into());
     }
+    if depth > 0 && !p.wait_if_paused() {
+        return Err(CANCELLED.into());
+    }
     if is_dir {
         if depth > DEEPEST {
             return Err(tr!("common.path_too_many_folders_inside", path));
@@ -525,6 +646,9 @@ pub(super) fn fetch(
         }
         let mut child_taken = HashSet::<PathBuf>::new();
         for it in c.list(path)? {
+            if !p.wait_if_paused() {
+                return Err(CANCELLED.into());
+            }
             if it.is_dir && c.passed_over(&child(path, &it.name)) {
                 continue;
             }
@@ -599,7 +723,11 @@ pub(super) fn fetch(
     let mut last = 0;
     let got = c.download_file(path, &file, segmented, &mut |n| {
         p.reached(&mut last, n);
-        !p.cancelled()
+        if depth > 0 {
+            p.wait_if_paused()
+        } else {
+            !p.cancelled() && !p.is_paused()
+        }
     });
     if let Err(e) = got {
         drop(file);
@@ -659,7 +787,10 @@ pub fn upload(s: &mut State, sources: Vec<PathBuf>, to: &Location, remove: bool,
     let dst_server = server.clone();
     let measured = sources.clone();
     let listed = dir.clone();
-    let (by_path, files): (bool, Vec<bool>) = (server.protocol.by_path(), sources.iter().map(|p| !p.is_dir()).collect());
+    let (by_path, files): (bool, Vec<bool>) = (
+        server.protocol.by_path(),
+        sources.iter().map(|p| !p.is_dir()).collect(),
+    );
     let colliding_prep = colliding.clone();
     let prepare = move |c: &mut dyn Conn, batch: &transfers::Batch| {
         // Each row's size, and which are files small enough to go in one batch with others.
@@ -777,16 +908,18 @@ pub fn upload(s: &mut State, sources: Vec<PathBuf>, to: &Location, remove: bool,
             let sent = c.upload_files(&files, &mut |k, n| {
                 let p = rows[k].1;
                 p.reached(&mut last[k], n);
-                !p.cancelled()
+                // Block on pause rather than aborting: server upload implementations remove the
+                // target path on callback false (and SFTP opens new files without a temp file).
+                p.wait_if_paused()
             });
             return rows
                 .iter()
                 .zip(to_batch)
                 .zip(sent)
-                .map(|(((i, _), (_, target, _, replace)), r)| {
+                .map(|(((i, p), (_, target, _, replace)), r)| {
                     if let Err(e) = r.map_err(cancelled) {
                         // What a cancelled send left is removed, unless the file was there before.
-                        if e == CANCELLED && !replace {
+                        if e == CANCELLED && !replace && p.cancelled() {
                             let _ = c.remove(&target, false);
                         }
                         return Err(e);
@@ -811,12 +944,12 @@ pub fn upload(s: &mut State, sources: Vec<PathBuf>, to: &Location, remove: bool,
                     let mut kept = false;
                     let mut wrote = false;
                     let place = if is_dir { child_place(&dst_place, &sources[*i].file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()) } else { dst_place.clone() };
-                    let r = send(c, &dst_server, &sources[*i], &target, merge, &place, &resolver, &mut kept, &mut wrote, p);
+                    let r = send_at(c, &dst_server, &sources[*i], &target, merge, &place, &resolver, &mut kept, &mut wrote, p, 0);
                     if let Err(e) = r {
                         // What a cancelled send left is removed, unless it was there before: a
                         // folder merged into, or a file this one replaces. Completed files inside
                         // a new folder are kept; `send` removes the folder only if empty.
-                        if e == CANCELLED && !is_dir && !merge && !replace {
+                        if e == CANCELLED && !is_dir && !merge && !replace && p.cancelled() {
                             let _ = c.remove(&target, false);
                         }
                         return Err(e);
@@ -910,9 +1043,30 @@ pub(crate) fn free_name_avoiding(
 /// A file or a folder and all it holds, from the computer to `target` on the server.
 /// Sets `wrote` once any file finishes uploading, so a newly created folder cancelled mid-way
 /// keeps completed files and is removed only if it ended up empty.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn send(c: &mut dyn Conn, server: &Server, src: &Path, target: &str, merge: bool, dst_place: &str, resolver: &Resolver, kept: &mut bool, wrote: &mut bool, p: &Progress) -> Result<(), String> {
+    send_at(c, server, src, target, merge, dst_place, resolver, kept, wrote, p, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_at(
+    c: &mut dyn Conn,
+    server: &Server,
+    src: &Path,
+    target: &str,
+    merge: bool,
+    dst_place: &str,
+    resolver: &Resolver,
+    kept: &mut bool,
+    wrote: &mut bool,
+    p: &Progress,
+    depth: usize,
+) -> Result<(), String> {
     if p.cancelled() {
+        return Err(CANCELLED.into());
+    }
+    if depth > 0 && !p.wait_if_paused() {
         return Err(CANCELLED.into());
     }
     if src.is_dir() {
@@ -930,6 +1084,9 @@ pub(super) fn send(c: &mut dyn Conn, server: &Server, src: &Path, target: &str, 
             let (most, largest) = c.batches();
             let mut small = Vec::new();
             for item in items {
+                if !p.wait_if_paused() {
+                    return Err(CANCELLED.into());
+                }
                 let item = item.map_err(|e| tr!("servers.couldnt_read_src_error", src = src.display(), error = e))?;
                 let from = item.path();
                 let raw_name = item.file_name().to_string_lossy().into_owned();
@@ -978,7 +1135,7 @@ pub(super) fn send(c: &mut dyn Conn, server: &Server, src: &Path, target: &str, 
                     Ok(m) if !is_dir && most > 1 && m.is_file() && m.len() <= largest => small.push((to, from)),
                     _ => {
                         let next_place = if is_dir { child_place(dst_place, &child_name) } else { dst_place.to_string() };
-                        let done = send(c, server, &from, &to, child_merge, &next_place, resolver, kept, &mut child_wrote, p);
+                        let done = send_at(c, server, &from, &to, child_merge, &next_place, resolver, kept, &mut child_wrote, p, depth + 1);
                         if matches!(&done, Err(e) if e == CANCELLED) && !is_dir && !existing.contains_key(&child_name.to_lowercase()) {
                             let _ = c.remove_file(&to);
                         }
@@ -987,13 +1144,13 @@ pub(super) fn send(c: &mut dyn Conn, server: &Server, src: &Path, target: &str, 
                 }
             }
             for files in small.chunks(most.max(1)) {
-                if p.cancelled() {
+                if !p.wait_if_paused() {
                     return Err(CANCELLED.into());
                 }
                 let mut last = vec![0u64; files.len()];
                 let sent = c.upload_files(files, &mut |k, n| {
                     p.reached(&mut last[k], n);
-                    !p.cancelled()
+                    p.wait_if_paused()
                 });
                 let mut first_err = None;
                 for res in sent {
@@ -1025,7 +1182,7 @@ pub(super) fn send(c: &mut dyn Conn, server: &Server, src: &Path, target: &str, 
     let mut last = 0;
     c.upload_file(target, src, &mut |n| {
         p.reached(&mut last, n);
-        !p.cancelled()
+        p.wait_if_paused()
     })
     .map(|_| {
         *wrote = true;

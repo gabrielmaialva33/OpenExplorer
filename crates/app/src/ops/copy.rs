@@ -51,7 +51,7 @@ pub(super) fn copy_tree_capped(src: &Path, to: &Path, prog: &Progress, max_threa
 
 /// [`copy_tree_capped`] one file after the other.
 fn copy_tree_in_turn(src: &Path, to: &Path, prog: &Progress) -> std::io::Result<()> {
-    if prog.cancelled() {
+    if !prog.wait_if_paused() {
         return Err(std::io::ErrorKind::Interrupted.into());
     }
     if src.is_dir() {
@@ -391,7 +391,7 @@ pub(super) fn copy_files(
             if !row.started.swap(true, Ordering::AcqRel) {
                 start(r);
             }
-            if !row.stop.load(Ordering::Acquire) && !prog.cancelled() {
+            if !row.stop.load(Ordering::Acquire) && prog.wait_if_paused_unless(|| row.stop.load(Ordering::Acquire)) {
                 match copy_file_to_inner(&task.src, &task.to, task.overwrite, task.known_size, prog, Some(&row.stop)) {
                     Ok(()) => {
                         row.copied.fetch_add(1, Ordering::Relaxed);
@@ -1076,14 +1076,14 @@ fn copy_bytes(src: &Path, to: &Path, known_size: Option<u64>, prog: &Progress, s
             }
             _ => {}
         }
-        if sent.prog.cancelled() || sent.stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+        if !sent.prog.wait_if_paused_unless(|| sent.stop.is_some_and(|s| s.load(Ordering::Relaxed))) {
             COPYFILE2_PROGRESS_CANCEL
         } else {
             COPYFILE2_PROGRESS_CONTINUE
         }
     }
     let aborted = || prog.cancelled() || stop.is_some_and(|s| s.load(Ordering::Relaxed));
-    if aborted() {
+    if !prog.wait_if_paused_unless(|| stop.is_some_and(|s| s.load(Ordering::Relaxed))) {
         return Err(std::io::ErrorKind::Interrupted.into());
     }
     let (from, into) = (wide_path(src), wide_path(to));
@@ -1184,7 +1184,7 @@ fn copy_bytes(src: &Path, to: &Path, _known_size: Option<u64>, prog: &Progress, 
             sent.prog.add_bytes(done as u64 - sent.bytes);
             sent.bytes = done as u64;
         }
-        if sent.prog.cancelled() || sent.stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+        if !sent.prog.wait_if_paused_unless(|| sent.stop.is_some_and(|s| s.load(Ordering::Relaxed))) {
             libc::COPYFILE_QUIT
         } else {
             libc::COPYFILE_CONTINUE
@@ -1192,7 +1192,7 @@ fn copy_bytes(src: &Path, to: &Path, _known_size: Option<u64>, prog: &Progress, 
     }
     let aborted = || prog.cancelled() || stop.is_some_and(|s| s.load(Ordering::Relaxed));
     // A clone is done in one step and calls `chunk` never: a Cancelar already given stops it here.
-    if aborted() {
+    if !prog.wait_if_paused_unless(|| stop.is_some_and(|s| s.load(Ordering::Relaxed))) {
         return Err(std::io::ErrorKind::Interrupted.into());
     }
     // A link is copied as what it points to, as before; the clone would copy the link itself.
@@ -1267,7 +1267,7 @@ fn copy_bytes(src: &Path, to: &Path, _known_size: Option<u64>, prog: &Progress, 
 fn copy_chunks(from: &std::fs::File, into: &std::fs::File, len: u64, prog: &Progress, stop_flag: Option<&AtomicBool>) -> std::io::Result<()> {
     use std::io::{Read, Write};
     let stop = || {
-        if prog.cancelled() || stop_flag.is_some_and(|s| s.load(Ordering::Relaxed)) {
+        if !prog.wait_if_paused_unless(|| stop_flag.is_some_and(|s| s.load(Ordering::Relaxed))) {
             Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
         } else {
             Ok(())

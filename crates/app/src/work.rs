@@ -2,7 +2,7 @@
 //! once the folder is read, so files start moving from the first seconds instead of after the
 //! whole tree is walked.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -77,6 +77,13 @@ struct SlotsState {
     limit: usize,
     next_id: u64,
     dispatching: VecDeque<u64>,
+    paused: HashMap<u64, usize>,
+}
+
+impl SlotsState {
+    fn is_front(&self, id: u64) -> bool {
+        self.dispatching.iter().find(|&&other| !self.paused.contains_key(&other)).is_none_or(|&front| front >= id)
+    }
 }
 
 /// A shared limit on how many transfers run at the same time across all batches (uploads or
@@ -97,6 +104,7 @@ impl Slots {
                 limit: limit.max(1),
                 next_id: 0,
                 dispatching: VecDeque::new(),
+                paused: HashMap::new(),
             }),
             ready: Condvar::new(),
         }
@@ -139,7 +147,7 @@ impl Slots {
             if stop() {
                 return None;
             }
-            if s.dispatching.is_empty() && s.in_use < s.limit {
+            if s.dispatching.iter().all(|id| s.paused.contains_key(id)) && s.in_use < s.limit {
                 s.in_use += 1;
                 return Some(Slot(self));
             }
@@ -173,7 +181,7 @@ impl SlotTicket {
                 self.drained();
                 return false;
             }
-            if s.dispatching.front().is_none_or(|&front| front >= self.id) {
+            if s.is_front(self.id) {
                 return true;
             }
             s = self.slots.ready.wait_timeout(s, std::time::Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner()).0;
@@ -188,11 +196,77 @@ impl SlotTicket {
             if stop() {
                 return None;
             }
-            if s.dispatching.front().is_none_or(|&front| front >= self.id) && s.in_use < s.limit {
+            if s.is_front(self.id) && s.in_use < s.limit {
                 s.in_use += 1;
                 return Some(Slot(&self.slots));
             }
             s = self.slots.ready.wait_timeout(s, std::time::Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+
+    /// Temporarily yields (or restores) this ticket's FIFO priority while waiting on pause so
+    /// unrelated unpaused batches can use idle slots. Refcounted so overlapping workers on the
+    /// same ticket keep yielding until the last one resumes.
+    pub fn set_paused(&self, paused: bool) {
+        let mut s = self.slots.state.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = if paused {
+            if !s.dispatching.contains(&self.id) {
+                return;
+            }
+            let count = s.paused.entry(self.id).or_insert(0);
+            *count += 1;
+            *count == 1
+        } else if let Some(count) = s.paused.get_mut(&self.id) {
+            if *count <= 1 {
+                s.paused.remove(&self.id);
+                true
+            } else {
+                *count -= 1;
+                false
+            }
+        } else {
+            false
+        };
+        if changed {
+            self.slots.ready.notify_all();
+        }
+    }
+
+    /// Yields this ticket's FIFO priority until the returned guard drops.
+    pub fn pause_yield(&self) -> PauseYield<'_> {
+        self.set_paused(true);
+        PauseYield(self)
+    }
+
+    /// Waits until `progress` is unpaused and a slot is available, yielding FIFO priority while
+    /// paused. Returns `None` if `stop()` becomes `true`.
+    pub fn acquire_or_wait<'a>(&'a self, progress: &crate::ops::Progress, stop: impl Fn() -> bool) -> Option<Slot<'a>> {
+        loop {
+            if stop() {
+                return None;
+            }
+            if progress.is_paused() {
+                let _yield = self.pause_yield();
+                if !progress.wait_if_paused() {
+                    return None;
+                }
+                continue;
+            }
+            let hit_stop = std::cell::Cell::new(false);
+            let slot = self.acquire_unless(|| {
+                if stop() {
+                    hit_stop.set(true);
+                    true
+                } else {
+                    progress.is_paused()
+                }
+            });
+            if slot.is_some() {
+                return slot;
+            }
+            if hit_stop.get() {
+                return None;
+            }
         }
     }
 
@@ -203,8 +277,18 @@ impl SlotTicket {
             if let Some(pos) = s.dispatching.iter().position(|&id| id == self.id) {
                 s.dispatching.remove(pos);
             }
+            s.paused.remove(&self.id);
             self.slots.ready.notify_all();
         }
+    }
+}
+
+/// RAII guard returned by [`SlotTicket::pause_yield`] that restores FIFO priority on drop.
+pub struct PauseYield<'a>(&'a SlotTicket);
+
+impl Drop for PauseYield<'_> {
+    fn drop(&mut self) {
+        self.0.set_paused(false);
     }
 }
 
@@ -472,5 +556,62 @@ mod tests {
             h3.join().unwrap();
             assert!(t3_got_turn.load(Ordering::SeqCst));
         });
+    }
+
+    #[test]
+    fn paused_ticket_yields_fifo_priority_to_next_batch() {
+        let slots = Arc::new(Slots::new(2));
+        let t1 = slots.register();
+        let t2 = slots.register();
+        let _held = t1.acquire_unless(|| false).unwrap();
+        let t2_got = Arc::new(AtomicBool::new(false));
+        let t2_got_c = t2_got.clone();
+
+        std::thread::scope(|scope| {
+            let h2 = scope.spawn(move || {
+                let _s = t2.acquire_unless(|| false).unwrap();
+                t2_got_c.store(true, Ordering::SeqCst);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            assert!(!t2_got.load(Ordering::SeqCst), "unpaused front batch keeps priority");
+
+            // Two overlapping pause_yield guards keep yielding until both drop.
+            let y1 = t1.pause_yield();
+            let y2 = t1.pause_yield();
+            drop(y1);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !t2_got.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(t2_got.load(Ordering::SeqCst), "paused front batch must yield idle slot while second guard lives");
+            assert_eq!(slots.state.lock().unwrap().paused.get(&t1.id).copied(), Some(1));
+            drop(y2);
+            assert!(slots.state.lock().unwrap().paused.is_empty());
+            h2.join().unwrap();
+        });
+        t1.drained();
+        assert!(slots.state.lock().unwrap().paused.is_empty());
+    }
+
+    #[test]
+    fn acquire_or_wait_does_not_cancel_on_quick_pause_resume() {
+        let slots = Arc::new(Slots::new(1));
+        let t1 = slots.register();
+        let held = t1.acquire_unless(|| false).unwrap();
+        let p = Arc::new(crate::ops::Progress::new(None));
+        let p_c = p.clone();
+        let t1_c = slots.register();
+        let got_slot = std::thread::scope(|scope| {
+            let waiter = scope.spawn(move || t1_c.acquire_or_wait(&p_c, || false).is_some());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!(p.pause_offline());
+            // Hold pause past acquire_unless's 100 ms wait_timeout so the waiter hits the pause branch.
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            assert!(p.resume_offline());
+            drop(held);
+            t1.drained();
+            waiter.join().unwrap()
+        });
+        assert!(got_slot, "quick pause/resume while waiting must still acquire a slot");
     }
 }

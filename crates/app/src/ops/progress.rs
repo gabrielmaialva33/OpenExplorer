@@ -26,6 +26,16 @@ impl Default for WakeGate {
     }
 }
 
+/// Why an unfinished transfer is currently paused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum PauseReason {
+    #[default]
+    None = 0,
+    Manual = 1,
+    Offline = 2,
+}
+
 /// How far one item's copy, move, upload or download has got, shared by the thread doing it
 /// and the window showing it.
 pub struct Progress {
@@ -44,6 +54,17 @@ pub struct Progress {
     began_ns: AtomicU64,
     /// Set by Cancelar: the copy stops within a chunk.
     cancel: AtomicBool,
+    /// Active [`PauseReason`] (`0` = none, `1` = manual, `2` = offline).
+    pause: AtomicU8,
+    /// Monotonic counter bumped each time a pause starts or finishes (`finish_pause_locked`),
+    /// so workers unwinding across a pause/resume still detect the transition.
+    pause_epoch: AtomicU64,
+    /// Wakes workers paused via [`Progress::wait_if_paused`] or cancelled/ended.
+    pause_gate: (Mutex<()>, Condvar),
+    /// Nanoseconds after `made` when the current pause began (`0` when not paused or not started).
+    paused_since_ns: AtomicU64,
+    /// Accumulated nanoseconds spent paused after [`Progress::begin`].
+    paused_total_ns: AtomicU64,
     made: Instant,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Milliseconds after `made` of the last wake: the window redraws at most ten times a
@@ -69,6 +90,11 @@ impl Progress {
             error: Mutex::new(String::new()),
             began_ns: AtomicU64::new(0),
             cancel: AtomicBool::new(false),
+            pause: AtomicU8::new(PauseReason::None as u8),
+            pause_epoch: AtomicU64::new(0),
+            pause_gate: (Mutex::new(()), Condvar::new()),
+            paused_since_ns: AtomicU64::new(0),
+            paused_total_ns: AtomicU64::new(0),
             made: Instant::now(),
             wake,
             woke: AtomicU64::new(0),
@@ -141,9 +167,154 @@ impl Progress {
         reason(&self.error()).to_string()
     }
 
+    fn now_ns(&self) -> u64 {
+        (self.made.elapsed().as_nanos() as u64).max(1)
+    }
+
+    fn finish_pause_locked(&self) {
+        self.pause_epoch.fetch_add(1, Ordering::Release);
+        self.pause.store(PauseReason::None as u8, Ordering::Release);
+        let since = self.paused_since_ns.swap(0, Ordering::AcqRel);
+        if since != 0 {
+            let elapsed = self.now_ns().saturating_sub(since);
+            self.paused_total_ns.fetch_add(elapsed, Ordering::Relaxed);
+        }
+    }
+
+    /// Current pause state for this transfer.
+    pub fn pause_reason(&self) -> PauseReason {
+        match self.pause.load(Ordering::Acquire) {
+            1 => PauseReason::Manual,
+            2 => PauseReason::Offline,
+            _ => PauseReason::None,
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.pause_reason() != PauseReason::None
+    }
+
+    /// Monotonic counter incremented when this transfer enters or leaves a pause state.
+    pub fn pause_epoch(&self) -> u64 {
+        self.pause_epoch.load(Ordering::Acquire)
+    }
+
+    /// Pauses this transfer manually (also upgrades an [`PauseReason::Offline`] pause so
+    /// reconnecting will not auto-resume it). Returns `true` if the state changed.
+    pub fn pause_manual(&self) -> bool {
+        let g = self.pause_gate.0.lock().unwrap_or_else(|e| e.into_inner());
+        if self.over() || self.cancelled() || self.pause_reason() == PauseReason::Manual {
+            return false;
+        }
+        self.pause_epoch.fetch_add(1, Ordering::Release);
+        self.pause.store(PauseReason::Manual as u8, Ordering::Release);
+        if self.began_ns.load(Ordering::Acquire) != 0 && self.paused_since_ns.load(Ordering::Relaxed) == 0 {
+            self.paused_since_ns.store(self.now_ns(), Ordering::Relaxed);
+        }
+        drop(g);
+        self.tick(true);
+        true
+    }
+
+    /// Pauses this transfer because the network went offline. Does not override an existing
+    /// manual pause. Returns `true` if the state changed.
+    pub fn pause_offline(&self) -> bool {
+        let g = self.pause_gate.0.lock().unwrap_or_else(|e| e.into_inner());
+        if self.over() || self.cancelled() || self.pause_reason() != PauseReason::None {
+            return false;
+        }
+        self.pause_epoch.fetch_add(1, Ordering::Release);
+        self.pause.store(PauseReason::Offline as u8, Ordering::Release);
+        if self.began_ns.load(Ordering::Acquire) != 0 && self.paused_since_ns.load(Ordering::Relaxed) == 0 {
+            self.paused_since_ns.store(self.now_ns(), Ordering::Relaxed);
+        }
+        drop(g);
+        self.tick(true);
+        true
+    }
+
+    /// Resumes a transfer paused manually or offline. Returns `true` if it was paused.
+    pub fn resume_manual(&self) -> bool {
+        let g = self.pause_gate.0.lock().unwrap_or_else(|e| e.into_inner());
+        if self.pause_reason() == PauseReason::None {
+            return false;
+        }
+        self.finish_pause_locked();
+        self.pause_gate.1.notify_all();
+        drop(g);
+        self.tick(true);
+        true
+    }
+
+    /// Resumes only a transfer paused because the network went offline (never a manual pause).
+    /// Returns `true` if it was resumed.
+    pub fn resume_offline(&self) -> bool {
+        let g = self.pause_gate.0.lock().unwrap_or_else(|e| e.into_inner());
+        if self.pause_reason() != PauseReason::Offline {
+            return false;
+        }
+        self.finish_pause_locked();
+        self.pause_gate.1.notify_all();
+        drop(g);
+        self.tick(true);
+        true
+    }
+
+    /// Blocks while paused until resumed, cancelled, or finished. Returns `false` if cancelled.
+    pub fn wait_if_paused(&self) -> bool {
+        if self.cancelled() {
+            return false;
+        }
+        if !self.is_paused() {
+            return true;
+        }
+        let mut g = self.pause_gate.0.lock().unwrap_or_else(|e| e.into_inner());
+        while self.pause_reason() != PauseReason::None && !self.cancelled() && !self.over() {
+            g = self.pause_gate.1.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        !self.cancelled()
+    }
+
+    /// Like [`Progress::wait_if_paused`], also returning `false` promptly when `stop()` turns
+    /// `true` (e.g. a sibling error flag).
+    pub fn wait_if_paused_unless(&self, stop: impl Fn() -> bool) -> bool {
+        if self.cancelled() || stop() {
+            return false;
+        }
+        if !self.is_paused() {
+            return true;
+        }
+        let mut g = self.pause_gate.0.lock().unwrap_or_else(|e| e.into_inner());
+        while self.pause_reason() != PauseReason::None && !self.cancelled() && !self.over() && !stop() {
+            g = self.pause_gate.1.wait_timeout(g, std::time::Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        !self.cancelled() && !stop()
+    }
+
+    /// Runs `f`, waiting and retrying when it fails while this transfer is paused or crossed a
+    /// pause transition (manual or offline). Never hides a real error when unpaused.
+    pub fn run_offline_resilient<T>(&self, mut f: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+        loop {
+            if !self.wait_if_paused() {
+                return Err(CANCELLED.into());
+            }
+            let epoch = self.pause_epoch();
+            match f() {
+                Ok(v) => return Ok(v),
+                Err(_) if self.cancelled() => return Err(CANCELLED.into()),
+                Err(_) if self.is_paused() || self.pause_epoch() != epoch => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     /// Marks this row skipped due to a destination conflict (leaves `bytes` untouched).
     pub fn skip(&self) {
+        let g = self.pause_gate.0.lock().unwrap_or_else(|e| e.into_inner());
+        self.finish_pause_locked();
         self.stage.store(Stage::Skipped as u8, Ordering::Relaxed);
+        self.pause_gate.1.notify_all();
+        drop(g);
         self.tick(true);
     }
 
@@ -151,8 +322,12 @@ impl Progress {
     /// stops within a chunk. It wakes at once, on this thread: a wake that cancels must check
     /// `cancelled()` first, or it recurses.
     pub fn cancel(&self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        let g = self.pause_gate.0.lock().unwrap_or_else(|e| e.into_inner());
+        self.cancel.store(true, Ordering::Release);
+        self.finish_pause_locked();
         let _ = self.stage.compare_exchange(Stage::Waiting as u8, Stage::Cancelled as u8, Ordering::Relaxed, Ordering::Relaxed);
+        self.pause_gate.1.notify_all();
+        drop(g);
         self.tick(true);
     }
 
@@ -188,8 +363,14 @@ impl Progress {
         if self.stage.compare_exchange(Stage::Waiting as u8, Stage::Running as u8, Ordering::Relaxed, Ordering::Relaxed).is_err() {
             return false;
         }
-        let ns = (self.made.elapsed().as_nanos() as u64).max(1);
-        self.began_ns.store(ns, Ordering::Release);
+        let ns = self.now_ns();
+        {
+            let _g = self.pause_gate.0.lock().unwrap_or_else(|e| e.into_inner());
+            self.began_ns.store(ns, Ordering::Release);
+            if self.pause_reason() != PauseReason::None && self.paused_since_ns.load(Ordering::Relaxed) == 0 {
+                self.paused_since_ns.store(ns, Ordering::Relaxed);
+            }
+        }
         if immediate_wake {
             self.tick(true);
         } else {
@@ -198,14 +379,21 @@ impl Progress {
         true
     }
 
-    /// Seconds since it started running.
+    /// Seconds since it started running, excluding time spent paused.
     pub fn running_for(&self) -> Option<f64> {
         let start = self.began_ns.load(Ordering::Acquire);
         if start == 0 {
             return None;
         }
-        let now = self.made.elapsed().as_nanos() as u64;
-        Some(now.saturating_sub(start) as f64 / 1e9)
+        let _g = self.pause_gate.0.lock().unwrap_or_else(|e| e.into_inner());
+        let now = self.now_ns();
+        let total_paused = self.paused_total_ns.load(Ordering::Relaxed);
+        let active_pause = match self.paused_since_ns.load(Ordering::Relaxed) {
+            0 => 0,
+            since => now.saturating_sub(since),
+        };
+        let effective = now.saturating_sub(start).saturating_sub(total_paused).saturating_sub(active_pause);
+        Some(effective as f64 / 1e9)
     }
 
     /// How it ended: done (its bar full), cancelled, or failed with why.
@@ -233,7 +421,11 @@ impl Progress {
                 Stage::Failed
             }
         };
+        let g = self.pause_gate.0.lock().unwrap_or_else(|e| e.into_inner());
+        self.finish_pause_locked();
         self.stage.store(stage as u8, Ordering::Relaxed);
+        self.pause_gate.1.notify_all();
+        drop(g);
         if immediate_wake {
             self.tick(true);
         } else {
