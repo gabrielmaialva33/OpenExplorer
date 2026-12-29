@@ -78,6 +78,7 @@ mod rules_meta;
 mod rules_rename;
 mod rules_script;
 mod rules_ui;
+mod s3;
 mod scenes;
 mod scroll_anchor;
 mod scrollbars;
@@ -265,6 +266,8 @@ enum Msg {
     OneDrive(onedrive::Answer),
     /// Something background work on a Telegram account brought back.
     Telegram(telegram::Answer),
+    /// Something background work on an S3 account brought back.
+    S3(s3::Answer),
     /// Something background work on a Seafile account brought back.
     Seafile(seafile::Answer),
     /// Something background work on an encrypted folder brought back.

@@ -1346,7 +1346,7 @@ fn loc_icon(s: &State, k: &Kit, loc: Option<&SyncLocation>) -> El {
         Some(SyncLocation::Drive { .. }) => icon(&icons::PROVIDER_GDRIVE, 15.0),
         Some(SyncLocation::Server { server_id, .. }) => {
             let server = s.servers.list.iter().find(|sv| sv.id == *server_id);
-            icon(server.map_or(&icons::GLOBE, |sv| crate::servers::Provider::of_server(sv).icon()), 15.0)
+            icon(server.map_or(&icons::GLOBE, |sv| crate::servers::Provider::server_icon(sv)), 15.0)
         }
         None => icon(&icons::FOLDER, 15.0).color(k.c.icon_muted),
     }

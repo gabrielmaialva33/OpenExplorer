@@ -197,7 +197,7 @@ fn cloud_tiles(s: &State, k: &Kit, p: usize, cols: usize) -> Option<El> {
                     .hover(k.alpha(k.c.text_base, if k.dark { 0.065 } else { 0.05 }))
                     .cursor(Cursor::Pointer)
                     .on_press(move |s: &mut State| navigate(s, p, to.clone()))
-                    .child(row().size(icon_size, icon_size).center().child(icon(c.provider.icon(), icon_size - 10.0)))
+                    .child(row().size(icon_size, icon_size).center().child(icon(c.icon, icon_size - 10.0)))
                     .child(about),
             );
         }

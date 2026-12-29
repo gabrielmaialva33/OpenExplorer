@@ -276,6 +276,20 @@ pub(crate) const ACCOUNT: &[Scene] = &[
         f.error = Some(openexplorer_mega::Refused::NeedsCode.text());
         s.open_account_form(f);
     }),
+    ("s3-add", |s| {
+        let mut f = servers::Form::for_variant(servers::ProviderVariant::S3Aws);
+        f.user = rune::TextEdit::new("AKIAIOSFODNN7EXAMPLE");
+        f.password = rune::TextEdit::new("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY").secure();
+        s.open_account_form(f);
+    }),
+    ("s3-r2", |s| {
+        let mut f = servers::Form::for_variant(servers::ProviderVariant::S3CloudflareR2);
+        f.host = rune::TextEdit::new("https://0123456789abcdef.r2.cloudflarestorage.com");
+        f.user = rune::TextEdit::new("r2-access-key-example");
+        f.password = rune::TextEdit::new("r2-secret-key-example").secure();
+        f.s3_bucket = rune::TextEdit::new("media-archive");
+        s.open_account_form(f);
+    }),
     ("seafile-add", |s| {
         let mut f = servers::Form::for_provider(servers::Provider::Seafile);
         f.host = rune::TextEdit::new("https://cloud.seafile.com");

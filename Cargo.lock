@@ -3014,6 +3014,7 @@ dependencies = [
  "openexplorer-mega",
  "openexplorer-onedrive",
  "openexplorer-remote",
+ "openexplorer-s3",
  "openexplorer-seafile",
  "openexplorer-telegram",
  "rand 0.10.4",
@@ -3200,6 +3201,7 @@ dependencies = [
  "openexplorer-i18n",
  "openexplorer-mega",
  "openexplorer-onedrive",
+ "openexplorer-s3",
  "openexplorer-seafile",
  "openexplorer-telegram",
  "percent-encoding",
@@ -3217,6 +3219,27 @@ dependencies = [
  "tokio",
  "ureq",
  "webpki-roots",
+]
+
+[[package]]
+name = "openexplorer-s3"
+version = "1.0.0-rc.3"
+dependencies = [
+ "base64",
+ "chrono",
+ "hex",
+ "keyring",
+ "md-5",
+ "openexplorer-cloud",
+ "openexplorer-i18n",
+ "percent-encoding",
+ "quick-xml",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "ureq",
+ "url",
 ]
 
 [[package]]

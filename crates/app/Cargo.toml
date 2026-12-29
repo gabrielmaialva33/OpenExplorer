@@ -41,6 +41,7 @@ openexplorer-box = { path = "../box" }
 openexplorer-gdrive = { path = "../gdrive" }
 openexplorer-mega = { path = "../mega" }
 openexplorer-onedrive = { path = "../onedrive" }
+openexplorer-s3 = { path = "../s3" }
 openexplorer-seafile = { path = "../seafile" }
 openexplorer-telegram = { path = "../telegram" }
 openexplorer-i18n = { path = "../i18n" }
@@ -99,6 +100,8 @@ openexplorer-dropbox = { path = "../dropbox", features = ["fake"] }
 openexplorer-telegram = { path = "../telegram", features = ["fake"] }
 # The Seafile crate's local fake server, for the tests of the panes' and CLI's work on Seafile.
 openexplorer-seafile = { path = "../seafile", features = ["fake"] }
+# The S3 crate's local fake server, for the tests of the panes' and CLI's work on S3.
+openexplorer-s3 = { path = "../s3", features = ["fake"] }
 # Pure-Rust delta patch generation (`rune_update::delta::create_patch`) for offline updater tests.
 rune-update = { workspace = true, default-features = false, features = ["diff"] }
 

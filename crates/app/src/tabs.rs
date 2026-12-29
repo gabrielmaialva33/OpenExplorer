@@ -327,7 +327,7 @@ pub fn tab_header(s: &State, loc: &Location) -> (Option<IconKey>, &'static Icon,
                     }
                 }
             };
-            (None, provider.icon(), label)
+            (None, Provider::server_icon(server), label)
         }
     }
 }

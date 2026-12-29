@@ -10,7 +10,7 @@
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square)](LICENSE)
 
 A file manager with up to four panes, and Google Drive, OneDrive, Dropbox, Box, MEGA, Backblaze B2,
-Telegram, Seafile, SFTP, FTP and WebDAV built in. Written in Rust.
+S3-compatible storage, Telegram, Seafile, SFTP, FTP and WebDAV built in. Written in Rust.
 
 [Features](#features) • [Install](#install) • [Speed](#speed-against-air-explorer) • [Adding accounts](#adding-accounts) • [Command line](#command-line) • [Building](#building-from-source) • [License](#license)
 
@@ -37,8 +37,9 @@ comparison, with a median of 4.8 times less time, and it starts in 0.17 s.
 - As many accounts as you like in each cloud: Google Drive (shared drives, starred, sharing,
   trash), OneDrive (personal, work and school), Dropbox (personal and team), Box (OAuth 2.0,
   trash, shared links and chunked uploads), MEGA (with
-  two-factor sign-in and public links), Backblaze B2, Telegram and Seafile (native REST API
-  v2/v2.1, two-factor sign-in and encrypted libraries).
+  two-factor sign-in and public links), Backblaze B2, S3-compatible storage (Amazon S3, Wasabi,
+  iDrive e2, Cloudflare R2, Alibaba Cloud OSS, Flexible Engine and custom endpoints), Telegram
+  and Seafile (native REST API v2/v2.1, two-factor sign-in and encrypted libraries).
 - SFTP, FTP and FTPS, WebDAV, Nextcloud and ownCloud. Thirteen WebDAV clouds come ready to add,
   so you type only your login: Koofr, pCloud (US and EU), Yandex Disk, Mail.ru Cloud,
   MagentaCLOUD, HiDrive (STRATO and IONOS), kDrive, Stack, InfiniCLOUD, Mail.com Cloud and Onlime
@@ -212,6 +213,19 @@ bucket, one bucket or one prefix. Seeing and downloading need `listBuckets`, `li
 version needs `deleteFiles`. Then go to Add account → Backblaze B2 and enter the key ID and the
 application key, which the website shows only once.
 
+### S3-compatible storage
+
+Go to Add account → S3-compatible storage and pick a provider preset (Amazon S3, Wasabi,
+iDrive e2, Cloudflare R2, Alibaba Cloud OSS, Flexible Engine, or a custom endpoint), then enter
+the region, access key ID and secret access key. Setting an optional bucket connects directly
+when the key does not have `s3:ListAllMyBuckets`. Browsing, downloading, uploading and deleting
+use `s3:ListAllMyBuckets`, `s3:ListBucket`, `s3:GetObject`, `s3:PutObject` and `s3:DeleteObject`.
+The secret access key is stored in the system's credential store.
+
+> [!CAUTION]
+> Deleting on S3-compatible storage is permanent unless the bucket has versioning enabled. From
+> the command line, `deletefile`, `purge` and `sync` deletions require `--permanent`.
+
 ### Telegram
 
 Telegram keeps your files in a private channel of your own account. Each person registers their
@@ -278,8 +292,8 @@ A path is a local path or `<remote>:<folders>`, with the folders as the address 
 
 - Google Drive, OneDrive, Dropbox and MEGA: `gdrive-`, `onedrive-`, `dropbox-` or `mega-` and
   the account's email.
-- Backblaze B2, Telegram and Seafile: `b2-`, `telegram-` or `seafile-` and the account's name in
-  the folder tree.
+- Backblaze B2, S3-compatible storage, Telegram and Seafile: `b2-`, `s3-`, `telegram-` or
+  `seafile-` and the account's name in the folder tree.
 - FTP, SFTP and WebDAV servers: their name in Open Explorer. When two have the same name, rename
   one.
 

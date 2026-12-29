@@ -55,6 +55,7 @@ pub enum Provider {
     Box,
     OneDrive,
     Telegram,
+    S3,
     Seafile,
     Nextcloud,
     OwnCloud,
@@ -84,6 +85,13 @@ pub enum ProviderVariant {
     OneDriveCustom,
     OneDriveBusiness,
     OwnCloud,
+    S3AlibabaOss,
+    S3Aws,
+    S3CloudflareR2,
+    S3Custom,
+    S3FlexibleEngine,
+    S3IdriveE2,
+    S3Wasabi,
     Seafile,
     Sftp,
     Telegram,
@@ -95,7 +103,7 @@ pub enum ProviderVariant {
 impl ProviderVariant {
     /// All supported variants sorted alphabetically (A–Z) for "Todas as nuvens": these and
     /// the services.
-    const BUILT_IN: [ProviderVariant; 20] = [
+    const BUILT_IN: [ProviderVariant; 27] = [
         ProviderVariant::B2,
         ProviderVariant::Box,
         ProviderVariant::BoxCustom,
@@ -111,6 +119,13 @@ impl ProviderVariant {
         ProviderVariant::OneDriveCustom,
         ProviderVariant::OneDriveBusiness,
         ProviderVariant::OwnCloud,
+        ProviderVariant::S3AlibabaOss,
+        ProviderVariant::S3Aws,
+        ProviderVariant::S3CloudflareR2,
+        ProviderVariant::S3Custom,
+        ProviderVariant::S3FlexibleEngine,
+        ProviderVariant::S3IdriveE2,
+        ProviderVariant::S3Wasabi,
         ProviderVariant::Seafile,
         ProviderVariant::Sftp,
         ProviderVariant::Telegram,
@@ -137,6 +152,13 @@ impl ProviderVariant {
             ProviderVariant::Nextcloud => Provider::Nextcloud,
             ProviderVariant::OneDrive | ProviderVariant::OneDriveBusiness | ProviderVariant::OneDriveCustom => Provider::OneDrive,
             ProviderVariant::OwnCloud => Provider::OwnCloud,
+            ProviderVariant::S3Aws
+            | ProviderVariant::S3Wasabi
+            | ProviderVariant::S3IdriveE2
+            | ProviderVariant::S3CloudflareR2
+            | ProviderVariant::S3AlibabaOss
+            | ProviderVariant::S3FlexibleEngine
+            | ProviderVariant::S3Custom => Provider::S3,
             ProviderVariant::Seafile => Provider::Seafile,
             ProviderVariant::Sftp => Provider::Sftp,
             ProviderVariant::Telegram => Provider::Telegram,
@@ -161,6 +183,13 @@ impl ProviderVariant {
             ProviderVariant::OneDriveCustom => "OneDrive Custom Client Id",
             ProviderVariant::OneDriveBusiness => "OneDrive For Business",
             ProviderVariant::OwnCloud => "OwnCloud",
+            ProviderVariant::S3AlibabaOss => "Alibaba Cloud OSS",
+            ProviderVariant::S3Aws => "Amazon S3",
+            ProviderVariant::S3CloudflareR2 => "Cloudflare R2",
+            ProviderVariant::S3Custom => "S3 Compatible",
+            ProviderVariant::S3FlexibleEngine => "Flexible Engine",
+            ProviderVariant::S3IdriveE2 => "iDrive e2",
+            ProviderVariant::S3Wasabi => "Wasabi",
             ProviderVariant::Seafile => "Seafile",
             ProviderVariant::Sftp => "SFTP",
             ProviderVariant::Telegram => "Telegram",
@@ -187,6 +216,13 @@ impl ProviderVariant {
             ProviderVariant::OneDriveBusiness => t!("servers.sign_in_with_your_work"),
             ProviderVariant::OneDriveCustom => t!("servers.use_your_own_microsoft_entra"),
             ProviderVariant::OwnCloud => t!("servers.connect_your_owncloud_server_via"),
+            ProviderVariant::S3Aws => t!("servers.s3_aws_desc"),
+            ProviderVariant::S3Wasabi => t!("servers.s3_wasabi_desc"),
+            ProviderVariant::S3IdriveE2 => t!("servers.s3_idrive_e2_desc"),
+            ProviderVariant::S3CloudflareR2 => t!("servers.s3_cloudflare_r2_desc"),
+            ProviderVariant::S3AlibabaOss => t!("servers.s3_alibaba_oss_desc"),
+            ProviderVariant::S3FlexibleEngine => t!("servers.s3_flexible_engine_desc"),
+            ProviderVariant::S3Custom => t!("servers.s3_custom_desc"),
             ProviderVariant::Seafile => t!("servers.sign_in_to_your_seafile_server"),
             ProviderVariant::Sftp => t!("servers.secure_transfer_over_ssh_port"),
             ProviderVariant::Telegram => t!("servers.private_storage_channel_in_your"),
@@ -197,7 +233,16 @@ impl ProviderVariant {
     }
 
     pub fn icon(self) -> &'static Icon {
-        self.provider().icon()
+        match self {
+            ProviderVariant::S3Aws => crate::s3::preset_icon(openexplorer_s3::Preset::Aws),
+            ProviderVariant::S3Wasabi => crate::s3::preset_icon(openexplorer_s3::Preset::Wasabi),
+            ProviderVariant::S3IdriveE2 => crate::s3::preset_icon(openexplorer_s3::Preset::IdriveE2),
+            ProviderVariant::S3CloudflareR2 => crate::s3::preset_icon(openexplorer_s3::Preset::CloudflareR2),
+            ProviderVariant::S3AlibabaOss => crate::s3::preset_icon(openexplorer_s3::Preset::AlibabaOss),
+            ProviderVariant::S3FlexibleEngine => crate::s3::preset_icon(openexplorer_s3::Preset::FlexibleEngine),
+            ProviderVariant::S3Custom => crate::s3::preset_icon(openexplorer_s3::Preset::Custom),
+            _ => self.provider().icon(),
+        }
     }
 
     pub fn in_category(self, category: Category) -> bool {
@@ -239,6 +284,13 @@ impl ProviderVariant {
                     | ProviderVariant::Box
                     | ProviderVariant::BoxCustom
                     | ProviderVariant::B2
+                    | ProviderVariant::S3Aws
+                    | ProviderVariant::S3Wasabi
+                    | ProviderVariant::S3IdriveE2
+                    | ProviderVariant::S3CloudflareR2
+                    | ProviderVariant::S3AlibabaOss
+                    | ProviderVariant::S3FlexibleEngine
+                    | ProviderVariant::S3Custom
                     | ProviderVariant::Seafile
                     | ProviderVariant::Nextcloud
                     | ProviderVariant::OwnCloud
@@ -247,7 +299,8 @@ impl ProviderVariant {
             ),
             Category::Nas => matches!(
                 self,
-                ProviderVariant::Seafile
+                ProviderVariant::S3Custom
+                    | ProviderVariant::Seafile
                     | ProviderVariant::Nextcloud
                     | ProviderVariant::OwnCloud
                     | ProviderVariant::Sftp
@@ -278,13 +331,14 @@ impl ProviderVariant {
 
 impl Provider {
     /// Every supported provider in canonical display order.
-    pub const ALL: [Provider; 13] = [
+    pub const ALL: [Provider; 14] = [
         Provider::GoogleDrive,
         Provider::OneDrive,
         Provider::Dropbox,
         Provider::Box,
         Provider::Mega,
         Provider::B2,
+        Provider::S3,
         Provider::Telegram,
         Provider::Seafile,
         Provider::Nextcloud,
@@ -315,6 +369,7 @@ impl Provider {
             Provider::B2 => "Backblaze B2",
             Provider::OneDrive => "OneDrive",
             Provider::Telegram => "Telegram",
+            Provider::S3 => "S3",
             Provider::Seafile => "Seafile",
             Provider::Nextcloud => "Nextcloud",
             Provider::OwnCloud => "ownCloud",
@@ -339,6 +394,7 @@ impl Provider {
             Provider::B2 => t!("servers.object_storage_application_key"),
             Provider::OneDrive => t!("servers.personal_or_work_oauth_in"),
             Provider::Telegram => t!("servers.your_accounts_private_channel_phone"),
+            Provider::S3 => t!("servers.s3_subtitle"),
             Provider::Seafile => t!("servers.seafile_subtitle"),
             Provider::Nextcloud => t!("servers.cloud_via_webdav"),
             Provider::OwnCloud => t!("servers.cloud_via_webdav"),
@@ -358,6 +414,7 @@ impl Provider {
             Provider::B2 => &crate::icons::PROVIDER_B2,
             Provider::OneDrive => &crate::icons::PROVIDER_ONEDRIVE,
             Provider::Telegram => &crate::icons::PROVIDER_TELEGRAM,
+            Provider::S3 => &crate::icons::PROVIDER_S3,
             Provider::Seafile => &crate::icons::PROVIDER_SEAFILE,
             Provider::Nextcloud => &crate::icons::PROVIDER_NEXTCLOUD,
             Provider::OwnCloud => &crate::icons::PROVIDER_OWNCLOUD,
@@ -381,6 +438,15 @@ impl Provider {
             Provider::B2 => &[ProviderVariant::B2],
             Provider::Mega => &[ProviderVariant::Mega],
             Provider::Telegram => &[ProviderVariant::Telegram],
+            Provider::S3 => &[
+                ProviderVariant::S3Aws,
+                ProviderVariant::S3Wasabi,
+                ProviderVariant::S3IdriveE2,
+                ProviderVariant::S3CloudflareR2,
+                ProviderVariant::S3AlibabaOss,
+                ProviderVariant::S3FlexibleEngine,
+                ProviderVariant::S3Custom,
+            ],
             Provider::Seafile => &[ProviderVariant::Seafile],
             Provider::Nextcloud => &[ProviderVariant::Nextcloud],
             Provider::OwnCloud => &[ProviderVariant::OwnCloud],
@@ -409,6 +475,7 @@ impl Provider {
             Provider::B2 => "backblaze b2 bucket s3 nuvem cloud objetos object storage chave key",
             Provider::OneDrive => "onedrive one drive microsoft office 365 sharepoint nuvem cloud oauth business empresa empresarial trabalho escola work school pessoal personal entra",
             Provider::Telegram => "telegram canal channel mensagens messages nuvem cloud ilimitado unlimited mtproto",
+            Provider::S3 => "s3 aws amazon wasabi idrive e2 cloudflare r2 alibaba oss flexible engine minio ceph object storage bucket endpoint",
             Provider::Seafile => "seafile cfile nuvem cloud biblioteca library criptografada encrypted 2fa api self-hosted nas",
             Provider::Nextcloud => "nextcloud webdav dav https nas nuvem cloud",
             Provider::OwnCloud => "owncloud webdav dav https nas nuvem cloud",
@@ -429,6 +496,7 @@ impl Provider {
             Provider::B2 => Protocol::B2,
             Provider::OneDrive => Protocol::OneDrive,
             Provider::Telegram => Protocol::Telegram,
+            Provider::S3 => Protocol::S3,
             Provider::Seafile => Protocol::Seafile,
             Provider::Ftp => Protocol::Ftp,
             Provider::Nextcloud | Provider::OwnCloud | Provider::WebDav | Provider::Service(_) => Protocol::Davs,
@@ -444,11 +512,21 @@ impl Provider {
         }
     }
 
+    pub fn server_icon(server: &Server) -> &'static Icon {
+        if server.is_s3() {
+            return crate::s3::preset_icon(server.brand.and_then(Brand::s3_preset).unwrap_or(openexplorer_s3::Preset::Custom));
+        }
+        if server.protocol == Protocol::Crypt {
+            return server.base.as_deref().map_or(&crate::icons::PROVIDER_WEBDAV, Provider::server_icon);
+        }
+        Provider::of_server(server).icon()
+    }
+
     pub fn of_server(server: &Server) -> Provider {
         match (server.brand, server.protocol) {
             (Some(Brand::Nextcloud), _) => Provider::Nextcloud,
             (Some(Brand::OwnCloud), _) => Provider::OwnCloud,
-            (Some(b), Protocol::Dav | Protocol::Davs) => Provider::Service(b),
+            (Some(b), Protocol::Dav | Protocol::Davs) if b.s3_preset().is_none() => Provider::Service(b),
             (_, Protocol::Sftp) => Provider::Sftp,
             (_, Protocol::Ftp | Protocol::Ftps) => Provider::Ftp,
             (_, Protocol::Dav | Protocol::Davs) => Provider::WebDav,
@@ -458,6 +536,7 @@ impl Provider {
             (_, Protocol::B2) => Provider::B2,
             (_, Protocol::OneDrive) => Provider::OneDrive,
             (_, Protocol::Telegram) => Provider::Telegram,
+            (_, Protocol::S3) => Provider::S3,
             (_, Protocol::Seafile) => Provider::Seafile,
             // The provider of the place it's kept; a plain server's once that's gone.
             (_, Protocol::Crypt) => server.base.as_deref().map_or(Provider::WebDav, Provider::of_server),
@@ -475,6 +554,7 @@ impl Provider {
             Protocol::B2 => Provider::B2,
             Protocol::OneDrive => Provider::OneDrive,
             Protocol::Telegram => Provider::Telegram,
+            Protocol::S3 => Provider::S3,
             Protocol::Seafile => Provider::Seafile,
             // No address names an encrypted folder (`Protocol::from_scheme`).
             Protocol::Crypt => Provider::WebDav,
@@ -537,9 +617,23 @@ pub struct Form {
     pub checking: Option<u64>,
     /// Telegram: where its login in steps stands.
     pub telegram: crate::telegram::Stage,
+    /// S3-compatible provider preset, region, optional bucket, URL style, and dropdown state.
+    pub s3_preset: openexplorer_s3::Preset,
+    pub s3_region: TextEdit,
+    pub s3_bucket: TextEdit,
+    pub s3_path_style: bool,
+    pub s3_preset_open: bool,
 }
 
 impl Form {
+    pub fn icon(&self) -> &'static Icon {
+        if self.provider == Provider::S3 {
+            crate::s3::preset_icon(self.s3_preset)
+        } else {
+            self.provider.icon()
+        }
+    }
+
     /// Starts on the unified provider catalog (`Step::Pick`), with the search bar ready.
     pub fn new() -> Form {
         let blank = || TextEdit::new("");
@@ -577,6 +671,11 @@ impl Form {
             error: None,
             checking: None,
             telegram: Default::default(),
+            s3_preset: openexplorer_s3::Preset::Aws,
+            s3_region: TextEdit::new(openexplorer_s3::Preset::Aws.default_region()),
+            s3_bucket: blank(),
+            s3_path_style: openexplorer_s3::Preset::Aws.default_path_style(),
+            s3_preset_open: false,
         }
     }
 
@@ -622,7 +721,32 @@ impl Form {
             ProviderVariant::Ftp => self.protocol = Protocol::Ftp,
             ProviderVariant::WebDav => self.protocol = Protocol::Davs,
             ProviderVariant::WebDavHttp => self.protocol = Protocol::Dav,
+            ProviderVariant::S3Aws => self.set_s3_preset(openexplorer_s3::Preset::Aws),
+            ProviderVariant::S3Wasabi => self.set_s3_preset(openexplorer_s3::Preset::Wasabi),
+            ProviderVariant::S3IdriveE2 => self.set_s3_preset(openexplorer_s3::Preset::IdriveE2),
+            ProviderVariant::S3CloudflareR2 => self.set_s3_preset(openexplorer_s3::Preset::CloudflareR2),
+            ProviderVariant::S3AlibabaOss => self.set_s3_preset(openexplorer_s3::Preset::AlibabaOss),
+            ProviderVariant::S3FlexibleEngine => self.set_s3_preset(openexplorer_s3::Preset::FlexibleEngine),
+            ProviderVariant::S3Custom => self.set_s3_preset(openexplorer_s3::Preset::Custom),
             ProviderVariant::B2 | ProviderVariant::Mega | ProviderVariant::Telegram | ProviderVariant::Seafile | ProviderVariant::Nextcloud | ProviderVariant::OwnCloud | ProviderVariant::Sftp | ProviderVariant::Service(_) => {}
+        }
+    }
+
+    fn set_s3_preset(&mut self, preset: openexplorer_s3::Preset) {
+        if self.s3_preset != preset && self.editing.is_none() {
+            self.host = TextEdit::new("");
+        }
+        self.s3_preset = preset;
+        self.s3_region = TextEdit::new(preset.default_region());
+        self.s3_path_style = preset.default_path_style();
+        self.s3_preset_open = false;
+        self.variant_label = Some(preset.label());
+        if preset.endpoint_required() {
+            self.host.focused = true;
+            self.user.focused = false;
+        } else {
+            self.host.focused = false;
+            self.user.focused = true;
         }
     }
 
@@ -670,6 +794,14 @@ impl Form {
         }
         if provider == Provider::Telegram {
             return crate::telegram::prepare(self);
+        }
+        if provider == Provider::S3 {
+            if changed_provider && self.editing.is_none() {
+                self.host = TextEdit::new("");
+                self.s3_bucket = TextEdit::new("");
+            }
+            self.set_s3_preset(self.s3_preset);
+            return;
         }
         if provider == Provider::Seafile {
             if changed_provider && self.editing.is_none() {
@@ -1065,6 +1197,10 @@ pub fn ask_edit(s: &mut State, id: &str) {
         s.status = t!("servers.dropbox_accounts_have_nothing_to").into();
         return;
     }
+    if id.starts_with("s3:") {
+        s.status = t!("servers.s3_accounts_have_nothing_to").into();
+        return;
+    }
     if id.starts_with("box:") {
         s.status = t!("servers.box_accounts_have_nothing_to").into();
         return;
@@ -1126,6 +1262,7 @@ pub fn back_to_pick(s: &mut State) {
         f.untrusted = None;
         f.trusted = None;
         f.trusted_for = None;
+        f.s3_preset_open = false;
         f.filter.focused = true;
     }
 }
@@ -1170,7 +1307,7 @@ pub fn toggle_tls(s: &mut State) {
             Protocol::Ftps => Protocol::Ftp,
             Protocol::Dav => Protocol::Davs,
             Protocol::Davs => Protocol::Dav,
-            p @ (Protocol::Sftp | Protocol::Mega | Protocol::Dropbox | Protocol::B2 | Protocol::Box | Protocol::OneDrive | Protocol::Telegram | Protocol::Seafile | Protocol::Crypt) => p,
+            p @ (Protocol::Sftp | Protocol::Mega | Protocol::Dropbox | Protocol::B2 | Protocol::Box | Protocol::OneDrive | Protocol::Telegram | Protocol::S3 | Protocol::Seafile | Protocol::Crypt) => p,
         };
         let trimmed = f.host.text.trim_start();
         if let Some((scheme, rest)) = trimmed.split_once("://") {

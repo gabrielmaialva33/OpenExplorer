@@ -1628,6 +1628,7 @@ fn tab_terms(tab: crate::settings::OptionsTab) -> Vec<&'static str> {
             t!("ui.backblaze_b2_listings"),
             t!("ui.onedrive_accounts"),
             t!("ui.telegram_accounts"),
+            t!("ui.s3_accounts"),
             t!("ui.seafile_accounts"),
         ],
         OptionsTab::Plugins => vec![
@@ -1727,6 +1728,8 @@ fn cache_page(k: &Kit, page: &crate::caches::Page) -> El {
         .child(line("cache-onedrive", t!("ui.onedrive_accounts"), openexplorer_onedrive::cache::dir().map_or_else(String::new, |d| d.display().to_string()), usage.map(|u| u.onedrive)))
         .child(divider())
         .child(line("cache-telegram", t!("ui.telegram_accounts"), openexplorer_telegram::cache::dir().map_or_else(String::new, |d| d.display().to_string()), usage.map(|u| u.telegram)))
+        .child(divider())
+        .child(line("cache-s3", t!("ui.s3_accounts"), openexplorer_s3::cache::dir().map_or_else(String::new, |d| d.display().to_string()), usage.map(|u| u.s3)))
         .child(divider())
         .child(line("cache-seafile", t!("ui.seafile_accounts"), openexplorer_seafile::cache::dir().map_or_else(String::new, |d| d.display().to_string()), usage.map(|u| u.seafile)))
         .child(divider())

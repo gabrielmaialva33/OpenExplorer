@@ -10,7 +10,8 @@
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square)](LICENSE)
 
 Gerenciador de arquivos de até quatro painéis, com Google Drive, OneDrive, Dropbox, MEGA,
-Backblaze B2, Telegram, Seafile, SFTP, FTP e WebDAV integrados. Escrito em Rust.
+Backblaze B2, armazenamento compatível com S3, Telegram, Seafile, SFTP, FTP e WebDAV integrados.
+Escrito em Rust.
 
 [Recursos](#recursos) • [Instalação](#instalação) • [Velocidade](#velocidade-contra-o-air-explorer) • [Adicionar contas](#adicionar-contas) • [Linha de comando](#linha-de-comando) • [Compilar](#compilar) • [Licença](#licença)
 
@@ -36,8 +37,10 @@ comparação automática, com mediana de 4,8 vezes menos tempo, e abre em 0,17 s
   Arquivos do Windows, com as nuvens que você escolher ao lado.
 - Quantas contas você quiser em cada nuvem: Google Drive (drives compartilhados, com estrela,
   compartilhamento, lixeira), OneDrive (pessoal, corporativa e de estudante), Dropbox (pessoal e
-  de equipe), MEGA (com login em duas etapas e links públicos), Backblaze B2, Telegram e Seafile
-  (API REST v2/v2.1 nativa, login em duas etapas e bibliotecas criptografadas).
+  de equipe), MEGA (com login em duas etapas e links públicos), Backblaze B2, armazenamento
+  compatível com S3 (Amazon S3, Wasabi, iDrive e2, Cloudflare R2, Alibaba Cloud OSS, Flexible
+  Engine e endpoints customizados), Telegram e Seafile (API REST v2/v2.1 nativa, login em duas
+  etapas e bibliotecas criptografadas).
 - SFTP, FTP e FTPS, WebDAV, Nextcloud e ownCloud. Treze nuvens WebDAV já vêm prontas para
   adicionar, e você digita só o seu login: Koofr, pCloud (EUA e UE), Yandex Disk, Mail.ru Cloud,
   MagentaCLOUD, HiDrive (STRATO e IONOS), kDrive, Stack, InfiniCLOUD, Mail.com Cloud e Onlime
@@ -215,6 +218,20 @@ Enviar, criar pastas, renomear e excluir pedem `writeFiles`, e Excluir todas as 
 `deleteFiles`. Depois vá em Adicionar conta → Backblaze B2 e digite o ID da chave e a chave de
 aplicação, que o site mostra só uma vez.
 
+### Armazenamento compatível com S3
+
+Vá em Adicionar conta → Armazenamento compatível com S3 e escolha um provedor (Amazon S3, Wasabi,
+iDrive e2, Cloudflare R2, Alibaba Cloud OSS, Flexible Engine ou endpoint customizado), depois
+informe a região, o ID da chave de acesso e a chave secreta. Preencher o bucket opcional conecta
+direto quando a chave não tem `s3:ListAllMyBuckets`. Listar, baixar, enviar e excluir usam
+`s3:ListAllMyBuckets`, `s3:ListBucket`, `s3:GetObject`, `s3:PutObject` e `s3:DeleteObject`. A
+chave secreta fica salva no cofre de credenciais do sistema.
+
+> [!CAUTION]
+> Excluir no armazenamento compatível com S3 é permanente, a menos que o bucket tenha
+> versionamento ativado. Pela linha de comando, exclusões em `deletefile`, `purge` e `sync`
+> exigem `--permanent`.
+
 ### Telegram
 
 O Telegram guarda os seus arquivos num canal privado da sua própria conta. Cada pessoa registra
@@ -283,8 +300,8 @@ mostra. O `listremotes` mostra os nomes dos remotos:
 
 - Google Drive, OneDrive, Dropbox e MEGA: `gdrive-`, `onedrive-`, `dropbox-` ou `mega-` e o
   e-mail da conta.
-- Backblaze B2, Telegram e Seafile: `b2-`, `telegram-` ou `seafile-` e o nome da conta na árvore
-  de pastas.
+- Backblaze B2, armazenamento compatível com S3, Telegram e Seafile: `b2-`, `s3-`, `telegram-` ou
+  `seafile-` e o nome da conta na árvore de pastas.
 - Servidores FTP, SFTP e WebDAV: o nome deles no Open Explorer. Quando dois têm o mesmo nome,
   renomeie um.
 
