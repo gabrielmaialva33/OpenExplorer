@@ -58,6 +58,8 @@ struct Row {
     kept: AtomicBool,
     /// Whether this row created its top-level destination item (false when merged or replaced).
     created: AtomicBool,
+    /// Whether this row's top-level item is a folder (single files write to `.openexplorer-part`).
+    is_dir: bool,
     error: Mutex<Option<String>>,
     /// Bytes of the files found so far, the row's size.
     total: AtomicU64,
@@ -104,6 +106,10 @@ impl Names {
         }
         taken.insert(path.to_path_buf());
         true
+    }
+
+    fn release(&self, path: &Path) {
+        self.0.lock().unwrap().remove(path);
     }
 
     fn claim_numbered(&self, dir: &Path, raw_name: &str, is_dir: bool) -> PathBuf {
@@ -259,6 +265,7 @@ pub fn run(
                 row_skipped: AtomicBool::new(skip_row),
                 kept: AtomicBool::new(false),
                 created: AtomicBool::new(created),
+                is_dir: true,
                 error: Mutex::new(None),
                 total: AtomicU64::new(total),
                 made: Mutex::new(made.clone()),
@@ -284,6 +291,7 @@ pub fn run(
                 row_skipped: AtomicBool::new(false),
                 kept: AtomicBool::new(false),
                 created: AtomicBool::new(true),
+                is_dir: false,
                 error: Mutex::new(None),
                 total: AtomicU64::new(total),
                 made: Mutex::new(desired),
@@ -337,7 +345,7 @@ pub fn run(
                                     }
                                     dispatch_done();
                                 }
-                                Claimed::Write { path: to, created } => {
+                                Claimed::Write { path: mut to, mut created } => {
                                     if is_top {
                                         st.created.store(created, Ordering::Relaxed);
                                         if let Ok(mut m) = st.made.lock() {
@@ -351,7 +359,49 @@ pub fn run(
                                             dispatch_done();
                                         }
                                     };
+                                    let mut retrying = false;
                                     loop {
+                                        if retrying {
+                                            let waited = {
+                                                let _yield = ticket.pause_yield();
+                                                p.wait_if_paused()
+                                            };
+                                            if !waited || skip(row) {
+                                                st.skipped.store(true, Ordering::Relaxed);
+                                                mark_dispatched();
+                                                break;
+                                            }
+                                            if created && to.exists() {
+                                                names.release(&to);
+                                                match names.resolve_file(email, &dir, &raw_name, &file, &src_place, resolver, || skip(row)) {
+                                                    Claimed::Cancel => {
+                                                        st.skipped.store(true, Ordering::Relaxed);
+                                                        mark_dispatched();
+                                                        break;
+                                                    }
+                                                    Claimed::Skip => {
+                                                        if is_top {
+                                                            st.row_skipped.store(true, Ordering::Relaxed);
+                                                        } else {
+                                                            st.kept.store(true, Ordering::Relaxed);
+                                                            p.unsize(known_size(&file));
+                                                        }
+                                                        mark_dispatched();
+                                                        break;
+                                                    }
+                                                    Claimed::Write { path: next_to, created: next_created } => {
+                                                        to = next_to;
+                                                        created = next_created;
+                                                        if is_top {
+                                                            st.created.store(created, Ordering::Relaxed);
+                                                            if let Ok(mut m) = st.made.lock() {
+                                                                *m = to.clone();
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                         let slot = ticket.acquire_or_wait(p, || skip(row));
                                         mark_dispatched();
                                         if slot.is_none() || skip(row) {
@@ -373,6 +423,7 @@ pub fn run(
                                             Err(_) if p.cancelled() => st.skipped.store(true, Ordering::Relaxed),
                                             Err(_) if p.is_paused() || p.pause_epoch() != epoch => {
                                                 drop(slot);
+                                                retrying = true;
                                                 continue;
                                             }
                                             Err(e) if e == CANCELLED => st.skipped.store(true, Ordering::Relaxed),
@@ -491,9 +542,10 @@ fn finish_row(p: &Progress, st: &Row, row: usize, finish: &Finish<'_>) {
     p.end(match error {
         Some(e) => Err(e),
         None if st.skipped.load(Ordering::Relaxed) => {
-            // A cancelled row takes away what it created, never an existing merged folder/file.
-            if created {
-                let _ = if made.is_dir() { std::fs::remove_dir_all(&made) } else { std::fs::remove_file(&made) };
+            // A cancelled folder row takes away what it created (never an existing merged folder).
+            // Single files write to `.openexplorer-part` and rename atomically, so never unlink `made`.
+            if created && st.is_dir {
+                let _ = std::fs::remove_dir_all(&made);
             }
             Err(CANCELLED.into())
         }
