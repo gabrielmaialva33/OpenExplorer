@@ -40,6 +40,7 @@ use crate::{Msg, State, icons, ui};
 
 mod lightbox;
 mod media;
+mod print;
 #[cfg(test)]
 mod tests;
 mod tiff;
@@ -47,6 +48,9 @@ mod tiff;
 pub use lightbox::layer;
 use media::start_media;
 pub use media::{arrived_media, arrived_stream};
+pub(crate) use print::{can_print, print_current};
+#[cfg(not(target_os = "macos"))]
+pub use print::printed;
 use tiff::decode_tiff_for_cache;
 #[cfg(test)]
 use tiff::decode_tiff_to_png;
@@ -1411,10 +1415,16 @@ fn open_in_app(s: &mut State, tx: &mut Tx) {
     close(s, tx);
 }
 
-/// The preview's keys, before its own (zoom and Esc): Space closes, Enter opens, Left and Right
-/// step.
-fn key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+/// The preview's keys, before its own (zoom and Esc): Ctrl+P / Cmd+P prints, Space closes,
+/// Enter opens, Left and Right step.
+pub(super) fn key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let m = ev.mods;
+    if ev.is_command('p') && !m.shift && !m.alt {
+        if !tx.key_repeat() && s.preview.as_ref().is_some_and(can_print) {
+            print_current(s);
+        }
+        return true;
+    }
     if m.cmd || m.ctrl || m.alt || m.logo {
         return false;
     }

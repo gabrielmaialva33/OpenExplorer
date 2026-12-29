@@ -153,6 +153,11 @@ struct Row {
 }
 
 impl Doc {
+    /// The decoded text backing this document, for native printing.
+    pub fn raw_text(&self) -> &str {
+        &self.text
+    }
+
     /// Whether its lines show their numbers.
     #[cfg(test)]
     pub fn numbered(&self) -> bool {

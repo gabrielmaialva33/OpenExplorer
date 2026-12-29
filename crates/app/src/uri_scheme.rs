@@ -19,7 +19,7 @@ pub const INSTANCE_ID: &str = "io.github.openexplorer.app";
 /// Maximum accepted raw URI byte length (matching Rune's `open_url` bound).
 pub const MAX_URI_LEN: usize = 8192;
 
-/// A validated, read-only navigation or search action decoded from an `openexplorer://` URI.
+/// A validated navigation or action request decoded from an `openexplorer://` URI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UriAction {
     OpenPath {
@@ -30,6 +30,11 @@ pub enum UriAction {
     Search {
         query: String,
         path: Option<PathBuf>,
+    },
+    OpenAccounts,
+    OpenBatchRename,
+    OpenPinned {
+        id: String,
     },
 }
 
@@ -74,6 +79,9 @@ pub fn is_safe_local_uri_path(path: &Path) -> bool {
     if raw.starts_with("\\\\") || raw.starts_with("//") {
         return false;
     }
+    if raw.chars().any(|c| c == '\0' || c.is_control()) {
+        return false;
+    }
     if raw.split(['/', '\\']).any(|seg| seg == ".." || is_windows_device_name(seg)) {
         return false;
     }
@@ -84,7 +92,8 @@ pub fn is_safe_local_uri_path(path: &Path) -> bool {
     {
         use std::path::Prefix;
         let has_disk_prefix = path.components().any(|c| matches!(c, Component::Prefix(p) if matches!(p.kind(), Prefix::Disk(_))));
-        has_disk_prefix && path.is_absolute()
+        let has_ads = path.components().any(|c| matches!(c, Component::Normal(s) if s.to_string_lossy().contains(':')));
+        has_disk_prefix && !has_ads && path.is_absolute()
     }
     #[cfg(not(windows))]
     {
@@ -103,11 +112,69 @@ fn is_windows_device_name(seg: &str) -> bool {
     )
 }
 
-/// Parses and validates an `openexplorer://` URI into a read-only [`UriAction`].
+/// Percent-encodes a query component per RFC 3986 unreserved characters (`A-Za-z0-9-_.~`),
+/// guaranteeing no quotes, whitespace, delimiters, or control characters in generated URIs.
+pub fn encode_query_component(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+/// URI that switches the main window to the Accounts tab.
+pub fn accounts_uri() -> &'static str {
+    "openexplorer://accounts"
+}
+
+/// URI that opens the Batch rename window.
+pub fn batch_rename_uri() -> &'static str {
+    "openexplorer://batch-rename"
+}
+
+/// Builds a validated `openexplorer://open?path=...` URI for a safe local path.
+pub fn open_path_uri(path: &Path) -> Option<String> {
+    if !is_safe_local_uri_path(path) {
+        return None;
+    }
+    let s = path.to_str()?;
+    if s.chars().any(|c| c == '\0' || c.is_control()) {
+        return None;
+    }
+    let uri = format!("{SCHEME}://open?path={}", encode_query_component(s));
+    (uri.len() <= MAX_URI_LEN).then_some(uri)
+}
+
+/// Whether `id` is a safe pinned-bookmark identifier (`[A-Za-z0-9_-]{1,128}`).
+pub fn is_valid_pinned_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Builds a validated `openexplorer://pinned?id=...` URI for a pinned bookmark.
+pub fn pinned_uri(id: &str) -> Option<String> {
+    if !is_valid_pinned_id(id) {
+        return None;
+    }
+    Some(format!("{SCHEME}://pinned?id={id}"))
+}
+
+/// Parses and validates an `openexplorer://` URI into a [`UriAction`].
 ///
 /// Supported routes:
 /// - `openexplorer://open?path=<percent-encoded>[&pane=0|1][&new_tab=1|true]`
 /// - `openexplorer://search?q=<percent-encoded>[&path=<percent-encoded>]`
+/// - `openexplorer://accounts`
+/// - `openexplorer://batch-rename`
+/// - `openexplorer://pinned?id=<id>`
 pub fn parse_uri(raw: &str) -> Result<UriAction, UriError> {
     if raw.len() > MAX_URI_LEN {
         return Err(UriError::TooLong);
@@ -183,6 +250,21 @@ pub fn parse_uri(raw: &str) -> Result<UriAction, UriError> {
             }
             Ok(UriAction::Search { query, path })
         }
+        "accounts" => Ok(UriAction::OpenAccounts),
+        "batch-rename" => Ok(UriAction::OpenBatchRename),
+        "pinned" => {
+            let mut id: Option<String> = None;
+            for (k, v) in params {
+                if k == "id" {
+                    id = Some(v);
+                }
+            }
+            let id = id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).ok_or(UriError::EmptyTarget)?;
+            if !is_valid_pinned_id(&id) {
+                return Err(UriError::InvalidChars);
+            }
+            Ok(UriAction::OpenPinned { id })
+        }
         _ => Err(UriError::UnknownRoute),
     }
 }
@@ -255,7 +337,6 @@ pub fn apply_action(s: &mut State, action: UriAction, tx: &mut Tx) {
         win.open();
         win.wake();
     }
-    crate::set_main_tab(s, MainTab::Explore);
 
     let pane_count = s.settings.pane_layout.count().clamp(1, crate::layout::MAX_PANES);
     let resolve_pane = |requested: Option<usize>, active: usize| -> usize {
@@ -266,6 +347,7 @@ pub fn apply_action(s: &mut State, action: UriAction, tx: &mut Tx) {
 
     match action {
         UriAction::OpenPath { path, pane, new_tab } => {
+            crate::set_main_tab(s, MainTab::Explore);
             let p = resolve_pane(pane, s.active);
             s.active = p;
             if path.is_dir() {
@@ -286,6 +368,7 @@ pub fn apply_action(s: &mut State, action: UriAction, tx: &mut Tx) {
             s.notify_main();
         }
         UriAction::Search { query, path } => {
+            crate::set_main_tab(s, MainTab::Explore);
             let p = resolve_pane(None, s.active);
             s.active = p;
             if let Some(target) = path {
@@ -306,6 +389,51 @@ pub fn apply_action(s: &mut State, action: UriAction, tx: &mut Tx) {
             s.search[p] = rune::TextEdit::new(query);
             crate::actions::search(s, p);
             tx.focus(crate::pane_key(p), true);
+        }
+        UriAction::OpenAccounts => {
+            crate::set_main_tab(s, MainTab::Accounts);
+        }
+        UriAction::OpenBatchRename => {
+            crate::set_main_tab(s, MainTab::Explore);
+            let p = resolve_pane(None, s.active);
+            s.active = p;
+            let groups = crate::actions::selected_groups(s, p);
+            if groups.len() > 1 {
+                crate::fail(s, t!("actions.multi_folder_not_supported").into());
+                s.notify_main();
+                return;
+            }
+            let (parent_loc, items) = match groups.into_iter().next() {
+                Some(pair) => pair,
+                None => (s.panes[p].loc.clone(), s.panes[p].entries.clone()),
+            };
+            crate::actions::open_batch_rename_group(s, p, parent_loc, items);
+            if s.batch_rename.is_none() {
+                s.notify_main();
+            }
+        }
+        UriAction::OpenPinned { id } => {
+            crate::set_main_tab(s, MainTab::Explore);
+            let p = resolve_pane(None, s.active);
+            s.active = p;
+            let Some(entry) = s.bookmarks.pinned_by_id(&id).cloned() else {
+                crate::fail(s, t!("uri.folder_not_found").into());
+                s.notify_main();
+                return;
+            };
+            if let crate::tree_bookmarks::BookmarkLocation::Local { ref path } = entry.target {
+                if !is_safe_local_uri_path(path) {
+                    crate::fail(s, t!("uri.invalid_link").into());
+                    s.notify_main();
+                    return;
+                }
+                if !path.is_dir() {
+                    crate::fail(s, t!("uri.folder_not_found").into());
+                    s.notify_main();
+                    return;
+                }
+            }
+            crate::actions::open_pinned(s, p, &id, tx);
         }
     }
 }
@@ -523,6 +651,145 @@ mod tests {
         assert_eq!(s.tabs[0].items.len(), 2);
         assert_eq!(s.panes[0].loc, Location::Local(sub.clone()));
         assert_eq!(s.panes[0].reveal, Some(("note.txt".into(), "note.txt".into())));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn encodes_and_round_trips_safe_jump_list_uris() {
+        assert_eq!(parse_uri(accounts_uri()), Ok(UriAction::OpenAccounts));
+        assert_eq!(parse_uri(batch_rename_uri()), Ok(UriAction::OpenBatchRename));
+
+        let path = crate::test_path("Users/Ana/Relatório 2026 & \"Quotes\" #1%");
+        let uri = open_path_uri(&path).expect("safe path should encode");
+        assert!(!uri.contains('"'));
+        assert!(!uri.contains(' '));
+        assert_eq!(
+            parse_uri(&uri),
+            Ok(UriAction::OpenPath {
+                path,
+                pane: None,
+                new_tab: false,
+            })
+        );
+
+        assert_eq!(open_path_uri(Path::new(r"\\server\share")), None);
+        assert_eq!(open_path_uri(Path::new("//server/share")), None);
+        assert_eq!(open_path_uri(Path::new("relative/dir")), None);
+        assert_eq!(open_path_uri(Path::new(r"C:\tmp\..\secret")), None);
+        #[cfg(windows)]
+        {
+            assert!(!is_safe_local_uri_path(Path::new(r"C:\tmp\file.txt:ads")));
+            assert_eq!(open_path_uri(Path::new(r"C:\tmp\file.txt:ads")), None);
+        }
+
+        let pin = pinned_uri("pin-123_abc").expect("valid pinned id");
+        assert_eq!(parse_uri(&pin), Ok(UriAction::OpenPinned { id: "pin-123_abc".into() }));
+        for bad in ["", "../etc", "pin/1", "pin?x=1", "pin 1", "pin\"1", &"a".repeat(129)] {
+            assert_eq!(pinned_uri(bad), None, "must reject pinned id {bad:?}");
+        }
+        assert_eq!(parse_uri("openexplorer://pinned"), Err(UriError::EmptyTarget));
+        assert_eq!(parse_uri("openexplorer://pinned?id="), Err(UriError::EmptyTarget));
+        assert_eq!(parse_uri("openexplorer://pinned?id=..%2Fetc"), Err(UriError::InvalidChars));
+        assert_eq!(parse_uri("openexplorer://pinned?id=pin%2F1"), Err(UriError::InvalidChars));
+        assert_eq!(parse_uri("openexplorer://pinned?id=pin%00x"), Err(UriError::InvalidChars));
+    }
+
+    #[test]
+    fn applies_accounts_batch_rename_and_pinned_actions() {
+        let root = std::env::temp_dir().join(format!("oe-uri-routes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut s = crate::init();
+        let mut tx = Tx::default();
+
+        handle_open_url(&mut s, accounts_uri(), &mut tx);
+        assert_eq!(s.main_tab, MainTab::Accounts);
+
+        // Non-editable pane (Computer) refuses Batch rename instead of opening it.
+        s.panes[0].loc = Location::Computer;
+        handle_open_url(&mut s, batch_rename_uri(), &mut tx);
+        assert_eq!(s.main_tab, MainTab::Explore);
+        assert!(s.batch_rename.is_none());
+
+        // Editable local folder opens Batch rename targeting that folder.
+        s.panes[0].loc = Location::Local(root.clone());
+        s.panes[0].set_entries(Ok(vec![]));
+        handle_open_url(&mut s, batch_rename_uri(), &mut tx);
+        assert_eq!(s.main_tab, MainTab::Explore);
+        assert_eq!(s.batch_rename.as_ref().map(|b| &b.loc), Some(&Location::Local(root.clone())));
+        s.close_batch_rename();
+
+        // Expanded subfolder selection uses the subfolder's parent_loc, not the pane root.
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let child_entry = crate::model::Entry {
+            id: "a.txt".into(),
+            name: "a.txt".into(),
+            is_dir: false,
+            size: Some(1),
+            modified: None,
+            target: None,
+            mime: None,
+            md5: None,
+            starred: false,
+            drive_origin: None,
+        };
+        let other_entry = crate::model::Entry { id: "b.txt".into(), name: "b.txt".into(), ..child_entry.clone() };
+        let sub_loc = Location::Local(sub.clone());
+        s.settings.expandable_folders = true;
+        s.panes[0].view_mode = crate::model::ViewMode::Details;
+        s.panes[0].expand.nodes.insert(
+            "sub".into(),
+            crate::expand::ChildState::Ready {
+                loc: sub_loc.clone(),
+                entries: vec![child_entry.clone(), other_entry],
+                folder_time: None,
+            },
+        );
+        s.panes[0].expand.expanded.insert("sub".into());
+        s.panes[0].expand.rows = vec![crate::expand::VisibleRow::Item {
+            key: "sub/a.txt".into(),
+            parent_loc: sub_loc.clone(),
+            entry: child_entry,
+            depth: 1,
+            expanded: false,
+            loading: false,
+            show_spinner: false,
+            expandable: false,
+            ancestor_keys: vec!["sub".into()],
+        }];
+        s.panes[0].selected = ["sub/a.txt".into()].into();
+        handle_open_url(&mut s, batch_rename_uri(), &mut tx);
+        let br = s.batch_rename.as_ref().expect("batch rename opened for expanded subfolder");
+        assert_eq!(br.loc, sub_loc);
+        assert_eq!(br.other_names, vec!["b.txt".to_string()]);
+        s.close_batch_rename();
+        s.panes[0].selected.clear();
+
+        let crate::tree_bookmarks::PinOutcome::Pinned(pin_id) = s.bookmarks.pin(
+            "Valid".into(),
+            crate::tree_bookmarks::BookmarkLocation::Local { path: root.clone() },
+            100,
+        ) else {
+            panic!("expected Pinned");
+        };
+        handle_open_url(&mut s, &pinned_uri(&pin_id).unwrap(), &mut tx);
+        assert_eq!(s.panes[0].loc, Location::Local(root.clone()));
+
+        // A pinned local bookmark pointing to an unsafe path (e.g. crafted tree_bookmarks.json)
+        // must be rejected without navigating.
+        let crate::tree_bookmarks::PinOutcome::Pinned(bad_id) = s.bookmarks.pin(
+            "Evil".into(),
+            crate::tree_bookmarks::BookmarkLocation::Local { path: PathBuf::from(r"\\evil\share") },
+            101,
+        ) else {
+            panic!("expected Pinned");
+        };
+        handle_open_url(&mut s, &pinned_uri(&bad_id).unwrap(), &mut tx);
+        assert_eq!(s.panes[0].loc, Location::Local(root.clone()));
+        assert_eq!(s.status, t!("uri.invalid_link"));
 
         let _ = std::fs::remove_dir_all(&root);
     }
