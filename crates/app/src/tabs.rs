@@ -303,6 +303,18 @@ pub fn tab_header(s: &State, loc: &Location) -> (Option<IconKey>, &'static Icon,
                     .filter(|n| !n.is_empty())
                     .unwrap_or(if !server.user.is_empty() { server.user.as_str() } else { server.name.as_str() })
                     .to_string(),
+                Provider::Box => s
+                    .servers
+                    .box_accounts
+                    .iter()
+                    .find(|a| a.email.eq_ignore_ascii_case(&server.user))
+                    .map(|a| {
+                        let n = a.name.trim();
+                        if !n.is_empty() { n } else { a.email.as_str() }
+                    })
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(if !server.user.is_empty() { server.user.as_str() } else { server.name.as_str() })
+                    .to_string(),
                 _ => {
                     if !server.name.trim().is_empty() {
                         server.name.clone()
@@ -439,7 +451,12 @@ fn bring_in(s: &mut State, p: usize, idx: usize) {
     s.icons_for[p] = u64::MAX;
     // If the tab was still loading when left, kick off a fresh listing.
     // Este Computador lists the disks as they are now: some may have come or gone meanwhile.
-    if s.panes[p].loading || s.panes[p].loc == Location::Computer {
+    let stale_local = matches!(
+        (&s.panes[p].loc, &s.panes[p].folder_time),
+        (Location::Local(dir), Some((read, prev)))
+            if read == dir && !s.panes[p].loading && crate::model::folder_time(dir) != *prev
+    );
+    if s.panes[p].loading || stale_local || s.panes[p].loc == Location::Computer {
         crate::list(s, p, false);
     } else {
         crate::adapt(s, p);
@@ -447,7 +464,14 @@ fn bring_in(s: &mut State, p: usize, idx: usize) {
     let mut dummy_tx = rune::Tx::default();
     let dirty_exp = crate::expand::reload_dirty_nodes(s, &mut dummy_tx, p);
     let dirty_mil = crate::miller::reload_dirty_cols(s, &mut dummy_tx, p);
-    if (dirty_exp || dirty_mil)
+    let stale_children = if s.panes[p].is_miller_split() {
+        crate::miller::refresh_local_if_changed(s, p, false)
+    } else if s.panes[p].shown_mode() == crate::model::ViewMode::Details {
+        crate::expand::refresh_local_if_changed(s, p, false)
+    } else {
+        false
+    };
+    if (dirty_exp || dirty_mil || stale_children)
         && let Some(w) = &s.waker
     {
         w();
@@ -469,6 +493,7 @@ pub fn select_tab(s: &mut State, p: usize, idx: usize) {
     stash_active(s, p);
     bring_in(s, p, idx);
     crate::sync_plugin_roots(s);
+    crate::local_watch::sync(s);
 }
 
 /// Opens the "+" new-tab picker on pane `p`.
@@ -482,6 +507,7 @@ pub fn open_picker(s: &mut State, p: usize) {
     s.tabs[p].picker.filter_open = false;
     s.tabs[p].picker.search = rune::TextEdit::new("");
     crate::sync_plugin_roots(s);
+    crate::local_watch::sync(s);
 }
 
 /// Returns from the "+" picker to the previously active tab (if any).
@@ -536,6 +562,7 @@ fn open_tab_at(s: &mut State, p: usize, loc: Location, idx: usize) {
     crate::list(s, p, false);
     crate::tree::follow(s, p);
     crate::sync_plugin_roots(s);
+    crate::local_watch::sync(s);
 }
 
 /// Opens `loc` in a new tab after pane `p`'s others, staying on the tab in view: a folder's
@@ -594,11 +621,13 @@ fn take_tab(s: &mut State, p: usize, idx: usize) -> Option<TabSlot> {
             s.tabs[p].last_active = None;
             s.search_scope[p] = crate::model::DriveSearchScope::Here;
             crate::sync_plugin_roots(s);
+            crate::local_watch::sync(s);
             return Some(slot);
         }
         let next = idx.min(s.tabs[p].items.len() - 1);
         bring_in(s, p, next);
         crate::sync_plugin_roots(s);
+        crate::local_watch::sync(s);
         Some(slot)
     } else {
         let slot = s.tabs[p].items.remove(idx);
@@ -655,6 +684,7 @@ pub fn move_tab_to_pane(s: &mut State, from: usize, idx: usize, to: usize, at: u
     s.tabs[to].items.insert(at, slot);
     bring_in(s, to, at);
     crate::sync_plugin_roots(s);
+    crate::local_watch::sync(s);
 }
 
 /// Opens tab `idx`'s folder again in a new tab right after it, with its name, and shows it, as
@@ -882,6 +912,7 @@ pub fn repoint(s: &mut State, from: &Location, to: Option<&Location>) {
         }
     }
     crate::sync_plugin_roots(s);
+    crate::local_watch::sync(s);
 }
 
 /// Tabs left showing a folder in `reload`, which an operation changed, list it again when

@@ -404,6 +404,15 @@ pub(super) fn cmd_about(s: &mut State, raw: &str, json: bool, out: &mut dyn Writ
                     trashed: None,
                 }
             }
+            Protocol::Box => {
+                let q = openexplorer_box::reach(&sv.user)?.quota()?;
+                AboutQuota {
+                    total: q.total,
+                    used: Some(q.used),
+                    free: q.free(),
+                    trashed: None,
+                }
+            }
             Protocol::OneDrive => {
                 let q = openexplorer_onedrive::reach(&sv.user)?.quota()?;
                 AboutQuota {

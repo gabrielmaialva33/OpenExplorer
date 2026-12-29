@@ -4,24 +4,20 @@
 #   a release with their packages. The tag must match the version in Cargo.toml.
 # - Run by hand (Actions > Release > Run workflow), it only builds: the packages stay in the run's
 #   artifacts, a dry run before tagging.
-# - A push to main that changes the dependencies, the toolchain or this file only compiles, to keep
-#   the build cache current. A tag's run can restore only the caches of main (GitHub scopes caches
-#   to the branch or tag that made them), so without this a release after a Rune bump compiled
-#   Rune, wgpu and naga from scratch: 0.4.0's macOS build took 7.5 minutes against 0.3.0's 2.5.
+# - Runs only on v* tags and manual dispatch (not on main pushes) so Release build caches never
+#   crowd out CI's 10 GB cache budget on GitHub Actions.
 
 name: Release
 
 on:
   push:
     tags: ["v*"]
-    branches: [main]
-    paths: ["Cargo.lock", "rust-toolchain.toml", ".github/workflows/release.yml"]
   workflow_dispatch:
 
-# A newer push to main makes an older cache build moot; a tag's run always finishes.
+# Tags and manual runs always finish.
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -72,12 +68,12 @@ jobs:
           if [[ "$RUNNER_OS" == macOS ]]; then rustup target add aarch64-apple-darwin x86_64-apple-darwin; fi
           rustc --version
 
-      # Only main saves: a tag's cache could serve no other run, and each is about 1 GB of the
-      # repository's 10 GB.
+      # Never save Release build caches: the three platforms take ~4.7 GB and would evict CI's
+      # Windows and macOS caches under GitHub's 10 GB repository limit.
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.name }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: false
 
       - name: Linux libraries
         if: runner.os == 'Linux'
@@ -156,6 +152,69 @@ jobs:
             if (-not (Test-Path $f) -or (Get-Item $f).Length -eq 0) { throw "missing Windows package $f" }
           }
 
+      # Generate delta patches from the previous release(s) into dist/*.patch so the release job
+      # covers them in checksums.txt before signing checksums.txt.sig. Tolerant to missing prior
+      # releases or diff failures so full releases always publish.
+      - name: Delta patches (Windows)
+        if: runner.os == 'Windows' && env.CACHE_ONLY != 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          try {
+            $json = (gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=10" 2>$null) | Out-String
+            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($json)) {
+              Write-Host "::warning::Could not list previous releases; skipping Windows delta patches."
+              exit 0
+            }
+            $releases = @(($json | ConvertFrom-Json) | Where-Object { -not $_.draft -and $_.tag_name -ne "v$env:VERSION" })
+            $prevAny = $releases | Select-Object -First 1
+            $prevStable = $releases | Where-Object { -not $_.prerelease } | Select-Object -First 1
+            $tags = @()
+            foreach ($r in @($prevAny, $prevStable)) {
+              if ($r -and $r.tag_name -and ($tags -notcontains $r.tag_name)) { $tags += $r.tag_name }
+            }
+            if ($tags.Count -eq 0) {
+              Write-Host "No previous published release found; skipping Windows delta patches."
+              exit 0
+            }
+            cargo build --release --locked -p openexplorer --features delta-gen --example make_delta
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "::warning::Failed to build make_delta; skipping Windows delta patches."
+              exit 0
+            }
+            $maker = "target/release/examples/make_delta.exe"
+            foreach ($tag in $tags) {
+              $prevVer = $tag.TrimStart('v')
+              $prevAsset = "OpenExplorer-$prevVer-windows-x64-portable.exe"
+              $prevDir = Join-Path $env:RUNNER_TEMP "prev-$prevVer"
+              New-Item -ItemType Directory -Force $prevDir | Out-Null
+              try {
+                gh release download $tag --repo $env:GITHUB_REPOSITORY --pattern $prevAsset --dir $prevDir 2>$null
+                $oldExe = Join-Path $prevDir $prevAsset
+                if ($LASTEXITCODE -ne 0 -or -not (Test-Path $oldExe)) {
+                  Write-Host "::warning::Previous asset $prevAsset not found in $tag; skipping."
+                  continue
+                }
+                # Inno Setup (solid LZMA2) and win-setup (compressed overlay) are compressed
+                # installers that do not shrink against the uncompressed portable executable, so
+                # only portable.exe gets delta patches (matching Linux's .tar.gz / macOS .zip).
+                $newFile = "dist/$env:PKG-portable.exe"
+                $outPatch = "$newFile.from-$prevVer.patch"
+                & $maker --old $oldExe --new $newFile --out $outPatch --zstd-level 6 --max-ratio-pct 90
+                if ($LASTEXITCODE -ne 0) {
+                  Write-Host "::warning::Delta patch failed for $outPatch; continuing."
+                  Remove-Item -Force $outPatch -ErrorAction SilentlyContinue
+                }
+              } finally {
+                Remove-Item -Recurse -Force $prevDir -ErrorAction SilentlyContinue
+              }
+            }
+          } catch {
+            Write-Host "::warning::Windows delta patch generation failed: $_"
+          }
+          exit 0
+
       # The installer installs, the search service joins it, and uninstalling takes both away.
       - name: Try the installer (Windows)
         if: runner.os == 'Windows' && env.CACHE_ONLY != 'true'
@@ -216,6 +275,61 @@ jobs:
               exit 1
             fi
           done
+
+      # Generate AppImage delta patches from the previous release(s). Compressed .tar.gz and
+      # macOS .zip archives cannot shrink via single-file binary diff against an uncompressed
+      # executable, so those platforms download full packages directly.
+      - name: Delta patches (Linux)
+        if: runner.os == 'Linux' && env.CACHE_ONLY != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! json=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=10" 2>/dev/null); then
+            echo "::warning::Could not list previous releases; skipping Linux delta patches."
+            exit 0
+          fi
+          mapfile -t tags < <(printf '%s' "$json" | python3 -c '
+          import json, os, sys
+          try:
+              data = json.load(sys.stdin)
+          except Exception:
+              sys.exit(0)
+          cur = "v" + os.environ["VERSION"]
+          rels = [r for r in data if isinstance(r, dict) and not r.get("draft") and r.get("tag_name") != cur]
+          out = []
+          for r in rels[:1] + [x for x in rels if not x.get("prerelease")][:1]:
+              t = r.get("tag_name")
+              if t and t not in out:
+                  out.append(t)
+          for t in out:
+              print(t)
+          ' || true)
+          if [[ ${#tags[@]} -eq 0 ]]; then
+            echo "No previous published release found; skipping Linux delta patches."
+            exit 0
+          fi
+          if ! cargo build --release --locked -p openexplorer --features delta-gen --example make_delta; then
+            echo "::warning::Failed to build make_delta; skipping Linux delta patches."
+            exit 0
+          fi
+          maker="target/release/examples/make_delta"
+          for tag in "${tags[@]}"; do
+            prev_ver="${tag#v}"
+            prev_asset="OpenExplorer-${prev_ver}-linux-x64.AppImage"
+            prev_dir="$RUNNER_TEMP/prev-${prev_ver}"
+            rm -rf "$prev_dir" && mkdir -p "$prev_dir"
+            if gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern "$prev_asset" --dir "$prev_dir" 2>/dev/null && [[ -f "$prev_dir/$prev_asset" ]]; then
+              out_patch="dist/${PKG}.AppImage.from-${prev_ver}.patch"
+              if ! "$maker" --old "$prev_dir/$prev_asset" --new "dist/${PKG}.AppImage" --out "$out_patch" --zstd-level 6 --max-ratio-pct 90; then
+                echo "::warning::Delta patch failed for $out_patch; continuing."
+                rm -f "$out_patch"
+              fi
+            else
+              echo "::warning::Previous asset $prev_asset not found in $tag; skipping."
+            fi
+            rm -rf "$prev_dir"
+          done
+          exit 0
 
       # An .app bundle, signed ad hoc (no Apple Developer account): macOS asks once before opening it.
       # A bundle is a folder, so it goes in a .zip (ditto keeps its signature).

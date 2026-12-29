@@ -12,6 +12,7 @@ fn update_dialog_opens_inline_code_web_links_and_wraps_long_tokens() {
         size: 18_400_000,
         sha256: None,
         signed: None,
+        delta: None,
     });
     s.dialog = Some(Dialog::Update);
     let mut rt = rune::Runtime::new(s, view, (1280.0, 800.0), rune::Env::new(false, 1.0));

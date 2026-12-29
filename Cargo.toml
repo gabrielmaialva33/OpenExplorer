@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/app", "crates/b2", "crates/cli-launcher", "crates/cloud", "crates/dropbox", "crates/gdrive", "crates/i18n", "crates/index", "crates/mega", "crates/onedrive", "crates/remote", "crates/s3", "crates/seafile", "crates/telegram"]
+members = ["crates/app", "crates/b2", "crates/box", "crates/cli-launcher", "crates/cloud", "crates/dropbox", "crates/gdrive", "crates/i18n", "crates/index", "crates/mega", "crates/onedrive", "crates/remote", "crates/s3", "crates/seafile", "crates/telegram"]
 
 [workspace.package]
 version = "1.0.0-rc.3"
@@ -19,8 +19,12 @@ rune-i18n = { git = "https://github.com/anomalyco/rune", branch = "dev" }
 rune-psychoscript = { git = "https://github.com/anomalyco/rune", branch = "dev" }
 # Native desktop notifications (Windows Toast, macOS UNUserNotificationCenter, Linux D-Bus/portal).
 rune-notify = { git = "https://github.com/anomalyco/rune", branch = "dev" }
+# Real-time native filesystem watching (ReadDirectoryChangesW, inotify, FSEvents).
+rune-fs-watch = { git = "https://github.com/anomalyco/rune", branch = "dev" }
 # Self-updating and native Windows per-user setup (`win-install`).
 rune-update = { git = "https://github.com/anomalyco/rune", branch = "dev" }
+# Pure-Rust RFC 8878 Zstandard decompression (already pulled by `rune-update/tar-zst`).
+rune-zstd = { git = "https://github.com/anomalyco/rune", branch = "dev" }
 
 [profile.dev]
 # File and line numbers in backtraces and panics, without full variable debug info: the

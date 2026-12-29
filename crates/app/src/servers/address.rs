@@ -52,6 +52,8 @@ pub fn parse_address(text: &str) -> Option<Address> {
         Some((Protocol::Mega, "mega.nz"))
     } else if scheme.eq_ignore_ascii_case("dropbox") {
         Some((Protocol::Dropbox, "dropbox.com"))
+    } else if scheme.eq_ignore_ascii_case("box") {
+        Some((Protocol::Box, "api.box.com"))
     } else {
         None
     };

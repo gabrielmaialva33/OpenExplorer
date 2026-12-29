@@ -363,8 +363,27 @@ flowchart LR
 | gateway-auth | https://auth.exemplo.com/v2/token | Plataforma | 18 ms | Assinatura Ed25519 verificada localmente |
 | sync-worker | https://sync.exemplo.com/v1/deltas | Arquivos | 42 ms | Lote incremental com reenvio automático |
 ";
+    let formulas_md = "# Fórmulas matemáticas
+
+A identidade de Euler $e^{i\\pi} + 1 = 0$ relaciona as constantes fundamentais; preços como $12.50 e variáveis como $HOME ficam como texto.
+
+## Integral gaussiana
+
+```math
+\\int_{-\\infty}^{\\infty} e^{-x^2}\\,dx = \\sqrt{\\pi}
+```
+
+## Fórmula quadrática e série
+
+```latex
+x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}, \\qquad \\sum_{n=0}^{\\infty} \\frac{x^n}{n!} = e^x
+```
+
+Fim do resumo.
+";
     let _ = std::fs::write(dir.join("README.md"), readme);
     let _ = std::fs::write(dir.join("Arquitetura.md"), rich_md);
+    let _ = std::fs::write(dir.join("Formulas.md"), formulas_md);
     let _ = std::fs::write(dir.join("budget.rs"), code);
     let _ = std::fs::write(dir.join("custos.csv"), "etapa;fornecedor;quantidade;preço\nFundação;Concreta;12;150,00\n");
     let notes = "Reunião de obra, 28/11\n\nPresentes: cliente, arquiteta e mestre de obras.\n\n1. Fundação: o fornecedor de concreto subiu o preço em 8%. Pedir mais dois orçamentos antes de fechar e conferir se o prazo de entrega muda com a troca.\n2. Esquadrias: medidas conferidas na planta revisada.\n\tFalta a da janela do banheiro.\n3. Próxima reunião na sexta, às 9h.\n";
@@ -378,11 +397,8 @@ flowchart LR
     preview::open(s, 0);
 }
 
-/// `seconds` of a 440 Hz tone as a WAV file: 16-bit mono at 22,050 Hz.
-pub(crate) fn tone_wav(seconds: u32) -> Vec<u8> {
-    const RATE: u32 = 22_050;
-    let samples = RATE * seconds;
-    let data = samples * 2;
+fn wav_from_pcm(rate: u32, samples: &[i16]) -> Vec<u8> {
+    let data = (samples.len() * 2) as u32;
     let mut wav = Vec::with_capacity(44 + data as usize);
     wav.extend(b"RIFF");
     wav.extend((36 + data).to_le_bytes());
@@ -392,33 +408,78 @@ pub(crate) fn tone_wav(seconds: u32) -> Vec<u8> {
     wav.extend(16u32.to_le_bytes());
     wav.extend(1u16.to_le_bytes());
     wav.extend(1u16.to_le_bytes());
-    wav.extend(RATE.to_le_bytes());
-    wav.extend((RATE * 2).to_le_bytes());
+    wav.extend(rate.to_le_bytes());
+    wav.extend((rate * 2).to_le_bytes());
     wav.extend(2u16.to_le_bytes());
     wav.extend(16u16.to_le_bytes());
     wav.extend(b"data");
     wav.extend(data.to_le_bytes());
-    for i in 0..samples {
-        let at = f64::from(i) / f64::from(RATE);
-        let sample = ((at * 440.0 * std::f64::consts::TAU).sin() * 8000.0) as i16;
+    for &sample in samples {
         wav.extend(sample.to_le_bytes());
     }
     wav
 }
 
-/// A folder of sample files in %TEMP% (a 2-second video, a 2-second tone, a picture and notes),
-/// the left pane on it, and `name` in the preview (`setup` plays it).
+/// `seconds` of a 440 Hz tone as a WAV file: 16-bit mono at 22,050 Hz.
+#[cfg(test)]
+pub(crate) fn tone_wav(seconds: u32) -> Vec<u8> {
+    const RATE: u32 = 22_050;
+    let samples: Vec<i16> = (0..RATE * seconds)
+        .map(|i| {
+            let at = f64::from(i) / f64::from(RATE);
+            ((at * 440.0 * std::f64::consts::TAU).sin() * 8000.0) as i16
+        })
+        .collect();
+    wav_from_pcm(RATE, &samples)
+}
+
+/// `seconds` of a dynamically modulated WAV file (16-bit mono, 22,050 Hz) so the audio
+/// preview waveform shows clear peaks and valleys.
+pub(crate) fn modulated_wav(seconds: u32) -> Vec<u8> {
+    const RATE: u32 = 22_050;
+    let samples: Vec<i16> = (0..RATE * seconds)
+        .map(|i| {
+            let t = f64::from(i) / f64::from(RATE);
+            let env = (0.18 + 0.82 * ((t * 2.7).sin().abs()) * (0.35 + 0.65 * (t * 8.5).cos().powi(2)))
+                .clamp(0.0, 1.0);
+            let carrier = (t * 330.0 * std::f64::consts::TAU).sin() * 0.65
+                + (t * 660.0 * std::f64::consts::TAU).sin() * 0.35;
+            (carrier * env * 24_000.0) as i16
+        })
+        .collect();
+    wav_from_pcm(RATE, &samples)
+}
+
+/// A folder of sample files in %TEMP% (a 2-second video, a 2-second modulated audio clip, a
+/// picture and notes), the left pane on it, and `name` in the preview (`setup` plays it).
 pub(crate) fn media_preview_scene(s: &mut State, name: &str) {
     let dir = std::env::temp_dir().join("openexplorer-media-preview-scene");
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::create_dir_all(&dir);
     let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
     let _ = std::fs::copy(data.join("clip.mp4"), dir.join("visita à obra.mp4"));
-    let _ = std::fs::write(dir.join("gravação da reunião.wav"), tone_wav(2));
+    let _ = std::fs::write(dir.join("gravação da reunião.wav"), modulated_wav(2));
     let _ = std::fs::copy(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/icon.png"), dir.join("logo.png"));
     let _ = std::fs::write(dir.join("notas da reunião.txt"), "Reunião de obra, 28/11\n");
     switch(s, 0, Location::Local(dir));
     click(s, 0, name, Mods::default());
     preview::open(s, 0);
+}
+
+/// Opens Properties › Details for the sample video `visita à obra.mp4` (`--settle` waits for
+/// off-UI-thread media metadata probing).
+pub(crate) fn properties_media_scene(s: &mut State) {
+    let dir = std::env::temp_dir().join("openexplorer-properties-media-scene");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let _ = std::fs::copy(data.join("clip.mp4"), dir.join("visita à obra.mp4"));
+    let loc = Location::Local(dir);
+    switch(s, 0, loc.clone());
+    click(s, 0, "visita à obra.mp4", Mods::default());
+    if let Some(item) = s.panes[0].entries.iter().find(|e| e.name == "visita à obra.mp4").cloned() {
+        actions::properties_of(s, 0, loc, vec![item]);
+        actions::props_tab(s, actions::PropTab::Details);
+    }
 }
 

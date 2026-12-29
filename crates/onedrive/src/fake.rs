@@ -26,6 +26,8 @@ pub struct FItem {
     pub data: Vec<u8>,
     pub version: u64,
     pub deleted: bool,
+    /// Shown as a shortcut to an item of another drive.
+    pub shared: bool,
 }
 
 struct Session {
@@ -165,7 +167,7 @@ impl State {
         self.next += 1;
         let id = format!("I{}", self.next);
         let version = self.bump();
-        self.items.insert(id.clone(), FItem { id: id.clone(), parent: Some(parent.into()), name: name.into(), is_dir, data: data.to_vec(), version, deleted: false });
+        self.items.insert(id.clone(), FItem { id: id.clone(), parent: Some(parent.into()), name: name.into(), is_dir, data: data.to_vec(), version, deleted: false, shared: false });
         self.mark_up(Some(parent.to_string()), version);
         id
     }
@@ -218,6 +220,9 @@ impl State {
         if it.deleted {
             v["deleted"] = json!({ "state": "deleted" });
         }
+        if it.shared {
+            v["remoteItem"] = json!({ "id": format!("r{}", it.id), "parentReference": { "driveId": "other" } });
+        }
         match &it.parent {
             Some(p) => v["parentReference"] = json!({ "driveId": DRIVE, "driveType": if self.business { "business" } else { "personal" }, "id": p }),
             None => v["root"] = json!({}),
@@ -264,7 +269,7 @@ impl Fake {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let mut st = State::default();
-        st.items.insert(ROOT.into(), FItem { id: ROOT.into(), parent: None, name: "root".into(), is_dir: true, data: Vec::new(), version: 0, deleted: false });
+        st.items.insert(ROOT.into(), FItem { id: ROOT.into(), parent: None, name: "root".into(), is_dir: true, data: Vec::new(), version: 0, deleted: false, shared: false });
         let state = Arc::new(Mutex::new(st));
         let count = Arc::new(Count::default());
         let stop = Arc::new(AtomicBool::new(false));

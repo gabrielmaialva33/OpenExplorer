@@ -31,8 +31,8 @@ All provider crates expose blocking APIs; `crates/app` runs them on background t
 ### `crates/remote` (`openexplorer-remote`)
 - **Owns**: Unified `Conn` / `Pool` / `Server` / `Protocol` / `Store` abstraction over FTP/FTPS,
   SFTP (`russh-sftp`), WebDAV (`quick-xml`), encrypted folder wrapping (`crypt`), TLS handling
-  (`tls`), OS keyring passwords, and the adapter bridges to `b2`, `dropbox`, `mega`, `onedrive`,
-  `seafile`, `s3`, and `telegram`.
+  (`tls`), OS keyring passwords, and the adapter bridges to `b2`, `box`, `dropbox`, `mega`, `onedrive`,
+  `s3`, `seafile`, and `telegram`.
 - **Must NOT own**: Pane UI, transfer queue UI, sync rules, or provider-specific REST/crypto
   details (those stay in the provider crate).
 
@@ -60,6 +60,14 @@ All provider crates expose blocking APIs; `crates/app` runs them on background t
 - **Owns**: Backblaze B2 native v4 API client (`ureq`), application-key keyring storage, bucket/
   prefix folder handling (`.bzEmpty`), versioned deletes/hides, server-side copy, multipart uploads.
 - **Must NOT own**: Generic S3 abstractions, app UI, or `servers.rs` transfer orchestration.
+
+### `crates/box` (`openexplorer-box`)
+- **Owns**: Box API v2.0 blocking client (`ureq`): OAuth 2.0 loopback flow + single-use refresh
+  token rotation in keyring, paginated listings, quota, mkdir, rename/move, server-side copy,
+  trash/restore/permanent delete, direct multipart (< 50 MB) and concurrent chunked upload
+  sessions (>= 50 MB), resumable Range downloads (`read_range`), shared links, events polling,
+  sealed disk cache, and `fake` test server (`feature = "fake"`).
+- **Must NOT own**: App pane UI, `servers.rs` transfer orchestration, or `remote::Conn` wiring.
 
 ### `crates/telegram` (`openexplorer-telegram`)
 - **Owns**: Telegram MTProto client (`grammers`) using a private channel as storage plus read-only

@@ -16,6 +16,7 @@ mod archive;
 mod autoscroll;
 mod b2;
 mod batch_rename;
+mod box_cloud;
 mod cache;
 mod caches;
 mod cli;
@@ -34,12 +35,15 @@ mod expand;
 mod finder;
 mod history;
 mod icons;
+mod jump_list;
 mod keyboard;
 mod keystore;
 mod lasso;
 mod layout;
 mod layouts;
 mod licenses;
+mod local_watch;
+mod media_probe;
 mod media_rename;
 mod mega;
 mod miller;
@@ -49,6 +53,7 @@ mod network;
 mod notify_badge;
 mod onedrive;
 mod open_with;
+mod opened;
 mod ops;
 mod pane;
 mod pane_keys;
@@ -141,7 +146,7 @@ pub(crate) use pane_keys::{key, main_key_capture, reveal};
 pub(crate) use pane_keys::pane_keys_anywhere;
 pub(crate) use runtime::{
     background, bring_into_view, catch_panic, fail, main_focus, main_image_gpu_budget,
-    main_memory_warning, main_power, notice, poll, poll_wait,
+    main_memory_warning, main_network, main_power, notice, poll, poll_wait,
 };
 #[cfg(test)]
 pub(crate) use scenes::{
@@ -255,6 +260,8 @@ enum Msg {
     Dropbox(dropbox::Answer),
     /// Something background work on a B2 key brought back.
     B2(b2::Answer),
+    /// Something background work on a Box account brought back.
+    Box(box_cloud::Answer),
     /// Something background work on a OneDrive account brought back.
     OneDrive(onedrive::Answer),
     /// Something background work on a Telegram account brought back.
@@ -305,6 +312,8 @@ enum Msg {
     /// Text file number `seq` for the preview, read and ready (see [`preview::arrived_doc`]),
     /// or why not.
     PreviewDoc { seq: u64, result: Result<preview_text::Doc, String> },
+    /// Search results for text, Markdown or PDF preview `seq` under `search_id`.
+    PreviewFind { seq: u64, search_id: u64, result: preview::FindResult },
     /// A background bookmark probe failed: mark bookmark missing and show `message`.
     #[allow(dead_code)]
     BookmarkMissing { id: String, message: String },
@@ -320,6 +329,10 @@ enum Msg {
     /// The bytes of video or audio file number `seq` for the preview, ready for the player (see
     /// [`preview::arrived_media`]), or why not.
     PreviewMedia { seq: u64, result: Result<Arc<[u8]>, String> },
+    /// Container metadata probed off the UI thread for preview item `seq`.
+    PreviewMediaInfo { seq: u64, info: Option<media_probe::MediaMetadata> },
+    /// Background `WaveformBuilder` job started for audio preview `seq`.
+    PreviewWaveform { seq: u64, result: Result<rune::WaveformJob, ()> },
     /// A streaming media source opened for video or audio file number `seq` (see
     /// [`preview::arrived_stream`]), or why not.
     PreviewStream { seq: u64, result: Result<rune::MediaStream, String> },
@@ -331,6 +344,9 @@ enum Msg {
     WebpSaved { seq: u64, path: PathBuf, result: Result<(), String> },
     /// Background WebP (+ optional PNG fallback) encoding completed for clipboard copy.
     WebpReadyForCopy { seq: u64, result: Result<(Vec<u8>, Option<Vec<u8>>), String> },
+    /// Native print job started from Quick Preview finished.
+    #[cfg(not(target_os = "macos"))]
+    PreviewPrinted { seq: u64, result: Result<rune::PrintOutcome, String> },
     /// OS-registered "New" file templates discovered off the UI thread at startup.
     ShellNewLoaded(Vec<shell_new::NewTemplate>),
     /// Background creation of a local file from an OS-registered template finished.
@@ -675,6 +691,8 @@ struct State {
     /// When the local folders the panes show are next checked for changes (see
     /// [`local_changed`]).
     local_check_at: f64,
+    /// Native real-time watcher for visible local folders (see [`local_watch`]).
+    local_watch: local_watch::LocalWatch,
     /// State of the independent "Registrar conta" window when open.
     account_form: Option<Box<servers::Form>>,
     main_win: Option<rune::AppHandle<State>>,
@@ -913,6 +931,10 @@ fn rune_labels_on(label: rune::Label<'_>, mac: bool) -> Option<String> {
         L::ZoomOut => word(key!("rune.zoom_out")),
         L::ZoomToFit => pick(key!("rune.zoom_to_fit"), key!("rune.zoom_to_fit_mac")),
         L::ContextMenu => pick(key!("rune.context_menu"), key!("rune.context_menu_mac")),
+        L::PreviousMatch => word(key!("rune.previous_match")),
+        L::NextMatch => word(key!("rune.next_match")),
+        L::NoMatches => word(key!("rune.no_matches")),
+        L::MatchCount(at, total) => tr!("rune.match_count", at, total),
         // A dictionary's or a menu's own name, other keycap words, and labels Rune adds later:
         // as Rune has them.
         _ => return None,
@@ -1042,11 +1064,13 @@ fn main() {
             if s.is_placeholder {
                 windows::SHARED_STATE.with(|c| {
                     c.borrow().as_ref().is_none_or(|st| {
-                        preview::settled(st) && st.plugins.settled() && st.thumbs.settled() && compare::settled(st)
+                        let props_busy = matches!(&st.dialog, Some(actions::Dialog::Properties(p)) if p.media_loading);
+                        !props_busy && preview::settled(st) && st.plugins.settled() && st.thumbs.settled() && compare::settled(st)
                     })
                 })
             } else {
-                preview::settled(s) && s.plugins.settled() && s.thumbs.settled() && compare::settled(s)
+                let props_busy = matches!(&s.dialog, Some(actions::Dialog::Properties(p)) if p.media_loading);
+                !props_busy && preview::settled(s) && s.plugins.settled() && s.thumbs.settled() && compare::settled(s)
             }
         })
         .release_gpu_when_minimized(tray_memory::TRAY_GPU_RELEASE_TIMEOUT)
@@ -1059,9 +1083,11 @@ fn main() {
             let actually_hidden = s.main_win.as_ref().is_some_and(|w| !w.is_visible() || w.is_minimized() == Some(true));
             if visible && !actually_hidden {
                 s.tray_memory.on_restored();
+                local_watch::set_paused(s, false, tx);
             } else if !visible && actually_hidden {
                 let now_inst = std::time::Instant::now();
                 s.tray_memory.on_hidden_or_minimized(now_inst);
+                local_watch::set_paused(s, true, tx);
                 if let Some(delay) = s.tray_memory.next_poll_delay(now_inst) {
                     tx.wake_after(delay);
                 }
@@ -1086,12 +1112,14 @@ fn main() {
                     if s.main_win.as_ref().is_some_and(|w| !w.is_visible() || w.is_minimized() == Some(true)) {
                         let now_inst = std::time::Instant::now();
                         s.tray_memory.on_hidden_or_minimized(now_inst);
+                        local_watch::set_paused(s, true, tx);
                         if let Some(delay) = s.tray_memory.next_poll_delay(now_inst) {
                             tx.wake_after(delay);
                         }
                     }
                 } else {
                     s.tray_memory.on_restored();
+                    local_watch::set_paused(s, false, tx);
                 }
                 main_focus(s, focused, tx);
             }
@@ -1100,6 +1128,7 @@ fn main() {
         // the cloud folders on screen catch up; the screen locked pauses what B2 and Telegram
         // look for, as another window in front does.
         .on_power(main_power)
+        .on_network_change(main_network)
         .on_memory_warning(main_memory_warning)
         // The app ends without returning from `run`: what the cloud accounts changed since their
         // trees and listings were last kept is kept here, so the next start has less to catch up on.
@@ -1107,6 +1136,9 @@ fn main() {
             // A video or audio file in the preview stops and lets go of the system's player
             // while the process still runs (see the end of `main`).
             preview::end(s);
+            power::release_keep_awake(s);
+            // Release all OS directory watches and join the watcher thread cleanly.
+            s.local_watch.shutdown();
             // A scheduled task's run under way stops, and is recorded so.
             tasks::quit(s);
             accounts::save_caches();
@@ -1129,6 +1161,7 @@ fn main() {
                 // A video or audio file in the preview doesn't go on playing behind the tray.
                 preview::end(s);
                 s.tray_memory.on_hidden_or_minimized(std::time::Instant::now());
+                local_watch::set_paused(s, true, tx);
                 tx.wake_after(tray_memory::TRAY_GPU_RELEASE_TIMEOUT);
                 if let Some(win) = &s.main_win {
                     win.hide();
@@ -1196,6 +1229,7 @@ fn main() {
                 main_handle.open();
             } else if hidden {
                 s.tray_memory.on_hidden_or_minimized(std::time::Instant::now());
+                s.local_watch.set_paused_initial(true);
                 main_handle.wake();
             }
             s
@@ -1208,6 +1242,8 @@ fn main() {
     windows::SHARED_STATE.with(|cell| {
         if let Some(s) = cell.borrow_mut().as_mut() {
             preview::end(s);
+            power::release_keep_awake(s);
+            s.local_watch.shutdown();
         }
     });
 }

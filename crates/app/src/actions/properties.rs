@@ -37,6 +37,7 @@ pub enum PropUpdate {
     Md5(Result<String, String>),
     Revisions(Result<Vec<Revision>, String>),
     Sharing(Result<Sharing, String>),
+    Media(Option<crate::media_probe::MediaMetadata>),
 }
 
 /// The open Propriedades: what it shows and what's still being worked out.
@@ -67,6 +68,9 @@ pub struct Props {
     pub revisions_asked: bool,
     /// Who a Drive item is shared with.
     pub sharing: Option<Result<Sharing, String>>,
+    /// Native media metadata probed off the UI thread for one local audio/video file.
+    pub media: Option<crate::media_probe::MediaMetadata>,
+    pub media_loading: bool,
 }
 
 impl Props {
@@ -123,6 +127,7 @@ pub fn properties_of(s: &mut State, p: usize, loc: Location, items: Vec<Entry>) 
     let alive = Arc::new(AtomicBool::new(true));
     let mut local = None;
     let mut totals_running = false;
+    let mut media_loading = false;
     if loc.is_local() {
         // One item: its dates and attributes now (one metadata call). Folders and several
         // items: their contents add up in the background.
@@ -134,8 +139,18 @@ pub fn properties_of(s: &mut State, p: usize, loc: Location, items: Vec<Entry>) 
                 created: meta.as_ref().and_then(|m| m.created().ok()),
                 accessed: meta.as_ref().and_then(|m| m.accessed().ok()),
                 attributes: meta.as_ref().map(ops::attributes).unwrap_or_default(),
-                path,
+                path: path.clone(),
             });
+            if matches!(e.kind(), crate::model::Kind::Video | crate::model::Kind::Audio) {
+                let alive = alive.clone();
+                media_loading = true;
+                props_job(s, id, |_| PropUpdate::Media(None), move || {
+                    if !alive.load(Ordering::Relaxed) {
+                        return PropUpdate::Media(None);
+                    }
+                    PropUpdate::Media(crate::media_probe::probe_local(&path))
+                });
+            }
         }
         if items.len() > 1 || items.iter().any(|e| e.is_dir) {
             let paths: Vec<PathBuf> = items.iter().filter_map(|e| loc.local_path(e)).collect();
@@ -233,6 +248,8 @@ pub fn properties_of(s: &mut State, p: usize, loc: Location, items: Vec<Entry>) 
         revisions: None,
         revisions_asked: false,
         sharing: None,
+        media: None,
+        media_loading,
     })));
 }
 
@@ -565,6 +582,10 @@ pub fn props_update(s: &mut State, id: u64, update: PropUpdate) {
         }
         PropUpdate::Revisions(r) => p.revisions = Some(r),
         PropUpdate::Sharing(r) => p.sharing = Some(r),
+        PropUpdate::Media(m) => {
+            p.media = m;
+            p.media_loading = false;
+        }
     }
 }
 
@@ -1321,6 +1342,8 @@ mod tests {
             kind: t!("model.file_folder").into(),
             listed_bytes: 0,
             details: None,
+            media: None,
+            media_loading: false,
             revisions: None,
             revisions_asked: false,
             sharing: None,
@@ -1386,6 +1409,8 @@ mod tests {
                 kind: t!("model.folder_shortcut").into(),
                 listed_bytes: 0,
                 details: None,
+                media: None,
+                media_loading: false,
                 revisions: None,
                 revisions_asked: false,
                 sharing: None,

@@ -461,7 +461,9 @@ pub(crate) fn place_drag_handler(
                 let keys: Vec<String> = crate::tree::ordered_place_nodes(s).into_iter().map(|(k, _)| k).collect();
                 if s.settings.sidebar.move_place_slot(&keys, drag.from_index, drag.dest_index) {
                     let pin_ids: Vec<&str> = s.settings.sidebar.places_order.iter().filter_map(|k| k.strip_prefix("pin:")).collect();
-                    s.bookmarks.reorder_by_ids(&pin_ids);
+                    if s.bookmarks.reorder_by_ids(&pin_ids) {
+                        crate::jump_list::sync(s);
+                    }
                     s.settings.save();
                 }
             }

@@ -212,6 +212,22 @@ pub(crate) const ACCOUNT: &[Scene] = &[
         f.custom_oauth = false;
         s.open_account_form(f);
     }),
+    ("box-add", |s| {
+        let mut f = servers::Form::for_provider(servers::Provider::Box);
+        f.custom_oauth = true;
+        s.open_account_form(f);
+    }),
+    ("box-tip", |s| {
+        let mut f = servers::Form::for_provider(servers::Provider::Box);
+        f.custom_oauth = true;
+        f.tip = Some(tips::Tip::pinned("box-app"));
+        s.open_account_form(f);
+    }),
+    ("box-ready", |s| {
+        let mut f = servers::Form::for_provider(servers::Provider::Box);
+        f.custom_oauth = false;
+        s.open_account_form(f);
+    }),
     ("add-nextcloud", |s| {
         let mut f = servers::Form::for_provider(servers::Provider::Nextcloud);
         f.host = rune::TextEdit::new("cloud.exemplo.com");

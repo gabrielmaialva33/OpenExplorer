@@ -85,7 +85,7 @@ fn a_count_that_goes_back_neither_wraps_nor_counts_twice() {
     send(&mut Resends(vec![10, 20, 5, 30]), &server, &local, "/x.bin", false, "", &Resolver::fixed(conflict::Choice::Replace), &mut false, &mut false, &p).unwrap();
     assert_eq!(p.bytes.load(Ordering::Relaxed), 30);
     let p = Progress::new(None);
-    fetch(&mut Resends(vec![10, 20, 5, 30]), &server, "/x.bin", false, None, &dir.join("y.bin"), true, "", None, &mut false, false, &p, 0).unwrap();
+    fetch(&mut Resends(vec![10, 20, 5, 30]), &server, "/x.bin", false, None, &dir.join("y.bin"), true, &mut false, "", None, &mut false, false, &p, 0).unwrap();
     assert_eq!(p.bytes.load(Ordering::Relaxed), 30);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -239,7 +239,7 @@ fn fetch_passes_segmented_and_read_write_file() {
     for (name, segmented) in [("on.bin", true), ("off.bin", false)] {
         let p = Progress::new(None);
         let dst = dir.join(name);
-        fetch(&mut conn, &server, &format!("/{name}"), false, None, &dst, true, "", None, &mut false, segmented, &p, 0).unwrap();
+        fetch(&mut conn, &server, &format!("/{name}"), false, None, &dst, true, &mut false, "", None, &mut false, segmented, &p, 0).unwrap();
         assert_eq!(std::fs::read(&dst).unwrap(), b"verified-bytes");
         assert_eq!(p.bytes.load(Ordering::Relaxed), b"verified-bytes".len() as u64);
     }
@@ -689,15 +689,15 @@ fn unified_catalog_filters_and_configures_presets() {
     let mut f = Form::new();
     assert_eq!(f.step, Step::Pick);
     let services = crate::services::all().len();
-    assert_eq!(f.visible_providers().len(), 13 + services);
-    assert_eq!(f.visible_variants().len(), 25 + services);
+    assert_eq!(f.visible_providers().len(), 14 + services);
+    assert_eq!(f.visible_variants().len(), 27 + services);
     assert_eq!(f.visible_popular().len(), 8);
     // The built-in providers per category; the WebDAV services are checked on their own.
     let built_in = |f: &Form| f.visible_providers().into_iter().filter(|p| !matches!(p, Provider::Service(_))).collect::<Vec<_>>();
     f.category = Category::Personal;
-    assert_eq!(built_in(&f), [Provider::GoogleDrive, Provider::OneDrive, Provider::Dropbox, Provider::Mega, Provider::Telegram, Provider::Seafile, Provider::Nextcloud, Provider::OwnCloud]);
+    assert_eq!(built_in(&f), [Provider::GoogleDrive, Provider::OneDrive, Provider::Dropbox, Provider::Box, Provider::Mega, Provider::Telegram, Provider::Seafile, Provider::Nextcloud, Provider::OwnCloud]);
     f.category = Category::Business;
-    assert_eq!(built_in(&f), [Provider::GoogleDrive, Provider::OneDrive, Provider::Dropbox, Provider::B2, Provider::S3, Provider::Seafile, Provider::Nextcloud, Provider::OwnCloud, Provider::Sftp, Provider::WebDav]);
+    assert_eq!(built_in(&f), [Provider::GoogleDrive, Provider::OneDrive, Provider::Dropbox, Provider::Box, Provider::B2, Provider::S3, Provider::Seafile, Provider::Nextcloud, Provider::OwnCloud, Provider::Sftp, Provider::WebDav]);
     f.category = Category::Nas;
     assert_eq!(f.visible_providers(), [Provider::S3, Provider::Seafile, Provider::Nextcloud, Provider::OwnCloud, Provider::Sftp, Provider::Ftp, Provider::WebDav]);
     f.category = Category::All;
@@ -928,4 +928,80 @@ fn free_name_avoiding_skips_numbered_basenames_reserved_by_other_sources() {
     // C/report (2).txt is not in `taken`, so it keeps its original name cleanly.
     let c_name = super::transfers::free_name_avoiding("report (2).txt", false, &taken, &reserved);
     assert_eq!(c_name, "report (2).txt");
+}
+
+#[test]
+fn paused_first_row_is_deferred_so_following_rows_finish() {
+    use std::sync::atomic::AtomicUsize;
+    let end = || transfers::End::local(Path::new(r"C:\x"));
+    let lease = |work: &mut dyn FnMut(&mut dyn Conn) -> Result<bool, String>| work(&mut Resends(Vec::new()));
+    let mut list = Vec::new();
+    let batch = transfers::queue(&mut list, None, Op::Upload, (0..2).map(|_| (end(), end())));
+    let p0 = list[0].progress.clone();
+    let p1 = list[1].progress.clone();
+    assert!(p0.pause_manual());
+
+    let slots = std::sync::Arc::new(crate::work::Slots::new(1));
+    let ticket = slots.register();
+    let next = AtomicUsize::new(0);
+    let held = AtomicUsize::new(0);
+    let is_file = [true, true];
+    let step = |_: &mut dyn Conn, _: &(), rows: &[(usize, &Progress)], on_dispatched: &dyn Fn()| -> Vec<Result<(), String>> {
+        on_dispatched();
+        rows.iter().map(|_| Ok(())).collect()
+    };
+    std::thread::scope(|scope| {
+        let w = scope.spawn(|| worker(&lease, &|| 0, &|_| false, &ticket, &batch, &next, &is_file, &held, &(), &|_, _| false, &|_, _| false, &step));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !p1.over() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(p1.stage(), crate::ops::Stage::Done, "row 1 must finish while row 0 is paused");
+        assert!(p0.is_paused() && !p0.over(), "row 0 must still be paused");
+        assert!(p0.resume_manual());
+        w.join().unwrap().unwrap();
+        assert_eq!(p0.stage(), crate::ops::Stage::Done, "row 0 must finish after resume");
+    });
+}
+
+#[test]
+fn worker_preserves_wake_login_patience_across_pause_wait() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
+    let end = || transfers::End::local(Path::new(r"C:\x"));
+    let mut list = Vec::new();
+    let batch = transfers::queue(&mut list, None, Op::Download, [(end(), end())]);
+    let p0 = list[0].progress.clone();
+    assert!(p0.pause_offline());
+
+    let wake_count = AtomicU64::new(0);
+    let fail_once = AtomicBool::new(true);
+    let lease = |work: &mut dyn FnMut(&mut dyn Conn) -> Result<bool, String>| {
+        if wake_count.load(SeqCst) > 0 && fail_once.swap(false, SeqCst) {
+            return Err("transient reconnect error".into());
+        }
+        work(&mut Resends(Vec::new()))
+    };
+    let patience_calls = AtomicUsize::new(0);
+    let patience = |tries: u32| {
+        patience_calls.fetch_add(1, SeqCst);
+        tries <= 1
+    };
+    let slots = std::sync::Arc::new(crate::work::Slots::new(1));
+    let ticket = slots.register();
+    let next = AtomicUsize::new(0);
+    let held = AtomicUsize::new(0);
+    let is_file = [true];
+    let step = |_: &mut dyn Conn, _: &(), rows: &[(usize, &Progress)], on_dispatched: &dyn Fn()| -> Vec<Result<(), String>> {
+        on_dispatched();
+        rows.iter().map(|_| Ok(())).collect()
+    };
+    std::thread::scope(|scope| {
+        let w = scope.spawn(|| worker(&lease, &|| wake_count.load(SeqCst), &patience, &ticket, &batch, &next, &is_file, &held, &(), &|_, _| false, &|_, _| false, &step));
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        wake_count.store(1, SeqCst);
+        assert!(p0.resume_offline());
+        w.join().unwrap().unwrap();
+    });
+    assert_eq!(patience_calls.load(SeqCst), 1, "wake during pause wait must grant login patience");
+    assert_eq!(p0.stage(), crate::ops::Stage::Done);
 }

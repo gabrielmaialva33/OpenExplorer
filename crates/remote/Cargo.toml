@@ -14,6 +14,7 @@ poly1305 = "0.9"
 salsa20 = "0.11"
 scrypt = { version = "0.12", default-features = false }
 openexplorer-b2 = { path = "../b2" }
+openexplorer-box = { path = "../box" }
 openexplorer-cloud = { path = "../cloud" }
 openexplorer-i18n = { path = "../i18n" }
 openexplorer-dropbox = { path = "../dropbox" }
@@ -40,6 +41,8 @@ webpki-roots = "1"
 [dev-dependencies]
 # Tests read the Portuguese words.
 openexplorer-i18n = { path = "../i18n", features = ["test-portuguese"] }
+# The Box crate's stand-in for the API, for the tests of `box_cloud.rs`.
+openexplorer-box = { path = "../box", features = ["fake"] }
 # The Dropbox crate's stand-in for the API, for the tests and the benchmark of `dropbox.rs`.
 openexplorer-dropbox = { path = "../dropbox", features = ["fake"] }
 # The Telegram crate's channel in memory, for the tests of `telegram.rs`.

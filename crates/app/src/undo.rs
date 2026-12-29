@@ -75,6 +75,10 @@ pub enum Step {
     OneDriveTrash { server: Server, id: String, name: String },
     /// OneDrive item `id`, named `name`, comes back from the recycle bin (personal accounts).
     OneDriveRestore { server: Server, id: String, name: String },
+    /// Box item `id` of account `server`, named `name`, goes to Trash.
+    BoxTrash { server: Server, id: String, is_dir: bool, name: String },
+    /// Box item `id`, named `name`, comes back from Trash.
+    BoxRestore { server: Server, id: String, is_dir: bool, name: String },
 }
 
 /// What undoes one action, or redoes one undone.
@@ -229,7 +233,9 @@ pub(crate) fn did(rec: &Rec, what: impl FnOnce(usize) -> String, reload: Vec<Loc
 /// Runs `work` on the disk on a background thread, then reloads `reload` and says how it went;
 /// what `work` records can be undone, `what` saying it for how many items.
 pub fn local_job(s: &State, reload: Vec<Location>, what: impl FnOnce(usize) -> String + Send + 'static, work: impl FnOnce(&Rec) -> Result<String, String> + Send + 'static) {
+    let watch_guard = s.local_watch.suppress_locations(&reload);
     background(s, move |emit| {
+        let _watch_guard = watch_guard;
         let rec = Rec::default();
         let result = catch_panic(t!("common.work_on_the_disk"), || work(&rec));
         emit(did(&rec, what, reload, result));
@@ -246,7 +252,11 @@ pub fn drive_job(
 ) {
     let rec = Arc::new(Rec::default());
     let job = rec.clone();
-    drive_task(s, email, t!("common.work_in_drive"), move |d| Ok(work(d, &job)), move |result| did(&rec, what, reload, result.and_then(|r| r)));
+    let watch_guard = s.local_watch.suppress_locations(&reload);
+    drive_task(s, email, t!("common.work_in_drive"), move |d| Ok(work(d, &job)), move |result| {
+        let _watch_guard = watch_guard;
+        did(&rec, what, reload, result.and_then(|r| r))
+    });
 }
 
 /// [`local_job`] with MEGA account `server`.
@@ -258,7 +268,9 @@ pub fn mega_job(
     work: impl FnOnce(&openexplorer_mega::Account, &Rec) -> Result<String, String> + Send + 'static,
 ) {
     let email = server.user.clone();
+    let watch_guard = s.local_watch.suppress_locations(&reload);
     background(s, move |emit| {
+        let _watch_guard = watch_guard;
         let rec = Rec::default();
         let result = catch_panic(t!("undo.work_on_mega"), || openexplorer_mega::reach(&email).and_then(|a| work(&a, &rec)));
         emit(did(&rec, what, reload, result));
@@ -274,7 +286,9 @@ pub fn server_job(
     work: impl FnOnce(&mut dyn Conn, &Rec) -> Result<String, String> + Send + 'static,
 ) {
     let (pool, server) = (s.servers.pool.clone(), server.clone());
+    let watch_guard = s.local_watch.suppress_locations(&reload);
     background(s, move |emit| {
+        let _watch_guard = watch_guard;
         let rec = Rec::default();
         let result = catch_panic(t!("common.work_on_the_server"), || crate::servers::with(&pool, &server, |c| work(c, &rec)));
         emit(did(&rec, what, reload, result));
@@ -293,7 +307,9 @@ pub fn server_job_queued(
     work: impl FnOnce(&mut dyn Conn, &crate::transfers::Batch, &Rec) -> Result<String, String> + Send + 'static,
 ) {
     let (pool, server) = (s.servers.pool.clone(), server.clone());
+    let watch_guard = s.local_watch.suppress_locations(&reload);
     background(s, move |emit| {
+        let _watch_guard = watch_guard;
         let rec = Rec::default();
         let result = catch_panic(t!("common.work_on_the_server"), || {
             let Some(_slot) = ticket.acquire_unless(|| batch.all_stopped()) else {
@@ -332,7 +348,24 @@ pub fn undo(s: &mut State, redo: bool) {
         }
     }
     let pool = s.servers.pool.clone();
+    let mut release_roots = Vec::new();
+    for step in &record.steps {
+        match step {
+            Step::Move { from, .. } | Step::Recycle { path: from } | Step::RemoveDir { path: from } => {
+                release_roots.push(from.clone());
+            }
+            Step::MoveMany { moves } => {
+                release_roots.extend(moves.iter().map(|(from, _)| from.clone()));
+            }
+            _ => {}
+        }
+    }
+    let watch_guard = s.local_watch.suppress_locations(&record.reload);
+    let (sub_guard, release) = s.local_watch.suspend_subtrees(release_roots);
     background(s, move |emit| {
+        let _watch_guard = watch_guard;
+        let _sub_guard = sub_guard;
+        release.wait();
         let reload = record.reload.clone();
         let mut live = Live { accounts, open: HashMap::new(), megas: HashMap::new(), pool, emit };
         let replayed = catch_panic(if redo { t!("undo.redo") } else { t!("undo.undo") }, || Ok(replay(record, &mut live, redo)));
@@ -740,6 +773,7 @@ impl Step {
             Step::B2Hide { .. } | Step::B2Unhide { .. } => crate::b2::check(self),
             // OneDrive says itself what's no longer there (or no longer in the bin).
             Step::OneDriveTrash { .. } | Step::OneDriveRestore { .. } => Ok(()),
+            Step::BoxTrash { .. } | Step::BoxRestore { .. } => Ok(()),
             Step::ServerRemoveDir { server, path } => reach.server(server, &mut |c| match c.stat(path)? {
                 None => Err(tr!("undo.server_name_is_no_longer_on_the", server_name = server_name(path))),
                 Some(it) if !it.is_dir || it.link => Err(tr!("undo.server_name_is_no_longer", server_name = server_name(path))),
@@ -839,6 +873,14 @@ impl Step {
             Step::OneDriveRestore { server, id, name } => {
                 crate::onedrive::restore_id(server, id).map_err(|e| tr!("undo.name_error", name, error = e))?;
                 Step::OneDriveTrash { server: server.clone(), id: id.clone(), name: name.clone() }
+            }
+            Step::BoxTrash { server, id, is_dir, name } => {
+                crate::box_cloud::trash_id(server, id, *is_dir).map_err(|e| tr!("undo.name_error", name, error = e))?;
+                Step::BoxRestore { server: server.clone(), id: id.clone(), is_dir: *is_dir, name: name.clone() }
+            }
+            Step::BoxRestore { server, id, is_dir, name } => {
+                crate::box_cloud::restore_id(server, id, *is_dir).map_err(|e| tr!("undo.name_error", name, error = e))?;
+                Step::BoxTrash { server: server.clone(), id: id.clone(), is_dir: *is_dir, name: name.clone() }
             }
         })
     }

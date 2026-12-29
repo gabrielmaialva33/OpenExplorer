@@ -1624,6 +1624,7 @@ fn tab_terms(tab: crate::settings::OptionsTab) -> Vec<&'static str> {
             t!("ui.google_drive_listings"),
             t!("ui.mega_accounts"),
             t!("ui.dropbox_accounts"),
+            t!("ui.box_accounts"),
             t!("ui.backblaze_b2_listings"),
             t!("ui.onedrive_accounts"),
             t!("ui.telegram_accounts"),
@@ -1719,6 +1720,8 @@ fn cache_page(k: &Kit, page: &crate::caches::Page) -> El {
         .child(line("cache-mega", t!("ui.mega_accounts"), openexplorer_mega::cache::dir().map_or_else(String::new, |d| d.display().to_string()), usage.map(|u| u.mega)))
         .child(divider())
         .child(line("cache-dropbox", t!("ui.dropbox_accounts"), openexplorer_dropbox::cache::dir().map_or_else(String::new, |d| d.display().to_string()), usage.map(|u| u.dropbox)))
+        .child(divider())
+        .child(line("cache-box", t!("ui.box_accounts"), openexplorer_box::cache::dir().map_or_else(String::new, |d| d.display().to_string()), usage.map(|u| u.box_cloud)))
         .child(divider())
         .child(line("cache-b2", t!("ui.backblaze_b2_listings"), openexplorer_b2::cache::dir().map_or_else(String::new, |d| d.display().to_string()), usage.map(|u| u.b2)))
         .child(divider())

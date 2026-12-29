@@ -8,12 +8,12 @@ use rune::{LiveRegion, Tx};
 
 use crate::layout::{MAX_PANES, PICKER_PANE};
 use crate::model::{Location, Space};
-use crate::windows::{MICA_ASKED, MICA_FADE, MICA_OFF_AT, PENDING_MAIN_FOCUS, PENDING_POWER};
+use crate::windows::{MICA_ASKED, MICA_FADE, MICA_OFF_AT, PENDING_MAIN_FOCUS, PENDING_NETWORK, PENDING_POWER};
 use crate::{
     MainTab, Msg, Part, State, accounts, actions, adapt, anim, ask_quota,
-    autoscroll, b2, cache, caches, changed_here, compare, drag_scrolled, dragged_away,
+    autoscroll, b2, box_cloud, cache, caches, changed_here, compare, drag_scrolled, dragged_away,
     drop_stale_rename, dropbox, encrypted, expand, finder, handle_plugin_action, in_scene, is_sync_listing,
-    keep_drive, lasso, load, local_changed, media_rename, mega, miller, name_shared_drives, navigate,
+    keep_drive, lasso, load, local_changed, local_watch, media_rename, mega, miller, name_shared_drives, navigate,
     notify_badge, onedrive, ops, placed, plugin_catalog, power, preview, refresh,
     refresh_drive_map, reveal, s3, scroll_anchor, scrollbars, seafile, servers, sharing,
     shell_new_icon_keys, sync, sync_plugin_roots, sysicons, tabs, tasks, telegram, tips, transfers,
@@ -117,6 +117,16 @@ pub(crate) fn main_power(s: &mut State, event: rune::PowerEvent, tx: &mut Tx) {
     }
 }
 
+/// Network reachability changed (`App::on_network_change`). Before the window's state is made,
+/// it waits for the first frame.
+pub(crate) fn main_network(s: &mut State, status: rune::NetworkStatus, tx: &mut Tx) {
+    if s.is_placeholder {
+        PENDING_NETWORK.with(|c| c.borrow_mut().push(status));
+    } else {
+        power::network_event(s, status, tx);
+    }
+}
+
 /// The system is tight on memory (`App::on_memory_warning`): drop icons of folders no longer
 /// shown and downloaded batch-rename posters when that window is closed.
 pub(crate) fn main_memory_warning(s: &mut State, _: &mut Tx) -> bool {
@@ -132,6 +142,7 @@ pub(crate) fn main_memory_warning(s: &mut State, _: &mut Tx) -> bool {
     s.icons.trim_memory(keep);
     let keep_thumbs = s.thumbs.active_keys();
     s.thumbs.trim(&keep_thumbs);
+    s.previews.trim_scrub_memory();
     if !s.batch_rename_shown && s.batch_rename.is_none() {
         s.posters.clear();
     }
@@ -369,6 +380,7 @@ pub(crate) fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed
             }
             s.settled.retain(|l| !reload.contains(l));
             s.relist.clear();
+            local_watch::on_self_reload_locs(s, &reload);
             tabs::changed(s, &reload);
             // A folder no pane shows (one changed from the tree's menu) is read again for
             // the tree; a pane's listing tells the tree itself.
@@ -410,6 +422,7 @@ pub(crate) fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed
         Msg::Mega(answer) => mega::arrived(s, answer, tx, now),
         Msg::Dropbox(answer) => dropbox::arrived(s, answer, tx, now),
         Msg::B2(answer) => b2::arrived(s, answer),
+        Msg::Box(answer) => box_cloud::arrived(s, answer, tx, now),
         Msg::OneDrive(answer) => onedrive::arrived(s, answer, tx, now),
         Msg::Telegram(answer) => telegram::arrived(s, answer),
         Msg::S3(answer) => s3::arrived(s, answer),
@@ -464,13 +477,18 @@ pub(crate) fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed
         }
         Msg::Preview { seq, result } => preview::arrived(s, seq, result),
         Msg::PreviewDoc { seq, result } => preview::arrived_doc(s, seq, result),
+        Msg::PreviewFind { seq, search_id, result } => preview::arrived_find(s, seq, search_id, result, tx),
         Msg::PreviewPdf { seq, got } => preview::arrived_pdf(s, seq, got),
         Msg::PreviewMedia { seq, result } => preview::arrived_media(s, seq, result),
+        Msg::PreviewMediaInfo { seq, info } => preview::arrived_media_info(s, seq, info),
+        Msg::PreviewWaveform { seq, result } => preview::arrived_waveform(s, seq, result),
         Msg::PreviewStream { seq, result } => preview::arrived_stream(s, seq, result),
         Msg::PreviewOffice { seq, result } => preview::arrived_office(s, seq, result),
         Msg::CompareLoaded { seq, result } => compare::arrived(s, seq, result),
         Msg::WebpSaved { seq, path, result } => preview::webp_saved(s, seq, path, result),
         Msg::WebpReadyForCopy { seq, result } => preview::webp_ready_for_copy(s, seq, result, tx),
+        #[cfg(not(target_os = "macos"))]
+        Msg::PreviewPrinted { seq, result } => preview::printed(s, seq, result),
         Msg::Found { pane, request, result, info } => {
             if s.live[pane].load(Ordering::Relaxed) != request {
                 return;
@@ -706,6 +724,9 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     for event in PENDING_POWER.with(|c| std::mem::take(&mut *c.borrow_mut())) {
         power::event(s, event, tx);
     }
+    for status in PENDING_NETWORK.with(|c| std::mem::take(&mut *c.borrow_mut())) {
+        power::network_event(s, status, tx);
+    }
     window_place::write_when_rested(s, tx);
     // Mica follows Opções while the window lives; turning it on promotes the window to transparent
     // on Windows 11. Turned off, the view paints the window's own background at once and fades it
@@ -872,6 +893,7 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if let Some(at) = power::poll(s, now) {
         tx.wake_at(at);
     }
+    changed |= std::mem::take(&mut s.main_dirty);
     changed |= watch::tick(s, now, tx);
     // Scheduled tasks whose time came start, after the messages: a run that just ended frees
     // the way for the next.
@@ -880,6 +902,9 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if let Some(at) = accounts::next_ask(s) {
         tx.wake_at(at);
     }
+    let (lw_changed, lw_picker) = local_watch::poll(s, now, tx);
+    changed |= lw_changed;
+    for_picker |= lw_picker;
     changed |= local_changed(s, now, tx);
     changed |= expand::tick_timers(s, tx, now);
     if let Some(at) = expand::next_timer_at(s) {
@@ -919,6 +944,7 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     dismiss_and_advance_dialogs(s, &mut changed);
     notify_badge::poll(s);
+    power::sync_keep_awake(s);
     if for_picker && s.picker_shown {
         s.notify_picker();
     }
@@ -1074,6 +1100,7 @@ fn finish_created_item(
     rename_after_reveal: Option<bool>,
 ) {
     changed_here(s, std::slice::from_ref(loc));
+    local_watch::on_self_reload_locs(s, std::slice::from_ref(loc));
     if let Some((reveal_id, name)) = reveal {
         s.status = tr!("actions.file_shown_name_created", shown_name = &name);
         if pane < MAX_PANES && s.panes[pane].loc == *loc {

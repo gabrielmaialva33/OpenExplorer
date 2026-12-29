@@ -100,12 +100,16 @@ BUNDLED = [
          feature=None,
          what="highlights.wasm from the npm package @pierre/highlights (syntax highlighting), "
               "translated into rune-highlights"),
-    dict(package="rune-kit", base="package", path="assets/math/FONT_NOTICE.txt", extract=None,
-         feature=("rune-kit", "math"),
+    dict(package="rune-kit-core", base="package", path="assets/math/FONT_NOTICE.txt", extract=None,
+         feature=("rune-kit-core", "math"),
          what="KaTeX math fonts, embedded by rune-kit"),
-    dict(package="rune-kit", base="package", path="assets/math/OFL.txt", extract=None,
-         feature=("rune-kit", "math"),
+    dict(package="rune-kit-core", base="package", path="assets/math/OFL.txt", extract=None,
+         feature=("rune-kit-core", "math"),
          what="KaTeX math fonts, embedded by rune-kit"),
+    dict(package="rune-kit-core", base="repo", path="THIRD_PARTY_NOTICES.md", extract="md-latex",
+         feature=("rune-kit-core", "math"),
+         what="Sandboxed LaTeX math typesetter (ratex-math.wasm), embedded by rune-kit "
+              "(from Rune's THIRD_PARTY_NOTICES.md)"),
     dict(package=APP, base="package", path="assets/flags/LICENSE", extract=None, feature=None,
          what="Flag icons — lipis/flag-icons, used by the media rename's language flags"),
     dict(package=APP, base="package", path="src/icons.rs", extract="comment-after-license",
@@ -436,6 +440,13 @@ def extract(text, how, where):
         start = next((i for i, l in enumerate(lines) if l.startswith("## ") and "Chromium" in l), None)
         if start is None:
             fail([f"{where}: no section about Chromium"])
+        end = next((i for i in range(start + 1, len(lines))
+                    if lines[i].startswith("## ") or lines[i].strip() == "---"), len(lines))
+        return "\n".join(lines[start:end]).strip("\n")
+    if how == "md-latex":
+        start = next((i for i, l in enumerate(lines) if l.startswith("## ") and "LaTeX" in l), None)
+        if start is None:
+            fail([f"{where}: no section about LaTeX"])
         end = next((i for i in range(start + 1, len(lines))
                     if lines[i].startswith("## ") or lines[i].strip() == "---"), len(lines))
         return "\n".join(lines[start:end]).strip("\n")

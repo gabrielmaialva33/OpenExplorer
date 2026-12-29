@@ -20,6 +20,7 @@ use std::cell::Cell;
 use std::io::Read;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use openexplorer_i18n::t;
@@ -113,7 +114,7 @@ pub fn language(e: &Entry) -> Option<&'static str> {
 
 /// A text file ready to show.
 pub struct Doc {
-    text: String,
+    text: Arc<str>,
     view: View,
     /// A document to read rather than a file (see [`reading`]): its sheet this many points wide.
     width: Option<f32>,
@@ -129,7 +130,7 @@ enum View {
 }
 
 struct Lines {
-    rows: Vec<Row>,
+    rows: Arc<[Row]>,
     /// The code's colours, by byte range of the text, in order (its first 128 KiB: see
     /// `rune_kit::syntax`).
     highlights: Vec<Highlight>,
@@ -146,13 +147,48 @@ struct Lines {
 /// A row: its bytes in the text, and its line's number on the line's first row (0 on the rows
 /// that go on with a long line).
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Row {
-    start: u32,
-    end: u32,
-    number: u32,
+pub(crate) struct Row {
+    pub start: u32,
+    pub end: u32,
+    pub number: u32,
 }
 
 impl Doc {
+    /// The decoded text backing this document, for native printing.
+    pub fn raw_text(&self) -> &str {
+        &self.text
+    }
+
+    pub(crate) fn text(&self) -> &Arc<str> {
+        &self.text
+    }
+
+    pub(crate) fn lines_rows(&self) -> Option<&Arc<[Row]>> {
+        match &self.view {
+            View::Lines(l) => Some(&l.rows),
+            View::Markdown | View::MarkdownTable => None,
+        }
+    }
+
+    pub(crate) fn is_markdown(&self) -> bool {
+        matches!(self.view, View::Markdown)
+    }
+
+    pub(crate) fn is_markdown_table(&self) -> bool {
+        matches!(self.view, View::MarkdownTable)
+    }
+
+    /// `(x, w)` of the sheet inside `window`, matching [`sheet_inner`].
+    pub(crate) fn sheet_bounds(&self, wide: bool, window: [f32; 2]) -> (f32, f32) {
+        let full = (window[0] - 2.0 * SIDE).max(0.0);
+        let w = match self.width {
+            Some(w) => full.min(w),
+            None if wide => full,
+            None => full.min(READING_W),
+        };
+        (((window[0] - w) / 2.0).max(0.0), w)
+    }
+
     /// Whether its lines show their numbers.
     #[cfg(test)]
     pub fn numbered(&self) -> bool {
@@ -217,11 +253,11 @@ pub fn prepare(bytes: Vec<u8>, form: Form, lang: Option<&str>) -> Result<Doc, St
         if text.len() <= MARKDOWN_CAP || looks_like_table(&text) {
             let blocks = rune_kit::markdown::parse(&text);
             if blocks.len() == 1 && matches!(&blocks[0], rune_kit::markdown::Block::Table(t) if t.rows.len() > 32 && t.rows.len() <= MAX_ROWS) {
-                return Ok(Doc { text, view: View::MarkdownTable, width: None });
+                return Ok(Doc { text: Arc::from(text), view: View::MarkdownTable, width: None });
             }
         }
         if text.len() <= MARKDOWN_CAP {
-            return Ok(Doc { text, view: View::Markdown, width: None });
+            return Ok(Doc { text: Arc::from(text), view: View::Markdown, width: None });
         }
     }
     let (text, rows, widest) = index(&text);
@@ -231,7 +267,7 @@ pub fn prepare(bytes: Vec<u8>, form: Form, lang: Option<&str>) -> Result<Doc, St
     let last = rows.iter().map(|r| r.number).max().unwrap_or(1);
     let highlights = if form == Form::Plain { Vec::new() } else { rune_kit::syntax::Highlighter::builtin().highlight(lang, &text).to_vec() };
     // Only code keeps its lines whole; text, and Markdown too long to format, wrap.
-    Ok(Doc { text, view: View::Lines(Lines { rows, highlights, widest, last, wrap: form != Form::Code, numbers: true }), width: None })
+    Ok(Doc { text: Arc::from(text), view: View::Lines(Lines { rows: Arc::from(rows), highlights, widest, last, wrap: form != Form::Code, numbers: true }), width: None })
 }
 
 /// Whether `text` starts with a GFM table header and separator row, so a huge non-table
@@ -247,7 +283,7 @@ fn looks_like_table(text: &str) -> bool {
 pub fn reading(text: &str, width: f32) -> Doc {
     let (text, rows, widest) = index(text);
     let last = rows.iter().map(|r| r.number).max().unwrap_or(1);
-    Doc { text, view: View::Lines(Lines { rows, highlights: Vec::new(), widest, last, wrap: true, numbers: false }), width: Some(width) }
+    Doc { text: Arc::from(text), view: View::Lines(Lines { rows: Arc::from(rows), highlights: Vec::new(), widest, last, wrap: true, numbers: false }), width: Some(width) }
 }
 
 /// `bytes` as text: by their byte-order mark (UTF-8, UTF-16), else as UTF-8, else as
@@ -341,23 +377,47 @@ pub fn scroll_key(seq: u64) -> String {
 /// The sheet document `seq` shows on, which `doc` finds in the state: as wide as `wide` says
 /// (or as its own width, a document to read), its text at zoom level `level`.
 pub fn sheet(s: &State, k: &Kit, doc: fn(&State) -> Option<&Doc>, seq: u64, level: usize, wide: bool, window: [f32; 2]) -> El {
+    sheet_inner(s, k, doc, seq, level, wide, window, None)
+}
+
+/// [`sheet`] with optional Quick Preview `FindBar` highlights.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sheet_with_find(
+    s: &State,
+    k: &Kit,
+    doc: fn(&State) -> Option<&Doc>,
+    seq: u64,
+    level: usize,
+    wide: bool,
+    window: [f32; 2],
+    find: Option<&crate::preview::find::FindState>,
+) -> El {
+    sheet_inner(s, k, doc, seq, level, wide, window, find)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sheet_inner(
+    s: &State,
+    k: &Kit,
+    doc: fn(&State) -> Option<&Doc>,
+    seq: u64,
+    level: usize,
+    wide: bool,
+    window: [f32; 2],
+    find: Option<&crate::preview::find::FindState>,
+) -> El {
     let Some(shown) = doc(s) else { return el() };
-    let full = (window[0] - 2.0 * SIDE).max(0.0);
-    let w = match shown.width {
-        Some(w) => full.min(w),
-        None if wide => full,
-        None => full.min(READING_W),
-    };
+    let (x, w) = shown.sheet_bounds(wide, window);
     let h = (window[1] - 2.0 * TOP).max(0.0);
     let pad = if wide { 48.0 } else { 40.0 };
     let inner_w = (w - GUTTER - pad - (pad - GUTTER).max(0.0)).max(0.0);
     let inner = match &shown.view {
-        View::Markdown => markdown(k, shown, seq, level, pad, inner_w, &scroll_key(seq)),
-        View::MarkdownTable => markdown_table(s, k, shown, seq, level, pad, inner_w),
-        View::Lines(lines) => rows(s, k, lines, doc, seq, level, &scroll_key(seq)),
+        View::Markdown => markdown(k, shown, seq, level, pad, inner_w, &scroll_key(seq), find),
+        View::MarkdownTable => markdown_table(s, k, shown, seq, level, pad, inner_w, find),
+        View::Lines(lines) => rows(s, k, lines, doc, seq, level, &scroll_key(seq), find),
     };
     let body = col().key("preview-doc-sheet").size(w, h).clip_rounded(10.0).on_background_press(|_: &mut State| {}).child(inner);
-    ui::popup_surface(k, body).absolute(((window[0] - w) / 2.0).max(0.0), TOP)
+    ui::popup_surface(k, body).absolute(x, TOP)
 }
 
 /// Follows document `seq`'s scroll view, for the arrow keys.
@@ -373,23 +433,49 @@ fn scrolled(seq: u64) -> f32 {
     }
 }
 
+fn markdown_builder(text: &str, find: Option<&crate::preview::find::FindState>) -> Markdown {
+    let mut builder = Markdown::new(text)
+        .selectable(true)
+        .scroll_wide(true)
+        .autolink_code(true)
+        .on_link_tx(|_: &mut State, url: &str, tx: &mut Tx| {
+            if web_link(url) {
+                let _ = tx.open_url(url);
+            }
+        });
+    if let Some(f) = find {
+        let hls = f.markdown_highlights();
+        if !hls.is_empty() {
+            builder = builder.highlights(hls);
+        }
+    }
+    builder
+}
+
 /// Markdown, formatted, `pad` points in from the sheet's sides.
-fn markdown(k: &Kit, doc: &Doc, seq: u64, level: usize, pad: f32, inner_w: f32, key: &str) -> El {
-    // Built again only for another file, size, width or theme: a long one costs.
-    let md = rune::memo(format!("preview-md-{seq}"), (level, pad.to_bits(), inner_w.to_bits(), k.dark), || {
-        Markdown::new(doc.text.clone())
-            .style(markdown_style(k, scale(level), inner_w))
-            .selectable(true)
-            .scroll_wide(true)
-            .autolink_code(true)
-            .on_link_tx(|_: &mut State, url: &str, tx: &mut Tx| {
-                if web_link(url) {
-                    let _ = tx.open_url(url);
-                }
-            })
-            .build(k)
-            .w_full()
-            .min_w(0.0)
+#[allow(clippy::too_many_arguments)]
+fn markdown(
+    k: &Kit,
+    doc: &Doc,
+    seq: u64,
+    level: usize,
+    pad: f32,
+    inner_w: f32,
+    key: &str,
+    find: Option<&crate::preview::find::FindState>,
+) -> El {
+    // Built again only for another file, size, width, theme, rendered math, or find highlights.
+    let memo_key = format!("preview-md-{seq}");
+    let math_ver = rune_kit::math::version(&memo_key);
+    let find_ver = find.map_or(0, |f| f.version);
+    let md = rune::memo(memo_key.clone(), (level, pad.to_bits(), inner_w.to_bits(), k.dark, math_ver, find_ver), || {
+        rune_kit::math::collect(&memo_key, || {
+            markdown_builder(doc.text.as_ref(), find)
+                .style(markdown_style(k, scale(level), inner_w))
+                .build(k)
+                .w_full()
+                .min_w(0.0)
+        })
     });
     // The right gutter holds the scroll bar inside the padding.
     let page = col().w_full().pl(pad).pr((pad - GUTTER).max(0.0)).pt(32.0).pb(32.0).child(md);
@@ -399,22 +485,26 @@ fn markdown(k: &Kit, doc: &Doc, seq: u64, level: usize, pad: f32, inner_w: f32, 
 
 /// One large Markdown table, formatted and virtualised row by row, `pad` points in from the
 /// sheet's sides.
-fn markdown_table(s: &State, k: &Kit, doc: &Doc, seq: u64, level: usize, pad: f32, inner_w: f32) -> El {
+#[allow(clippy::too_many_arguments)]
+fn markdown_table(
+    s: &State,
+    k: &Kit,
+    doc: &Doc,
+    seq: u64,
+    level: usize,
+    pad: f32,
+    inner_w: f32,
+    find: Option<&crate::preview::find::FindState>,
+) -> El {
     let key = scroll_key(seq);
-    let version = (level, pad.to_bits(), inner_w.to_bits(), k.dark);
-    let page = rune::memo(format!("preview-md-table-{seq}"), version, || {
+    let memo_key = format!("preview-md-table-{seq}");
+    let math_ver = if rune_kit::math::may_have_math(&doc.text) { s.previews.math_gen() } else { 0 };
+    let find_ver = find.map_or(0, |f| f.version);
+    let version = (level, pad.to_bits(), inner_w.to_bits(), k.dark, math_ver, find_ver);
+    let page = rune::memo(memo_key.clone(), version, || {
         let style = markdown_style(k, scale(level), inner_w);
-        let Some(plan) = Markdown::new(doc.text.clone())
-            .selectable(true)
-            .scroll_wide(true)
-            .autolink_code(true)
-            .on_link_tx(|_: &mut State, url: &str, tx: &mut Tx| {
-                if web_link(url) {
-                    let _ = tx.open_url(url);
-                }
-            })
-            .table_plan(0, &style)
-        else {
+        let builder = markdown_builder(doc.text.as_ref(), find);
+        let Some(plan) = builder.table_plan(0, &style) else {
             return col();
         };
         let est_h = (22.4 * scale(level) + 12.5).ceil();
@@ -483,7 +573,17 @@ fn markdown_style(k: &Kit, z: f32, inner_w: f32) -> MarkdownStyle {
 
 /// Lines, with their numbers unless a document to read, which `doc` finds in the state: only
 /// the rows in view are built.
-fn rows(s: &State, k: &Kit, lines: &Lines, doc: fn(&State) -> Option<&Doc>, seq: u64, level: usize, key: &str) -> El {
+#[allow(clippy::too_many_arguments)]
+fn rows(
+    s: &State,
+    k: &Kit,
+    lines: &Lines,
+    doc: fn(&State) -> Option<&Doc>,
+    seq: u64,
+    level: usize,
+    key: &str,
+    find: Option<&crate::preview::find::FindState>,
+) -> El {
     let z = scale(level);
     let font = TextStyle { size: FONT * z, line_height: ROW_H * z, ..k.ty.mono };
     let row_h = ROW_H * z;
@@ -493,13 +593,22 @@ fn rows(s: &State, k: &Kit, lines: &Lines, doc: fn(&State) -> Option<&Doc>, seq:
     let number_w = (28.0 * z).max(digits * column).ceil();
     // Plain words (names, keys) in the text's colour: Rune's theme greys them.
     let theme = SyntaxTheme::from_kit(k).with(Syntax::Variable, k.c.text_base).with(Syntax::Property, k.c.text_base);
+    let kit = k.clone();
+    let find_ver = find.map_or(0, |f| f.version);
+    let use_find = find.is_some();
     let (faint, ink, wrap, numbers) = (k.c.text_faint, k.c.text_base, lines.wrap, lines.numbers);
     let build = move |s: &State, i: usize| {
         let Some(doc) = doc(s) else { return el() };
         let View::Lines(lines) = &doc.view else { return el() };
         let Some(r) = lines.rows.get(i) else { return el() };
         let (start, end) = (r.start as usize, r.end as usize);
-        let line = rich(&doc.text[start..end], spans(&lines.highlights, start, end, &theme)).font(font).color(ink);
+        let mut line = rich(&doc.text[start..end], spans(&lines.highlights, start, end, &theme)).font(font).color(ink);
+        if use_find {
+            let hls = crate::preview::find::line_highlights(s, start, end, &kit);
+            if !hls.is_empty() {
+                line = line.text_highlights(hls);
+            }
+        }
         let line = if wrap { line.grow(1.0).w(0.0).min_w(0.0) } else { line.nowrap() };
         let row = if numbers {
             let number = if r.number > 0 { r.number.to_string() } else { String::new() };
@@ -516,8 +625,8 @@ fn rows(s: &State, k: &Kit, lines: &Lines, doc: fn(&State) -> Option<&Doc>, seq:
         .padding(CODE_PAD)
         .growth(GrowthSpec::default())
         .virtual_rows(lines.rows.len(), row_h, move |_: &State, i| Cow::Owned(format!("{level}:{i}")), build)
-        // The theme too: the rows' colours are the kit's.
-        .virtual_rows_version((seq, level, k.dark));
+        // The theme and find highlights too: the rows' colours and match marks come from them.
+        .virtual_rows_version((seq, level, k.dark, find_ver));
     let viewport = col().key(key.to_string()).w_full().h_full();
     if wrap {
         let viewport = track(viewport.scroll(ScrollSpec { stick_bottom: false }).child(rows), seq);

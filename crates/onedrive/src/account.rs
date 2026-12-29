@@ -733,12 +733,16 @@ impl Account {
             }
         }
         // Changes kept arriving while folders were listed: asked by path instead.
+        Ok(self.live(&self.by_path(rest))?.map_or(Place::Missing, Place::Found))
+    }
+
+    /// The address of the item `rest` names from the top of Meus arquivos.
+    fn by_path(&self, rest: &[String]) -> Addr {
         let root = {
             let st = self.st();
             st.tree.root.map(|r| st.tree.get(r).id.to_string()).unwrap_or_default()
         };
-        let addr = Addr { drive: self.meta.id.clone(), id: root, rest: rest.to_vec() };
-        Ok(self.live(&addr)?.map_or(Place::Missing, Place::Found))
+        Addr { drive: self.meta.id.clone(), id: root, rest: rest.to_vec() }
     }
 
     fn found(&self, path: &str) -> Res<Loc> {
@@ -830,6 +834,23 @@ impl Account {
             Place::Found(_) if parts(path).len() == 1 => Area::of(&parts(path)[0]).map(area_item),
             Place::Found(l) => Some(l.item),
             Place::Missing => None,
+        })
+    }
+
+    /// [`Account::stat`] of an item in Meus arquivos, always asked of Graph.
+    pub fn stat_now(&self, path: &str) -> Result<Option<Item>> {
+        let segs = parts(path);
+        if segs.len() < 2 || self.area(&segs[0]) != Some(Area::Files) {
+            return self.stat(path);
+        }
+        let rest = &segs[1..];
+        let found = self.locate(path)?;
+        // In a shortcut's folder, on another drive: that was asked of Graph just now.
+        let elsewhere = matches!(self.st().tree.walk(rest), Walk::Remote(_, depth) if depth < rest.len());
+        Ok(match found {
+            Place::Found(l) if elsewhere => Some(l.item),
+            _ if elsewhere => None,
+            _ => self.live(&self.by_path(rest))?.map(|l| l.item),
         })
     }
 

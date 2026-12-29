@@ -2,7 +2,7 @@
 # for every pull request targeting main so a PR can be downloaded and tested locally.
 #
 # - Pushes to main run in cache-only mode so jdx/mr-boxington-action@v1 saves the warm target
-#   tree and workspace incremental state; pull requests only restore it.
+#   tree for dependencies; pull requests only restore it.
 # - Deliberately omits OPENEXPLORER_RELEASE so test binaries from a PR never touch scheduled tasks.
 
 name: PR build
@@ -47,6 +47,7 @@ jobs:
       - uses: jdx/mr-boxington-action@v1
         with:
           cache-links: true
+          incremental: false
 
       - name: Build (Windows)
         env:

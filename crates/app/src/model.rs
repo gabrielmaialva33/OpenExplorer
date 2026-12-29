@@ -107,7 +107,7 @@ impl Entry {
         match self.ext_ascii_lower(&mut buf) {
             Some("jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "heic" | "heif" | "svg" | "tif" | "tiff" | "raw" | "ico" | "avif" | "jxl" | "exr" | "cr2" | "cr3" | "nef" | "arw" | "dng" | "raf" | "orf" | "rw2") => Kind::Image,
             Some("mp4" | "mkv" | "avi" | "mov" | "wmv" | "webm" | "m4v" | "flv" | "mpg" | "mpeg" | "m2ts") => Kind::Video,
-            Some("mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" | "opus" | "wma") => Kind::Audio,
+            Some("mp3" | "wav" | "flac" | "aac" | "ogg" | "oga" | "m4a" | "opus" | "mka" | "weba" | "wma") => Kind::Audio,
             Some("pdf") => Kind::Pdf,
             Some("doc" | "docx" | "odt" | "rtf") => Kind::Doc,
             Some("xls" | "xlsx" | "xlsm" | "ods" | "csv") => Kind::Sheet,
@@ -516,6 +516,11 @@ fn by_column(col: SortCol, a: &Entry, b: &Entry) -> Ordering {
         SortCol::Modified => a.modified.cmp(&b.modified),
         SortCol::Kind => a.kind_label().cmp(&b.kind_label()),
     }
+}
+
+/// Whether `a` may precede `b` under `sort` (folders first, column order, ties by natural name).
+pub(crate) fn sorted_pair(sort: (SortCol, bool), a: &Entry, b: &Entry) -> bool {
+    order(sort.1, a, b, by_column(sort.0, a, b)) != Ordering::Greater
 }
 
 /// Sorts `entries` for `loc` by `sort` (folders first, then column, ties by natural name).

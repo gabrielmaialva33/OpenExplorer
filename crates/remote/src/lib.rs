@@ -4,6 +4,7 @@
 //! Everything here blocks; the app runs it on background threads.
 
 mod b2;
+mod box_cloud;
 mod crypt;
 mod dav;
 mod dropbox;
@@ -61,6 +62,8 @@ pub enum Protocol {
     Dropbox,
     /// A Backblaze B2 application key (see `b2.rs`); kept apart like MEGA.
     B2,
+    /// A Box account (see `box_cloud.rs`), kept apart like Dropbox.
+    Box,
     /// A OneDrive account (see `onedrive.rs`), kept apart from `servers.json` as MEGA is.
     OneDrive,
     /// A Telegram account's storage channel (see `telegram.rs`), kept apart as MEGA is.
@@ -87,6 +90,7 @@ impl Protocol {
             Protocol::Mega => "MEGA",
             Protocol::Dropbox => "Dropbox",
             Protocol::B2 => "Backblaze B2",
+            Protocol::Box => "Box",
             Protocol::OneDrive => "OneDrive",
             Protocol::Telegram => "Telegram",
             Protocol::S3 => "S3",
@@ -115,6 +119,7 @@ impl Protocol {
             Protocol::Mega => "mega",
             Protocol::Dropbox => "dropbox",
             Protocol::B2 => "b2",
+            Protocol::Box => "box",
             Protocol::OneDrive => "onedrive",
             Protocol::Telegram => "telegram",
             Protocol::S3 => "s3",
@@ -139,7 +144,7 @@ impl Protocol {
             Protocol::Ftp | Protocol::Ftps => 21,
             Protocol::Sftp => 22,
             Protocol::Dav => 80,
-            Protocol::Davs | Protocol::Mega | Protocol::Dropbox | Protocol::B2 | Protocol::OneDrive | Protocol::Telegram | Protocol::S3 | Protocol::Seafile => 443,
+            Protocol::Davs | Protocol::Mega | Protocol::Dropbox | Protocol::B2 | Protocol::Box | Protocol::OneDrive | Protocol::Telegram | Protocol::S3 | Protocol::Seafile => 443,
             // Reached through another server's connection: no port of its own.
             Protocol::Crypt => 0,
         }
@@ -399,6 +404,16 @@ impl Server {
         self.protocol == Protocol::B2
     }
 
+    /// The server a Box account shows as in the panes: its e-mail is the user, its refresh
+    /// token in the Box crate's own store.
+    pub fn box_cloud(email: &str) -> Server {
+        Server { id: format!("box:{email}"), protocol: Protocol::Box, host: "api.box.com".into(), ..Server::mega(email) }
+    }
+
+    pub fn is_box(&self) -> bool {
+        self.protocol == Protocol::Box
+    }
+
     /// The server a OneDrive account shows as: the drive's id is the user (the account's key in
     /// the OneDrive crate), its e-mail the name.
     pub fn onedrive(drive: &str, email: &str) -> Server {
@@ -474,6 +489,9 @@ impl Server {
         if self.is_dropbox() {
             return format!("dropbox://{}", self.user);
         }
+        if self.is_box() {
+            return format!("box://{}", self.user);
+        }
         // Bucket names are unique across B2: an address names the bucket, not the key.
         if self.is_b2() {
             return "b2://".into();
@@ -518,6 +536,7 @@ impl Server {
             | Protocol::Mega
             | Protocol::Dropbox
             | Protocol::B2
+            | Protocol::Box
             | Protocol::OneDrive
             | Protocol::S3 => true,
             Protocol::Ftp | Protocol::Ftps | Protocol::Telegram | Protocol::Seafile | Protocol::Crypt => false,
@@ -620,6 +639,10 @@ pub trait Conn: Send {
     }
     /// The item at `path`, or `None` when there's nothing there.
     fn stat(&mut self, path: &str) -> Result<Option<Item>>;
+    /// [`Conn::stat`] asked of the service now, where the account would answer from what it keeps.
+    fn stat_now(&mut self, path: &str) -> Result<Option<Item>> {
+        self.stat(path)
+    }
     fn mkdir(&mut self, path: &str) -> Result<()>;
     /// Renames or moves, within the server. Fails if `to` exists.
     fn rename(&mut self, from: &str, to: &str) -> Result<()>;
@@ -782,6 +805,7 @@ fn open(server: &Server, secret: &str, trust: &tls::Trust) -> Result<Box<dyn Con
         Protocol::Mega => Ok(Box::new(mega::Mega::connect(server)?)),
         Protocol::Dropbox => Ok(Box::new(dropbox::Dropbox::connect(server)?)),
         Protocol::B2 => Ok(Box::new(b2::B2::connect(server)?)),
+        Protocol::Box => Ok(Box::new(box_cloud::BoxConn::connect(server)?)),
         Protocol::OneDrive => Ok(Box::new(onedrive::OneDrive::connect(server)?)),
         Protocol::Telegram => Ok(Box::new(telegram::Telegram::connect(server)?)),
         Protocol::S3 => Ok(Box::new(s3::S3::connect(server)?)),
@@ -1303,7 +1327,7 @@ mod tests {
 
     #[test]
     fn supports_stream_matches_protocol() {
-        for p in [Protocol::Sftp, Protocol::Dav, Protocol::Davs, Protocol::Mega, Protocol::Dropbox, Protocol::B2, Protocol::OneDrive, Protocol::S3] {
+        for p in [Protocol::Sftp, Protocol::Dav, Protocol::Davs, Protocol::Mega, Protocol::Dropbox, Protocol::B2, Protocol::Box, Protocol::OneDrive, Protocol::S3] {
             assert!(server(p, 443).supports_stream(), "{p:?}");
         }
         for p in [Protocol::Ftp, Protocol::Ftps, Protocol::Telegram, Protocol::Seafile, Protocol::Crypt] {

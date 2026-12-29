@@ -52,6 +52,7 @@ pub enum Provider {
     Mega,
     Dropbox,
     B2,
+    Box,
     OneDrive,
     Telegram,
     S3,
@@ -70,6 +71,8 @@ pub enum Provider {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProviderVariant {
     B2,
+    Box,
+    BoxCustom,
     Dropbox,
     DropboxCustom,
     Ftp,
@@ -100,8 +103,10 @@ pub enum ProviderVariant {
 impl ProviderVariant {
     /// All supported variants sorted alphabetically (A–Z) for "Todas as nuvens": these and
     /// the services.
-    const BUILT_IN: [ProviderVariant; 25] = [
+    const BUILT_IN: [ProviderVariant; 27] = [
         ProviderVariant::B2,
+        ProviderVariant::Box,
+        ProviderVariant::BoxCustom,
         ProviderVariant::Dropbox,
         ProviderVariant::DropboxCustom,
         ProviderVariant::Ftp,
@@ -139,6 +144,7 @@ impl ProviderVariant {
         match self {
             ProviderVariant::Service(b) => Provider::Service(b),
             ProviderVariant::B2 => Provider::B2,
+            ProviderVariant::Box | ProviderVariant::BoxCustom => Provider::Box,
             ProviderVariant::Dropbox | ProviderVariant::DropboxCustom => Provider::Dropbox,
             ProviderVariant::Ftp | ProviderVariant::Ftps => Provider::Ftp,
             ProviderVariant::GoogleDrive | ProviderVariant::GoogleDriveCustom => Provider::GoogleDrive,
@@ -163,6 +169,8 @@ impl ProviderVariant {
     pub fn label(self) -> &'static str {
         match self {
             ProviderVariant::B2 => "Backblaze B2",
+            ProviderVariant::Box => "Box",
+            ProviderVariant::BoxCustom => "Box Custom Client Id",
             ProviderVariant::Dropbox => "Dropbox",
             ProviderVariant::DropboxCustom => "Dropbox Custom App Key",
             ProviderVariant::Ftp => "FTP",
@@ -194,6 +202,8 @@ impl ProviderVariant {
     pub fn description(self) -> &'static str {
         match self {
             ProviderVariant::B2 => t!("servers.use_your_key_id_and"),
+            ProviderVariant::Box => t!("servers.sign_in_with_your_box"),
+            ProviderVariant::BoxCustom => t!("servers.use_your_own_box_client"),
             ProviderVariant::Dropbox => t!("servers.sign_in_with_your_dropbox"),
             ProviderVariant::DropboxCustom => t!("servers.use_your_own_dropbox_app"),
             ProviderVariant::Ftp => t!("servers.standard_ftp_connection_port_21"),
@@ -255,6 +265,8 @@ impl ProviderVariant {
                     | ProviderVariant::GoogleDriveCustom
                     | ProviderVariant::Dropbox
                     | ProviderVariant::DropboxCustom
+                    | ProviderVariant::Box
+                    | ProviderVariant::BoxCustom
                     | ProviderVariant::Mega
                     | ProviderVariant::Telegram
                     | ProviderVariant::Seafile
@@ -269,6 +281,8 @@ impl ProviderVariant {
                     | ProviderVariant::GoogleDriveCustom
                     | ProviderVariant::Dropbox
                     | ProviderVariant::DropboxCustom
+                    | ProviderVariant::Box
+                    | ProviderVariant::BoxCustom
                     | ProviderVariant::B2
                     | ProviderVariant::S3Aws
                     | ProviderVariant::S3Wasabi
@@ -317,10 +331,11 @@ impl ProviderVariant {
 
 impl Provider {
     /// Every supported provider in canonical display order.
-    pub const ALL: [Provider; 13] = [
+    pub const ALL: [Provider; 14] = [
         Provider::GoogleDrive,
         Provider::OneDrive,
         Provider::Dropbox,
+        Provider::Box,
         Provider::Mega,
         Provider::B2,
         Provider::S3,
@@ -350,6 +365,7 @@ impl Provider {
             Provider::GoogleDrive => "Google Drive",
             Provider::Mega => "Mega",
             Provider::Dropbox => "Dropbox",
+            Provider::Box => "Box",
             Provider::B2 => "Backblaze B2",
             Provider::OneDrive => "OneDrive",
             Provider::Telegram => "Telegram",
@@ -374,6 +390,7 @@ impl Provider {
             Provider::GoogleDrive => t!("servers.oauth_in_the_browser"),
             Provider::Mega => t!("servers.e_mail_and_password_end"),
             Provider::Dropbox => t!("servers.oauth_in_the_browser_personal"),
+            Provider::Box => t!("servers.box_subtitle"),
             Provider::B2 => t!("servers.object_storage_application_key"),
             Provider::OneDrive => t!("servers.personal_or_work_oauth_in"),
             Provider::Telegram => t!("servers.your_accounts_private_channel_phone"),
@@ -393,6 +410,7 @@ impl Provider {
             Provider::GoogleDrive => &crate::icons::PROVIDER_GDRIVE,
             Provider::Mega => &crate::icons::PROVIDER_MEGA,
             Provider::Dropbox => &crate::icons::PROVIDER_DROPBOX,
+            Provider::Box => &crate::icons::PROVIDER_BOX,
             Provider::B2 => &crate::icons::PROVIDER_B2,
             Provider::OneDrive => &crate::icons::PROVIDER_ONEDRIVE,
             Provider::Telegram => &crate::icons::PROVIDER_TELEGRAM,
@@ -416,6 +434,7 @@ impl Provider {
             Provider::OneDrive => &[ProviderVariant::OneDrive, ProviderVariant::OneDriveBusiness, ProviderVariant::OneDriveCustom],
             Provider::GoogleDrive => &[ProviderVariant::GoogleDrive, ProviderVariant::GoogleDriveCustom],
             Provider::Dropbox => &[ProviderVariant::Dropbox, ProviderVariant::DropboxCustom],
+            Provider::Box => &[ProviderVariant::Box, ProviderVariant::BoxCustom],
             Provider::B2 => &[ProviderVariant::B2],
             Provider::Mega => &[ProviderVariant::Mega],
             Provider::Telegram => &[ProviderVariant::Telegram],
@@ -452,6 +471,7 @@ impl Provider {
             Provider::GoogleDrive => "google drive gdrive nuvem workspace oauth gmail cloud custom client id",
             Provider::Mega => "mega mega.nz nuvem cloud criptografia encrypted 2fa",
             Provider::Dropbox => "dropbox nuvem cloud oauth time equipe team business app key",
+            Provider::Box => "box box.com nuvem cloud oauth empresa business personal pessoal client id",
             Provider::B2 => "backblaze b2 bucket s3 nuvem cloud objetos object storage chave key",
             Provider::OneDrive => "onedrive one drive microsoft office 365 sharepoint nuvem cloud oauth business empresa empresarial trabalho escola work school pessoal personal entra",
             Provider::Telegram => "telegram canal channel mensagens messages nuvem cloud ilimitado unlimited mtproto",
@@ -472,6 +492,7 @@ impl Provider {
             Provider::GoogleDrive | Provider::Sftp => Protocol::Sftp,
             Provider::Mega => Protocol::Mega,
             Provider::Dropbox => Protocol::Dropbox,
+            Provider::Box => Protocol::Box,
             Provider::B2 => Protocol::B2,
             Provider::OneDrive => Protocol::OneDrive,
             Provider::Telegram => Protocol::Telegram,
@@ -511,6 +532,7 @@ impl Provider {
             (_, Protocol::Dav | Protocol::Davs) => Provider::WebDav,
             (_, Protocol::Mega) => Provider::Mega,
             (_, Protocol::Dropbox) => Provider::Dropbox,
+            (_, Protocol::Box) => Provider::Box,
             (_, Protocol::B2) => Provider::B2,
             (_, Protocol::OneDrive) => Provider::OneDrive,
             (_, Protocol::Telegram) => Provider::Telegram,
@@ -528,6 +550,7 @@ impl Provider {
             Protocol::Dav | Protocol::Davs => Provider::WebDav,
             Protocol::Mega => Provider::Mega,
             Protocol::Dropbox => Provider::Dropbox,
+            Protocol::Box => Provider::Box,
             Protocol::B2 => Provider::B2,
             Protocol::OneDrive => Provider::OneDrive,
             Protocol::Telegram => Provider::Telegram,
@@ -683,11 +706,12 @@ impl Form {
         match variant {
             ProviderVariant::GoogleDrive => set_custom_oauth(self, openexplorer_gdrive::ClientConfig::load().is_err()),
             ProviderVariant::Dropbox => set_custom_oauth(self, openexplorer_dropbox::AppConfig::load().is_err()),
+            ProviderVariant::Box => set_custom_oauth(self, openexplorer_box::ClientConfig::load().is_err()),
             ProviderVariant::OneDrive | ProviderVariant::OneDriveBusiness => {
                 self.onedrive_tenant = Some(if variant == ProviderVariant::OneDrive { "consumers" } else { "organizations" });
                 set_custom_oauth(self, openexplorer_onedrive::ClientConfig::load().is_err());
             }
-            ProviderVariant::GoogleDriveCustom | ProviderVariant::DropboxCustom | ProviderVariant::OneDriveCustom => {
+            ProviderVariant::GoogleDriveCustom | ProviderVariant::DropboxCustom | ProviderVariant::BoxCustom | ProviderVariant::OneDriveCustom => {
                 if variant == ProviderVariant::OneDriveCustom {
                     self.onedrive_tenant = None;
                 }
@@ -764,6 +788,9 @@ impl Form {
         }
         if provider == Provider::OneDrive {
             return crate::onedrive::prepare(self);
+        }
+        if provider == Provider::Box {
+            return crate::box_cloud::prepare(self);
         }
         if provider == Provider::Telegram {
             return crate::telegram::prepare(self);
@@ -1174,6 +1201,10 @@ pub fn ask_edit(s: &mut State, id: &str) {
         s.status = t!("servers.s3_accounts_have_nothing_to").into();
         return;
     }
+    if id.starts_with("box:") {
+        s.status = t!("servers.box_accounts_have_nothing_to").into();
+        return;
+    }
     if id.starts_with("seafile:") {
         s.status = t!("servers.seafile_accounts_have_nothing_to").into();
         return;
@@ -1276,7 +1307,7 @@ pub fn toggle_tls(s: &mut State) {
             Protocol::Ftps => Protocol::Ftp,
             Protocol::Dav => Protocol::Davs,
             Protocol::Davs => Protocol::Dav,
-            p @ (Protocol::Sftp | Protocol::Mega | Protocol::Dropbox | Protocol::B2 | Protocol::OneDrive | Protocol::Telegram | Protocol::S3 | Protocol::Seafile | Protocol::Crypt) => p,
+            p @ (Protocol::Sftp | Protocol::Mega | Protocol::Dropbox | Protocol::B2 | Protocol::Box | Protocol::OneDrive | Protocol::Telegram | Protocol::S3 | Protocol::Seafile | Protocol::Crypt) => p,
         };
         let trimmed = f.host.text.trim_start();
         if let Some((scheme, rest)) = trimmed.split_once("://") {

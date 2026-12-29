@@ -90,6 +90,21 @@ pub(crate) fn server_quota(s: &State, sv: &openexplorer_remote::Server) -> HubQu
             },
             Some(None) | None => HubQuota::Loading,
         },
+        Provider::Box => match s.servers.box_quotas.get(&sv.id) {
+            Some(Some(q)) => match q.total.filter(|&t| t > 0) {
+                Some(total) => HubQuota::Known {
+                    total,
+                    free: total.saturating_sub(q.used),
+                    used_frac: (q.used as f64 / total as f64).clamp(0.0, 1.0) as f32,
+                    help: tr!("common.used_size_of_whole_size", size = format_size(q.used), whole_size = whole_size(total)),
+                },
+                None => HubQuota::UnlimitedUsed {
+                    used: q.used,
+                    help: tr!("ui.used_size", size = format_size(q.used)),
+                },
+            },
+            Some(None) | None => HubQuota::Loading,
+        },
         Provider::Mega => match s.servers.mega_quotas.get(&sv.id) {
             Some(Some(q)) if q.total > 0 => {
                 let free = q.total.saturating_sub(q.used);
@@ -182,6 +197,14 @@ pub(crate) fn hub_cards(s: &State) -> Vec<HubCard> {
                     .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case(&sv.user))
                     .map(str::to_string);
                 ("Dropbox".into(), user_name, sv.user.clone(), crate::dropbox::top(sv), None)
+            }
+            Provider::Box => {
+                let meta = s.servers.box_accounts.iter().find(|a| a.email.eq_ignore_ascii_case(&sv.user));
+                let user_name = meta
+                    .map(|m| m.name.trim())
+                    .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case(&sv.user))
+                    .map(str::to_string);
+                ("Box".into(), user_name, sv.user.clone(), crate::box_cloud::files(sv), None)
             }
             Provider::Mega => ("Mega".into(), None, sv.user.clone(), crate::mega::cloud(sv), None),
             Provider::B2 => {
@@ -349,7 +372,7 @@ pub(super) fn accounts_hub(s: &State, k: &Kit) -> El {
         )
         .child(if s.accounts_search.text.is_empty() { el() } else { search_trailing });
 
-    let waiting_oauth = s.login.is_some() || s.servers.onedrive.login.is_some() || s.servers.dropbox_login.is_some();
+    let waiting_oauth = s.login.is_some() || s.servers.onedrive.login.is_some() || s.servers.dropbox_login.is_some() || s.servers.box_login.is_some();
     let title = match active_filter {
         None => t!("common.accounts"),
         Some(Provider::GoogleDrive) => "GoogleDrive",
