@@ -498,43 +498,41 @@ fn markdown_table(
 ) -> El {
     let key = scroll_key(seq);
     let memo_key = format!("preview-md-table-{seq}");
-    let math_ver = rune_kit::math::version(&memo_key);
+    let math_ver = if rune_kit::math::may_have_math(&doc.text) { s.previews.math_gen() } else { 0 };
     let find_ver = find.map_or(0, |f| f.version);
     let version = (level, pad.to_bits(), inner_w.to_bits(), k.dark, math_ver, find_ver);
     let page = rune::memo(memo_key.clone(), version, || {
-        rune_kit::math::collect(&memo_key, || {
-            let style = markdown_style(k, scale(level), inner_w);
-            let builder = markdown_builder(doc.text.as_ref(), find);
-            let Some(plan) = builder.table_plan(0, &style) else {
-                return col();
-            };
-            let est_h = (22.4 * scale(level) + 12.5).ceil();
-            let row_version = (seq, version);
-            let keys_plan = plan.clone();
-            let rows_plan = plan.clone();
-            let est_plan = plan.clone();
-            let stack = col()
-                .key("preview-md-table-rows")
-                .growth(GrowthSpec::default())
-                .virtual_rows(
-                    plan.body_row_count() + 1,
-                    est_h,
-                    move |_: &State, i| Cow::Owned(keys_plan.row_key(i)),
-                    move |_: &State, i| if i == 0 { rows_plan.render_header() } else { rows_plan.render_body_row(i - 1) },
-                )
-                .virtual_rows_version(row_version)
-                .virtual_row_estimates(move |_: &State, i| (i > 0).then(|| est_plan.estimate_row_height(i - 1, inner_w)))
-                .virtual_row_estimates_version(row_version);
-            let pr = (pad - GUTTER).max(0.0);
-            col()
-                .w_full()
-                .min_w(plan.content_width() + pad + pr)
-                .pl(pad)
-                .pr(pr)
-                .pt(32.0)
-                .pb(32.0)
-                .child(plan.wrap_rows(stack))
-        })
+        let style = markdown_style(k, scale(level), inner_w);
+        let builder = markdown_builder(doc.text.as_ref(), find);
+        let Some(plan) = builder.table_plan(0, &style) else {
+            return col();
+        };
+        let est_h = (22.4 * scale(level) + 12.5).ceil();
+        let row_version = (seq, version);
+        let keys_plan = plan.clone();
+        let rows_plan = plan.clone();
+        let est_plan = plan.clone();
+        let stack = col()
+            .key("preview-md-table-rows")
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                plan.body_row_count() + 1,
+                est_h,
+                move |_: &State, i| Cow::Owned(keys_plan.row_key(i)),
+                move |_: &State, i| if i == 0 { rows_plan.render_header() } else { rows_plan.render_body_row(i - 1) },
+            )
+            .virtual_rows_version(row_version)
+            .virtual_row_estimates(move |_: &State, i| (i > 0).then(|| est_plan.estimate_row_height(i - 1, inner_w)))
+            .virtual_row_estimates_version(row_version);
+        let pr = (pad - GUTTER).max(0.0);
+        col()
+            .w_full()
+            .min_w(plan.content_width() + pad + pr)
+            .pl(pad)
+            .pr(pr)
+            .pt(32.0)
+            .pb(32.0)
+            .child(plan.wrap_rows(stack))
     });
     let viewport = track(col().key(key.clone()).w_full().h_full().scroll_xy().child(page), seq);
     crate::scrollbars::xy_bars(k, &key, viewport, 0.0, 0.0, s.waker.clone()).w_full().h_full()

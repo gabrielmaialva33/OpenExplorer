@@ -98,6 +98,8 @@ pub struct Previews {
     math: rune_kit::math::Client,
     /// Whether a Markdown document has awakened the math engine during the active preview.
     math_used: bool,
+    /// Monotonic counter bumped whenever background math renders finish (`markdown_table` invalidation).
+    math_gen: u64,
     /// Bounded `ThumbnailStripPool` shared across video scrub previews.
     scrub_pool: Option<scrubber::ScrubPool>,
     scrub_seq: u64,
@@ -111,6 +113,11 @@ impl Previews {
     /// Connects the window waker so finished background math renders trigger a frame.
     pub fn set_math_waker(&self, waker: Waker) {
         self.math.set_waker(waker);
+    }
+
+    /// Monotonic counter bumped whenever background math renders finish.
+    pub(crate) fn math_gen(&self) -> u64 {
+        self.math_gen
     }
 
     fn ensure_scrub_pool(&mut self) -> &scrubber::ScrubPool {
@@ -1626,6 +1633,9 @@ fn waiting_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 /// built again.
 pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = s.previews.math.changed();
+    if changed {
+        s.previews.math_gen = s.previews.math_gen.wrapping_add(1);
+    }
     let Some(lb) = &mut s.preview else { return changed };
     if s.panes[lb.pane].moves != lb.moves {
         close(s, tx);
