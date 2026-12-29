@@ -409,7 +409,7 @@ SHA-256 verified identical on `big` (same & other disk). Primary local-copy gap 
   - `python tools/third_party_notices.py`: `0` diff in `crates/app/THIRD-PARTY-NOTICES.txt`.
   - `pwsh tools/mac-check.ps1`: **PASSED** (`27.48 s`).
   - `mbx clippy --workspace --all-targets -- -D warnings`: **PASSED** (`8.16 s`).
-  - `mbx test --workspace` (unfiltered): **PASSED** (all workspace crates, 1,176 app unit tests, and doctests; `exit 0`).
+  - `mbx test --workspace` (unfiltered): **PASSED** (all workspace crates, 1,121 passed / 55 ignored app unit tests on Windows CI — 1,176 total — and doctests; `exit 0`).
 - **GitHub Actions CI (Wave 7 / `ff9e52e`)**: Run `52408406697` **PASSED** on all 3 platforms:
   - `linux-x64`: **PASSED** (`3m 59s`)
   - `macos-arm64`: **PASSED** (`6m 32s`)
@@ -463,3 +463,22 @@ Archived in `scratch/bench-results/test-ab-2026-12-28_2046`:
 - `big (4 GB) → same disk`: old `5.208 s` `[5.208 2.520 6.517]` vs new `5.268 s` `[5.268 2.300 7.188]` (**SHA-256 verified identical**)
 - `big (4 GB) → other disk`: old `24.468 s` `[40.918 24.468 23.416]` vs new `34.084 s` `[39.618 34.064 34.084]` (**SHA-256 verified identical**)
 - Note: `D:` (`NE-256` NVMe SSD) exhibited severe SLC/thermal throttling and Defender contention during this run (`old` `big → other disk` degraded from `3.845 s` in Wave 0 to `23.4–40.9 s`); the `ops/copy.rs` engine itself was unchanged aside from exposing `copy_file_to_stoppable` for Sync.
+
+### QA & Independent Review Loop (`952130a..HEAD`)
+- **Round 1**: `qa` returned **APPROVED** (0 blocking, 7 details); `General` returned **CLEAN** (0 blocking, 10 non-blocking); `Concurrency` returned **FINDINGS** (0 blocking, 4 non-blocking); `Safety` returned **NOT_APPROVED** (2 blocking: `X1` untrusted header upfront allocation in `Tree::load`, `X2`/`L1` `sync_plugin_roots` early return skipping empty-plugins cleanup).
+- **Fixes applied & verified (`D1`–`D5`)**:
+  - `D1` (`X1`): `crates/index/src/tree.rs` (`Tree::load`) now reads `root`/`names`/`folded` lazily via `take().read_to_end` and grows `nodes`/`slots` per 64 KiB chunk with `try_reserve(batch)`, plus unit test asserting crafted `u32::MAX` headers fail cleanly without OOM.
+  - `D2` (`X2`/`L1`): `crates/app/src/pane.rs` (`sync_plugin_roots`) now calls `s.plugins.sync_roots(&[], &[])` when `!s.plugins.has_plugins()` to clear stale `allowed_roots` and image caches.
+  - `D3` (`X4`/`G5`): `crates/app/src/model.rs` (`read_local_each_win`) now surfaces `FindNextFileW` errors other than `ERROR_NO_MORE_FILES` and falls back to `std` for bare `C:` paths.
+  - `D4` (`G4`/`G8`/QA): `crates/index/src/walk.rs` collapsed redundant branch and dropped unused `ERROR_FILE_NOT_FOUND` import; `find_slot` uses overflow-safe `b - lo > step`; clarified `1,121 passed / 55 ignored` above.
+  - `D5` (`X3`): `crates/app/src/sync/execute.rs` (`Run::copy_item`) `AlreadyExists` fallback checks `symlink_metadata` and routes non-symlinks through `copy_file_to_stoppable(..., true, None, ...)` (atomic `.openexplorer-part`, live size, cancellable).
+- **Post-fix `openexplorer-index` verification (`tree::tests::index_tree_bench`, 5 alt pairs, Wave 0 baseline vs post-`D1` release)**:
+  - `build`: `9.77 ms` → **`5.99 ms`** (**−38.7%, 1.63×**)
+  - `search (all, 1t)`: `8.94 ms` → **`2.01 ms`** (**−77.5%, 4.45×**)
+  - `search (all, 16t)`: `4.08 ms` → **`2.00 ms`** (**−51.0%, 2.04×**)
+  - `search (within, 1t)`: `8.49 ms` → **`1.91 ms`** (**−77.5%, 4.45×**)
+  - `search (within, 16t)`: `3.73 ms` → **`2.01 ms`** (**−46.1%, 1.86×**)
+  - `save` (13 MB): `8.34 ms` → **`2.07 ms`** (**−75.2%, 4.03×**)
+  - `load`: `7.73 ms` → **`5.23 ms`** (**−32.3%, 1.48×**, safe against crafted `u32::MAX` headers; traded upfront pre-alloc from Attempt 4.1 `2.36 ms` for untrusted-header safety without adding a new API)
+- **Round 2**: Focused General, Safety, and Concurrency all returned **CLEAN** (0 blocking, all 5 fixes confirmed closed) — **CONVERGED**.
+- **Post-fix local checks**: `mbx clippy --workspace --all-targets -- -D warnings` (`17.75 s`), `pwsh tools/mac-check.ps1` (`18.72 s`), and unfiltered `mbx test --workspace` all **PASSED** (`exit 0`).

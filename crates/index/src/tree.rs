@@ -544,11 +544,11 @@ impl Tree {
 fn find_slot(slots: &[Slot], at: usize, b: usize, p: usize) -> usize {
     let mut lo = at;
     let mut step = 1usize;
-    while lo + step < b && slots[lo + step].folded as usize <= p {
+    while b - lo > step && slots[lo + step].folded as usize <= p {
         lo += step;
         step = step.saturating_mul(2);
     }
-    let hi = (lo + step).min(b);
+    let hi = lo + step.min(b - lo);
     lo + slots[lo..hi].partition_point(|s| s.folded as usize <= p) - 1
 }
 
@@ -606,20 +606,24 @@ impl Tree {
             return Err(bad("tamanhos"));
         }
         let read = |r: &mut dyn Read, len: usize| -> std::io::Result<Vec<u8>> {
-            let mut v = vec![0u8; len];
-            r.read_exact(&mut v).map_err(|_| bad("cortado"))?;
+            let mut v = Vec::new();
+            r.take(len as u64).read_to_end(&mut v)?;
+            if v.len() != len {
+                return Err(bad("cortado"));
+            }
             Ok(v)
         };
         let root = String::from_utf8(read(r, root_len)?).map_err(|_| bad("raiz"))?;
         let mut t = Tree::new(&root);
         let mut chunk_buf = vec![0u8; 4096 * 16];
         const NODE_CHUNK: usize = 3072; // 3072 * 21 = 64512 <= 65536
-        t.nodes = Vec::with_capacity(nodes);
+        t.nodes = Vec::new();
         let mut rem_nodes = nodes;
         while rem_nodes > 0 {
             let batch = rem_nodes.min(NODE_CHUNK);
             let buf = &mut chunk_buf[..batch * 21];
             r.read_exact(buf).map_err(|_| bad("cortado"))?;
+            t.nodes.try_reserve(batch).map_err(|_| bad("tamanhos"))?;
             t.nodes.extend(buf.as_chunks::<21>().0.iter().map(|c| Node {
                 parent: u32::from_le_bytes(c[0..4].try_into().unwrap()),
                 slot: u32::from_le_bytes(c[4..8].try_into().unwrap()),
@@ -630,12 +634,13 @@ impl Tree {
             rem_nodes -= batch;
         }
         const SLOT_CHUNK: usize = 4096; // 4096 * 16 = 65536
-        t.slots = Vec::with_capacity(slots);
+        t.slots = Vec::new();
         let mut rem_slots = slots;
         while rem_slots > 0 {
             let batch = rem_slots.min(SLOT_CHUNK);
             let buf = &mut chunk_buf[..batch * 16];
             r.read_exact(buf).map_err(|_| bad("cortado"))?;
+            t.slots.try_reserve(batch).map_err(|_| bad("tamanhos"))?;
             t.slots.extend(buf.as_chunks::<16>().0.iter().map(|c| Slot {
                 record: u32::from_le_bytes(c[0..4].try_into().unwrap()),
                 name: u32::from_le_bytes(c[4..8].try_into().unwrap()),
@@ -804,6 +809,17 @@ mod tests {
         broken[8 + 56 + 3 + 4] ^= 0x7f; // the first node's slot
         assert!(Tree::load(&mut broken.as_slice()).is_err());
         assert!(Tree::load(&mut &b"OEINDEX0"[..]).is_err());
+        // Crafted truncated headers claiming huge counts must fail cleanly instead of OOM-aborting.
+        for field in 1..=4 {
+            let mut crafted = Vec::with_capacity(64);
+            crafted.extend_from_slice(MAGIC);
+            let mut vals = [0u64; 7];
+            vals[field] = u32::MAX as u64;
+            for v in vals {
+                crafted.extend_from_slice(&v.to_le_bytes());
+            }
+            assert!(Tree::load(&mut crafted.as_slice()).is_err(), "field {field}");
+        }
     }
 
     #[test]

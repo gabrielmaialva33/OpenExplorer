@@ -1086,7 +1086,7 @@ fn read_local_each_std(dir: &Path, show_hidden: bool, each: &mut impl FnMut(Entr
 fn read_local_each_win(dir: &Path, show_hidden: bool, each: &mut impl FnMut(Entry, bool)) -> Option<std::io::Result<()>> {
     use std::os::windows::ffi::OsStrExt;
     use std::time::UNIX_EPOCH;
-    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
         FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic, FindExSearchNameMatch,
@@ -1098,7 +1098,7 @@ fn read_local_each_win(dir: &Path, show_hidden: bool, each: &mut impl FnMut(Entr
     const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
 
     let mut pattern: Vec<u16> = dir.as_os_str().encode_wide().collect();
-    if pattern.is_empty() {
+    if pattern.is_empty() || (pattern.len() == 2 && pattern[1] == b':' as u16) {
         return None;
     }
     let has_verbatim = pattern.len() >= 4
@@ -1194,6 +1194,10 @@ fn read_local_each_win(dir: &Path, show_hidden: bool, each: &mut impl FnMut(Entr
         }
         // SAFETY: `handle` is open and guarded; `data` is valid for writing.
         if unsafe { FindNextFileW(handle, &raw mut data) } == 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(ERROR_NO_MORE_FILES as i32) {
+                return Some(Err(err));
+            }
             break;
         }
     }

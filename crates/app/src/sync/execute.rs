@@ -565,7 +565,13 @@ impl Run<'_> {
                 } else if !link && dst_meta.is_none() {
                     let prog = crate::ops::Progress::new(None);
                     match crate::ops::copy_file_to_stoppable(&from, &to, false, known_size, &prog, Some(self.cancel)) {
-                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => copy_plain(),
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                            if std::fs::symlink_metadata(&to).is_ok_and(|m| m.file_type().is_symlink()) {
+                                copy_plain()
+                            } else {
+                                crate::ops::copy_file_to_stoppable(&from, &keep_name(to.clone()), true, None, &prog, Some(self.cancel))
+                            }
+                        }
                         other => other,
                     }
                 } else {

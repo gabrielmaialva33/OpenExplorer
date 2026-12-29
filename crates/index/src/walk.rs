@@ -115,7 +115,7 @@ fn read_dir_std(dir: &std::path::Path, next: &AtomicU32, parent: u32, sub: &mut 
 #[cfg(windows)]
 fn read_dir_win(dir: &std::path::Path, next: &AtomicU32, parent: u32, sub: &mut Vec<(PathBuf, u32)>, mine: &mut Vec<Item>) -> Option<()> {
     use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, HANDLE};
+    use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_FLAGS,
         FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
@@ -167,12 +167,7 @@ fn read_dir_win(dir: &std::path::Path, next: &AtomicU32, parent: u32, sub: &mut 
         )
     } {
         Ok(h) => h,
-        Err(err) => {
-            if err.code().0 as u32 & 0xFFFF == ERROR_FILE_NOT_FOUND.0 {
-                return Some(());
-            }
-            return Some(());
-        }
+        Err(_) => return Some(()),
     };
     let _guard = FindGuard(handle);
     loop {

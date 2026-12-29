@@ -349,6 +349,7 @@ pub(crate) fn set_pane_layout(s: &mut State, layout: settings::PaneLayout) {
 /// currently visible on screen.
 pub(crate) fn sync_plugin_roots(s: &State) {
     if !s.plugins.has_plugins() {
+        s.plugins.sync_roots(&[], &[]);
         return;
     }
     if s.main_tab != MainTab::Explore {
