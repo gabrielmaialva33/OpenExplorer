@@ -1225,10 +1225,25 @@ enum TarZstResult {
 }
 
 fn is_tar_zst_unsupported_by_builtin(err: &str) -> bool {
-    let lower = err.to_ascii_lowercase();
-    (lower.contains("window size") && lower.contains("exceeds limit"))
-        || lower.contains("unsupported tar entry type '1'")
-        || lower.contains("non-utf-8")
+    if matches!(
+        err,
+        "archive contains unsupported tar entry type '1'"
+            | "non-UTF-8 PAX record"
+            | "archive contains non-UTF-8 path"
+            | "archive contains non-UTF-8 GNU long path"
+            | "archive contains non-UTF-8 GNU long link"
+    ) {
+        return true;
+    }
+    if let Some(rest) = err.strip_prefix("could not decompress archive: Zstandard window size ")
+        && let Some((w, max)) = rest.split_once(" exceeds limit ")
+    {
+        return !w.is_empty()
+            && !max.is_empty()
+            && w.bytes().all(|b| b.is_ascii_digit())
+            && max.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
 }
 
 fn ensure_real_dir(dir: &Path) -> Result<bool, String> {
@@ -2225,16 +2240,27 @@ mod tests {
     #[test]
     fn tar_zst_fallback_only_allows_unsupported_builtin_limits_or_entries() {
         assert!(is_tar_zst_unsupported_by_builtin(
-            "Zstandard window size 134217728 exceeds limit 8388608"
+            "could not decompress archive: Zstandard window size 134217728 exceeds limit 8388608"
         ));
         assert!(is_tar_zst_unsupported_by_builtin(
             "archive contains unsupported tar entry type '1'"
         ));
+        assert!(is_tar_zst_unsupported_by_builtin("non-UTF-8 PAX record"));
         assert!(is_tar_zst_unsupported_by_builtin("archive contains non-UTF-8 path"));
+        assert!(is_tar_zst_unsupported_by_builtin("archive contains non-UTF-8 GNU long path"));
+        assert!(is_tar_zst_unsupported_by_builtin("archive contains non-UTF-8 GNU long link"));
 
-        // Security and size-limit errors must never fall back to external tools.
+        // Security and size-limit errors (including attacker-controlled names) must never fall back.
         assert!(!is_tar_zst_unsupported_by_builtin("archive contains unsafe path: \"../escape\""));
+        assert!(!is_tar_zst_unsupported_by_builtin("archive contains unsafe path: \"../non-utf-8.txt\""));
         assert!(!is_tar_zst_unsupported_by_builtin("archive symlink escapes root: a -> ../b"));
+        assert!(!is_tar_zst_unsupported_by_builtin("archive symlink escapes root: evil -> ../non-utf-8"));
+        assert!(!is_tar_zst_unsupported_by_builtin(
+            "archive contains unsafe path: \"Zstandard window size 1 exceeds limit 2\""
+        ));
+        assert!(!is_tar_zst_unsupported_by_builtin(
+            "could not decompress archive: Zstandard window size 12x exceeds limit 8"
+        ));
         assert!(!is_tar_zst_unsupported_by_builtin("archive exceeds total unpacked size limit"));
         assert!(!is_tar_zst_unsupported_by_builtin(
             "archive contains unsupported tar entry type '3'"
@@ -2247,6 +2273,13 @@ mod tests {
             ZSTD_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
         )));
         fs::create_dir_all(&dir.0).unwrap();
+
+        let spoofed = dir.0.join("spoofed.tar.zst");
+        build_test_tar_zst(&spoofed, &[("../non-utf-8.txt", "", b'0', b"pwn")]);
+        assert!(
+            extract_tar_zst_inner(&spoofed, &dir.0.join("out-spoof"), true, ZstdExtractLimits::default()).is_err(),
+            "attacker-controlled entry name containing 'non-utf-8' must never trigger fallback"
+        );
 
         let mut tar = Vec::new();
         let mut h = [0u8; 512];
