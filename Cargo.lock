@@ -3006,6 +3006,7 @@ dependencies = [
  "objc2-foundation",
  "objc2-uniform-type-identifiers",
  "openexplorer-b2",
+ "openexplorer-box",
  "openexplorer-dropbox",
  "openexplorer-gdrive",
  "openexplorer-i18n",
@@ -3052,6 +3053,24 @@ dependencies = [
  "serde_json",
  "sha1 0.11.0",
  "ureq",
+]
+
+[[package]]
+name = "openexplorer-box"
+version = "1.0.0-rc.3"
+dependencies = [
+ "base64",
+ "getrandom 0.4.3",
+ "hex",
+ "keyring",
+ "openexplorer-cloud",
+ "openexplorer-i18n",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "sha1 0.11.0",
+ "ureq",
+ "url",
 ]
 
 [[package]]
@@ -3175,6 +3194,7 @@ dependencies = [
  "getrandom 0.4.3",
  "keyring",
  "openexplorer-b2",
+ "openexplorer-box",
  "openexplorer-cloud",
  "openexplorer-dropbox",
  "openexplorer-i18n",

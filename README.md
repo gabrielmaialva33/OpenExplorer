@@ -9,7 +9,7 @@
 ![Rust](https://img.shields.io/badge/Rust-b7410e?style=flat-square&logo=rust&logoColor=white)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square)](LICENSE)
 
-A file manager with up to four panes, and Google Drive, OneDrive, Dropbox, MEGA, Backblaze B2,
+A file manager with up to four panes, and Google Drive, OneDrive, Dropbox, Box, MEGA, Backblaze B2,
 Telegram, Seafile, SFTP, FTP and WebDAV built in. Written in Rust.
 
 [Features](#features) • [Install](#install) • [Speed](#speed-against-air-explorer) • [Adding accounts](#adding-accounts) • [Command line](#command-line) • [Building](#building-from-source) • [License](#license)
@@ -35,7 +35,8 @@ comparison, with a median of 4.8 times less time, and it starts in 0.17 s.
   Drive, OneDrive, Dropbox and MEGA account with a quota a bar of it. This PC shows the disks as Windows Explorer does, with the clouds
   you pick beside them.
 - As many accounts as you like in each cloud: Google Drive (shared drives, starred, sharing,
-  trash), OneDrive (personal, work and school), Dropbox (personal and team), MEGA (with
+  trash), OneDrive (personal, work and school), Dropbox (personal and team), Box (OAuth 2.0,
+  trash, shared links and chunked uploads), MEGA (with
   two-factor sign-in and public links), Backblaze B2, Telegram and Seafile (native REST API
   v2/v2.1, two-factor sign-in and encrypted libraries).
 - SFTP, FTP and FTPS, WebDAV, Nextcloud and ownCloud. Thirteen WebDAV clouds come ready to add,
@@ -193,6 +194,15 @@ Create an app in the Dropbox App Console with Scoped access and Full Dropbox, th
 `%APPDATA%\OpenExplorer\dropbox-client.json` or set `OPENEXPLORER_DROPBOX_APP_KEY`.
 
 </details>
+
+### Box
+
+Create a Custom App (Standard OAuth 2.0) in the [Box Developer Console](https://app.box.com/developers/console)
+with redirect URI `http://localhost:53721`. Enter its Client ID and Client Secret in
+Add account → Box and finish signing in in your browser, or save
+`{"client_id": "…", "client_secret": "…"}` to `%APPDATA%\OpenExplorer\box-client.json`
+(or set `OPENEXPLORER_BOX_CLIENT_ID` and `OPENEXPLORER_BOX_CLIENT_SECRET`).
+Deleting moves items into Box's Trash, where they can be restored or deleted permanently.
 
 ### Backblaze B2
 

@@ -49,6 +49,9 @@ impl Store {
         if server.is_dropbox() {
             return Err(openexplorer_i18n::t!("remote.dropbox_accounts_arent_kept_in").into());
         }
+        if server.is_box() {
+            return Err(openexplorer_i18n::t!("remote.box_accounts_arent_kept_in").into());
+        }
         if server.is_b2() {
             return Err(openexplorer_i18n::t!("remote.b2_accounts_arent_kept_in").into());
         }

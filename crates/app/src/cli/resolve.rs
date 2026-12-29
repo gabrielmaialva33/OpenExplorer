@@ -63,6 +63,7 @@ pub(super) fn server_remote_name(sv: &Server) -> String {
     match sv.protocol {
         Protocol::OneDrive => format!("onedrive-{}", sv.name),
         Protocol::Dropbox => format!("dropbox-{}", sv.user),
+        Protocol::Box => format!("box-{}", sv.user),
         Protocol::Mega => format!("mega-{}", sv.user),
         Protocol::B2 => format!("b2-{}", sv.name),
         Protocol::Telegram => format!("telegram-{}", sv.name),
@@ -556,11 +557,22 @@ fn resolve_item_inner(s: &mut State, raw: &str, for_delete: bool) -> Result<(Loc
                     let (_, server, mut segs) = split_place(opened_typed(s, servers::folder(&server, segs), raw)?, raw)?;
                     segs.push(last);
                     let full = server.path(&segs);
-                    let Some(item) = servers::with(&s.servers.pool, &server, |c| c.stat(&full))? else {
-                        return Err(tr!("cli.path_not_found", path = raw));
-                    };
                     let parent = servers::folder(&server, segs[..segs.len() - 1].to_vec());
-                    let entry = server_entry_from_stat(item, &segs);
+                    let entry = if crate::box_cloud::bin_top(&parent) {
+                        let last = &segs[segs.len() - 1];
+                        let wanted = last.to_lowercase();
+                        let trashed = openexplorer_box::reach(&server.user)?.list_trash()?;
+                        let ti = trashed
+                            .into_iter()
+                            .find(|ti| ti.shown_name.to_lowercase() == wanted)
+                            .ok_or_else(|| tr!("cli.path_not_found", path = raw))?;
+                        crate::box_cloud::trash_entry(ti)
+                    } else {
+                        let Some(item) = servers::with(&s.servers.pool, &server, |c| c.stat(&full))? else {
+                            return Err(tr!("cli.path_not_found", path = raw));
+                        };
+                        server_entry_from_stat(item, &segs)
+                    };
                     Ok((parent, entry))
                 }
             }

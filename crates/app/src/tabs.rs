@@ -303,6 +303,18 @@ pub fn tab_header(s: &State, loc: &Location) -> (Option<IconKey>, &'static Icon,
                     .filter(|n| !n.is_empty())
                     .unwrap_or(if !server.user.is_empty() { server.user.as_str() } else { server.name.as_str() })
                     .to_string(),
+                Provider::Box => s
+                    .servers
+                    .box_accounts
+                    .iter()
+                    .find(|a| a.email.eq_ignore_ascii_case(&server.user))
+                    .map(|a| {
+                        let n = a.name.trim();
+                        if !n.is_empty() { n } else { a.email.as_str() }
+                    })
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(if !server.user.is_empty() { server.user.as_str() } else { server.name.as_str() })
+                    .to_string(),
                 _ => {
                     if !server.name.trim().is_empty() {
                         server.name.clone()

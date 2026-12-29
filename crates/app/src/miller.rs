@@ -2679,30 +2679,45 @@ fn start_server_col(
         let mut first = true;
         let mut gathered = Vec::new();
         let cancel_page = cancel.clone();
-        let result = catch_panic(t!("common.list"), || {
-            servers::with(&pool, &server, |c| {
-                c.list_pages(&dir, &mut |items, more| {
-                    if cancel_page.load(Ordering::Relaxed) {
-                        return false;
-                    }
-                    let entries: Vec<Entry> = items
-                        .into_iter()
-                        .filter(|i| show_hidden || !i.name.starts_with('.'))
-                        .map(servers::entry)
-                        .collect();
-                    if has_placeholder {
-                        gathered.extend(entries);
-                        if !more {
-                            emit(listed(Part::WHOLE, Ok(std::mem::take(&mut gathered))));
+        let result = if crate::box_cloud::bin_node(&server, &path) {
+            catch_panic(t!("common.list"), || {
+                let trashed = openexplorer_box::reach(&server.user)?.list_trash()?;
+                let entries: Vec<Entry> = trashed
+                    .into_iter()
+                    .filter(|ti| show_hidden || !ti.shown_name.starts_with('.'))
+                    .map(crate::box_cloud::trash_entry)
+                    .collect();
+                if !cancel.load(Ordering::Relaxed) {
+                    emit(listed(Part::WHOLE, Ok(entries)));
+                }
+                Ok(())
+            })
+        } else {
+            catch_panic(t!("common.list"), || {
+                servers::with(&pool, &server, |c| {
+                    c.list_pages(&dir, &mut |items, more| {
+                        if cancel_page.load(Ordering::Relaxed) {
+                            return false;
                         }
-                    } else {
-                        emit(listed(Part::Page { first, more }, Ok(entries)));
-                        first = false;
-                    }
-                    !cancel_page.load(Ordering::Relaxed)
+                        let entries: Vec<Entry> = items
+                            .into_iter()
+                            .filter(|i| show_hidden || !i.name.starts_with('.'))
+                            .map(servers::entry)
+                            .collect();
+                        if has_placeholder {
+                            gathered.extend(entries);
+                            if !more {
+                                emit(listed(Part::WHOLE, Ok(std::mem::take(&mut gathered))));
+                            }
+                        } else {
+                            emit(listed(Part::Page { first, more }, Ok(entries)));
+                            first = false;
+                        }
+                        !cancel_page.load(Ordering::Relaxed)
+                    })
                 })
             })
-        });
+        };
         if let Err(e) = result
             && !cancel.load(Ordering::Relaxed)
         {

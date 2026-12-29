@@ -380,7 +380,7 @@ fn account_pick_body(
             az_grid = az_grid.child(line);
         }
         let az_label = tr!("ui.all_clouds_count", number = variants.len());
-        let waiting_oauth = s.login.is_some() || s.servers.onedrive.login.is_some() || s.servers.dropbox_login.is_some();
+        let waiting_oauth = s.login.is_some() || s.servers.onedrive.login.is_some() || s.servers.dropbox_login.is_some() || s.servers.box_login.is_some();
         let note = if waiting_oauth {
             t!("ui.waiting_for_authorization_in_the")
         } else {
@@ -443,6 +443,7 @@ fn account_configure_body(
         (Provider::OneDrive, _) => (t!("ui.personal_work_or_school_accounts"), "OAuth 2.0"),
         (Provider::Mega, _) => (t!("ui.end_to_end_encryption_files"), "E2EE"),
         (Provider::Dropbox, _) => (t!("ui.secure_oauth_2_0_pkce"), "OAuth 2.0"),
+        (Provider::Box, _) => crate::box_cloud::summary(),
         (Provider::B2, _) => crate::b2::summary(),
         (Provider::Telegram, _) => crate::telegram::summary(),
         (Provider::Seafile, _) => crate::seafile::summary(),
@@ -469,6 +470,7 @@ fn account_configure_body(
         Provider::GoogleDrive => Some(t!("ui.when_you_continue_the_browser_opens")),
         Provider::OneDrive => Some(crate::onedrive::intro(f)),
         Provider::Dropbox => Some(crate::dropbox::intro()),
+        Provider::Box => Some(crate::box_cloud::intro()),
         Provider::Telegram => Some(crate::telegram::intro()),
         _ => None,
     };
@@ -490,6 +492,7 @@ fn account_configure_body(
     let (inner, actions) = match f.provider {
         Provider::OneDrive => crate::onedrive::configure(s, k, f, banner, close_account_win, layer),
         Provider::Dropbox => crate::dropbox::account_step(s, k, f, banner, close_account_win, layer),
+        Provider::Box => crate::box_cloud::account_step(s, k, f, banner, close_account_win, layer),
         Provider::B2 => crate::b2::form(k, f, banner, account_password_eye(k, f.reveal_password), close_account_win, layer),
         Provider::Telegram => crate::telegram::form(k, f, banner, account_password_eye(k, f.reveal_password), layer),
         Provider::Seafile => crate::seafile::form(k, f, banner, account_password_eye(k, f.reveal_password), close_account_win, layer),
@@ -634,7 +637,7 @@ fn account_configure_body(
                 Provider::OwnCloud => t!("ui.owncloud_example_com_or_https"),
                 Provider::Sftp => t!("ui.sftp_host_hint"),
                 Provider::Ftp => t!("ui.ftp_host_hint"),
-                Provider::WebDav | Provider::GoogleDrive | Provider::Mega | Provider::Dropbox | Provider::B2 | Provider::OneDrive | Provider::Telegram | Provider::Seafile => t!("ui.webdav_host_hint"),
+                Provider::WebDav | Provider::GoogleDrive | Provider::Mega | Provider::Dropbox | Provider::B2 | Provider::Box | Provider::OneDrive | Provider::Telegram | Provider::Seafile => t!("ui.webdav_host_hint"),
                 Provider::Service(_) => match service.map(|svc| svc.host) {
                     Some(crate::services::Host::Part { hint, .. }) => openexplorer_i18n::text(hint),
                     Some(crate::services::Host::Pasted { hint }) => hint,
@@ -649,7 +652,7 @@ fn account_configure_body(
                     _ => t!("ui.the_top_folder_if_empty"),
                 },
                 Provider::Sftp => t!("ui.the_home_folder_if_empty"),
-                Provider::Ftp | Provider::GoogleDrive | Provider::Mega | Provider::Dropbox | Provider::B2 | Provider::OneDrive | Provider::Telegram | Provider::Seafile => t!("ui.the_login_folder_if_empty"),
+                Provider::Ftp | Provider::GoogleDrive | Provider::Mega | Provider::Dropbox | Provider::B2 | Provider::Box | Provider::OneDrive | Provider::Telegram | Provider::Seafile => t!("ui.the_login_folder_if_empty"),
             };
             let name_hint = match f.provider {
                 Provider::Nextcloud => t!("ui.nextcloud_server_if_empty"),
@@ -716,7 +719,7 @@ fn account_configure_body(
                         .key("tls-toggle"),
                     );
                 }
-                Provider::Sftp | Provider::GoogleDrive | Provider::Mega | Provider::Dropbox | Provider::B2 | Provider::OneDrive | Provider::Telegram | Provider::Seafile | Provider::Service(_) => {}
+                Provider::Sftp | Provider::GoogleDrive | Provider::Mega | Provider::Dropbox | Provider::B2 | Provider::Box | Provider::OneDrive | Provider::Telegram | Provider::Seafile | Provider::Service(_) => {}
             }
             let how = if proto == Protocol::Sftp {
                 Some(t!("ui.with_no_password_or_key"))

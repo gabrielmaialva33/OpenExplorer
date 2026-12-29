@@ -429,7 +429,7 @@ pub(crate) const MAIN: &[Scene] = &[
     ("options-cache-confirm", |s| cache_scene(s, |p| p.confirming = true)),
     ("options-cache-error", |s| {
         cache_scene(s, |p| {
-            p.usage = Some(caches::Usage { drive: 0, mega: 48_211_968, dropbox: 0, b2: 0, onedrive: 0, telegram: 0, seafile: 0 });
+            p.usage = Some(caches::Usage { drive: 0, mega: 48_211_968, dropbox: 0, b2: 0, onedrive: 0, box_cloud: 0, telegram: 0, seafile: 0 });
             p.error = Some(tr!("main.couldnt_delete_path_the_process", path = r"C:\Users\voce\AppData\Local\OpenExplorer\mega\3f9a0c1b.tree"));
         })
     }),

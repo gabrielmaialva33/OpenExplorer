@@ -279,6 +279,11 @@ icon32!(
     r##"<path d="M10 4.5L16 8.5L10 12.5L4 8.5Z M22 4.5L28 8.5L22 12.5L16 8.5Z M10 12.5L16 16.5L10 20.5L4 16.5Z M22 12.5L28 16.5L22 20.5L16 16.5Z M16 18.2L22 22.2L16 26.2L10 22.2Z" fill="#0061FF"/>"##
 );
 icon32!(
+    PROVIDER_BOX,
+    "provider-box",
+    r##"<rect x="2" y="2" width="28" height="28" rx="7" fill="#0061D5"/><circle cx="9.6" cy="17.2" r="3.4" fill="none" stroke="#FFFFFF" stroke-width="2.1"/><path d="M6.2 10.6V17.2" fill="none" stroke="#FFFFFF" stroke-width="2.1" stroke-linecap="round"/><circle cx="16.8" cy="17.2" r="3.4" fill="none" stroke="#FFFFFF" stroke-width="2.1"/><path d="M21.4 13.8L26.2 20.6M26.2 13.8L21.4 20.6" fill="none" stroke="#FFFFFF" stroke-width="2.1" stroke-linecap="round"/>"##
+);
+icon32!(
     PROVIDER_MEGA,
     "provider-mega",
     r##"<circle cx="16" cy="16" r="14" fill="#D9272E"/><path d="M9.2 21.5V10.8L16 17.6L22.8 10.8V21.5" fill="none" stroke="#FFFFFF" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>"##

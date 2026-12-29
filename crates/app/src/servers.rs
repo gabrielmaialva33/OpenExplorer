@@ -64,6 +64,12 @@ pub struct Servers {
     pub dropbox_watch: std::collections::HashMap<String, crate::dropbox::Watch>,
     /// The Dropbox login waiting for the browser, by its attempt.
     pub dropbox_login: Option<u64>,
+    /// The Box accounts' own list, quotas, events watch and pending login (see `box_cloud.rs`).
+    pub box_store: openexplorer_box::Store,
+    pub box_accounts: Vec<openexplorer_box::StoredAccount>,
+    pub box_quotas: std::collections::HashMap<String, Option<openexplorer_box::Quota>>,
+    pub box_watch: std::collections::HashMap<String, crate::box_cloud::Watch>,
+    pub box_login: Option<u64>,
     /// The B2 keys' own list (see `b2.rs`).
     pub b2: openexplorer_b2::Store,
     /// The panes' B2 folders read again on the app's own (see `b2.rs`).
@@ -87,8 +93,9 @@ impl Servers {
     /// accounts of whoever runs them stay out of the tree and their files untouched.
     pub fn empty() -> Servers {
         let dropbox = openexplorer_dropbox::store::Store::at(PathBuf::new());
+        let box_store = openexplorer_box::Store::at(PathBuf::new());
         let onedrive = crate::onedrive::Side { store: openexplorer_onedrive::Store::at(PathBuf::new()), accounts: Vec::new(), quotas: HashMap::new(), watch: HashMap::new(), login: None };
-        Servers { list: Vec::new(), pool: Arc::default(), store: Store::at(PathBuf::new()), mega: openexplorer_mega::Store::at(PathBuf::new()), mega_quotas: Default::default(), mega_watch: Default::default(), dropbox, dropbox_accounts: Vec::new(), dropbox_quotas: Default::default(), dropbox_watch: Default::default(), dropbox_login: None, b2: openexplorer_b2::Store::at(PathBuf::new()), b2_watch: Default::default(), onedrive, telegram: openexplorer_telegram::Store::at(PathBuf::new()), telegram_watch: Default::default(), seafile: openexplorer_seafile::Store::at(PathBuf::new()), seafile_quotas: Default::default(), seafile_watch: Default::default(), attempts: 0 }
+        Servers { list: Vec::new(), pool: Arc::default(), store: Store::at(PathBuf::new()), mega: openexplorer_mega::Store::at(PathBuf::new()), mega_quotas: Default::default(), mega_watch: Default::default(), dropbox, dropbox_accounts: Vec::new(), dropbox_quotas: Default::default(), dropbox_watch: Default::default(), dropbox_login: None, box_store, box_accounts: Vec::new(), box_quotas: Default::default(), box_watch: Default::default(), box_login: None, b2: openexplorer_b2::Store::at(PathBuf::new()), b2_watch: Default::default(), onedrive, telegram: openexplorer_telegram::Store::at(PathBuf::new()), telegram_watch: Default::default(), seafile: openexplorer_seafile::Store::at(PathBuf::new()), seafile_quotas: Default::default(), seafile_watch: Default::default(), attempts: 0 }
     }
 
     pub fn load() -> Servers {
@@ -102,6 +109,9 @@ impl Servers {
         let dropbox = crate::dropbox::store();
         let dropbox_accounts = dropbox.accounts();
         list.extend(dropbox_accounts.iter().map(|a| Server::dropbox(&a.email)));
+        let box_store = crate::box_cloud::store();
+        let box_accounts = box_store.accounts();
+        list.extend(box_accounts.iter().map(|a| Server::box_cloud(&a.email)));
         let b2 = crate::b2::store();
         list.extend(crate::b2::servers(&b2));
         let onedrive = crate::onedrive::Side::load();
@@ -112,7 +122,7 @@ impl Servers {
         list.extend(crate::seafile::servers(&seafile));
         let crypts = encrypted_folders(&store, &list);
         list.extend(crypts);
-        Servers { list, pool: Arc::default(), store, mega, mega_quotas: Default::default(), mega_watch: Default::default(), dropbox, dropbox_accounts, dropbox_quotas: Default::default(), dropbox_watch: Default::default(), dropbox_login: None, b2, b2_watch: Default::default(), onedrive, telegram, telegram_watch: Default::default(), seafile, seafile_quotas: Default::default(), seafile_watch: Default::default(), attempts: 0 }
+        Servers { list, pool: Arc::default(), store, mega, mega_quotas: Default::default(), mega_watch: Default::default(), dropbox, dropbox_accounts, dropbox_quotas: Default::default(), dropbox_watch: Default::default(), dropbox_login: None, box_store, box_accounts, box_quotas: Default::default(), box_watch: Default::default(), box_login: None, b2, b2_watch: Default::default(), onedrive, telegram, telegram_watch: Default::default(), seafile, seafile_quotas: Default::default(), seafile_watch: Default::default(), attempts: 0 }
     }
 
     /// The store `server` is kept in: an encrypted folder's is `crypt.json`, beside the servers'

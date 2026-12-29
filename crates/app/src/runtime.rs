@@ -11,7 +11,7 @@ use crate::model::{Location, Space};
 use crate::windows::{MICA_ASKED, MICA_FADE, MICA_OFF_AT, PENDING_MAIN_FOCUS, PENDING_NETWORK, PENDING_POWER};
 use crate::{
     MainTab, Msg, Part, State, accounts, actions, adapt, anim, ask_quota,
-    autoscroll, b2, cache, caches, changed_here, compare, drag_scrolled, dragged_away,
+    autoscroll, b2, box_cloud, cache, caches, changed_here, compare, drag_scrolled, dragged_away,
     drop_stale_rename, dropbox, encrypted, expand, finder, handle_plugin_action, in_scene, is_sync_listing,
     keep_drive, lasso, load, local_changed, local_watch, media_rename, mega, miller, name_shared_drives, navigate,
     notify_badge, onedrive, ops, placed, plugin_catalog, power, preview, refresh,
@@ -422,6 +422,7 @@ pub(crate) fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed
         Msg::Mega(answer) => mega::arrived(s, answer, tx, now),
         Msg::Dropbox(answer) => dropbox::arrived(s, answer, tx, now),
         Msg::B2(answer) => b2::arrived(s, answer),
+        Msg::Box(answer) => box_cloud::arrived(s, answer, tx, now),
         Msg::OneDrive(answer) => onedrive::arrived(s, answer, tx, now),
         Msg::Telegram(answer) => telegram::arrived(s, answer),
         Msg::Seafile(answer) => seafile::arrived(s, answer),
