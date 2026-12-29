@@ -103,6 +103,7 @@ fn parity(a: Act) -> Parity {
         Act::AddStar | Act::RemoveStar => GuiOnly("Drive's stars have no command"),
         Act::CopyLink => GuiOnly("puts a sharing or public link on the clipboard; no command makes links"),
         Act::Share => GuiOnly("Drive's sharing dialog"),
+        Act::ShareFile => GuiOnly("opens the OS native share sheet for local files"),
         Act::RemoveLink => GuiOnly("no command makes or removes links"),
         Act::DeleteEveryVersion => GuiOnly("B2's older versions have no command"),
         Act::UnfinishedUploads => GuiOnly("a dialog of a B2 bucket's unfinished uploads"),

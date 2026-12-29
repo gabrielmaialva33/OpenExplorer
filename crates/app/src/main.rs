@@ -34,6 +34,7 @@ mod expand;
 mod finder;
 mod history;
 mod icons;
+mod jump_list;
 mod keyboard;
 mod keystore;
 mod lasso;
@@ -328,6 +329,9 @@ enum Msg {
     WebpSaved { seq: u64, path: PathBuf, result: Result<(), String> },
     /// Background WebP (+ optional PNG fallback) encoding completed for clipboard copy.
     WebpReadyForCopy { seq: u64, result: Result<(Vec<u8>, Option<Vec<u8>>), String> },
+    /// Native print job started from Quick Preview finished.
+    #[cfg(not(target_os = "macos"))]
+    PreviewPrinted { seq: u64, result: Result<rune::PrintOutcome, String> },
     /// OS-registered "New" file templates discovered off the UI thread at startup.
     ShellNewLoaded(Vec<shell_new::NewTemplate>),
     /// Background creation of a local file from an OS-registered template finished.
