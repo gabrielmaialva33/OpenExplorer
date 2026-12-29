@@ -30,6 +30,8 @@ rune-kit = { workspace = true, default-features = false, features = ["syntax", "
 rune-psychoscript = { workspace = true }
 # Desktop notifications (`notify_badge.rs`).
 rune-notify = { workspace = true }
+# Real-time local folder watching (`local_watch.rs`).
+rune-fs-watch = { workspace = true }
 # The preview reads text files in UTF-16 and Windows-1252 too.
 encoding_rs = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

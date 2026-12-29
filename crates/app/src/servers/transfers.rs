@@ -643,6 +643,12 @@ pub fn upload(s: &mut State, sources: Vec<PathBuf>, to: &Location, remove: bool,
         transfers::track_local_moving(&mut s.moving, &mut s.moving_version, &sources, batch.rows(), Some(batch_done));
         guard
     });
+    let (sub_guard, release_waiter) = if remove {
+        let (g, w) = s.local_watch.suspend_subtrees(sources.clone());
+        (Some(g), Some(w))
+    } else {
+        (None, None)
+    };
     let colliding = Arc::new(colliding_upload_keys(&sources));
     let source_keys: Arc<HashSet<String>> = Arc::new(
         sources
@@ -662,6 +668,9 @@ pub fn upload(s: &mut State, sources: Vec<PathBuf>, to: &Location, remove: bool,
     let (by_path, files): (bool, Vec<bool>) = (server.protocol.by_path(), sources.iter().map(|p| !p.is_dir()).collect());
     let colliding_prep = colliding.clone();
     let prepare = move |c: &mut dyn Conn, batch: &transfers::Batch| {
+        if let Some(waiter) = release_waiter {
+            waiter.wait();
+        }
         // Each row's size, and which are files small enough to go in one batch with others.
         let largest = c.batches().1;
         let mut small = Vec::new();
@@ -852,7 +861,7 @@ pub fn upload(s: &mut State, sources: Vec<PathBuf>, to: &Location, remove: bool,
     let is_file = files.clone();
     let again = move |_: &(Taken, Vec<bool>, Went), i: usize| by_path && files[i];
     let step = move |c: &mut dyn Conn, shared: &(Taken, Vec<bool>, Went), rows: &[(usize, &Progress)], on_dispatched: &dyn Fn()| {
-        let _ = &finish_guard;
+        let _ = (&finish_guard, &sub_guard);
         step(c, shared, rows, on_dispatched)
     };
     transfer(s, &server, reload, at_once, ticket, is_file, batch, prepare, |(_, small, _): &(_, Vec<bool>, _), i| small[i], again, step);

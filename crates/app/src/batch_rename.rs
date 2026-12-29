@@ -710,11 +710,18 @@ pub fn submit(s: &mut State) {
             if jobs.is_empty() {
                 return;
             }
+            let (sub_guard, release) = s
+                .local_watch
+                .suspend_subtrees(jobs.iter().map(|(from, _)| from.clone()).collect());
             undo::local_job(
                 s,
                 vec![loc.clone()],
                 move |n| tr!("batch_rename.batch_rename_items", items = undo::items(n)),
-                move |rec| run_local_batch(jobs, rec),
+                move |rec| {
+                    let _sub_guard = sub_guard;
+                    release.wait();
+                    run_local_batch(jobs, rec)
+                },
             );
         }
         Location::Drive { email, .. } => {

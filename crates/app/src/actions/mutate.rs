@@ -210,7 +210,10 @@ fn delete_groups(s: &mut State, pane: usize, groups: Vec<(Location, Vec<Entry>)>
             .iter()
             .flat_map(|(loc, items)| items.iter().filter_map(|e| loc.local_path(e)))
             .collect();
+        let (sub_guard, release) = s.local_watch.suspend_subtrees(paths.clone());
         undo::local_job(s, reload, to_the_trash, move |rec| {
+            let _sub_guard = sub_guard;
+            release.wait();
             // The Recycle Bin dates items to the second.
             let since = undo::now_secs() - 1;
             let sent = ops::to_recycle_bin(&paths);
@@ -378,7 +381,10 @@ fn purge_groups(s: &mut State, groups: Vec<(Location, Vec<Entry>)>) {
             .iter()
             .flat_map(|(loc, items)| items.iter().filter_map(|e| loc.local_path(e)))
             .collect();
+        let (sub_guard, release) = s.local_watch.suspend_subtrees(paths.clone());
         local_job(s, reload, move || {
+            let _sub_guard = sub_guard;
+            release.wait();
             ops::delete_forever(&paths).map(|_| tr!("common.deleted_forever_items", items = count(n)))
         });
         s.status = tr!("actions.deleting_forever_items", items = count(n));
@@ -678,6 +684,7 @@ pub fn ask_new_folder(s: &mut State, p: usize, tx: &mut Tx) {
                 } else {
                     crate::refresh(s, p);
                 }
+                s.local_watch.on_self_reload(dir);
                 if p < s.panes.len() && s.panes[p].loc == loc {
                     s.panes[p].set_reveal(Some((name.clone(), name)));
                     s.panes[p].rename_after_reveal = true;
@@ -740,7 +747,9 @@ pub fn create_from_template_in(s: &mut State, p: usize, loc: Location, tpl: crat
     match loc.clone() {
         Location::Local(dir) => {
             let loc_clone = loc.clone();
+            let watch_guard = s.local_watch.suppress_dir(dir.clone());
             crate::background(s, move |emit| {
+                let _watch_guard = watch_guard;
                 let result = crate::shell_new::create_in_local_dir(&dir, &tpl, &prefix);
                 emit(crate::Msg::TemplateCreated { pane: p, loc: loc_clone, result });
             });
@@ -952,6 +961,18 @@ pub fn submit_new_file(s: &mut State) {
                 s.dialog = None;
                 s.status = tr!("actions.file_shown_name_created", shown_name = &raw);
                 crate::refresh(s, pane);
+                let mut dummy_tx = Tx::default();
+                for q in 0..s.panes.len() {
+                    if q != pane {
+                        if s.panes[q].loc == loc {
+                            crate::refresh(s, q);
+                        } else {
+                            crate::expand::reload_matching_location(s, &mut dummy_tx, q, &loc);
+                            crate::miller::reload_matching_location(s, &mut dummy_tx, q, &loc);
+                        }
+                    }
+                }
+                s.local_watch.on_self_reload(&dir);
                 if pane < s.panes.len() && s.panes[pane].loc == loc {
                     s.panes[pane].set_reveal(Some((raw.clone(), raw)));
                 }
@@ -1095,7 +1116,10 @@ pub fn apply_name_in(s: &mut State, pane: usize, loc: Location, item: Option<Ent
             let Some(from) = loc.local_path(&item) else { return };
             let what = tr!("common.rename_name_to_new_name", name = item.name, new_name = name);
             let (tell, here) = (teller(s), loc.clone());
+            let (sub_guard, release) = s.local_watch.suspend_subtrees(vec![from.clone()]);
             undo::local_job(s, vec![loc.clone()], move |_| what, move |rec| {
+                let _sub_guard = sub_guard;
+                release.wait();
                 let to = ops::rename(&from, &name)?;
                 let id = to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| name.clone());
                 rec.add([Step::Move { from: to, to: from }]);

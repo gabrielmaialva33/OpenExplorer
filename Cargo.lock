@@ -3020,6 +3020,7 @@ dependencies = [
  "regex",
  "ring",
  "rune",
+ "rune-fs-watch",
  "rune-kit",
  "rune-notify",
  "rune-psychoscript",
@@ -4408,6 +4409,15 @@ source = "git+https://github.com/anomalyco/rune?branch=dev#e6e2dfd54a708be718558
 dependencies = [
  "rune-alloc",
  "rune-unicode",
+]
+
+[[package]]
+name = "rune-fs-watch"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?branch=dev#e6e2dfd54a708be718558d468791a107df267468"
+dependencies = [
+ "libc",
+ "rune-win32",
 ]
 
 [[package]]

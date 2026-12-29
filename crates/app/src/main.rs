@@ -41,6 +41,7 @@ mod lasso;
 mod layout;
 mod layouts;
 mod licenses;
+mod local_watch;
 mod media_probe;
 mod media_rename;
 mod mega;
@@ -683,6 +684,8 @@ struct State {
     /// When the local folders the panes show are next checked for changes (see
     /// [`local_changed`]).
     local_check_at: f64,
+    /// Native real-time watcher for visible local folders (see [`local_watch`]).
+    local_watch: local_watch::LocalWatch,
     /// State of the independent "Registrar conta" window when open.
     account_form: Option<Box<servers::Form>>,
     main_win: Option<rune::AppHandle<State>>,
@@ -1073,9 +1076,11 @@ fn main() {
             let actually_hidden = s.main_win.as_ref().is_some_and(|w| !w.is_visible() || w.is_minimized() == Some(true));
             if visible && !actually_hidden {
                 s.tray_memory.on_restored();
+                local_watch::set_paused(s, false, tx);
             } else if !visible && actually_hidden {
                 let now_inst = std::time::Instant::now();
                 s.tray_memory.on_hidden_or_minimized(now_inst);
+                local_watch::set_paused(s, true, tx);
                 if let Some(delay) = s.tray_memory.next_poll_delay(now_inst) {
                     tx.wake_after(delay);
                 }
@@ -1100,12 +1105,14 @@ fn main() {
                     if s.main_win.as_ref().is_some_and(|w| !w.is_visible() || w.is_minimized() == Some(true)) {
                         let now_inst = std::time::Instant::now();
                         s.tray_memory.on_hidden_or_minimized(now_inst);
+                        local_watch::set_paused(s, true, tx);
                         if let Some(delay) = s.tray_memory.next_poll_delay(now_inst) {
                             tx.wake_after(delay);
                         }
                     }
                 } else {
                     s.tray_memory.on_restored();
+                    local_watch::set_paused(s, false, tx);
                 }
                 main_focus(s, focused, tx);
             }
@@ -1121,6 +1128,8 @@ fn main() {
             // A video or audio file in the preview stops and lets go of the system's player
             // while the process still runs (see the end of `main`).
             preview::end(s);
+            // Release all OS directory watches and join the watcher thread cleanly.
+            s.local_watch.shutdown();
             // A scheduled task's run under way stops, and is recorded so.
             tasks::quit(s);
             accounts::save_caches();
@@ -1143,6 +1152,7 @@ fn main() {
                 // A video or audio file in the preview doesn't go on playing behind the tray.
                 preview::end(s);
                 s.tray_memory.on_hidden_or_minimized(std::time::Instant::now());
+                local_watch::set_paused(s, true, tx);
                 tx.wake_after(tray_memory::TRAY_GPU_RELEASE_TIMEOUT);
                 if let Some(win) = &s.main_win {
                     win.hide();
@@ -1210,6 +1220,7 @@ fn main() {
                 main_handle.open();
             } else if hidden {
                 s.tray_memory.on_hidden_or_minimized(std::time::Instant::now());
+                s.local_watch.set_paused_initial(true);
                 main_handle.wake();
             }
             s
@@ -1222,6 +1233,7 @@ fn main() {
     windows::SHARED_STATE.with(|cell| {
         if let Some(s) = cell.borrow_mut().as_mut() {
             preview::end(s);
+            s.local_watch.shutdown();
         }
     });
 }
