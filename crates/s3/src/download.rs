@@ -424,10 +424,32 @@ fn open_s3_range(
             if !segmented::content_range_matches_start(cr, from) {
                 return RangeOpen::Fatal(NO_RANGE_SENTINEL.into());
             }
+            let resp_etag = header_str(&resp, "etag");
+            if let (Some(want_et), Some(got_et)) = (etag, resp_etag.as_deref())
+                && got_et != want_et
+            {
+                return RangeOpen::Fatal(tr!("s3.object_changed_during_download", name));
+            }
+            if let Some(got_total) = cr.and_then(content_range_total)
+                && got_total != size
+            {
+                return RangeOpen::Fatal(tr!("s3.object_changed_during_download", name));
+            }
             return RangeOpen::Stream(Box::new(resp.into_body().into_reader()));
         }
         if status == 200 {
             if from == 0 && until == size {
+                let resp_etag = header_str(&resp, "etag");
+                if let (Some(want_et), Some(got_et)) = (etag, resp_etag.as_deref())
+                    && got_et != want_et
+                {
+                    return RangeOpen::Fatal(tr!("s3.object_changed_during_download", name));
+                }
+                if let Some(got_len) = header_str(&resp, "content-length").and_then(|v| v.parse::<u64>().ok())
+                    && got_len != size
+                {
+                    return RangeOpen::Fatal(tr!("s3.object_changed_during_download", name));
+                }
                 return RangeOpen::Stream(Box::new(resp.into_body().into_reader()));
             }
             return RangeOpen::Fatal(NO_RANGE_SENTINEL.into());
@@ -467,11 +489,22 @@ fn validate_download_headers(
     total: &mut Option<u64>,
 ) -> Result<()> {
     let resp_etag = header_str(resp, "etag");
-    if done > 0
-        && let (Some(want_et), Some(got_et)) = (etag.as_ref(), resp_etag.as_ref())
-        && got_et != want_et
-    {
-        return Err(tr!("s3.object_changed_during_download", name));
+    let resp_total = if status == 206 {
+        header_str(resp, "content-range").and_then(|cr| content_range_total(&cr))
+    } else {
+        header_str(resp, "content-length").and_then(|l| l.parse().ok())
+    };
+    if done > 0 {
+        if let Some(want_et) = etag.as_ref()
+            && resp_etag.as_deref() != Some(want_et.as_str())
+        {
+            return Err(tr!("s3.object_changed_during_download", name));
+        }
+        if let (Some(want), Some(got)) = (*total, resp_total)
+            && got != want
+        {
+            return Err(tr!("s3.object_changed_during_download", name));
+        }
     }
     if status == 206 {
         let cr = header_str(resp, "content-range");
@@ -488,11 +521,7 @@ fn validate_download_headers(
         *etag = Some(et);
     }
     if total.is_none() {
-        *total = if status == 206 {
-            header_str(resp, "content-range").and_then(|cr| content_range_total(&cr))
-        } else {
-            header_str(resp, "content-length").and_then(|l| l.parse().ok())
-        };
+        *total = resp_total;
     }
     Ok(())
 }
@@ -558,5 +587,12 @@ mod tests {
 
         let bad_range = fake_resp(&[("etag", md5_etag), ("content-range", "bytes 5-19/20")]);
         assert!(validate_download_headers(&bad_range, 206, 10, "k.bin", &mut etag, &mut md5, &mut total).is_err());
+
+        // Resume rejects missing ETag and changed total length.
+        let missing_etag = fake_resp(&[("content-range", "bytes 2-3/4")]);
+        assert!(validate_download_headers(&missing_etag, 206, 2, "k.bin", &mut etag, &mut md5, &mut total).is_err());
+
+        let changed_total = fake_resp(&[("etag", md5_etag), ("content-range", "bytes 2-9/10")]);
+        assert!(validate_download_headers(&changed_total, 206, 2, "k.bin", &mut etag, &mut md5, &mut total).is_err());
     }
 }

@@ -682,6 +682,9 @@ impl Form {
     }
 
     fn set_s3_preset(&mut self, preset: openexplorer_s3::Preset) {
+        if self.s3_preset != preset && self.editing.is_none() {
+            self.host = TextEdit::new("");
+        }
         self.s3_preset = preset;
         self.s3_region = TextEdit::new(preset.default_region());
         self.s3_path_style = preset.default_path_style();

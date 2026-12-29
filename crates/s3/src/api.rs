@@ -375,10 +375,15 @@ impl Api {
         Ok(RequestTarget { url, host, canonical_path, region })
     }
 
-    /// Rewrites the endpoint ONLY when the learned region matches a fixed preset template and
-    /// our configured endpoint belongs to that preset's trusted base domain.
+    /// Rewrites the endpoint ONLY when the bucket received an explicit redirect (or differs from
+    /// `self.region`), the region matches a fixed preset template, and our configured endpoint
+    /// belongs to that preset's trusted base domain.
     fn resolve_bucket_endpoint(&self, bucket: Option<&str>, region: &str) -> String {
-        if bucket.is_none() || region == self.region {
+        let Some(b) = bucket else {
+            return self.endpoint.clone();
+        };
+        let redirected = self.bucket_regions.lock().unwrap_or_else(|e| e.into_inner()).contains_key(b);
+        if !redirected && region == self.region {
             return self.endpoint.clone();
         }
         let Ok(parsed) = Url::parse(&self.endpoint) else {
@@ -395,18 +400,23 @@ impl Api {
         self.endpoint.clone()
     }
 
-    /// Records a valid bucket region redirect and returns `true` when the caller's `sent_region`
-    /// differed from `new_region` (so concurrent siblings each retry once against the new region).
+    /// Records a valid bucket region redirect and returns `true` when either the caller's
+    /// `sent_region` or the resolved regional endpoint changes (so concurrent siblings and
+    /// global-endpoint redirects each retry once).
     pub fn apply_redirect(&self, bucket: &str, sent_region: &str, new_region: &str) -> bool {
         let r = new_region.trim();
         if !crate::preset::is_valid_region(r) {
             return false;
         }
-        let mut map = self.bucket_regions.lock().unwrap_or_else(|e| e.into_inner());
-        if map.get(bucket).map(String::as_str) != Some(r) {
-            map.insert(bucket.to_string(), r.to_string());
+        let before = self.resolve_bucket_endpoint(Some(bucket), sent_region);
+        {
+            let mut map = self.bucket_regions.lock().unwrap_or_else(|e| e.into_inner());
+            if map.get(bucket).map(String::as_str) != Some(r) {
+                map.insert(bucket.to_string(), r.to_string());
+            }
         }
-        sent_region != r
+        let after = self.resolve_bucket_endpoint(Some(bucket), r);
+        sent_region != r || before != after
     }
 
     /// Signs headers for a request target and payload hash.
@@ -623,5 +633,10 @@ mod tests {
         assert!(api.apply_redirect("shared-bkt", "us-east-1", "ap-northeast-1"));
         assert!(!api.apply_redirect("shared-bkt", "ap-northeast-1", "ap-northeast-1"));
         assert!(!api.apply_redirect("shared-bkt", "us-east-1", "bad/region"));
+
+        // Global/mismatched endpoint still rewrites when redirect matches self.region.
+        let global = Api::new(Preset::Aws, "https://s3.amazonaws.com", "eu-west-1", "ak", "sk", false);
+        assert!(global.apply_redirect("eu-only", "eu-west-1", "eu-west-1"));
+        assert_eq!(global.build_target(Some("eu-only"), Some("a.bin"), &[]).unwrap().host, "eu-only.s3.eu-west-1.amazonaws.com");
     }
 }

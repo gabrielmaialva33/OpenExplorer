@@ -396,7 +396,9 @@ impl Account {
                 std::thread::sleep(Duration::from_millis(50));
             }
             for h in handles {
-                let _ = h.join();
+                if h.join().is_err() {
+                    record_err(t!("s3.unexpected_answer").into());
+                }
             }
         });
 
@@ -409,6 +411,10 @@ impl Account {
             return Err(CANCELLED.into());
         }
         let mut parts = etags.into_inner().unwrap_or_else(|e| e.into_inner());
+        if parts.len() != count as usize {
+            self.abort_multipart(&s.bucket, &s.key, &upload_id);
+            return Err(t!("s3.unexpected_answer").into());
+        }
         parts.sort_by_key(|(num, _)| *num);
         let refs: Vec<(u32, &str)> = parts.iter().map(|(n, e)| (*n, e.as_str())).collect();
         if let Err(e) = self.complete_multipart(&s.bucket, &s.key, &upload_id, &refs, &|| !progress.borrow_mut()(len)) {
