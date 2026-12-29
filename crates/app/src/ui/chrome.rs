@@ -18,9 +18,9 @@ const QUEUE_LABELS: [Key; 8] = [
 /// A row of the queue, and its column header.
 const QUEUE_ROW_H: f32 = 24.0;
 const QUEUE_HEADER_H: f32 = 24.0;
-/// The first column: the row's Cancelar or Remover da lista, in view however wide the others
-/// are made.
-const QUEUE_ACTION_W: f32 = 30.0;
+/// The first column: the row's Pause/Resume + Cancelar, or Remover da lista, in view however
+/// wide the others are made.
+const QUEUE_ACTION_W: f32 = 54.0;
 
 fn queue_cell(w: f32) -> El {
     row().w(w).h_full().px(6.0).gap(6.0).center_y().clip_soft(0.0)
@@ -66,8 +66,10 @@ fn queue_row(s: &State, k: &Kit, t_: &transfers::Transfer) -> El {
     // A live text paints inside the box it was laid out in: the cell's width, not its words'.
     let live = |value: &rune::LiveText, ink: Color| muted(value.get().to_string()).w(0.0).grow(1.0).color(ink).live_text(value);
     // The stage as a pill in its tone, as Sincronizar's actions are drawn.
+    let pause = p.pause_reason();
     let shade = match p.stage() {
         Stage::Waiting | Stage::Running if p.cancelled() => Tone::Orange,
+        Stage::Waiting | Stage::Running if pause != crate::ops::PauseReason::None => Tone::Orange,
         Stage::Waiting | Stage::Skipped => Tone::Grey,
         Stage::Running => Tone::Green,
         Stage::Done => Tone::Blue,
@@ -93,10 +95,24 @@ fn queue_row(s: &State, k: &Kit, t_: &transfers::Transfer) -> El {
         transfers::Op::Download => (&icons::DOWNLOAD, t_.op.label()),
     };
     let row_ref = p.clone();
-    let action = if p.over() {
-        crate::rules_ui::icon_btn(k, "queue-remove".into(), &icons::M_DELETE, t!("ui.remove_from_list"), true, false, move |s: &mut State| actions::remove_transfer(s, &row_ref))
+    let action_cell = if p.over() {
+        row()
+            .w(QUEUE_ACTION_W)
+            .h_full()
+            .center()
+            .child(crate::rules_ui::icon_btn(k, "queue-remove".into(), &icons::M_DELETE, t!("ui.remove_from_list"), true, false, move |s: &mut State| actions::remove_transfer(s, &row_ref)).size(22.0, 22.0))
     } else {
-        crate::rules_ui::icon_btn(k, "queue-cancel".into(), k.glyph.close, t!("common.cancel"), !p.cancelled(), false, move |_: &mut State| actions::cancel_transfer(&row_ref))
+        let row_pause = p.clone();
+        let pause_btn = if p.is_paused() {
+            crate::rules_ui::icon_btn(k, "queue-resume".into(), &icons::MEDIA_PLAY, t!("transfers.resume"), !p.cancelled(), false, move |s: &mut State| actions::resume_transfer(s, &row_pause))
+        } else {
+            crate::rules_ui::icon_btn(k, "queue-pause".into(), &icons::MEDIA_PAUSE, t!("transfers.pause"), !p.cancelled(), false, move |s: &mut State| actions::pause_transfer(s, &row_pause))
+        };
+        let cancel_btn = crate::rules_ui::icon_btn(k, "queue-cancel".into(), k.glyph.close, t!("common.cancel"), !p.cancelled(), false, move |s: &mut State| {
+            actions::cancel_transfer(&row_ref);
+            crate::power::sync_keep_awake(s);
+        });
+        row().w(QUEUE_ACTION_W).h_full().center().gap(2.0).child(pause_btn.size(22.0, 22.0)).child(cancel_btn.size(22.0, 22.0))
     };
     row()
         .key(format!("t-{:p}", std::sync::Arc::as_ptr(p)))
@@ -111,7 +127,7 @@ fn queue_row(s: &State, k: &Kit, t_: &transfers::Transfer) -> El {
             let row = p.clone();
             move |s: &mut State, at: rune::PointerPress, _: &mut Tx| s.transfer_menu = Some((Some(row.clone()), at))
         })
-        .child(row().w(QUEUE_ACTION_W).h_full().center().child(action.size(22.0, 22.0)))
+        .child(action_cell)
         .child(queue_cell(w[0]).child(icon(op_icon, 14.0).color(k.c.icon_muted)).child(muted(op.into())))
         .child(queue_end(s, k, w[1], &t_.from))
         .child(queue_end(s, k, w[2], &t_.to))
@@ -130,10 +146,44 @@ pub(super) fn transfers(s: &State, k: &Kit) -> El {
     if s.transfers.is_empty() {
         return el().key("queue-wrap");
     }
-    let count = |want: &dyn Fn(Stage) -> bool| s.transfers.iter().filter(|t| want(t.progress.stage())).count();
-    let (running, waiting, failed, done) = (count(&|st| st == Stage::Running), count(&|st| st == Stage::Waiting), count(&|st| st == Stage::Failed), count(&|st| st == Stage::Done));
+    let (mut running, mut waiting, mut paused_offline, mut paused_manual, mut failed, mut done) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    for t in &s.transfers {
+        let p = &t.progress;
+        match p.stage() {
+            Stage::Waiting | Stage::Running if p.pause_reason() == crate::ops::PauseReason::Offline => paused_offline += 1,
+            Stage::Waiting | Stage::Running if p.pause_reason() == crate::ops::PauseReason::Manual => paused_manual += 1,
+            Stage::Running => running += 1,
+            Stage::Waiting => waiting += 1,
+            Stage::Failed => failed += 1,
+            Stage::Done => done += 1,
+            _ => {}
+        }
+    }
     let chip = |key: &'static str, dot: Option<Tone>, words: String| count_chip(k, key, dot.map_or_else(el, |t| tone_dot(k, t)), words);
-    let mut top = row()
+    let mut chips = row().key("queue-chips").gap(8.0).center_y().grow(1.0).shrink().min_w(0.0).clip_soft(0.0);
+    if running > 0 {
+        chips = chips.child(chip("queue-running", Some(Tone::Green), tr!("ui.queue_in_progress", number = thousands(running))));
+    }
+    if waiting > 0 {
+        chips = chips.child(chip("queue-waiting", None, tr!("ui.queue_waiting", number = thousands(waiting))));
+    }
+    if paused_offline > 0 {
+        chips = chips.child(chip("queue-paused-offline", Some(Tone::Orange), tn!("ui.queue_paused_offline", paused_offline, number = thousands(paused_offline))));
+    }
+    if paused_manual > 0 {
+        chips = chips.child(chip("queue-paused", Some(Tone::Orange), tn!("ui.queue_paused", paused_manual, number = thousands(paused_manual))));
+    }
+    if failed > 0 {
+        chips = chips.child(chip("queue-failed", Some(Tone::Red), tr!("ui.queue_failed", number = thousands(failed))));
+    }
+    if done > 0 {
+        chips = chips.child(chip("queue-done", Some(Tone::Blue), tn!("ui.queue_done", done, number = thousands(done))));
+    }
+    let any_pausable = s.transfers.iter().any(|t| !t.progress.over() && !t.progress.cancelled() && !t.progress.is_paused());
+    let any_resumable = s.transfers.iter().any(|t| !t.progress.over() && !t.progress.cancelled() && t.progress.is_paused());
+    let any_over = s.transfers.iter().any(|t| t.progress.over());
+    let any_live = s.transfers.iter().any(|t| !t.progress.over());
+    let top = row()
         .key("queue-top")
         .w_full()
         .h(32.0)
@@ -141,24 +191,11 @@ pub(super) fn transfers(s: &State, k: &Kit) -> El {
         .gap(8.0)
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], k.alpha(k.c.text_base, if k.dark { 0.08 } else { 0.07 }))
-        .child(text(t!("common.transfers")).font(k.ty.text_small_medium).color(k.c.text_base).mr(4.0));
-    if running > 0 {
-        top = top.child(chip("queue-running", Some(Tone::Green), tr!("ui.queue_in_progress", number = thousands(running))));
-    }
-    if waiting > 0 {
-        top = top.child(chip("queue-waiting", None, tr!("ui.queue_waiting", number = thousands(waiting))));
-    }
-    if failed > 0 {
-        top = top.child(chip("queue-failed", Some(Tone::Red), tr!("ui.queue_failed", number = thousands(failed))));
-    }
-    if done > 0 {
-        top = top.child(chip("queue-done", Some(Tone::Blue), tn!("ui.queue_done", done, number = thousands(done))));
-    }
-    let any_over = s.transfers.iter().any(|t| t.progress.over());
-    let any_live = s.transfers.iter().any(|t| !t.progress.over());
-    top = top
-        .child(el().grow(1.0))
+        .child(text(t!("common.transfers")).font(k.ty.text_small_medium).color(k.c.text_base).mr(4.0))
+        .child(chips)
         .child(queue_totals(s, k))
+        .child(crate::rules_ui::icon_btn(k, "queue-pause-all".into(), &icons::MEDIA_PAUSE, t!("ui.pause_all"), any_pausable, false, actions::pause_all_transfers))
+        .child(crate::rules_ui::icon_btn(k, "queue-resume-all".into(), &icons::MEDIA_PLAY, t!("ui.resume_all"), any_resumable, false, actions::resume_all_transfers))
         .child(crate::rules_ui::icon_btn(k, "queue-clear".into(), &icons::ERASER, t!("ui.clear_finished"), any_over, false, actions::clear_transfers))
         .child(crate::rules_ui::icon_btn(k, "queue-cancel-all".into(), k.glyph.close, t!("ui.cancel_all"), any_live, false, actions::cancel_all_transfers));
 

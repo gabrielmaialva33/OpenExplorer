@@ -899,11 +899,16 @@ fn resume_upload(s: &mut State, id: &str) {
             };
             ticket.drained();
             batch.run(|_, p| {
-                crate::servers::with(&pool, &server, |c| {
-                    let mut last = 0;
-                    c.upload_file(&path, &local, &mut |n| {
-                        p.reached(&mut last, n);
-                        !p.cancelled()
+                p.run_offline_resilient(|| {
+                    crate::servers::with(&pool, &server, |c| {
+                        let mut last = 0;
+                        // B2 treats callback `false` as cancel (deleting uploaded parts and the
+                        // resume note), so block on pause instead of aborting.
+                        c.upload_file(&path, &local, &mut |n| {
+                            p.reached(&mut last, n);
+                            p.wait_if_paused()
+                        })
+                        .inspect_err(|_| p.sub_bytes(last))
                     })
                 })
             })

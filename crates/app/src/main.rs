@@ -143,7 +143,7 @@ pub(crate) use pane_keys::{key, main_key_capture, reveal};
 pub(crate) use pane_keys::pane_keys_anywhere;
 pub(crate) use runtime::{
     background, bring_into_view, catch_panic, fail, main_focus, main_image_gpu_budget,
-    main_memory_warning, main_power, notice, poll, poll_wait,
+    main_memory_warning, main_network, main_power, notice, poll, poll_wait,
 };
 #[cfg(test)]
 pub(crate) use scenes::{
@@ -1121,6 +1121,7 @@ fn main() {
         // the cloud folders on screen catch up; the screen locked pauses what B2 and Telegram
         // look for, as another window in front does.
         .on_power(main_power)
+        .on_network_change(main_network)
         .on_memory_warning(main_memory_warning)
         // The app ends without returning from `run`: what the cloud accounts changed since their
         // trees and listings were last kept is kept here, so the next start has less to catch up on.
@@ -1128,6 +1129,7 @@ fn main() {
             // A video or audio file in the preview stops and lets go of the system's player
             // while the process still runs (see the end of `main`).
             preview::end(s);
+            power::release_keep_awake(s);
             // Release all OS directory watches and join the watcher thread cleanly.
             s.local_watch.shutdown();
             // A scheduled task's run under way stops, and is recorded so.
@@ -1233,6 +1235,7 @@ fn main() {
     windows::SHARED_STATE.with(|cell| {
         if let Some(s) = cell.borrow_mut().as_mut() {
             preview::end(s);
+            power::release_keep_awake(s);
             s.local_watch.shutdown();
         }
     });

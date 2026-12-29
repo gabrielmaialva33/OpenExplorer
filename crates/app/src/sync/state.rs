@@ -963,6 +963,7 @@ pub fn cancel_current(s: &mut State) {
         flag.store(true, Ordering::Relaxed);
         s.sync.progress_text = t!("sync.cancelling").into();
     }
+    crate::power::sync_keep_awake(s);
 }
 
 pub fn toggle_row(s: &mut State, row_id: usize) {

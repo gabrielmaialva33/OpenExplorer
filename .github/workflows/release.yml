@@ -4,24 +4,20 @@
 #   a release with their packages. The tag must match the version in Cargo.toml.
 # - Run by hand (Actions > Release > Run workflow), it only builds: the packages stay in the run's
 #   artifacts, a dry run before tagging.
-# - A push to main that changes the dependencies, the toolchain or this file only compiles, to keep
-#   the build cache current. A tag's run can restore only the caches of main (GitHub scopes caches
-#   to the branch or tag that made them), so without this a release after a Rune bump compiled
-#   Rune, wgpu and naga from scratch: 0.4.0's macOS build took 7.5 minutes against 0.3.0's 2.5.
+# - Runs only on v* tags and manual dispatch (not on main pushes) so Release build caches never
+#   crowd out CI's 10 GB cache budget on GitHub Actions.
 
 name: Release
 
 on:
   push:
     tags: ["v*"]
-    branches: [main]
-    paths: ["Cargo.lock", "rust-toolchain.toml", ".github/workflows/release.yml"]
   workflow_dispatch:
 
-# A newer push to main makes an older cache build moot; a tag's run always finishes.
+# Tags and manual runs always finish.
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -72,12 +68,12 @@ jobs:
           if [[ "$RUNNER_OS" == macOS ]]; then rustup target add aarch64-apple-darwin x86_64-apple-darwin; fi
           rustc --version
 
-      # Only main saves: a tag's cache could serve no other run, and each is about 1 GB of the
-      # repository's 10 GB.
+      # Never save Release build caches: the three platforms take ~4.7 GB and would evict CI's
+      # Windows and macOS caches under GitHub's 10 GB repository limit.
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.name }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: false
 
       - name: Linux libraries
         if: runner.os == 'Linux'
