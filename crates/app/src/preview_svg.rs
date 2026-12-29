@@ -9,7 +9,7 @@
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
 
 use fontique::{Collection, CollectionOptions, FontInfo, FontStyle, Script};
 use rune::{Image, ImageCache, ImageError, ImageLimits, SvgRasterOptions, svg_rgba_with_options};
@@ -332,39 +332,6 @@ pub fn raster_options(max_side: u32, text_font: TextFont, limits: ImageLimits) -
     app_font_bundle(text_font).apply(opts)
 }
 
-static INSTALLED_SVG_FONT: RwLock<Option<TextFont>> = RwLock::new(None);
-
-fn rasterize_svg_rgba(
-    bytes: &[u8],
-    max_side: u32,
-    text_font: TextFont,
-    limits: ImageLimits,
-) -> Result<(u32, u32, Vec<u8>), ImageError> {
-    // Hold the read lock across rasterization so another worker cannot swap Rune's
-    // process-wide default SVG fonts while this decode reads them.
-    {
-        let guard = INSTALLED_SVG_FONT.read().unwrap_or_else(|e| e.into_inner());
-        if *guard == Some(text_font) {
-            let (w, h, _, rgba) = rune::image::native_svg::svg_rgba_with_size_and_limits(bytes, max_side, limits)?;
-            return Ok((w, h, rgba));
-        }
-    }
-    let mut guard = INSTALLED_SVG_FONT.write().unwrap_or_else(|e| e.into_inner());
-    if *guard == Some(text_font) {
-        let (w, h, _, rgba) = rune::image::native_svg::svg_rgba_with_size_and_limits(bytes, max_side, limits)?;
-        return Ok((w, h, rgba));
-    }
-    let opts = app_font_bundle(text_font).apply(SvgRasterOptions::new(0));
-    if ImageCache::set_default_svg_fonts(&opts).is_ok() {
-        *guard = Some(text_font);
-        let (w, h, _, rgba) = rune::image::native_svg::svg_rgba_with_size_and_limits(bytes, max_side, limits)?;
-        return Ok((w, h, rgba));
-    }
-    drop(guard);
-    let opts = raster_options(max_side, text_font, limits);
-    svg_rgba_with_options(bytes, &opts)
-}
-
 /// Rasterizes an SVG/SVGZ byte slice into PNG bytes using explicit `opts`, suitable for
 /// [`ImageCache::fetch_keyed_with_limits`].
 #[cfg(test)]
@@ -385,9 +352,8 @@ pub fn rasterize_svg_png(
     text_font: TextFont,
     limits: ImageLimits,
 ) -> Result<Arc<[u8]>, ImageError> {
-    let (w, h, rgba) = rasterize_svg_rgba(bytes, max_side, text_font, limits)?;
-    let png = rune::encode_png_rgba8(w, h, &rgba)?;
-    Ok(Arc::from(png))
+    let opts = raster_options(max_side, text_font, limits);
+    rasterize_svg_png_with_options(bytes, &opts)
 }
 
 /// Rasterizes an SVG/SVGZ byte slice into Rune's cache without PNG DEFLATE round-trip when it fits
@@ -399,7 +365,8 @@ pub fn rasterize_svg_for_cache(
     limits: ImageLimits,
     max_encoded_bytes: usize,
 ) -> Result<Arc<[u8]>, ImageError> {
-    let (w, h, rgba) = rasterize_svg_rgba(bytes, max_side, text_font, limits)?;
+    let opts = raster_options(max_side, text_font, limits);
+    let (w, h, rgba) = svg_rgba_with_options(bytes, &opts)?;
     crate::preview::encode_rgba_for_cache(w, h, &rgba, max_encoded_bytes)
 }
 
