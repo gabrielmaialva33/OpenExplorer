@@ -1627,6 +1627,18 @@ pub(crate) fn refresh_local_if_changed(s: &mut State, p: usize, skip_covered: bo
 
 /// Refreshes any expanded local folder in pane `p` matching `dir` (called by `local_watch`).
 pub(crate) fn refresh_local_dir(s: &mut State, p: usize, dir: &std::path::Path, tx: &mut Tx) -> bool {
+    refresh_local_dir_if_stale(s, p, dir, None, tx)
+}
+
+/// Refreshes any expanded local folder in pane `p` matching `dir` whose recorded `folder_time`
+/// differs from `only_if_time_ne` (or unconditionally when `None`).
+pub(crate) fn refresh_local_dir_if_stale(
+    s: &mut State,
+    p: usize,
+    dir: &std::path::Path,
+    only_if_time_ne: Option<Option<std::time::SystemTime>>,
+    tx: &mut Tx,
+) -> bool {
     if p >= s.panes.len() || s.panes[p].expand.expanded.is_empty() {
         return false;
     }
@@ -1635,8 +1647,9 @@ pub(crate) fn refresh_local_dir(s: &mut State, p: usize, dir: &std::path::Path, 
         .expanded
         .iter()
         .filter_map(|key| match s.panes[p].expand.nodes.get(key) {
-            Some(ChildState::Ready { loc: Location::Local(node_dir), .. })
-                if crate::local_watch::same_dir(node_dir, dir) =>
+            Some(ChildState::Ready { loc: Location::Local(node_dir), folder_time, .. })
+                if crate::local_watch::same_dir(node_dir, dir)
+                    && only_if_time_ne.is_none_or(|cur| *folder_time != cur) =>
             {
                 Some((key.clone(), node_dir.clone()))
             }
@@ -1644,6 +1657,99 @@ pub(crate) fn refresh_local_dir(s: &mut State, p: usize, dir: &std::path::Path, 
         })
         .collect();
     refresh_local_keys(s, p, to_reload, Some(tx))
+}
+
+/// Updates already-known root entries inside `pane.expand.rows` in place after metadata changes
+/// that preserved sort order, avoiding a full tree rebuild.
+pub(crate) fn patch_root_rows(pane: &mut Pane, updates: &[(&str, Option<u64>, Option<std::time::SystemTime>)]) {
+    if pane.expand.rows.is_empty() || updates.is_empty() {
+        return;
+    }
+    for row in &mut pane.expand.rows {
+        if let VisibleRow::Item { depth: 0, entry, .. } = row
+            && let Some(&(_, size, modified)) = updates.iter().find(|(id, _, _)| *id == entry.id.as_str())
+        {
+            entry.size = size;
+            entry.modified = modified;
+        }
+    }
+}
+
+/// Updates modified metadata for known entries inside any expanded local folder matching `dir`.
+/// Returns `None` when a full folder reload is needed (e.g. `folder_time` changed or an unknown
+/// or removed entry was reported), `Some(true)` if entries changed, `Some(false)` if unchanged.
+pub(crate) fn update_local_modified_files(
+    s: &mut State,
+    p: usize,
+    dir: &std::path::Path,
+    files: &std::collections::HashSet<PathBuf>,
+    tx: &mut Tx,
+) -> Option<bool> {
+    if p >= s.panes.len() || s.panes[p].expand.expanded.is_empty() {
+        return Some(false);
+    }
+    let targets: Vec<(String, PathBuf, Option<std::time::SystemTime>)> = s.panes[p]
+        .expand
+        .expanded
+        .iter()
+        .filter_map(|key| match s.panes[p].expand.nodes.get(key) {
+            Some(ChildState::Ready { loc: Location::Local(node_dir), folder_time, .. })
+                if crate::local_watch::same_dir(node_dir, dir) =>
+            {
+                Some((key.clone(), node_dir.clone(), *folder_time))
+            }
+            _ => None,
+        })
+        .collect();
+    if targets.is_empty() {
+        return Some(false);
+    }
+    let show_hidden = s.settings.show_hidden;
+    let sort = s.panes[p].sort;
+    let mut changed = false;
+    let mut needs_rebuild = false;
+    for (key, node_dir, recorded_ft) in targets {
+        if model::folder_time(&node_dir) != recorded_ft {
+            return None;
+        }
+        let ChildState::Ready { entries, .. } = s.panes[p].expand.nodes.get_mut(&key)? else {
+            return None;
+        };
+        let (node_changed, reordered) =
+            crate::local_watch::apply_modified_in_place(entries, sort, show_hidden, files)?;
+        if !node_changed {
+            continue;
+        }
+        changed = true;
+        if reordered {
+            needs_rebuild = true;
+            model::sort_entries(&Location::Local(node_dir.clone()), sort, entries);
+        }
+        let updated = entries.clone();
+        s.panes[p]
+            .expand
+            .cache_put(Location::Local(node_dir), updated.clone(), recorded_ft);
+        if !needs_rebuild && !s.panes[p].expand.rows.is_empty() {
+            let prefix = format!("{key}{KEY_SEP}");
+            for row in &mut s.panes[p].expand.rows {
+                if let VisibleRow::Item { key: rkey, entry, .. } = row
+                    && let Some(child_id) = rkey.strip_prefix(&prefix)
+                    && !child_id.contains(KEY_SEP)
+                    && let Some(src) = updated.iter().find(|e| e.id == child_id)
+                {
+                    entry.size = src.size;
+                    entry.modified = src.modified;
+                }
+            }
+        }
+    }
+    if needs_rebuild {
+        crate::scroll_anchor::capture_for_refresh(s, p, tx);
+        rebuild_pane(s, p);
+    } else if changed {
+        s.panes[p].version += 1;
+    }
+    Some(changed)
 }
 
 fn refresh_local_keys(
@@ -2644,5 +2750,55 @@ mod tests {
         s.panes[0].expand.clear();
         crate::drop_stale_rename(&mut s, 0);
         assert!(s.renaming.is_none(), "stale nested rename must not fall back to root entry with same id");
+    }
+
+    #[test]
+    fn update_local_modified_files_updates_expanded_row_and_bumps_version() {
+        let base = std::env::temp_dir().join(format!("oe-expand-mod-{}", std::process::id()));
+        let sub = base.join("sub");
+        let note = sub.join("note.txt");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(&note, b"hi").unwrap();
+
+        let mut s = State::placeholder();
+        s.panes[0].loc = Location::Local(base.clone());
+        let sub_entry = crate::model::read_local(&base, false).unwrap().into_iter().next().unwrap();
+        s.panes[0].entries = vec![sub_entry];
+        let sub_entries = crate::model::read_local(&sub, false).unwrap();
+        let initial_ft = model::folder_time(&sub);
+        s.panes[0].expand.expanded.insert("sub".into());
+        s.panes[0].expand.nodes.insert(
+            "sub".into(),
+            ChildState::Ready {
+                loc: Location::Local(sub.clone()),
+                entries: sub_entries,
+                folder_time: initial_ft,
+            },
+        );
+        rebuild_pane(&mut s, 0);
+        let child_rkey = child_key("sub", "note.txt");
+        assert!(
+            s.panes[0].expand.rows.iter().any(|r| matches!(r, VisibleRow::Item { key, entry, .. } if key == &child_rkey && entry.size == Some(2))),
+            "expected expanded note.txt row with initial size 2"
+        );
+
+        std::fs::write(&note, b"hello world").unwrap();
+        // Match recorded folder_time to simulate in-place file write that didn't update dir mtime.
+        if let Some(ChildState::Ready { folder_time, .. }) = s.panes[0].expand.nodes.get_mut("sub") {
+            *folder_time = model::folder_time(&sub);
+        }
+        let ver_before = s.panes[0].version;
+        let files = std::collections::HashSet::from([note.clone()]);
+        let mut tx = Tx::default();
+        let res = update_local_modified_files(&mut s, 0, &sub, &files, &mut tx);
+        assert_eq!(res, Some(true), "expected expanded child note.txt to update in place");
+        assert_eq!(s.panes[0].version, ver_before + 1, "expected pane version bump for virtual rows");
+        let updated_size = s.panes[0].expand.rows.iter().find_map(|r| match r {
+            VisibleRow::Item { key, entry, .. } if key == &child_rkey => entry.size,
+            _ => None,
+        });
+        assert_eq!(updated_size, Some(11), "expected expanded row size updated to 11");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

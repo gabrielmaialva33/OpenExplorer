@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use openexplorer_i18n::{t, tr};
+use openexplorer_i18n::{t, tn, tr};
 use regex::{Regex, RegexBuilder};
 use rune::{El, Key, KeyEvent, TextEdit, Tx, row};
 use rune_kit::markdown::{Case, Highlight, Rendered, TextStep};
@@ -90,6 +90,8 @@ pub struct FindResult {
     pub matches: FindMatches,
     pub capped: bool,
     pub invalid_regex: bool,
+    /// When searching a truncated PDF text index, how many leading pages were indexed.
+    pub pdf_truncated_pages: Option<usize>,
 }
 
 /// In-preview FindBar state stored on [`Lightbox`].
@@ -102,6 +104,7 @@ pub struct FindState {
     pub active: Option<usize>,
     pub capped: bool,
     pub invalid_regex: bool,
+    pub pdf_truncated_pages: Option<usize>,
     pub searching: bool,
     pub version: u64,
     pub search_id: u64,
@@ -120,6 +123,7 @@ impl Default for FindState {
             active: None,
             capped: false,
             invalid_regex: false,
+            pdf_truncated_pages: None,
             searching: false,
             version: 0,
             search_id: 0,
@@ -139,6 +143,7 @@ impl FindState {
         self.active = None;
         self.capped = false;
         self.invalid_regex = false;
+        self.pdf_truncated_pages = None;
         self.searching = false;
         self.pending_scroll = false;
         self.version = self.version.wrapping_add(1);
@@ -162,10 +167,11 @@ impl FindState {
             .collect()
     }
 
-    fn apply_result(&mut self, result: FindResult) {
+    pub(super) fn apply_result(&mut self, result: FindResult) {
         self.searching = false;
         self.capped = result.capped;
         self.invalid_regex = result.invalid_regex;
+        self.pdf_truncated_pages = result.pdf_truncated_pages;
         self.active = (!result.matches.is_empty()).then_some(0);
         self.matches = result.matches;
         self.pending_scroll = self.active.is_some();
@@ -413,7 +419,7 @@ pub fn run_search(s: &mut State, tx: Option<&mut Tx>) {
     }
 }
 
-enum SearchJob {
+pub(super) enum SearchJob {
     Lines { text: Arc<str>, rows: Arc<[Row]> },
     Markdown { text: Arc<str>, table: bool },
     Pdf { index: Arc<PdfTextIndex>, sizes: Vec<[f32; 2]> },
@@ -477,7 +483,7 @@ fn cancelled(latest: &AtomicU64, search_id: u64) -> bool {
     latest.load(Ordering::Relaxed) != search_id
 }
 
-fn execute_job(
+pub(super) fn execute_job(
     job: SearchJob,
     query: &str,
     case_sensitive: bool,
@@ -496,7 +502,12 @@ fn execute_job(
     let matcher = match compile_matcher(query, case_sensitive, regex) {
         Ok(m) => m,
         Err(()) => {
-            return Some(FindResult { matches: FindMatches::None, capped: false, invalid_regex: regex });
+            return Some(FindResult {
+                matches: FindMatches::None,
+                capped: false,
+                invalid_regex: regex,
+                pdf_truncated_pages: None,
+            });
         }
     };
     match job {
@@ -549,7 +560,7 @@ fn search_lines(
     if aborted {
         return None;
     }
-    Some(FindResult { matches: FindMatches::Lines(matches), capped, invalid_regex: false })
+    Some(FindResult { matches: FindMatches::Lines(matches), capped, invalid_regex: false, pdf_truncated_pages: None })
 }
 
 fn table_row_key_for_steps(steps: &[TextStep]) -> Option<String> {
@@ -579,7 +590,7 @@ fn search_markdown(
             raw.truncate(MAX_MATCHES);
         }
         let matches = raw.into_iter().map(|ranges| MdMatch { ranges, table_row_key: None }).collect();
-        return Some(FindResult { matches: FindMatches::Markdown(matches), capped, invalid_regex: false });
+        return Some(FindResult { matches: FindMatches::Markdown(matches), capped, invalid_regex: false, pdf_truncated_pages: None });
     }
     let rendered = Rendered::new(text);
     let mut matches = Vec::new();
@@ -609,7 +620,7 @@ fn search_markdown(
     if aborted {
         return None;
     }
-    Some(FindResult { matches: FindMatches::Markdown(matches), capped, invalid_regex: false })
+    Some(FindResult { matches: FindMatches::Markdown(matches), capped, invalid_regex: false, pdf_truncated_pages: None })
 }
 
 fn search_pdf(
@@ -646,7 +657,12 @@ fn search_pdf(
     if aborted {
         return None;
     }
-    Some(FindResult { matches: FindMatches::Pdf(matches), capped, invalid_regex: false })
+    Some(FindResult {
+        matches: FindMatches::Pdf(matches),
+        capped,
+        invalid_regex: false,
+        pdf_truncated_pages: index.truncated.then_some(index.indexed_pages),
+    })
 }
 
 /// Returns `TextHighlight` ranges for a single line row (`start..end` in document text).
@@ -723,7 +739,8 @@ pub fn bar(k: &Kit, lb: &Lightbox, window: [f32; 2]) -> El {
         }
         _ => (SIDE, (window[0] - 2.0 * SIDE).max(BAR_MIN_W)),
     };
-    let bar_w = BAR_MAX_W.min((area_w - 2.0 * BAR_MARGIN).max(BAR_MIN_W)).min((window[0] - 2.0 * SIDE).max(BAR_MIN_W));
+    let max_w = if lb.find.pdf_truncated_pages.is_some() { 430.0 } else { BAR_MAX_W };
+    let bar_w = max_w.min((area_w - 2.0 * BAR_MARGIN).max(BAR_MIN_W)).min((window[0] - 2.0 * SIDE).max(BAR_MIN_W));
     let x = (area_x + area_w - BAR_MARGIN - bar_w).clamp(SIDE, (window[0] - SIDE - bar_w).max(SIDE));
 
     let total = lb.find.matches.len();
@@ -771,6 +788,22 @@ pub fn bar(k: &Kit, lb: &Lightbox, window: [f32; 2]) -> El {
         fb = fb.matches(None, 0).status_text(t!("preview.find_invalid_regex"));
     } else if lb.find.searching {
         fb = fb.matches(None, 0).status_text(t!("preview.find_searching"));
+    } else if let Some(pages) = lb.find.pdf_truncated_pages
+        && !lb.find.query.text.is_empty()
+    {
+        if total == 0 {
+            fb = fb.matches(None, 0).status_text(tn!("preview.find_pdf_truncated_none", pages));
+        } else if lb.find.capped {
+            let at = lb.find.active.map_or(0, |i| i + 1);
+            fb = fb
+                .matches(lb.find.active, total)
+                .status_text(tn!("preview.find_pdf_truncated_capped", pages, at, total = MAX_MATCHES));
+        } else {
+            let at = lb.find.active.map_or(0, |i| i + 1);
+            fb = fb
+                .matches(lb.find.active, total)
+                .status_text(tn!("preview.find_pdf_truncated_count", pages, at, total));
+        }
     } else if lb.find.capped && total > 0 {
         let at = lb.find.active.map_or(0, |i| i + 1);
         fb = fb

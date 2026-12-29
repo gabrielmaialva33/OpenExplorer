@@ -29,12 +29,17 @@ pub const MAX_DEBOUNCE_SECS: f64 = 1.0;
 pub const MAX_WATCHED_DIRS: usize = 24;
 /// Cap on consecutive automatic watcher resets before falling back to 1 Hz mtime polling.
 const MAX_AUTO_RESETS: u8 = 2;
+/// Maximum number of distinct modified files coalesced for in-place metadata updates before
+/// falling back to a full directory re-read.
+const MAX_INPLACE_MODIFIED: usize = 64;
 /// Bound on waiting for background handle release before a destructive/rename local op runs.
 const RELEASE_WAIT_TIMEOUT: Duration = Duration::from_millis(300);
 
 #[derive(Default)]
 struct PendingEvents {
     dirty_dirs: HashSet<PathBuf>,
+    modified_files: HashMap<PathBuf, HashSet<PathBuf>>,
+    newly_armed: HashSet<PathBuf>,
     removed_paths: HashSet<PathBuf>,
     rescan_all: bool,
     needs_reset: bool,
@@ -55,10 +60,32 @@ struct SuppressedDirs {
     waker: Option<Waker>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
+enum DirtyKind {
+    Full,
+    Files(HashSet<PathBuf>),
+}
+
+impl DirtyKind {
+    fn merge_in_place(&mut self, other: DirtyKind) {
+        match (&mut *self, other) {
+            (DirtyKind::Full, _) => {}
+            (_, DirtyKind::Full) => *self = DirtyKind::Full,
+            (DirtyKind::Files(dst), DirtyKind::Files(src)) => {
+                dst.extend(src);
+                if dst.len() > MAX_INPLACE_MODIFIED {
+                    *self = DirtyKind::Full;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 struct DebounceEntry {
     first_at: f64,
     due_at: f64,
+    kind: DirtyKind,
 }
 
 enum Cmd {
@@ -153,7 +180,7 @@ pub struct LocalWatch {
     debounce: HashMap<PathBuf, DebounceEntry>,
     deferred_after_op: HashSet<PathBuf>,
     pending_catchup: HashSet<PathBuf>,
-    pending_picker_dirs: HashSet<PathBuf>,
+    pending_picker_dirs: HashMap<PathBuf, DirtyKind>,
     paused: bool,
     started: bool,
     needs_catchup: bool,
@@ -173,7 +200,7 @@ impl Default for LocalWatch {
             debounce: HashMap::new(),
             deferred_after_op: HashSet::new(),
             pending_catchup: HashSet::new(),
-            pending_picker_dirs: HashSet::new(),
+            pending_picker_dirs: HashMap::new(),
             paused: false,
             started: false,
             needs_catchup: false,
@@ -234,6 +261,8 @@ impl LocalWatch {
         self.reset_attempts = 0;
         let mut p = lock(&self.pending);
         p.dirty_dirs.clear();
+        p.modified_files.clear();
+        p.newly_armed.clear();
         p.removed_paths.clear();
         p.rescan_all = false;
         p.needs_reset = false;
@@ -408,7 +437,7 @@ impl LocalWatch {
     #[cfg(test)]
     pub fn has_pending_events(&self) -> bool {
         let p = lock(&self.pending);
-        p.rescan_all || !p.dirty_dirs.is_empty()
+        p.rescan_all || !p.dirty_dirs.is_empty() || !p.modified_files.is_empty()
     }
 }
 
@@ -531,6 +560,8 @@ pub(crate) fn set_paused(s: &mut State, paused: bool, tx: &mut Tx) {
         {
             let mut p = lock(&s.local_watch.pending);
             p.dirty_dirs.clear();
+            p.modified_files.clear();
+            p.newly_armed.clear();
             p.removed_paths.clear();
             p.rescan_all = false;
             p.needs_reset = false;
@@ -591,19 +622,35 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> (bool, bool) {
         }
     }
 
-    let (dirty_dirs, removed_paths, rescan_all, needs_reset) = {
+    let (dirty_dirs, modified_files, newly_armed, removed_paths, rescan_all, needs_reset) = {
         let mut p = lock(&s.local_watch.pending);
         p.notified = false;
         (
             std::mem::take(&mut p.dirty_dirs),
+            std::mem::take(&mut p.modified_files),
+            std::mem::take(&mut p.newly_armed),
             std::mem::take(&mut p.removed_paths),
             std::mem::take(&mut p.rescan_all),
             std::mem::take(&mut p.needs_reset),
         )
     };
 
-    if !dirty_dirs.is_empty() && !needs_reset {
+    if (!dirty_dirs.is_empty() || !modified_files.is_empty()) && !needs_reset {
         s.local_watch.reset_attempts = 0;
+    }
+
+    // Close the gap between reading a folder and arming its OS watch: compare folder_time once.
+    for dir in newly_armed {
+        if !s.local_watch.desired.iter().any(|d| same_dir(d, &dir)) {
+            continue;
+        }
+        if is_dir_suppressed(s, &dir) {
+            s.local_watch.deferred_after_op.insert(dir);
+        } else {
+            let (c, pc) = catchup_dir_if_stale(s, &dir, tx);
+            changed |= c;
+            picker_changed |= pc;
+        }
     }
 
     if needs_reset {
@@ -647,7 +694,24 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> (bool, bool) {
             if is_dir_suppressed(s, &dir) {
                 s.local_watch.deferred_after_op.insert(dir);
             } else {
-                schedule_debounce(&mut s.local_watch.debounce, dir, now);
+                schedule_debounce(&mut s.local_watch.debounce, dir, DirtyKind::Full, now);
+            }
+        }
+    }
+
+    if !modified_files.is_empty() {
+        for (mod_dir, files) in modified_files {
+            if let Some(target) = s.local_watch.desired.iter().find(|d| same_dir(d, &mod_dir)).cloned() {
+                if is_dir_suppressed(s, &target) {
+                    s.local_watch.deferred_after_op.insert(target);
+                } else {
+                    let kind = if files.len() > MAX_INPLACE_MODIFIED {
+                        DirtyKind::Full
+                    } else {
+                        DirtyKind::Files(files)
+                    };
+                    schedule_debounce(&mut s.local_watch.debounce, target, kind, now);
+                }
             }
         }
     }
@@ -661,23 +725,26 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> (bool, bool) {
         .collect();
     for dir in ready_deferred {
         s.local_watch.deferred_after_op.remove(&dir);
-        schedule_debounce(&mut s.local_watch.debounce, dir, now);
+        schedule_debounce(&mut s.local_watch.debounce, dir, DirtyKind::Full, now);
     }
 
-    let due: Vec<PathBuf> = s
+    let due: Vec<(PathBuf, DirtyKind)> = s
         .local_watch
         .debounce
         .iter()
         .filter(|(_, entry)| now >= entry.due_at)
-        .map(|(dir, _)| dir.clone())
+        .map(|(dir, entry)| (dir.clone(), entry.kind.clone()))
         .collect();
-    for dir in due {
+    for (dir, kind) in due {
         s.local_watch.debounce.remove(&dir);
         if is_dir_suppressed(s, &dir) {
             s.local_watch.deferred_after_op.insert(dir);
             continue;
         }
-        let (c, pc) = reload_dir(s, &dir, tx);
+        let (c, pc) = match kind {
+            DirtyKind::Full => reload_dir(s, &dir, tx),
+            DirtyKind::Files(files) => refresh_modified_files(s, &dir, &files, tx),
+        };
         changed |= c;
         picker_changed |= pc;
     }
@@ -689,11 +756,21 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> (bool, bool) {
     (changed, picker_changed)
 }
 
-fn schedule_debounce(map: &mut HashMap<PathBuf, DebounceEntry>, dir: PathBuf, now: f64) {
+fn schedule_debounce(map: &mut HashMap<PathBuf, DebounceEntry>, dir: PathBuf, kind: DirtyKind, now: f64) {
     if let Some(entry) = map.get_mut(&dir) {
         entry.due_at = (now + DEBOUNCE_SECS).min(entry.first_at + MAX_DEBOUNCE_SECS);
+        entry.kind.merge_in_place(kind);
     } else {
-        map.insert(dir, DebounceEntry { first_at: now, due_at: now + DEBOUNCE_SECS });
+        map.insert(dir, DebounceEntry { first_at: now, due_at: now + DEBOUNCE_SECS, kind });
+    }
+}
+
+fn queue_picker(s: &mut State, dir: PathBuf, kind: DirtyKind) {
+    match s.local_watch.pending_picker_dirs.get_mut(&dir) {
+        Some(existing) => existing.merge_in_place(kind),
+        None => {
+            s.local_watch.pending_picker_dirs.insert(dir, kind);
+        }
     }
 }
 
@@ -735,11 +812,14 @@ pub(crate) fn poll_picker(s: &mut State, tx: &mut Tx) -> bool {
         return false;
     }
     let mut changed = false;
-    for dir in pending {
+    for (dir, kind) in pending {
         if is_dir_suppressed(s, &dir) {
             s.local_watch.deferred_after_op.insert(dir);
         } else {
-            changed |= reload_in_pane(s, PICKER_PANE, &dir, tx);
+            changed |= match kind {
+                DirtyKind::Full => reload_in_pane(s, PICKER_PANE, &dir, tx),
+                DirtyKind::Files(files) => refresh_modified_in_pane(s, PICKER_PANE, &dir, &files, tx),
+            };
         }
     }
     changed
@@ -776,10 +856,256 @@ fn reload_dir(s: &mut State, dir: &Path, tx: &mut Tx) -> (bool, bool) {
         changed |= reload_in_pane(s, p, dir, tx);
     }
     if s.picker_shown && pane_shows_local_dir(&s.panes[PICKER_PANE], dir) {
-        s.local_watch.pending_picker_dirs.insert(normalize_path(dir));
+        queue_picker(s, normalize_path(dir), DirtyKind::Full);
         picker_changed = true;
     }
     (changed, picker_changed)
+}
+
+fn catchup_dir_if_stale(s: &mut State, dir: &Path, tx: &mut Tx) -> (bool, bool) {
+    let cur_ft = model::folder_time(dir);
+    let mut changed = false;
+    let mut picker_changed = false;
+    let shown = s.settings.pane_layout.count();
+    for p in 0..shown {
+        if s.tabs[p].is_picker() {
+            continue;
+        }
+        if s.panes[p].is_miller_split() {
+            changed |= miller::refresh_local_dir_if_stale(s, p, dir, Some(cur_ft));
+        } else {
+            let root_stale = matches!(
+                (&s.panes[p].loc, &s.panes[p].folder_time),
+                (Location::Local(pane_dir), Some((read, ft)))
+                    if !s.panes[p].loading && same_dir(pane_dir, dir) && same_dir(read, dir) && *ft != cur_ft
+            );
+            if root_stale {
+                changed |= reload_pane_if_changed(s, p, dir, tx);
+            }
+            changed |= expand::refresh_local_dir_if_stale(s, p, dir, Some(cur_ft), tx);
+        }
+    }
+    if s.picker_shown && pane_is_stale(&s.panes[PICKER_PANE], dir, cur_ft) {
+        queue_picker(s, normalize_path(dir), DirtyKind::Full);
+        picker_changed = true;
+    }
+    (changed, picker_changed)
+}
+
+fn pane_is_stale(pane: &model::Pane, dir: &Path, cur_ft: Option<std::time::SystemTime>) -> bool {
+    if pane.is_miller_split() {
+        return pane.miller.cols.iter().any(|c| {
+            !c.loading
+                && matches!(&c.loc, Location::Local(d) if same_dir(d, dir))
+                && c.folder_time != cur_ft
+        });
+    }
+    let root_stale = !pane.loading
+        && matches!(
+            (&pane.loc, &pane.folder_time),
+            (Location::Local(d), Some((read, ft))) if same_dir(d, dir) && same_dir(read, dir) && *ft != cur_ft
+        );
+    root_stale
+        || (pane.shown_mode() == ViewMode::Details
+            && pane.expand.expanded.iter().any(|key| {
+                matches!(
+                    pane.expand.nodes.get(key),
+                    Some(expand::ChildState::Ready { loc: Location::Local(d), folder_time, .. })
+                        if same_dir(d, dir) && *folder_time != cur_ft
+                )
+            }))
+}
+
+fn refresh_modified_files(
+    s: &mut State,
+    dir: &Path,
+    files: &HashSet<PathBuf>,
+    tx: &mut Tx,
+) -> (bool, bool) {
+    let mut changed = false;
+    let mut picker_changed = false;
+    let shown = s.settings.pane_layout.count();
+    for p in 0..shown {
+        if s.tabs[p].is_picker() {
+            continue;
+        }
+        changed |= refresh_modified_in_pane(s, p, dir, files, tx);
+    }
+    if s.picker_shown && pane_shows_local_dir(&s.panes[PICKER_PANE], dir) {
+        queue_picker(s, normalize_path(dir), DirtyKind::Files(files.clone()));
+        picker_changed = true;
+    }
+    (changed, picker_changed)
+}
+
+fn refresh_modified_in_pane(
+    s: &mut State,
+    p: usize,
+    dir: &Path,
+    files: &HashSet<PathBuf>,
+    tx: &mut Tx,
+) -> bool {
+    if s.panes[p].is_miller_split() {
+        return match miller::update_local_modified_files(s, p, dir, files) {
+            Some(c) => c,
+            None => miller::refresh_local_dir(s, p, dir),
+        };
+    }
+    let mut changed = match update_pane_modified_files(s, p, dir, files, tx) {
+        Some(c) => c,
+        None => reload_pane_if_changed(s, p, dir, tx),
+    };
+    changed |= match expand::update_local_modified_files(s, p, dir, files, tx) {
+        Some(c) => c,
+        None => expand::refresh_local_dir(s, p, dir, tx),
+    };
+    changed
+}
+
+/// Applies metadata updates for `files` directly to `entries` when every modified path is an
+/// already-known, non-symlink entry whose visibility has not changed.
+/// Returns `None` if a full directory re-read is required, otherwise `Some((changed, reordered))`.
+pub(crate) fn apply_modified_in_place(
+    entries: &mut [model::Entry],
+    sort: (model::SortCol, bool),
+    show_hidden: bool,
+    files: &HashSet<PathBuf>,
+) -> Option<(bool, bool)> {
+    let mut changed = false;
+    let reordered = apply_modified_in_place_inner(entries, sort, show_hidden, files, None, &mut changed)?;
+    Some((changed, reordered))
+}
+
+type EntryMetaUpdate = (String, Option<u64>, Option<std::time::SystemTime>);
+
+fn apply_modified_in_place_collect(
+    entries: &mut [model::Entry],
+    sort: (model::SortCol, bool),
+    show_hidden: bool,
+    files: &HashSet<PathBuf>,
+    updates: Option<&mut Vec<EntryMetaUpdate>>,
+) -> Option<bool> {
+    let mut changed = false;
+    apply_modified_in_place_inner(entries, sort, show_hidden, files, updates, &mut changed)
+}
+
+fn apply_modified_in_place_inner(
+    entries: &mut [model::Entry],
+    sort: (model::SortCol, bool),
+    show_hidden: bool,
+    files: &HashSet<PathBuf>,
+    mut updates: Option<&mut Vec<EntryMetaUpdate>>,
+    changed: &mut bool,
+) -> Option<bool> {
+    let mut reordered = false;
+    for path in files {
+        let name = path.file_name()?.to_string_lossy();
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        let hidden = model::is_hidden(&name, Some(&meta));
+        let idx = entries.iter().position(|e| {
+            if crate::ops::IGNORES_CASE {
+                e.name.len() == name.len() && e.name.to_lowercase() == name.to_lowercase()
+            } else {
+                e.name == name.as_ref()
+            }
+        });
+        let Some(idx) = idx else {
+            // Hidden file staying hidden needs no reload; anything else needs a full re-read.
+            if !show_hidden && hidden {
+                continue;
+            }
+            return None;
+        };
+        if !show_hidden && hidden {
+            return None;
+        }
+        let is_dir = meta.is_dir();
+        if entries[idx].is_dir != is_dir {
+            return None;
+        }
+        let new_size = if is_dir { None } else { Some(meta.len()) };
+        let new_mod = meta.modified().ok();
+        if entries[idx].size == new_size && entries[idx].modified == new_mod {
+            continue;
+        }
+        entries[idx].size = new_size;
+        entries[idx].modified = new_mod;
+        *changed = true;
+        if matches!(sort.0, model::SortCol::Size | model::SortCol::Modified) {
+            if idx > 0 && !model::sorted_pair(sort, &entries[idx - 1], &entries[idx]) {
+                reordered = true;
+            }
+            if idx + 1 < entries.len() && !model::sorted_pair(sort, &entries[idx], &entries[idx + 1]) {
+                reordered = true;
+            }
+        }
+        if let Some(list) = updates.as_deref_mut() {
+            list.push((entries[idx].id.clone(), new_size, new_mod));
+        }
+    }
+    Some(reordered)
+}
+
+/// Attempts an in-place metadata refresh for modified files in pane `p`'s root folder.
+/// Returns `None` when a full `reload_pane_if_changed` is needed, `Some(true)` if entries updated,
+/// or `Some(false)` when nothing actually changed.
+fn update_pane_modified_files(
+    s: &mut State,
+    p: usize,
+    dir: &Path,
+    files: &HashSet<PathBuf>,
+    tx: &mut Tx,
+) -> Option<bool> {
+    let (pane_dir, sort, recorded_ft) = match &s.panes[p].loc {
+        Location::Local(pane_dir) if same_dir(pane_dir, dir) => {
+            if s.panes[p].loading || s.panes[p].error.is_some() {
+                return None;
+            }
+            let Some((read, ft)) = &s.panes[p].folder_time else {
+                return None;
+            };
+            if !same_dir(read, pane_dir) {
+                return None;
+            }
+            (pane_dir.clone(), s.panes[p].sort, *ft)
+        }
+        _ => return Some(false),
+    };
+    if model::folder_time(&pane_dir) != recorded_ft {
+        return None;
+    }
+    let show_hidden = s.settings.show_hidden;
+    let mut updates: Vec<EntryMetaUpdate> = Vec::new();
+    let reordered = apply_modified_in_place_collect(
+        &mut s.panes[p].entries,
+        sort,
+        show_hidden,
+        files,
+        Some(&mut updates),
+    )?;
+    if updates.is_empty() {
+        return Some(false);
+    }
+    let free = model::free_space(&pane_dir);
+    s.panes[p].free = free;
+    if reordered {
+        scroll_anchor::capture_for_refresh(s, p, tx);
+        s.panes[p].sort_entries();
+        if s.panes[p].shown_mode() == ViewMode::Details {
+            expand::rebuild_pane(s, p);
+        }
+    } else {
+        s.panes[p].version += 1;
+        if s.panes[p].shown_mode() == ViewMode::Details && !s.panes[p].expand.rows.is_empty() {
+            let refs: Vec<(&str, Option<u64>, Option<std::time::SystemTime>)> =
+                updates.iter().map(|(id, sz, m)| (id.as_str(), *sz, *m)).collect();
+            expand::patch_root_rows(&mut s.panes[p], &refs);
+        }
+    }
+    Some(true)
 }
 
 fn reload_in_pane(s: &mut State, p: usize, dir: &Path, tx: &mut Tx) -> bool {
@@ -1168,6 +1494,19 @@ fn apply_targets(
                 Ok(()) => {
                     armed.insert(path.clone());
                     lock(shared).active.insert(path.clone());
+                    let should_wake = {
+                        let mut p = lock(pending);
+                        p.newly_armed.insert(path.clone());
+                        if p.notified {
+                            false
+                        } else {
+                            p.notified = true;
+                            true
+                        }
+                    };
+                    if should_wake && let Some(wake) = waker {
+                        wake();
+                    }
                 }
                 Err(err) => {
                     let missing = matches!(
@@ -1240,6 +1579,22 @@ fn make_watcher(pending: Arc<Mutex<PendingEvents>>, waker: Option<Waker>) -> Wat
                         {
                             p.needs_reset = true;
                         }
+                    } else if ev.kind == EventKind::Modify {
+                        if ev.paths.is_empty() {
+                            p.rescan_all = true;
+                        } else {
+                            for raw in ev.paths {
+                                let norm = normalize_path(&raw);
+                                if let Some(parent) = norm.parent()
+                                    && !parent.as_os_str().is_empty()
+                                {
+                                    p.modified_files
+                                        .entry(normalize_path(parent))
+                                        .or_default()
+                                        .insert(norm);
+                                }
+                            }
+                        }
                     } else {
                         let include_self = matches!(
                             ev.kind,
@@ -1298,6 +1653,8 @@ mod tests {
         navigate(&mut s, 0, Location::Local(dir.to_path_buf()));
         sync(&mut s);
         s.local_watch.wait_synced();
+        // Drain the initial `newly_armed` catch-up check so subsequent tests observe fresh events.
+        let _ = poll(&mut s, 0.0, &mut Tx::default());
         s
     }
 
@@ -2046,6 +2403,97 @@ mod tests {
             assert!(is_safe_to_watch(&dir));
             assert!(!is_safe_to_watch(&dir.join("missing-subdir")));
         }
+
+        s.local_watch.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_created_between_read_and_watch_arm_shows_up_on_catchup() {
+        let dir = temp_dir("arm-gap");
+        std::fs::write(dir.join("seed.txt"), "seed").unwrap();
+
+        let mut s = init();
+        s.settings.pane_layout = settings::PaneLayout::One;
+        navigate(&mut s, 0, Location::Local(dir.clone()));
+        assert!(s.panes[0].entry("seed.txt").is_some());
+        assert!(s.panes[0].entry("late.txt").is_none());
+
+        // Advance past filesystem timestamp granularity and create `late.txt` before watching starts.
+        let before = model::folder_time(&dir);
+        for _ in 0..50 {
+            std::thread::sleep(Duration::from_millis(20));
+            std::fs::write(dir.join("late.txt"), "late").unwrap();
+            if model::folder_time(&dir) != before {
+                break;
+            }
+        }
+        assert_ne!(model::folder_time(&dir), before, "folder_time must move when late.txt is created");
+
+        // Now start and arm the watcher (simulating the gap after read_local finished).
+        s.local_watch.start(None);
+        sync(&mut s);
+        s.local_watch.wait_synced();
+        assert!(s.local_watch.covers_dir(&dir));
+
+        let mut tx = Tx::default();
+        let (changed, _) = poll(&mut s, 10.0, &mut tx);
+        assert!(changed, "newly armed watch must catch up stale folder_time");
+        assert!(s.panes[0].entry("late.txt").is_some(), "late.txt must appear without F5");
+
+        // Wait 10 s of 1 Hz polling checks: should remain synced with no missed entries.
+        let (changed_again, _) = poll(&mut s, 20.0, &mut tx);
+        assert!(!changed_again, "clean catch-up must not reload again");
+
+        s.local_watch.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn modified_file_updates_in_place_resorts_when_needed_and_falls_back_on_delete() {
+        let dir = temp_dir("inplace-mod");
+        std::fs::write(dir.join("alpha.bin"), "1").unwrap();
+        std::fs::write(dir.join("beta.bin"), "12345").unwrap();
+        let mut s = started_state(&dir);
+        s.panes[0].sort = (model::SortCol::Name, true);
+        s.panes[0].sort_entries();
+        s.panes[0].view_mode = ViewMode::Details;
+        expand::rebuild_pane(&mut s, 0);
+
+        // Grow alpha.bin while keeping folder_time unchanged (content write only).
+        let before_ft = model::folder_time(&dir);
+        std::fs::write(dir.join("alpha.bin"), "1234567890").unwrap();
+        assert_eq!(model::folder_time(&dir), before_ft, "content write must not change folder mtime");
+
+        let files: HashSet<PathBuf> = [normalize_path(&dir.join("alpha.bin"))].into_iter().collect();
+        let mut tx = Tx::default();
+        assert_eq!(update_pane_modified_files(&mut s, 0, &dir, &files, &mut tx), Some(true));
+        assert_eq!(s.panes[0].entry("alpha.bin").unwrap().size, Some(10));
+        // Details visible row updated in place too.
+        assert!(s.panes[0].expand.rows.iter().any(|r| {
+            matches!(r, expand::VisibleRow::Item { entry, .. } if entry.name == "alpha.bin" && entry.size == Some(10))
+        }));
+        // Repeating with no change is a no-op.
+        assert_eq!(update_pane_modified_files(&mut s, 0, &dir, &files, &mut tx), Some(false));
+
+        // Sort by Size ascending: alpha (10) after beta (5); growing beta past 10 re-sorts in place.
+        s.panes[0].sort = (model::SortCol::Size, true);
+        s.panes[0].sort_entries();
+        expand::rebuild_pane(&mut s, 0);
+        assert_eq!(s.panes[0].entries[0].name, "beta.bin");
+        assert_eq!(s.panes[0].entries[1].name, "alpha.bin");
+
+        std::fs::write(dir.join("beta.bin"), "123456789012345").unwrap();
+        let beta_files: HashSet<PathBuf> = [normalize_path(&dir.join("beta.bin"))].into_iter().collect();
+        assert_eq!(update_pane_modified_files(&mut s, 0, &dir, &beta_files, &mut tx), Some(true));
+        assert_eq!(s.panes[0].entries[0].name, "alpha.bin");
+        assert_eq!(s.panes[0].entries[1].name, "beta.bin");
+
+        // Deleting a file falls back to full reload (returns None).
+        std::fs::remove_file(dir.join("beta.bin")).unwrap();
+        assert_eq!(update_pane_modified_files(&mut s, 0, &dir, &beta_files, &mut tx), None);
+        assert!(refresh_modified_in_pane(&mut s, 0, &dir, &beta_files, &mut tx));
+        assert!(s.panes[0].entry("beta.bin").is_none());
 
         s.local_watch.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

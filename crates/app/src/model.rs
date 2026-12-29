@@ -518,6 +518,11 @@ fn by_column(col: SortCol, a: &Entry, b: &Entry) -> Ordering {
     }
 }
 
+/// Whether `a` may precede `b` under `sort` (folders first, column order, ties by natural name).
+pub(crate) fn sorted_pair(sort: (SortCol, bool), a: &Entry, b: &Entry) -> bool {
+    order(sort.1, a, b, by_column(sort.0, a, b)) != Ordering::Greater
+}
+
 /// Sorts `entries` for `loc` by `sort` (folders first, then column, ties by natural name).
 pub fn sort_entries(loc: &Location, sort: (SortCol, bool), entries: &mut Vec<Entry>) {
     let (col, asc) = sort;
