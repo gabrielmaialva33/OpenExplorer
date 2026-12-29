@@ -527,7 +527,7 @@ impl Provider {
             (Some(Brand::Nextcloud), _) => Provider::Nextcloud,
             (Some(Brand::OwnCloud), _) => Provider::OwnCloud,
             (Some(b), Protocol::Dav | Protocol::Davs) if b.s3_preset().is_none() => Provider::Service(b),
-            (_, Protocol::Sftp) => Provider::Sftp,
+            (_, Protocol::Sftp | Protocol::Smb) => Provider::Sftp,
             (_, Protocol::Ftp | Protocol::Ftps) => Provider::Ftp,
             (_, Protocol::Dav | Protocol::Davs) => Provider::WebDav,
             (_, Protocol::Mega) => Provider::Mega,
@@ -545,7 +545,7 @@ impl Provider {
 
     pub fn of_protocol(protocol: Protocol) -> Provider {
         match protocol {
-            Protocol::Sftp => Provider::Sftp,
+            Protocol::Sftp | Protocol::Smb => Provider::Sftp,
             Protocol::Ftp | Protocol::Ftps => Provider::Ftp,
             Protocol::Dav | Protocol::Davs => Provider::WebDav,
             Protocol::Mega => Provider::Mega,
@@ -1310,7 +1310,7 @@ pub fn toggle_tls(s: &mut State) {
             Protocol::Ftps => Protocol::Ftp,
             Protocol::Dav => Protocol::Davs,
             Protocol::Davs => Protocol::Dav,
-            p @ (Protocol::Sftp | Protocol::Mega | Protocol::Dropbox | Protocol::B2 | Protocol::Box | Protocol::OneDrive | Protocol::Telegram | Protocol::S3 | Protocol::Seafile | Protocol::Crypt) => p,
+            p @ (Protocol::Sftp | Protocol::Smb | Protocol::Mega | Protocol::Dropbox | Protocol::B2 | Protocol::Box | Protocol::OneDrive | Protocol::Telegram | Protocol::S3 | Protocol::Seafile | Protocol::Crypt) => p,
         };
         let trimmed = f.host.text.trim_start();
         if let Some((scheme, rest)) = trimmed.split_once("://") {
