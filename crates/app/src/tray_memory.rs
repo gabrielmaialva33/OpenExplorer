@@ -98,6 +98,7 @@ pub fn trim_caches(s: &mut State) {
     s.thumbs.trim(&[]);
     s.thumbs.clear_remote();
     s.thumbs.invalidate_sync();
+    s.previews.trim_scrub_memory();
     if !s.batch_rename_shown && s.batch_rename.is_none() {
         s.posters.clear();
     }

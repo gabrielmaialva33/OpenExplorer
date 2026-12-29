@@ -13,7 +13,7 @@ use crate::{
     MainTab, Msg, Part, State, accounts, actions, adapt, anim, ask_quota,
     autoscroll, b2, cache, caches, changed_here, compare, drag_scrolled, dragged_away,
     drop_stale_rename, dropbox, encrypted, expand, finder, handle_plugin_action, in_scene, is_sync_listing,
-    keep_drive, lasso, load, local_changed, media_rename, mega, miller, name_shared_drives, navigate,
+    keep_drive, lasso, load, local_changed, local_watch, media_rename, mega, miller, name_shared_drives, navigate,
     notify_badge, onedrive, ops, placed, plugin_catalog, power, preview, refresh,
     refresh_drive_map, reveal, scroll_anchor, scrollbars, seafile, servers, sharing,
     shell_new_icon_keys, sync, sync_plugin_roots, sysicons, tabs, tasks, telegram, tips, transfers,
@@ -142,6 +142,7 @@ pub(crate) fn main_memory_warning(s: &mut State, _: &mut Tx) -> bool {
     s.icons.trim_memory(keep);
     let keep_thumbs = s.thumbs.active_keys();
     s.thumbs.trim(&keep_thumbs);
+    s.previews.trim_scrub_memory();
     if !s.batch_rename_shown && s.batch_rename.is_none() {
         s.posters.clear();
     }
@@ -379,6 +380,7 @@ pub(crate) fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed
             }
             s.settled.retain(|l| !reload.contains(l));
             s.relist.clear();
+            local_watch::on_self_reload_locs(s, &reload);
             tabs::changed(s, &reload);
             // A folder no pane shows (one changed from the tree's menu) is read again for
             // the tree; a pane's listing tells the tree itself.
@@ -473,13 +475,18 @@ pub(crate) fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed
         }
         Msg::Preview { seq, result } => preview::arrived(s, seq, result),
         Msg::PreviewDoc { seq, result } => preview::arrived_doc(s, seq, result),
+        Msg::PreviewFind { seq, search_id, result } => preview::arrived_find(s, seq, search_id, result, tx),
         Msg::PreviewPdf { seq, got } => preview::arrived_pdf(s, seq, got),
         Msg::PreviewMedia { seq, result } => preview::arrived_media(s, seq, result),
+        Msg::PreviewMediaInfo { seq, info } => preview::arrived_media_info(s, seq, info),
+        Msg::PreviewWaveform { seq, result } => preview::arrived_waveform(s, seq, result),
         Msg::PreviewStream { seq, result } => preview::arrived_stream(s, seq, result),
         Msg::PreviewOffice { seq, result } => preview::arrived_office(s, seq, result),
         Msg::CompareLoaded { seq, result } => compare::arrived(s, seq, result),
         Msg::WebpSaved { seq, path, result } => preview::webp_saved(s, seq, path, result),
         Msg::WebpReadyForCopy { seq, result } => preview::webp_ready_for_copy(s, seq, result, tx),
+        #[cfg(not(target_os = "macos"))]
+        Msg::PreviewPrinted { seq, result } => preview::printed(s, seq, result),
         Msg::Found { pane, request, result, info } => {
             if s.live[pane].load(Ordering::Relaxed) != request {
                 return;
@@ -893,6 +900,9 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if let Some(at) = accounts::next_ask(s) {
         tx.wake_at(at);
     }
+    let (lw_changed, lw_picker) = local_watch::poll(s, now, tx);
+    changed |= lw_changed;
+    for_picker |= lw_picker;
     changed |= local_changed(s, now, tx);
     changed |= expand::tick_timers(s, tx, now);
     if let Some(at) = expand::next_timer_at(s) {
@@ -1088,6 +1098,7 @@ fn finish_created_item(
     rename_after_reveal: Option<bool>,
 ) {
     changed_here(s, std::slice::from_ref(loc));
+    local_watch::on_self_reload_locs(s, std::slice::from_ref(loc));
     if let Some((reveal_id, name)) = reveal {
         s.status = tr!("actions.file_shown_name_created", shown_name = &name);
         if pane < MAX_PANES && s.panes[pane].loc == *loc {

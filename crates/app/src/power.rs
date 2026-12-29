@@ -207,6 +207,7 @@ pub fn event(s: &mut State, event: PowerEvent, tx: &mut Tx) {
                 openexplorer_dropbox::woke();
             }
             s.power.woke = true;
+            crate::local_watch::mark_catchup(s);
             tx.wake_after(Duration::ZERO);
         }
         PowerEvent::ScreenLocked => unseen(s, |p| p.locked = true, tx),

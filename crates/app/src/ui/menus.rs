@@ -1073,6 +1073,19 @@ pub(crate) fn context(s: &State, k: &Kit, picker: bool, layer: &mut Vec<El>) -> 
         if crate::dropbox::shows_folder(s, p) {
             entries.push(MenuEntry::item(item(Act::DeletedItems, &icons::M_RESTORE, "", true, crate::dropbox::show_deleted)));
         }
+        // OS native share sheet for local files (hidden where the platform lacks support).
+        if actions::can_native_share_groups(&groups, picker, actions::native_share_supported()) {
+            entries.push(MenuEntry::Separator);
+            entries.push(MenuEntry::item(
+                MenuItem::new(Act::ShareFile.label())
+                    .key("ctx-native-share")
+                    .icon(&icons::M_SHARE)
+                    .on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                        actions::close_context_menu(s);
+                        actions::share_local_files(s, p, at.into(), tx);
+                    }),
+            ));
+        }
 
         // Secondary actions grouped under `More actions ›` (or flat if only 1 visible)
         let show_term = n == 1 && single_dir && is_local_non_server && cfg.show_terminal;

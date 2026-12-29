@@ -107,7 +107,7 @@ impl Entry {
         match self.ext_ascii_lower(&mut buf) {
             Some("jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "heic" | "heif" | "svg" | "tif" | "tiff" | "raw" | "ico" | "avif" | "jxl" | "exr" | "cr2" | "cr3" | "nef" | "arw" | "dng" | "raf" | "orf" | "rw2") => Kind::Image,
             Some("mp4" | "mkv" | "avi" | "mov" | "wmv" | "webm" | "m4v" | "flv" | "mpg" | "mpeg" | "m2ts") => Kind::Video,
-            Some("mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" | "opus" | "wma") => Kind::Audio,
+            Some("mp3" | "wav" | "flac" | "aac" | "ogg" | "oga" | "m4a" | "opus" | "mka" | "weba" | "wma") => Kind::Audio,
             Some("pdf") => Kind::Pdf,
             Some("doc" | "docx" | "odt" | "rtf") => Kind::Doc,
             Some("xls" | "xlsx" | "xlsm" | "ods" | "csv") => Kind::Sheet,

@@ -2471,20 +2471,21 @@ fn bytes_from_a_cloud_play_from_memory() {
 }
 
 /// A video or audio format this system's player doesn't open says so, nothing read or played:
-/// Flash video everywhere but Linux; on macOS, WebM, Windows Media and Ogg too.
+/// Flash video everywhere but Linux; on macOS, WebM video and Windows Media too (while Ogg and
+/// WebM/Matroska audio are enabled via Rune's `ogg-audio`).
 #[test]
 fn a_format_the_player_doesnt_open_says_so() {
     let names = ["a.flv", "a.webm", "a.wma", "a.ogg"];
     let rejected: Vec<&str> = names.into_iter().filter(|n| !plays(&entry(n))).collect();
     let expected: &[&str] = if cfg!(target_os = "macos") {
-        &names
+        &["a.flv", "a.webm", "a.wma"]
     } else if cfg!(windows) {
         &["a.flv"]
     } else {
         &[]
     };
     assert_eq!(rejected, expected);
-    assert!(plays(&entry("a.mp4")) && plays(&entry("a.mp3")) && !plays(&entry("a.png")) && !plays(&entry("a.zip")));
+    assert!(plays(&entry("a.mp4")) && plays(&entry("a.mp3")) && plays(&entry("a.ogg")) && !plays(&entry("a.png")) && !plays(&entry("a.zip")));
     let dir = media_folder("openexplorer-preview-test-media-formats");
     for name in rejected {
         std::fs::write(dir.join(name), "not played").unwrap();

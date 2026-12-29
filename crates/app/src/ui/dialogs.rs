@@ -848,6 +848,45 @@ fn place_of(p: &actions::Props) -> String {
     }
 }
 
+/// Renders the media metadata card inside Properties › Details for a single local media file.
+fn push_media_props(k: &Kit, cards: &mut PropCards, p: &actions::Props) {
+    if p.media_loading {
+        cards.split(k);
+        cards.push(prop_row(k, t!("ui.media"), text(t!("common.loading").to_string()).font(k.ty.text_small).color(k.c.text_muted)));
+        return;
+    }
+    let Some(m) = &p.media else { return };
+    let mut rows: Vec<(&'static str, String)> = Vec::with_capacity(7);
+    if let Some(dur) = m.format_duration() {
+        rows.push((t!("ui.media_duration"), dur));
+    }
+    if let Some(res) = m.format_resolution() {
+        rows.push((t!("ui.media_resolution"), res));
+    }
+    if let Some(fps) = m.format_fps() {
+        rows.push((t!("ui.media_frame_rate"), fps));
+    }
+    if let Some(vc) = &m.video_codec {
+        rows.push((t!("ui.media_video_codec"), vc.clone()));
+    }
+    if let Some(ac) = &m.audio_codec {
+        rows.push((t!("ui.media_audio_codec"), ac.clone()));
+    }
+    if let Some(af) = m.format_audio_format() {
+        rows.push((t!("ui.media_audio_format"), af));
+    }
+    if m.gamut == Some(rune::ColorGamut::DisplayP3) {
+        rows.push((t!("ui.media_color_gamut"), "Display P3".into()));
+    }
+    if rows.is_empty() {
+        return;
+    }
+    cards.split(k);
+    for (label, value) in rows {
+        cards.push(prop_text(k, label, value));
+    }
+}
+
 fn props_dialog(s: &State, k: &Kit, p: &actions::Props, layer: &mut Vec<El>) {
     use actions::PropTab;
     let loc = &p.loc;
@@ -918,6 +957,13 @@ fn props_dialog(s: &State, k: &Kit, p: &actions::Props, layer: &mut Vec<El>) {
             body = body.child(header);
             // What it is and where it lives.
             cards.push(prop_text(k, t!("ui.type"), p.kind.clone()));
+            if p.local.is_some() && p.single().is_some_and(|e| matches!(e.kind(), crate::model::Kind::Video | crate::model::Kind::Audio)) {
+                if p.media_loading {
+                    cards.push(prop_row(k, t!("ui.media"), muted(t!("common.loading"))));
+                } else if let Some(summary) = p.media.as_ref().and_then(crate::media_probe::MediaMetadata::properties_summary) {
+                    cards.push(prop_text(k, t!("ui.media"), summary));
+                }
+            }
             if let Some(desc) = details.and_then(|d| d.description.clone()) {
                 cards.push(prop_text(k, t!("ui.description"), desc));
             }
@@ -992,6 +1038,7 @@ fn props_dialog(s: &State, k: &Kit, p: &actions::Props, layer: &mut Vec<El>) {
                     let ext = e.name.rsplit_once('.').filter(|(stem, _)| !stem.is_empty() && !e.is_dir).map(|(_, x)| format!(".{x}")).unwrap_or_else(|| "—".into());
                     cards.push(prop_text(k, t!("common.extension"), ext));
                     cards.push(prop_text(k, t!("ui.full_path"), l.path.display().to_string()));
+                    push_media_props(k, &mut cards, p);
                 }
                 (Some(e), None, true) => {
                     cards.push(prop_text(k, "ID", e.id.clone()));

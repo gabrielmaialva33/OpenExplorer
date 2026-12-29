@@ -18,6 +18,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use openexplorer_i18n::{t, tr};
@@ -73,6 +74,21 @@ pub enum InstallKind {
     MacAppBundle { app_dir: PathBuf },
 }
 
+/// Name of the single payload entry stored inside Open Explorer's `rnpatch-v1` delta patches.
+pub const DELTA_PAYLOAD_ENTRY: &str = "payload";
+
+/// Monotonic sequence counter for temporary delta workspace directories.
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// A verified delta patch asset offered alongside a release for updating from [`VERSION`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeltaPatch {
+    pub asset_name: String,
+    pub download_url: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
 /// A GitHub Release newer than [`VERSION`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Release {
@@ -86,6 +102,8 @@ pub struct Release {
     /// The release's `checksums.txt` and its Ed25519 signature (hex), kept with the download so
     /// the staged file is checked against them again before it runs.
     pub signed: Option<Signed>,
+    /// Optional delta patch against [`VERSION`], listed in the verified `checksums.txt`.
+    pub delta: Option<DeltaPatch>,
 }
 
 /// A release's `checksums.txt` and the hex of its Ed25519 signature.
@@ -186,6 +204,7 @@ impl UpdateState {
                 size: fs::metadata(&staged.file_path).map(|m| m.len()).unwrap_or(0),
                 sha256: Some(staged.sha256.clone()),
                 signed: Some(staged.signed.clone()),
+                delta: None,
             });
             download = DownloadState::Ready(staged);
         }
@@ -348,6 +367,15 @@ pub fn is_newer(current: &str, candidate: &str) -> bool {
     cand > cur
 }
 
+/// Returns `true` when `newest_run` is a valid SemVer strictly greater than `current`,
+/// indicating the user intentionally downgraded.
+pub fn is_downgraded(current: &str, newest_run: Option<&str>) -> bool {
+    let Some(newest) = newest_run else { return false };
+    let Ok(cur) = Version::parse(current.trim_start_matches('v')) else { return false };
+    let Ok(n) = Version::parse(newest.trim_start_matches('v')) else { return false };
+    n > cur
+}
+
 /// Decides whether `candidate` should download/install automatically or wait for the user.
 pub fn offer(current: &str, candidate: &str, automatic: bool, newest_run: Option<&str>) -> Offer {
     if !automatic {
@@ -358,10 +386,7 @@ pub fn offer(current: &str, candidate: &str, automatic: bool, newest_run: Option
     if cur.major != cand.major {
         return Offer::Manual;
     }
-    if let Some(newest) = newest_run
-        && let Ok(n) = Version::parse(newest.trim_start_matches('v'))
-        && n > cur
-    {
+    if is_downgraded(current, newest_run) {
         // User intentionally downgraded from a newer version: never auto-upgrade back.
         return Offer::Manual;
     }
@@ -387,6 +412,58 @@ pub fn asset_name_for(version: &str, kind: &InstallKind) -> String {
         InstallKind::LinuxBinary { .. } => format!("OpenExplorer-{v}-linux-x64.tar.gz"),
         InstallKind::MacAppBundle { .. } => format!("OpenExplorer-{v}-macos-universal.zip"),
     }
+}
+
+/// Expected GitHub Release delta patch asset name updating from `from_version` to
+/// `target_asset_name`.
+pub fn delta_patch_asset_name(from_version: &str, target_asset_name: &str) -> String {
+    format!("{target_asset_name}.from-{}.patch", from_version.trim_start_matches('v'))
+}
+
+/// Returns the local installed file usable as the base for delta patching, when present on disk.
+pub fn base_file_for(kind: &InstallKind) -> Option<PathBuf> {
+    let path = match kind {
+        InstallKind::WindowsPortable { exe_path } => exe_path.clone(),
+        InstallKind::WindowsInstalled { install_dir }
+        | InstallKind::WindowsNativeSetup { install_dir } => install_dir.join("openexplorer.exe"),
+        InstallKind::LinuxAppImage { appimage_path } => appimage_path.clone(),
+        InstallKind::LinuxBinary { exe_path } => exe_path.clone(),
+        InstallKind::MacAppBundle { app_dir } => app_dir.join("Contents").join("MacOS").join("openexplorer"),
+    };
+    path.is_file().then_some(path)
+}
+
+/// Initial download size to show before transfer starts (delta size when eligible, else full size).
+pub fn initial_download_size(release: &Release, newest_run: Option<&str>) -> u64 {
+    if let Some(delta) = &release.delta
+        && !is_downgraded(VERSION, newest_run)
+    {
+        return delta.size;
+    }
+    release.size
+}
+
+fn find_delta_patch(
+    assets: &[GhAsset],
+    checksums: &HashMap<String, String>,
+    from_version: &str,
+    target_asset_name: &str,
+    target_sha256: Option<&str>,
+    target_size: u64,
+) -> Option<DeltaPatch> {
+    target_sha256?;
+    let patch_name = delta_patch_asset_name(from_version, target_asset_name);
+    let patch_asset = assets.iter().find(|a| a.name == patch_name)?;
+    if patch_asset.size == 0 || target_size == 0 || patch_asset.size >= target_size {
+        return None;
+    }
+    let sha256 = checksums.get(&patch_name)?.clone();
+    Some(DeltaPatch {
+        asset_name: patch_name,
+        download_url: patch_asset.browser_download_url.clone(),
+        size: patch_asset.size,
+        sha256,
+    })
 }
 
 /// Detects how the currently running executable was installed.
@@ -595,6 +672,8 @@ pub fn check_latest(kind: Option<&InstallKind>) -> Result<Option<Release>, Strin
         .into());
     }
 
+    let delta = find_delta_patch(&gh.assets, &checksums, VERSION, &asset_name, sha256.as_deref(), size);
+
     Ok(Some(Release {
         version,
         url: gh.html_url,
@@ -604,6 +683,7 @@ pub fn check_latest(kind: Option<&InstallKind>) -> Result<Option<Release>, Strin
         size,
         sha256,
         signed,
+        delta,
     }))
 }
 
@@ -725,7 +805,11 @@ fn fetch_verified_checksums(agent: &ureq::Agent, assets: &[GhAsset]) -> Result<(
 /// name the file it points at as this release's asset for its install kind, and give that file's
 /// SHA-256. `staged.json` is in the user's folder, so this, not the file, is what trusts it.
 pub fn verify_staged(staged: &Staged) -> Result<(), String> {
-    let Some(key) = PUBLISHER_KEY else { return Ok(()) };
+    verify_staged_with_key(staged, PUBLISHER_KEY)
+}
+
+fn verify_staged_with_key(staged: &Staged, key: Option<&str>) -> Result<(), String> {
+    let Some(key) = key else { return Ok(()) };
     let refused = || t!("updater.the_saved_update_doesnt_match").to_string();
     verify_signature(key, staged.signed.checksums.as_bytes(), staged.signed.signature.as_bytes()).map_err(|_| refused())?;
     let name = staged.file_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -783,21 +867,124 @@ pub fn verify_signature(pubkey_hex: &str, message: &[u8], sig_bytes: &[u8]) -> R
     })
 }
 
-/// Downloads `release` into `updates_dir()`, verifying SHA-256 and writing `staged.json`.
-pub fn download_release(release: &Release, kind: &InstallKind, mut on_progress: impl FnMut(u64, u64)) -> Result<Staged, String> {
-    if release.download_url.is_empty() {
-        return Err(t!("updater.no_compatible_file_was_found")
-        .into());
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
     }
-    let dir = updates_dir();
-    fs::create_dir_all(&dir).map_err(|e| tr!("updater.could_not_create_updates_folder", error = e))?;
+}
 
-    let final_path = dir.join(&release.asset_name);
-    let part_path = dir.join(format!("{}.part", release.asset_name));
+struct TempFileGuard(Option<PathBuf>);
 
-    let agent = download_agent();
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Applies a verified `rnpatch-v1` delta patch to `base_file`, writing the reconstructed target
+/// file to `dest_file` only after verifying patch, base, and reconstructed target SHA-256 hashes.
+pub fn apply_delta_patch_to_file(
+    base_file: &Path,
+    patch_path: &Path,
+    expected_patch_sha256: &str,
+    expected_target_sha256: &str,
+    work_dir: &Path,
+    dest_file: &Path,
+) -> Result<String, String> {
+    let actual_patch_sha = sha256_file(patch_path)?;
+    if !actual_patch_sha.eq_ignore_ascii_case(expected_patch_sha256) {
+        return Err("delta patch SHA-256 mismatch".into());
+    }
+
+    let manifest = rune_update::delta::inspect_patch(patch_path)?;
+    let from_sha = manifest
+        .from_sha256
+        .as_deref()
+        .ok_or_else(|| "delta patch missing from_sha256".to_string())?;
+    let to_sha = manifest
+        .to_sha256
+        .as_deref()
+        .ok_or_else(|| "delta patch missing to_sha256".to_string())?;
+    if !to_sha.eq_ignore_ascii_case(expected_target_sha256) {
+        return Err("delta patch target SHA-256 does not match signed checksum".into());
+    }
+    if !manifest.dirs.is_empty()
+        || manifest.entries.len() != 1
+        || manifest.entries[0].path() != DELTA_PAYLOAD_ENTRY
+        || matches!(manifest.entries[0], rune_update::delta::Entry::Symlink { .. })
+    {
+        return Err("delta patch manifest must contain a single regular payload entry".into());
+    }
+
+    let real_base = fs::canonicalize(base_file).unwrap_or_else(|_| base_file.to_path_buf());
+    let base_meta = fs::symlink_metadata(&real_base).map_err(|e| format!("base file unavailable: {e}"))?;
+    if base_meta.file_type().is_symlink() || !base_meta.is_file() {
+        return Err("base file is not a regular file".into());
+    }
+    let base_sha = sha256_file(&real_base)?;
+    if !base_sha.eq_ignore_ascii_case(from_sha) {
+        return Err("installed base file SHA-256 does not match delta patch".into());
+    }
+
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let workspace = work_dir.join(format!("delta-work-{}-{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&workspace);
+    let _guard = TempDirGuard(workspace.clone());
+    let base_dir = workspace.join("base");
+    let out_dir = workspace.join("out");
+    fs::create_dir_all(&base_dir).map_err(|e| format!("could not create delta base dir: {e}"))?;
+
+    let staged_base = base_dir.join(DELTA_PAYLOAD_ENTRY);
+    if fs::hard_link(&real_base, &staged_base).is_err() {
+        fs::copy(&real_base, &staged_base).map_err(|e| format!("could not stage base file: {e}"))?;
+    }
+
+    let want_from = base_sha.to_ascii_lowercase();
+    let want_to = expected_target_sha256.to_ascii_lowercase();
+    rune_update::delta::apply_patch(&base_dir, patch_path, &out_dir, Some(&want_from), Some(&want_to), None)?;
+
+    let reconstructed = out_dir.join(DELTA_PAYLOAD_ENTRY);
+    let out_meta = fs::symlink_metadata(&reconstructed)
+        .map_err(|e| format!("reconstructed payload missing: {e}"))?;
+    if out_meta.file_type().is_symlink() || !out_meta.is_file() {
+        return Err("reconstructed payload is not a regular file".into());
+    }
+    let actual_target_sha = sha256_file(&reconstructed)?;
+    if !actual_target_sha.eq_ignore_ascii_case(&want_to) {
+        return Err("reconstructed payload SHA-256 mismatch".into());
+    }
+
+    if dest_file.exists() {
+        let _ = fs::remove_file(dest_file);
+    }
+    fs::rename(&reconstructed, dest_file).map_err(|e| tr!("updater.could_not_finalize_download_error", error = e))?;
+    Ok(actual_target_sha)
+}
+
+fn download_to_file(
+    agent: &ureq::Agent,
+    url: &str,
+    expected_size: u64,
+    max_bytes: Option<u64>,
+    part_path: &Path,
+    on_progress: &mut impl FnMut(u64, u64),
+) -> Result<String, String> {
     let mut resp = agent
-        .get(&release.download_url)
+        .get(url)
         .header("User-Agent", &format!("OpenExplorer/{VERSION}"))
         .call()
         .map_err(|e| tr!("updater.failed_to_download_update_error", error = e))?;
@@ -807,9 +994,14 @@ pub fn download_release(release: &Release, kind: &InstallKind, mut on_progress: 
         .get("content-length")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(release.size);
+        .unwrap_or(expected_size);
+    if let Some(cap) = max_bytes
+        && total > cap
+    {
+        return Err("download exceeds expected size".into());
+    }
 
-    let mut file = File::create(&part_path).map_err(|e| tr!("updater.could_not_save_file_error", error = e))?;
+    let mut file = File::create(part_path).map_err(|e| tr!("updater.could_not_save_file_error", error = e))?;
     let mut reader = resp.body_mut().as_reader();
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
@@ -818,19 +1010,19 @@ pub fn download_release(release: &Release, kind: &InstallKind, mut on_progress: 
 
     on_progress(0, total);
     loop {
-        let n = reader.read(&mut buf).map_err(|e| {
-            let _ = fs::remove_file(&part_path);
-            tr!("updater.error_during_download_error", error = e)
-        })?;
+        let n = reader.read(&mut buf).map_err(|e| tr!("updater.error_during_download_error", error = e))?;
         if n == 0 {
             break;
         }
-        file.write_all(&buf[..n]).map_err(|e| {
-            let _ = fs::remove_file(&part_path);
-            tr!("updater.error_writing_file_error", error = e)
-        })?;
+        let next = received.saturating_add(n as u64);
+        if let Some(cap) = max_bytes
+            && next > cap
+        {
+            return Err("download exceeded expected size".into());
+        }
+        file.write_all(&buf[..n]).map_err(|e| tr!("updater.error_writing_file_error", error = e))?;
         hasher.update(&buf[..n]);
-        received += n as u64;
+        received = next;
         if received.saturating_sub(last_reported) >= 128 * 1024 || (total > 0 && received >= total) {
             last_reported = received;
             on_progress(received, total);
@@ -839,20 +1031,95 @@ pub fn download_release(release: &Release, kind: &InstallKind, mut on_progress: 
     file.flush().map_err(|e| e.to_string())?;
     drop(file);
     on_progress(received, total.max(received));
+    Ok(hex::encode(hasher.finalize()))
+}
 
-    let actual_sha = hex::encode(hasher.finalize());
-    if let Some(expected) = &release.sha256
-        && !actual_sha.eq_ignore_ascii_case(expected)
-    {
-        let _ = fs::remove_file(&part_path);
-        return Err(t!("updater.the_downloaded_file_failed_the")
-        .into());
+#[allow(clippy::too_many_arguments)]
+fn try_delta_download(
+    agent: &ureq::Agent,
+    release: &Release,
+    delta: &DeltaPatch,
+    kind: &InstallKind,
+    newest_run: Option<&str>,
+    dir: &Path,
+    final_path: &Path,
+    on_progress: &mut impl FnMut(u64, u64),
+) -> Result<String, String> {
+    if is_downgraded(VERSION, newest_run) {
+        return Err("downgrade mode skips delta patch".into());
     }
+    let expected_target_sha = release
+        .sha256
+        .as_deref()
+        .ok_or_else(|| "missing target SHA-256 for delta patch".to_string())?;
+    let base_file = base_file_for(kind).ok_or_else(|| "base file unavailable".to_string())?;
+    let patch_part = dir.join(format!("{}.part", delta.asset_name));
+    let _patch_guard = TempFileGuard::new(patch_part.clone());
+    let max_bytes = (delta.size > 0).then_some(delta.size);
 
-    if final_path.exists() {
-        let _ = fs::remove_file(&final_path);
+    let patch_sha = download_to_file(agent, &delta.download_url, delta.size, max_bytes, &patch_part, on_progress)?;
+    if !patch_sha.eq_ignore_ascii_case(&delta.sha256) {
+        return Err("downloaded delta patch failed SHA-256 check".into());
     }
-    fs::rename(&part_path, &final_path).map_err(|e| tr!("updater.could_not_finalize_download_error", error = e))?;
+    apply_delta_patch_to_file(&base_file, &patch_part, &delta.sha256, expected_target_sha, dir, final_path)
+}
+
+/// Downloads `release` into `updates_dir()` using `newest_run` to skip delta patches in downgrade
+/// mode, falling back silently to the full package on any delta failure.
+pub fn download_release_for(
+    release: &Release,
+    kind: &InstallKind,
+    newest_run: Option<&str>,
+    on_progress: impl FnMut(u64, u64),
+) -> Result<Staged, String> {
+    download_release_into(release, kind, newest_run, &updates_dir(), true, on_progress)
+}
+
+fn download_release_into(
+    release: &Release,
+    kind: &InstallKind,
+    newest_run: Option<&str>,
+    dir: &Path,
+    persist_staged_json: bool,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<Staged, String> {
+    fs::create_dir_all(dir).map_err(|e| tr!("updater.could_not_create_updates_folder", error = e))?;
+
+    let final_path = dir.join(&release.asset_name);
+    let agent = download_agent();
+
+    let delta_sha = release.delta.as_ref().and_then(|delta| {
+        match try_delta_download(&agent, release, delta, kind, newest_run, dir, &final_path, &mut on_progress) {
+            Ok(sha) => Some(sha),
+            Err(reason) => {
+                openexplorer_gdrive::log(&format!("atualização: patch delta ignorado ({reason}); baixando pacote completo"));
+                None
+            }
+        }
+    });
+
+    let actual_sha = match delta_sha {
+        Some(sha) => sha,
+        None => {
+            if release.download_url.is_empty() {
+                return Err(t!("updater.no_compatible_file_was_found").into());
+            }
+            let part_path = dir.join(format!("{}.part", release.asset_name));
+            let mut part_guard = TempFileGuard::new(part_path.clone());
+            let sha = download_to_file(&agent, &release.download_url, release.size, None, &part_path, &mut on_progress)?;
+            if let Some(expected) = &release.sha256
+                && !sha.eq_ignore_ascii_case(expected)
+            {
+                return Err(t!("updater.the_downloaded_file_failed_the").into());
+            }
+            if final_path.exists() {
+                let _ = fs::remove_file(&final_path);
+            }
+            fs::rename(&part_path, &final_path).map_err(|e| tr!("updater.could_not_finalize_download_error", error = e))?;
+            part_guard.disarm();
+            sha
+        }
+    };
 
     let staged = Staged {
         version: release.version.clone(),
@@ -862,7 +1129,9 @@ pub fn download_release(release: &Release, kind: &InstallKind, mut on_progress: 
         release_url: release.url.clone(),
         signed: release.signed.clone().unwrap_or_default(),
     };
-    save_staged(&staged)?;
+    if persist_staged_json {
+        save_staged(&staged)?;
+    }
     Ok(staged)
 }
 
@@ -1654,5 +1923,295 @@ mod tests {
         assert!(!is_system_deb_dir(&linux_bin_dir));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    fn make_synthetic_pair() -> (Vec<u8>, Vec<u8>) {
+        let mut old_bin = Vec::with_capacity(32 * 1024);
+        for i in 0..(32 * 1024u32) {
+            old_bin.push(((i.wrapping_mul(31) ^ (i >> 3)) & 0xff) as u8);
+        }
+        let mut new_bin = old_bin.clone();
+        // Change a slice in the middle so `rune-patch` emits a real `Entry::Patch`.
+        for (idx, b) in new_bin[8192..9216].iter_mut().enumerate() {
+            *b = b.wrapping_add((idx as u8).wrapping_mul(7).wrapping_add(13));
+        }
+        (old_bin, new_bin)
+    }
+
+    fn build_single_file_patch(old_bytes: &[u8], new_bytes: &[u8], out_patch: &Path) -> (String, String, String) {
+        let work = TempDirGuard(std::env::temp_dir().join(format!(
+            "oe-delta-gen-test-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        )));
+        let old_dir = work.0.join("old");
+        let new_dir = work.0.join("new");
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::create_dir_all(&new_dir).unwrap();
+        fs::write(old_dir.join(DELTA_PAYLOAD_ENTRY), old_bytes).unwrap();
+        fs::write(new_dir.join(DELTA_PAYLOAD_ENTRY), new_bytes).unwrap();
+        let from_sha = hex::encode(Sha256::digest(old_bytes));
+        let to_sha = hex::encode(Sha256::digest(new_bytes));
+        let opts = rune_update::delta::DiffOptions {
+            zstd_level: 3,
+            from_sha256: Some(from_sha.clone()),
+            to_sha256: Some(to_sha.clone()),
+            ..Default::default()
+        };
+        let stats = rune_update::delta::create_patch(&old_dir, &new_dir, out_patch, &opts).unwrap();
+        assert!(stats.patched_files == 1, "expected Entry::Patch, got {stats:?}");
+        (from_sha, to_sha, stats.patch_sha256)
+    }
+
+    #[test]
+    fn delta_patch_discovery_requires_signed_checksum_and_never_breaks_fallback() {
+        let target_name = "OpenExplorer-1.1.0-windows-x64-portable.exe";
+        let patch_name = delta_patch_asset_name("1.0.0", target_name);
+        assert_eq!(patch_name, "OpenExplorer-1.1.0-windows-x64-portable.exe.from-1.0.0.patch");
+        assert_eq!(delta_patch_asset_name("v1.0.0", target_name), patch_name);
+
+        let target_sha = "a".repeat(64);
+        let patch_sha = "b".repeat(64);
+        let assets = vec![
+            GhAsset {
+                name: target_name.into(),
+                browser_download_url: "https://example.invalid/full.exe".into(),
+                size: 100_000,
+            },
+            GhAsset {
+                name: patch_name.clone(),
+                browser_download_url: "https://example.invalid/delta.patch".into(),
+                size: 12_000,
+            },
+        ];
+        let mut checksums = HashMap::new();
+        checksums.insert(target_name.into(), target_sha.clone());
+
+        // Missing from signed checksums.txt -> refused.
+        assert!(find_delta_patch(&assets, &checksums, "1.0.0", target_name, Some(&target_sha), 100_000).is_none());
+
+        // Present in signed checksums.txt and smaller than target -> accepted.
+        checksums.insert(patch_name.clone(), patch_sha.clone());
+        let found = find_delta_patch(&assets, &checksums, "1.0.0", target_name, Some(&target_sha), 100_000).unwrap();
+        assert_eq!(found.asset_name, patch_name);
+        assert_eq!(found.sha256, patch_sha);
+        assert_eq!(found.size, 12_000);
+
+        // Missing target SHA-256 -> refused.
+        assert!(find_delta_patch(&assets, &checksums, "1.0.0", target_name, None, 100_000).is_none());
+
+        // Patch not smaller than target -> ignored.
+        assert!(find_delta_patch(&assets, &checksums, "1.0.0", target_name, Some(&target_sha), 12_000).is_none());
+
+        // Fallback package matcher must never select a `.patch` asset.
+        let only_patch = vec![GhAsset {
+            name: patch_name,
+            browser_download_url: "https://example.invalid/delta.patch".into(),
+            size: 12_000,
+        }];
+        assert!(fallback_platform_asset(&only_patch, "1.1.0", target_name).is_none());
+        let linux_name = "OpenExplorer-1.1.0-linux-x64.AppImage";
+        let linux_patch = vec![GhAsset {
+            name: delta_patch_asset_name("1.0.0", linux_name),
+            browser_download_url: "https://example.invalid/app.patch".into(),
+            size: 5_000,
+        }];
+        assert!(fallback_platform_asset(&linux_patch, "1.1.0", linux_name).is_none());
+    }
+
+    #[test]
+    fn delta_patch_apply_verifies_patch_base_and_target_hashes_offline() {
+        let dir = TempDirGuard(std::env::temp_dir().join(format!(
+            "oe-delta-apply-test-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        )));
+        fs::create_dir_all(&dir.0).unwrap();
+
+        let (old_bin, new_bin) = make_synthetic_pair();
+        let base_path = dir.0.join("old.exe");
+        let patch_path = dir.0.join("update.patch");
+        let dest_path = dir.0.join("new.exe");
+        let work_dir = dir.0.join("work");
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::write(&base_path, &old_bin).unwrap();
+
+        let (_from_sha, to_sha, patch_sha) = build_single_file_patch(&old_bin, &new_bin, &patch_path);
+
+        // 1. Valid delta patch applies cleanly and leaves zero temp directories behind.
+        let got_sha = apply_delta_patch_to_file(&base_path, &patch_path, &patch_sha, &to_sha, &work_dir, &dest_path).unwrap();
+        assert_eq!(got_sha, to_sha);
+        assert_eq!(fs::read(&dest_path).unwrap(), new_bin);
+        assert_eq!(fs::read_dir(&work_dir).unwrap().count(), 0, "workspace must be cleaned up");
+
+        // 2. Tampered patch bytes fail patch SHA-256 verification.
+        let _ = fs::remove_file(&dest_path);
+        let tampered_patch = dir.0.join("tampered.patch");
+        let mut raw = fs::read(&patch_path).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0x01;
+        fs::write(&tampered_patch, &raw).unwrap();
+        assert!(apply_delta_patch_to_file(&base_path, &tampered_patch, &patch_sha, &to_sha, &work_dir, &dest_path).is_err());
+        assert!(!dest_path.exists());
+
+        // 3. Incompatible local base binary fails base SHA-256 verification.
+        let bad_base = dir.0.join("bad_base.exe");
+        let mut modified_old = old_bin.clone();
+        modified_old[0] ^= 0xff;
+        fs::write(&bad_base, &modified_old).unwrap();
+        assert!(apply_delta_patch_to_file(&bad_base, &patch_path, &patch_sha, &to_sha, &work_dir, &dest_path).is_err());
+        assert!(!dest_path.exists());
+
+        // 4. Wrong expected target SHA-256 fails closed before writing dest.
+        let wrong_target_sha = "c".repeat(64);
+        assert!(apply_delta_patch_to_file(&base_path, &patch_path, &patch_sha, &wrong_target_sha, &work_dir, &dest_path).is_err());
+        assert!(!dest_path.exists());
+    }
+
+    #[test]
+    fn delta_download_succeeds_and_falls_back_silently_on_tamper_mismatch_or_downgrade() {
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+        use ring::rand::SystemRandom;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let dir = TempDirGuard(std::env::temp_dir().join(format!(
+            "oe-delta-http-test-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        )));
+        fs::create_dir_all(&dir.0).unwrap();
+
+        let (old_bin, new_bin) = make_synthetic_pair();
+        let patch_path = dir.0.join("update.patch");
+        let (_from_sha, to_sha, patch_sha) = build_single_file_patch(&old_bin, &new_bin, &patch_path);
+        let patch_bytes = fs::read(&patch_path).unwrap();
+        assert!(patch_bytes.len() < new_bin.len(), "patch must be smaller than full artifact");
+
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pub_hex = hex::encode(pair.public_key().as_ref());
+
+        let asset_name = asset_name_for("2.0.0", &InstallKind::WindowsPortable { exe_path: PathBuf::new() });
+        let patch_name = delta_patch_asset_name(VERSION, &asset_name);
+        let checksums_txt = format!("{to_sha}  {asset_name}\n{patch_sha}  {patch_name}\n");
+        let sig_hex = hex::encode(pair.sign(checksums_txt.as_bytes()).as_ref());
+        let signed = Signed { checksums: checksums_txt, signature: sig_hex };
+
+        let run_case = |case_name: &str, base_bytes: &[u8], served_patch: Vec<u8>, newest_run: Option<&str>| -> (usize, usize, Staged) {
+            let case_dir = dir.0.join(case_name);
+            let updates = case_dir.join("updates");
+            fs::create_dir_all(&case_dir).unwrap();
+            let base_exe = case_dir.join("openexplorer.exe");
+            fs::write(&base_exe, base_bytes).unwrap();
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(false).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let patch_hits = Arc::new(AtomicUsize::new(0));
+            let full_hits = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let p_hits = Arc::clone(&patch_hits);
+            let f_hits = Arc::clone(&full_hits);
+            let stop_srv = Arc::clone(&stop);
+            let full_body = new_bin.clone();
+            let server = std::thread::spawn(move || {
+                while !stop_srv.load(Ordering::Relaxed) {
+                    let Ok((mut stream, _)) = listener.accept() else { break };
+                    if stop_srv.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut req_buf = [0u8; 4096];
+                    let n = stream.read(&mut req_buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let body = if first_line.starts_with("GET /patch ") {
+                        p_hits.fetch_add(1, Ordering::Relaxed);
+                        &served_patch
+                    } else if first_line.starts_with("GET /full ") {
+                        f_hits.fetch_add(1, Ordering::Relaxed);
+                        &full_body
+                    } else {
+                        let _ = write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        continue;
+                    };
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(body);
+                    let _ = stream.flush();
+                }
+            });
+
+            struct ServerGuard {
+                stop: Arc<std::sync::atomic::AtomicBool>,
+                addr: std::net::SocketAddr,
+                handle: Option<std::thread::JoinHandle<()>>,
+            }
+            impl Drop for ServerGuard {
+                fn drop(&mut self) {
+                    self.stop.store(true, Ordering::Relaxed);
+                    let _ = std::net::TcpStream::connect(self.addr);
+                    if let Some(h) = self.handle.take() {
+                        let _ = h.join();
+                    }
+                }
+            }
+            let _server_guard = ServerGuard { stop, addr, handle: Some(server) };
+
+            let kind = InstallKind::WindowsPortable { exe_path: base_exe };
+            let release = Release {
+                version: "2.0.0".into(),
+                url: "https://example.invalid/releases/v2.0.0".into(),
+                notes: String::new(),
+                asset_name: asset_name.clone(),
+                download_url: format!("http://{addr}/full"),
+                size: new_bin.len() as u64,
+                sha256: Some(to_sha.clone()),
+                signed: Some(signed.clone()),
+                delta: Some(DeltaPatch {
+                    asset_name: patch_name.clone(),
+                    download_url: format!("http://{addr}/patch"),
+                    size: patch_bytes.len() as u64,
+                    sha256: patch_sha.clone(),
+                }),
+            };
+
+            let staged = download_release_into(&release, &kind, newest_run, &updates, false, |_, _| {}).unwrap();
+            (patch_hits.load(Ordering::Relaxed), full_hits.load(Ordering::Relaxed), staged)
+        };
+
+        // Case 1: valid delta uses patch only (no full download).
+        let (p1, f1, s1) = run_case("valid", &old_bin, patch_bytes.clone(), None);
+        assert_eq!((p1, f1), (1, 0), "valid delta should not download full artifact");
+        assert_eq!(fs::read(&s1.file_path).unwrap(), new_bin);
+        assert!(verify_staged_with_key(&s1, Some(&pub_hex)).is_ok());
+
+        // Case 2: tampered patch silently falls back to full download.
+        let mut tampered = patch_bytes.clone();
+        tampered[0] ^= 0x55;
+        let (p2, f2, s2) = run_case("tampered", &old_bin, tampered, None);
+        assert_eq!((p2, f2), (1, 1), "tampered patch must fall back to full artifact");
+        assert_eq!(fs::read(&s2.file_path).unwrap(), new_bin);
+        assert!(verify_staged_with_key(&s2, Some(&pub_hex)).is_ok());
+
+        // Case 3: incompatible base binary silently falls back to full download.
+        let mut bad_base = old_bin.clone();
+        bad_base[42] ^= 0xaa;
+        let (p3, f3, s3) = run_case("bad-base", &bad_base, patch_bytes.clone(), None);
+        assert_eq!((p3, f3), (1, 1), "mismatched base must fall back to full artifact");
+        assert_eq!(fs::read(&s3.file_path).unwrap(), new_bin);
+        assert!(verify_staged_with_key(&s3, Some(&pub_hex)).is_ok());
+
+        // Case 4: downgrade mode skips delta completely and fetches full artifact.
+        let (p4, f4, s4) = run_case("downgrade", &old_bin, patch_bytes.clone(), Some("99.0.0"));
+        assert_eq!((p4, f4), (0, 1), "downgrade mode must skip delta patch");
+        assert_eq!(fs::read(&s4.file_path).unwrap(), new_bin);
+        assert!(verify_staged_with_key(&s4, Some(&pub_hex)).is_ok());
     }
 }

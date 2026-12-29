@@ -856,6 +856,20 @@ impl Job {
         Job { plan, setup }
     }
 
+    /// Local folder roots touched by this job, so `local_watch` can suspend watches under them.
+    fn local_roots(&self) -> Vec<PathBuf> {
+        let Ok(plan) = &self.plan else { return Vec::new() };
+        plan.pairs
+            .iter()
+            .flat_map(|p| [p.left.as_ref(), p.right.as_ref()])
+            .flatten()
+            .filter_map(|side| match side {
+                SyncLocation::Local(dir) => Some(dir.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Opens the accounts, compares and runs, on the calling thread; `told` hears how far it got.
     /// Stopped through `cancel`, it ends failed, as "Stopped".
     pub fn work(self, cancel: &AtomicBool, emit: &dyn Fn(Msg), told: &dyn Fn(Progress)) -> Report {
@@ -1007,16 +1021,20 @@ fn start(s: &mut State, id: &str) {
     let Some(task) = s.tasks.file.tasks.iter().find(|t| t.id == id) else { return };
     let (name, log) = (task.name.clone(), task.log.clone());
     let job = Job::of(s, task);
+    let (watch_guard, release) = s.local_watch.suspend_subtrees(job.local_roots());
     let sched = &mut s.tasks.sched;
     sched.job += 1;
     let (n, cancel, started) = (sched.job, Arc::new(AtomicBool::new(false)), Local::now().timestamp());
     let (ended, ends) = mpsc::channel();
     sched.running = Some(Running { id: id.to_string(), job: n, cancel: cancel.clone(), started, progress: Progress::default(), ended: Some(ends) });
     crate::background(s, move |emit| {
+        let watch_guard = watch_guard;
+        release.wait();
         let told = |progress: Progress| emit(Msg::Task(Answer::Progress { job: n, progress }));
         let report = run_job(job, &name, log.as_deref(), started, &cancel, emit, &told);
         // After the log: the app quitting waits for this, and then ends this thread too.
         let _ = ended.send(report.record.clone());
+        drop(watch_guard);
         emit(Msg::Task(Answer::Ended { job: n, record: report.record, did: report.did }));
     });
 }
@@ -2647,5 +2665,28 @@ mod tests {
         let record = copy_in_background(&root, |stop| std::fs::write(stop, "other").unwrap());
         assert_eq!((record.result, record.copied), (RunResult::Done, 1), "a stop for another task stopped the run: {}", record.message);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn job_local_roots_collects_local_sides_only() {
+        let s = crate::State::placeholder();
+        let left = PathBuf::from("/tmp/oe-task-left");
+        let right = PathBuf::from("/tmp/oe-task-right");
+        let move_task = copy_task(Op::Move, &left, &right, false);
+        let job = Job::with(&move_task, &[], |pairs| Setup::of(&s, pairs));
+        assert_eq!(job.local_roots(), vec![left.clone(), right]);
+
+        let mixed_task = Task {
+            source: Some(SyncLocation::Local(left.clone())),
+            dest: Some(SyncLocation::Drive {
+                email: "user@example.com".into(),
+                shared_drive_id: None,
+                shared_drive_name: None,
+                path: Vec::new(),
+            }),
+            ..daily("mixed")
+        };
+        let mixed_job = Job::with(&mixed_task, &[], |pairs| Setup::of(&s, pairs));
+        assert_eq!(mixed_job.local_roots(), vec![left]);
     }
 }
