@@ -308,8 +308,10 @@ fn search(c: &mut dyn Conn, dir: &str, text: &str, show_hidden: bool, alive: &dy
         if !alive() || pager.full() {
             break;
         }
-        let items = match c.list(&if rel.is_empty() { dir.to_string() } else { child(dir, &rel) }) {
-            Ok(v) => v,
+        let listed = if rel.is_empty() { c.list(dir).map(Some) } else { c.list_unless_link(&child(dir, &rel)) };
+        let items = match listed {
+            Ok(Some(v)) => v,
+            Ok(None) => continue,
             Err(e) if rel.is_empty() => return Err(e),
             // A folder that can't be read is passed over.
             Err(_) => continue,

@@ -18,6 +18,9 @@ pub struct Smb {
     client: SmbClient,
     tree: Tree,
     share: String,
+    /// The folders a walk went through on its way down to where it is, each with only the
+    /// folders in it (see [`Conn::list_unless_link`]).
+    way: Vec<(String, Folder)>,
 }
 
 /// A folder as the server lists it, with the numbers it gives the folder itself (`.`) and the
@@ -26,6 +29,17 @@ struct Folder {
     here: Option<u64>,
     above: Option<u64>,
     items: Vec<DirectoryEntry>,
+}
+
+impl Folder {
+    fn shown(&self) -> Vec<Item> {
+        self.items.iter().map(|e| item(e.name.clone(), e.is_directory, e.size, e.modified, e.is_link())).collect()
+    }
+
+    fn folders(mut self) -> Folder {
+        self.items.retain(|e| e.is_directory);
+        self
+    }
 }
 
 fn said(e: Error) -> String {
@@ -157,7 +171,7 @@ impl Smb {
             })?;
             Ok::<_, String>((client, tree))
         })?;
-        Ok(Smb { rt, client, tree, share })
+        Ok(Smb { rt, client, tree, share, way: Vec::new() })
     }
 
     /// Where `path`, which starts with the shared folder, is inside it.
@@ -256,8 +270,31 @@ impl Smb {
 impl Conn for Smb {
     fn list(&mut self, dir: &str) -> Result<Vec<Item>> {
         let dir = self.within(dir)?;
-        let folder = self.folder(&dir)?;
-        Ok(folder.items.into_iter().map(|e| { let link = e.is_link(); item(e.name, e.is_directory, e.size, e.modified, link) }).collect())
+        // Another walk may start here, and what the last one saw is old.
+        self.way.clear();
+        Ok(self.folder(&dir)?.shown())
+    }
+
+    fn list_unless_link(&mut self, dir: &str) -> Result<Option<Vec<Item>>> {
+        let path = self.within(dir)?;
+        if path.is_empty() {
+            return self.list(dir).map(Some);
+        }
+        let above = split(&path).0;
+        self.way.retain(|(at, _)| at.is_empty() || above == at || above.strip_prefix(at.as_str()).is_some_and(|rest| rest.starts_with('/')));
+        let parent = match self.way.pop_if(|(at, _)| at == above) {
+            Some((_, parent)) => parent,
+            None => self.folder(above)?.folders(),
+        };
+        let inside = self.folder(&path)?;
+        let link = self.leads_away(&path, &parent, &inside)?;
+        self.way.push((above.to_string(), parent));
+        if link {
+            return Ok(None);
+        }
+        let items = inside.shown();
+        self.way.push((path, inside.folders()));
+        Ok(Some(items))
     }
 
     fn stat(&mut self, path: &str) -> Result<Option<Item>> {

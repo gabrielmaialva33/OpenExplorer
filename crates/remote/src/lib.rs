@@ -711,6 +711,12 @@ pub trait Conn: Send {
     /// Whether `path` is a symbolic link itself.
     fn is_link(&mut self, path: &str) -> Result<bool>;
 
+    /// [`Conn::list`] of a folder found in a walk that doesn't go through links; `None` when it's
+    /// one after all, which an SMB server may leave out of the listing that named it.
+    fn list_unless_link(&mut self, dir: &str) -> Result<Option<Vec<Item>>> {
+        self.list(dir).map(Some)
+    }
+
     /// Whether a walk from above `path` (a search, a size, a whole-folder copy) passes over it:
     /// a Telegram account's folder of chats and each chat in it, thousands of them read a month
     /// at a time. A walk that starts in a chat goes into its months.

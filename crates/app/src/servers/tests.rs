@@ -584,6 +584,10 @@ fn a_shared_folder_is_read_however_its_written() {
     let (added, _) = f.server(&s).unwrap();
     assert!(matches!(reach(std::slice::from_ref(&added), &a), Ok(Location::Server { path, .. }) if path.is_empty()));
     assert_eq!(parse_address(&format!("{}{}", added.address(), added.root)).unwrap().user, added.user);
+    // In another case, the share is the same one; what's under it stays as typed.
+    let typed = |text: &str| reach(std::slice::from_ref(&added), &parse_address(text).unwrap());
+    assert!(matches!(typed("smb://nas/fotos/Praia"), Ok(Location::Server { server, path, .. }) if server.root == "/Fotos" && path == ["Praia"]));
+    assert!(typed("smb://nas/fotos2").is_err() && typed("smb://nas/").is_err());
 }
 
 #[test]

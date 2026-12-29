@@ -12,7 +12,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use openexplorer_remote::{CANCELLED, Conn, Protocol, Server, connect, probe};
+use openexplorer_remote::{CANCELLED, Conn, Item, Protocol, Server, connect, probe};
 
 const PASSWORD: &str = "s3nh@ forte";
 
@@ -237,6 +237,41 @@ fn links_are_never_gone_through() {
     std::fs::remove_dir_all(s.files.join("album")).unwrap();
     make(&[]);
     assert!(!c.is_link(&s.at("album/fotos")).unwrap() && !c.is_link(&s.at("album")).unwrap());
+}
+
+/// A walk tells a link to a folder from a folder, though Samba lists them alike.
+#[test]
+#[ignore = "needs Samba"]
+fn a_walk_doesnt_go_through_links() {
+    let s = serve();
+    for dir in ["fora/dentro", "album/fotos/2026", "album/vazia"] {
+        std::fs::create_dir_all(s.files.join(dir)).unwrap();
+    }
+    for (to, at) in [("../fora", "album/atalho"), ("../../fora/dentro", "album/fotos/atalho"), (".", "album/ele mesmo"), ("..", "album/acima"), ("../..", "album/fotos/acima")] {
+        symlink(to, s.files.join(at)).unwrap();
+    }
+    fn walk(c: &mut dyn Conn, dir: &str, items: Vec<Item>, found: &mut Vec<(String, bool)>) {
+        for i in items {
+            let at = format!("{dir}/{}", i.name);
+            let inside = c.list_unless_link(&at).unwrap();
+            found.push((at.clone(), inside.is_none()));
+            walk(c, &at, inside.unwrap_or_default(), found);
+        }
+    }
+    let mut c = s.connect();
+    let mut walked = |from: &str| {
+        let items = c.list(from).unwrap();
+        let mut found = Vec::new();
+        walk(&mut *c, from, items, &mut found);
+        found.sort();
+        found.into_iter().map(|(at, link)| (at[from.len() + 1..].to_string(), link)).collect::<Vec<_>>()
+    };
+    let expected = [("acima", true), ("atalho", true), ("ele mesmo", true), ("fotos", false), ("fotos/2026", false), ("fotos/acima", true), ("fotos/atalho", true), ("vazia", false)];
+    assert_eq!(walked(&s.at("album")), expected.map(|(at, link)| (at.to_string(), link)));
+    // A folder that became a link since the last walk.
+    std::fs::remove_dir(s.files.join("album/vazia")).unwrap();
+    symlink("../fora", s.files.join("album/vazia")).unwrap();
+    assert!(walked(&s.at("album")).contains(&("vazia".to_string(), true)));
 }
 
 /// Over a file already there, the old one stays until the new one arrived whole, and the new
