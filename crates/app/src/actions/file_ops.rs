@@ -156,9 +156,12 @@ pub(super) fn extract_selected(s: &mut State, p: usize, to_folder: bool) {
     s.status = tr!("archive.extracting_name", name = &shown_name);
     crate::background(s, move |emit| {
         let res = (|| -> Result<String, String> {
+            let mut builtin_fallback_err = None;
             if crate::archive::should_use_builtin_zstd(&settings, &archive_path) {
-                crate::archive::extract_builtin_zstd_gui(&archive_path, &dir_clone, to_folder)?;
-                return Ok(tr!("archive.extracted_name", name = &shown_name));
+                match crate::archive::extract_builtin_zstd_gui(&archive_path, &dir_clone, to_folder)? {
+                    None => return Ok(tr!("archive.extracted_name", name = &shown_name)),
+                    Some(msg) => builtin_fallback_err = Some(msg),
+                }
             }
             let detected = crate::archive::detect_extractors();
             let cmd = crate::archive::build_gui_extract_command(
@@ -168,7 +171,7 @@ pub(super) fn extract_selected(s: &mut State, p: usize, to_folder: bool) {
                 &dir_clone,
                 to_folder,
             )
-            .map_err(|e| e.to_message())?;
+            .map_err(|e| builtin_fallback_err.clone().unwrap_or_else(|| e.to_message()))?;
             if cmd.needs_preflight() {
                 crate::archive::preflight_extract(
                     &cmd,

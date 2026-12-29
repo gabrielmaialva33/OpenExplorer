@@ -1189,11 +1189,14 @@ pub fn validate_archive_entry_path(entry: &str) -> Result<PathBuf, String> {
 }
 
 /// Extracts a local `.tar.zst`, `.tzst`, or `.zst` archive in pure Rust for GUI actions.
+/// Returns `Ok(Some(msg))` when a `.tar.zst` uses a valid feature unsupported by the built-in
+/// unpacker (window > 8 MiB, hardlink, or non-UTF-8 path) so the caller can fall back to an
+/// external/system extractor, keeping `msg` if none is available.
 pub fn extract_builtin_zstd_gui(
     archive: &Path,
     parent_dir: &Path,
     to_folder: bool,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let archive_name = archive
         .file_name()
         .and_then(|n| n.to_str())
@@ -1203,23 +1206,29 @@ pub fn extract_builtin_zstd_gui(
     } else {
         parent_dir.to_path_buf()
     };
-    extract_builtin_zstd_with_limits(archive, &dest_dir, to_folder, ZstdExtractLimits::default())
+    if is_tar_zst(archive_name) {
+        return match extract_tar_zst_inner(archive, &dest_dir, to_folder, ZstdExtractLimits::default())? {
+            TarZstResult::Extracted => Ok(None),
+            TarZstResult::Unsupported(raw) => Ok(Some(map_tar_zst_err(&raw))),
+        };
+    }
+    if is_plain_zst(archive_name) {
+        extract_plain_zst_with_limits(archive, &dest_dir, ZstdExtractLimits::default())?;
+        return Ok(None);
+    }
+    Err(t!("archive.not_an_archive").into())
 }
 
-pub(crate) fn extract_builtin_zstd_with_limits(
-    archive: &Path,
-    dest_dir: &Path,
-    to_folder: bool,
-    limits: ZstdExtractLimits,
-) -> Result<(), String> {
-    let name = archive.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    if is_tar_zst(name) {
-        extract_tar_zst_with_limits(archive, dest_dir, to_folder, limits)
-    } else if is_plain_zst(name) {
-        extract_plain_zst_with_limits(archive, dest_dir, limits)
-    } else {
-        Err(t!("archive.not_an_archive").into())
-    }
+enum TarZstResult {
+    Extracted,
+    Unsupported(String),
+}
+
+fn is_tar_zst_unsupported_by_builtin(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    (lower.contains("window size") && lower.contains("exceeds limit"))
+        || lower.contains("unsupported tar entry type '1'")
+        || lower.contains("non-utf-8")
 }
 
 fn ensure_real_dir(dir: &Path) -> Result<bool, String> {
@@ -1351,6 +1360,18 @@ pub(crate) fn extract_tar_zst_with_limits(
     to_folder: bool,
     limits: ZstdExtractLimits,
 ) -> Result<(), String> {
+    match extract_tar_zst_inner(archive, dest_dir, to_folder, limits)? {
+        TarZstResult::Extracted => Ok(()),
+        TarZstResult::Unsupported(raw) => Err(map_tar_zst_err(&raw)),
+    }
+}
+
+fn extract_tar_zst_inner(
+    archive: &Path,
+    dest_dir: &Path,
+    to_folder: bool,
+    limits: ZstdExtractLimits,
+) -> Result<TarZstResult, String> {
     if to_folder && fs::symlink_metadata(dest_dir).is_ok() {
         let name = dest_dir
             .file_name()
@@ -1393,6 +1414,9 @@ pub(crate) fn extract_tar_zst_with_limits(
         io_buf_bytes: 256 * 1024,
     };
     if let Err(err) = rune_update::tar_zst::unpack_file(archive, &stage_dir, policy) {
+        if is_tar_zst_unsupported_by_builtin(&err) {
+            return Ok(TarZstResult::Unsupported(err));
+        }
         return Err(map_tar_zst_err(&err));
     }
 
@@ -1406,7 +1430,7 @@ pub(crate) fn extract_tar_zst_with_limits(
     if res.is_ok() {
         dest_guard.disarm();
     }
-    res
+    res.map(|()| TarZstResult::Extracted)
 }
 
 pub(crate) fn plain_zst_output_name(archive: &Path) -> Result<String, String> {
@@ -1515,13 +1539,28 @@ pub fn extract_cli(
         None => dest_dir.to_path_buf(),
     };
 
+    let mut builtin_fallback_err = None;
     if should_use_builtin_zstd(settings, archive) {
-        return extract_builtin_zstd_with_limits(
-            archive,
-            &target_dir,
-            to_folder.is_some(),
-            ZstdExtractLimits::default(),
-        );
+        let name = archive.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if is_tar_zst(name) {
+            match extract_tar_zst_inner(
+                archive,
+                &target_dir,
+                to_folder.is_some(),
+                ZstdExtractLimits::default(),
+            )? {
+                TarZstResult::Extracted => return Ok(()),
+                TarZstResult::Unsupported(raw) => {
+                    builtin_fallback_err = Some(map_tar_zst_err(&raw));
+                }
+            }
+        } else {
+            return extract_plain_zst_with_limits(
+                archive,
+                &target_dir,
+                ZstdExtractLimits::default(),
+            );
+        }
     }
 
     if settings.archive_extractor == ArchiveExtractor::Custom {
@@ -1554,7 +1593,11 @@ pub fn extract_cli(
             .into_iter()
             .find_map(|k| detected.iter().find(|d| d.kind == k && d.cli_path.is_some()))
         })
-        .ok_or_else(|| ExtractConfigError::NoExtractorFound.to_message())?;
+        .ok_or_else(|| {
+            builtin_fallback_err
+                .clone()
+                .unwrap_or_else(|| ExtractConfigError::NoExtractorFound.to_message())
+        })?;
     let selected_cli = if settings.archive_extractor == ArchiveExtractor::Auto {
         let kind = tar_before_7zip(selected_cli.kind, &detected, archive);
         detected.iter().find(|d| d.kind == kind).unwrap_or(selected_cli)
@@ -2124,15 +2167,27 @@ mod tests {
         assert!(!bomb_dir.exists());
 
         // Plain `.zst` accepts standard Zstandard's 128 MiB windowLog=27 (e.g. `zstd --long` / `-22`).
-        let win27_frame = rune_zstd::compress_with_options(
-            b"window27-ok",
-            rune_zstd::EncodeOptions::new(3).with_window_log(27),
+        let win27_frame = raw_zstd_frame_with_window_log(b"window27-ok", 27);
+        assert_eq!(
+            rune_zstd::parse_frame_header(&win27_frame).unwrap().0.window_size,
+            1u64 << 27
         );
         let win27_path = dir.0.join("win27.txt.zst");
         fs::write(&win27_path, &win27_frame).unwrap();
         let win27_out = dir.0.join("win27-out");
         extract_plain_zst_with_limits(&win27_path, &win27_out, ZstdExtractLimits::default()).unwrap();
         assert_eq!(fs::read(win27_out.join("win27.txt")).unwrap(), b"window27-ok");
+    }
+
+    fn raw_zstd_frame_with_window_log(payload: &[u8], window_log: u32) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(9 + payload.len());
+        frame.extend_from_slice(&rune_zstd::ZSTD_MAGIC_BYTES);
+        frame.push(0x00); // FHD: Window_Descriptor present, no Single_Segment / FCS / checksum.
+        frame.push(((window_log - 10) << 3) as u8);
+        let bh = ((payload.len() as u32) << 3) | 1; // last_block=1, block_type=0 (Raw).
+        frame.extend_from_slice(&bh.to_le_bytes()[..3]);
+        frame.extend_from_slice(payload);
+        frame
     }
 
     #[cfg(unix)]
@@ -2165,5 +2220,76 @@ mod tests {
         let taken = link_dest.join("taken");
         std::os::unix::fs::symlink(&real_dest, &taken).unwrap();
         assert!(extract_tar_zst_with_limits(&tz, &taken, true, ZstdExtractLimits::default()).is_err());
+    }
+
+    #[test]
+    fn tar_zst_fallback_only_allows_unsupported_builtin_limits_or_entries() {
+        assert!(is_tar_zst_unsupported_by_builtin(
+            "Zstandard window size 134217728 exceeds limit 8388608"
+        ));
+        assert!(is_tar_zst_unsupported_by_builtin(
+            "archive contains unsupported tar entry type '1'"
+        ));
+        assert!(is_tar_zst_unsupported_by_builtin("archive contains non-UTF-8 path"));
+
+        // Security and size-limit errors must never fall back to external tools.
+        assert!(!is_tar_zst_unsupported_by_builtin("archive contains unsafe path: \"../escape\""));
+        assert!(!is_tar_zst_unsupported_by_builtin("archive symlink escapes root: a -> ../b"));
+        assert!(!is_tar_zst_unsupported_by_builtin("archive exceeds total unpacked size limit"));
+        assert!(!is_tar_zst_unsupported_by_builtin(
+            "archive contains unsupported tar entry type '3'"
+        ));
+
+        // Real `.tar.zst` with windowLog=27 and hardlink both signal Unsupported instead of failing permanently.
+        let dir = TempDirGuard(std::env::temp_dir().join(format!(
+            "oe-tar-zst-fallback-{}-{}",
+            std::process::id(),
+            ZSTD_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        )));
+        fs::create_dir_all(&dir.0).unwrap();
+
+        let mut tar = Vec::new();
+        let mut h = [0u8; 512];
+        h[..5].copy_from_slice(b"a.txt");
+        h[100..108].copy_from_slice(b"0000644\0");
+        h[108..116].copy_from_slice(b"0000000\0");
+        h[116..124].copy_from_slice(b"0000000\0");
+        h[124..136].copy_from_slice(b"00000000000\0");
+        h[136..148].copy_from_slice(b"00000000000\0");
+        h[148..156].fill(b' ');
+        h[156] = b'1'; // hardlink
+        h[157..162].copy_from_slice(b"b.txt");
+        h[257..263].copy_from_slice(b"ustar\0");
+        h[263..265].copy_from_slice(b"00");
+        let sum: u64 = h.iter().map(|&b| u64::from(b)).sum();
+        let sum_str = format!("{sum:06o}\0 ");
+        h[148..156].copy_from_slice(sum_str.as_bytes());
+        tar.extend_from_slice(&h);
+        tar.resize(tar.len() + 1024, 0);
+
+        let hardlink_tz = dir.0.join("hardlink.tar.zst");
+        fs::write(&hardlink_tz, rune_zstd::compress(&tar, 3)).unwrap();
+        assert!(matches!(
+            extract_tar_zst_inner(&hardlink_tz, &dir.0.join("out-hl"), true, ZstdExtractLimits::default()),
+            Ok(TarZstResult::Unsupported(_))
+        ));
+
+        let mut simple_tar = tar.clone();
+        simple_tar[156] = b'0';
+        simple_tar[148..156].fill(b' ');
+        let sum2: u64 = simple_tar[..512].iter().map(|&b| u64::from(b)).sum();
+        let sum2_str = format!("{sum2:06o}\0 ");
+        simple_tar[148..156].copy_from_slice(sum2_str.as_bytes());
+        let win27_tar_frame = raw_zstd_frame_with_window_log(&simple_tar, 27);
+        assert_eq!(
+            rune_zstd::parse_frame_header(&win27_tar_frame).unwrap().0.window_size,
+            1u64 << 27
+        );
+        let win27_tz = dir.0.join("win27.tar.zst");
+        fs::write(&win27_tz, &win27_tar_frame).unwrap();
+        assert!(matches!(
+            extract_tar_zst_inner(&win27_tz, &dir.0.join("out-w27"), true, ZstdExtractLimits::default()),
+            Ok(TarZstResult::Unsupported(_))
+        ));
     }
 }
