@@ -50,6 +50,70 @@ fn log(line: &str) {
 /// Sentinel returned from `open_range` when the server ignored `Range` and answered `200 OK`.
 const NO_RANGE_SENTINEL: &str = "\x00oe-dav-no-range";
 
+/// Maximum retries on `429 Too Many Requests` / `503 Service Unavailable` for idempotent reads.
+const MAX_RATE_RETRIES: u32 = 4;
+
+/// Maximum time to wait for a `Retry-After` header before retrying.
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(120);
+
+/// Parses the response `Date` header as a [`SystemTime`].
+fn response_date(res: &Response<ureq::Body>) -> Option<SystemTime> {
+    res.headers()
+        .get("date")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| chrono::DateTime::parse_from_rfc2822(v.trim()).ok())
+        .map(SystemTime::from)
+}
+
+/// Parses a `Retry-After` header (delta seconds or RFC 2822 HTTP-date) clamped to `MAX_RETRY_WAIT`,
+/// returning `None` when absent or unparseable so callers can apply their own backoff.
+/// HTTP-dates are measured against the response `Date` header (falling back to local clock).
+fn retry_after_wait_opt(res: &Response<ureq::Body>) -> Option<Duration> {
+    parse_retry_after(
+        res.headers().get("retry-after").and_then(|v| v.to_str().ok()),
+        response_date(res),
+    )
+}
+
+fn parse_retry_after(header: Option<&str>, server_now: Option<SystemTime>) -> Option<Duration> {
+    let raw = header.map(str::trim).filter(|s| !s.is_empty())?;
+    if raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(raw.parse::<u64>().map(Duration::from_secs).unwrap_or(MAX_RETRY_WAIT).min(MAX_RETRY_WAIT));
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(raw) {
+        let at = SystemTime::from(dt);
+        let now = server_now.unwrap_or_else(SystemTime::now);
+        let delta = at.duration_since(now).unwrap_or(Duration::ZERO);
+        return Some(delta.min(MAX_RETRY_WAIT));
+    }
+    None
+}
+
+fn retry_after_wait_from(header: Option<&str>, server_now: Option<SystemTime>, attempt: u32) -> Duration {
+    parse_retry_after(header, server_now)
+        .unwrap_or_else(|| Duration::from_secs(1u64 << attempt.min(4)).min(MAX_RETRY_WAIT))
+}
+
+/// Sleeps for `wait` in small slices, returning `false` as soon as `keep_going()` says to stop.
+fn sleep_cancelable(wait: Duration, keep_going: &mut dyn FnMut() -> bool) -> bool {
+    if wait.is_zero() {
+        return keep_going();
+    }
+    let deadline = Instant::now() + wait;
+    loop {
+        if !keep_going() {
+            return false;
+        }
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            return true;
+        };
+        if left.is_zero() {
+            return true;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(100)));
+    }
+}
+
 fn method(name: &str) -> Method {
     Method::from_bytes(name.as_bytes()).expect("a valid method name")
 }
@@ -104,14 +168,29 @@ impl Dav {
         r
     }
 
-    /// Sends a request with a body that can be sent again: a redirect to the same server (a
-    /// folder's address without its `/`) is followed once. Retries once on a stale-connection
-    /// disconnect for idempotent read methods (`HEAD`, `GET`, `PROPFIND`).
+    /// Sends a request with a body that can be sent again: follows up to two same-origin
+    /// redirects (e.g. a folder's address without its `/`). For idempotent read methods (`HEAD`,
+    /// `GET`, `PROPFIND`), retries once on a stale-connection disconnect and up to
+    /// [`MAX_RATE_RETRIES`] times on `429`/`503` honoring `Retry-After`.
     fn call_url(&self, name: &str, url: &str, headers: &[(&str, String)], body: &str) -> Result<(String, Response<ureq::Body>)> {
+        self.call_url_cancelable(name, url, headers, body, true, &mut || true)
+    }
+
+    fn call_url_cancelable(
+        &self,
+        name: &str,
+        url: &str,
+        headers: &[(&str, String)],
+        body: &str,
+        retry_rate_limit: bool,
+        keep_going: &mut dyn FnMut() -> bool,
+    ) -> Result<(String, Response<ureq::Body>)> {
         let idempotent = matches!(name, "HEAD" | "GET" | "PROPFIND");
         let mut url = url.to_string();
+        let mut redirects = 0u32;
         let mut retried_disconnect = false;
-        for _ in 0..3 {
+        let mut rate_retries = 0u32;
+        loop {
             let mut r = self.request(name, &url);
             for (k, v) in headers {
                 r = r.header(*k, v);
@@ -139,13 +218,32 @@ impl Dav {
                 }
                 Err(e) => return Err(self.failed(e)),
             };
-            if matches!(res.status().as_u16(), 301 | 302 | 307 | 308)
+            let status = res.status().as_u16();
+            if matches!(status, 301 | 302 | 307 | 308)
                 && let Some(to) = res.headers().get("location").and_then(|v| v.to_str().ok())
             {
                 let Some(next) = same_origin_redirect(&self.origin, to) else {
                     break;
                 };
+                if redirects >= 2 {
+                    break;
+                }
+                redirects += 1;
                 url = next;
+                continue;
+            }
+            if retry_rate_limit && idempotent && matches!(status, 429 | 503) && rate_retries < MAX_RATE_RETRIES {
+                let wait = retry_after_wait_from(
+                    res.headers().get("retry-after").and_then(|v| v.to_str().ok()),
+                    response_date(&res),
+                    rate_retries,
+                );
+                drop(res);
+                rate_retries += 1;
+                log(&format!("DAV {name} {status}, retrying in {}ms (try {rate_retries})", wait.as_millis()));
+                if !sleep_cancelable(wait, keep_going) {
+                    return Err(CANCELLED.into());
+                }
                 continue;
             }
             return Ok((url, res));
@@ -172,13 +270,24 @@ impl Dav {
 
     /// [`Dav::propfind`], with the server's own time when it answered.
     fn propfind_at(&self, path: &str, depth: &str, dir: bool) -> Result<Option<(Option<SystemTime>, Found)>> {
-        let res = self.call("PROPFIND", &self.url(path, dir), &[("Depth", depth.into()), ("Content-Type", "application/xml; charset=utf-8".into())], PROPS)?;
+        self.propfind_at_opts(path, depth, dir, true)
+    }
+
+    fn propfind_at_opts(&self, path: &str, depth: &str, dir: bool, retry_rate_limit: bool) -> Result<Option<(Option<SystemTime>, Found)>> {
+        let res = self.call_url_cancelable(
+            "PROPFIND",
+            &self.url(path, dir),
+            &[("Depth", depth.into()), ("Content-Type", "application/xml; charset=utf-8".into())],
+            PROPS,
+            retry_rate_limit,
+            &mut || true,
+        )?.1;
         match res.status().as_u16() {
             207 => {}
             404 => return Ok(None),
             s => return Err(self.refused(s)),
         }
-        let now = res.headers().get("date").and_then(|v| v.to_str().ok()).and_then(|v| chrono::DateTime::parse_from_rfc2822(v.trim()).ok()).map(SystemTime::from);
+        let now = response_date(&res);
         let text = res.into_body().read_to_string().map_err(|e| tr!("remote.the_servers_answer_didnt_arrive", error = e))?;
         Ok(Some((now, parse_multistatus(&text))))
     }
@@ -382,8 +491,9 @@ impl Conn for Dav {
                     headers.push(("If-Range", tag.clone()));
                 }
             }
-            let res = match self.call("GET", &url, &headers, "") {
+            let res = match self.call_url_cancelable("GET", &url, &headers, "", true, &mut || progress(done)).map(|(_, r)| r) {
                 Ok(r) => r,
+                Err(e) if e == CANCELLED => return Err(e),
                 Err(e) if done > 0 && tries + 1 < MAX_TRIES => {
                     log(&format!("DAV download GET retry (try {}): {e} at {done}", tries + 1));
                     tries += 1;
@@ -479,12 +589,14 @@ impl Conn for Dav {
             return Ok(Vec::new());
         }
         let want = usize::try_from(end - start).map_err(|_| t!("remote.the_server_doesnt_allow_that").to_string())?;
-        let res = self.call(
+        let res = self.call_url_cancelable(
             "GET",
             &self.url(path, false),
             &[("Range", format!("bytes={start}-{}", end - 1)), ("Accept-Encoding", "identity".into())],
             "",
-        )?;
+            true,
+            &mut || keep_going(),
+        )?.1;
         if !keep_going() {
             return Err(CANCELLED.into());
         }
@@ -585,7 +697,7 @@ impl Dav {
             let mut out = file;
             return self.download(path, &mut out, progress);
         }
-        let probe = match self.call_url("HEAD", &self.url(path, false), &[], "") {
+        let probe = match self.call_url_cancelable("HEAD", &self.url(path, false), &[], "", true, &mut || progress(0)) {
             Ok((resolved_url, res)) if res.status().as_u16() == 200 => {
                 let no_ranges = res
                     .headers()
@@ -606,10 +718,16 @@ impl Dav {
                 log(&format!("DAV HEAD status=200 len={len:?} no_ranges={no_ranges}"));
                 if no_ranges { None } else { len.filter(|&sz| sz >= min_size).map(|sz| (resolved_url, sz, etag)) }
             }
+            Ok((_, res)) if matches!(res.status().as_u16(), 429 | 503) => {
+                let status = res.status().as_u16();
+                log(&format!("DAV HEAD exhausted with status={status}"));
+                return Err(self.refused(status));
+            }
             Ok((_, res)) => {
                 log(&format!("DAV HEAD status={}", res.status().as_u16()));
                 None
             }
+            Err(e) if e == CANCELLED => return Err(e),
             Err(e) => {
                 log(&format!("DAV HEAD err={e}"));
                 None
@@ -671,12 +789,7 @@ impl Dav {
                     }
                     200 => segmented::RangeOpen::Fatal(NO_RANGE_SENTINEL.into()),
                     429 | 503 => {
-                        let wait = res
-                            .headers()
-                            .get("retry-after")
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|s| s.trim().parse::<u64>().ok())
-                            .map(|s| Duration::from_secs(s).min(Duration::from_secs(120)));
+                        let wait = retry_after_wait_opt(&res);
                         segmented::RangeOpen::Retry { reason: refused_host(&host, status), wait }
                     }
                     408 | 500 | 502 | 504 => segmented::RangeOpen::Retry { reason: refused_host(&host, status), wait: None },
@@ -701,7 +814,8 @@ impl Dav {
     /// Whether the file at `path` was written since `started`, going by the server's own clock:
     /// `false` too when the server doesn't say, and `None` when there's no file.
     fn written_since(&self, path: &str, started: Instant) -> Result<Option<bool>> {
-        let Some((now, items)) = self.propfind_at(path, "0", false)? else { return Ok(None) };
+        // Never retry 429/503 during upload cancel cleanup.
+        let Some((now, items)) = self.propfind_at_opts(path, "0", false, false)? else { return Ok(None) };
         let written = items.first().and_then(|(_, i)| i.modified);
         // A second more, as the dates come without their fractions.
         let since = started.elapsed() + Duration::from_secs(1);
@@ -1241,6 +1355,261 @@ mod tests {
         let err = dav.download("/disk-full.bin", &mut out, &mut |_| true).unwrap_err();
         assert!(err.contains("disk full"), "unexpected error: {err}");
         assert_eq!(hits.load(Ordering::SeqCst), 1, "write errors must not be retried");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn retry_after_wait_parses_seconds_http_date_and_caps() {
+        assert_eq!(retry_after_wait_from(Some("0"), None, 3), Duration::ZERO);
+        assert_eq!(retry_after_wait_from(Some("17"), None, 0), Duration::from_secs(17));
+        assert_eq!(retry_after_wait_from(Some("999"), None, 0), MAX_RETRY_WAIT);
+        assert_eq!(retry_after_wait_from(Some("9999999999999999999999999999"), None, 0), MAX_RETRY_WAIT);
+        assert_eq!(parse_retry_after(None, None), None);
+        assert_eq!(parse_retry_after(Some("not-a-date"), None), None);
+        // HTTP-date measured against skewed server Date header (independent of local clock).
+        let server_now = SystemTime::from(chrono::DateTime::parse_from_rfc2822("Mon, 01 Jan 2024 00:00:00 GMT").unwrap());
+        assert_eq!(
+            parse_retry_after(Some("Mon, 01 Jan 2024 00:00:25 GMT"), Some(server_now)),
+            Some(Duration::from_secs(25))
+        );
+        let future = chrono::DateTime::<chrono::Utc>::from(SystemTime::now() + Duration::from_secs(10));
+        let rfc2822 = future.to_rfc2822();
+        let imf = future.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+        for s in [rfc2822, imf] {
+            let parsed = retry_after_wait_from(Some(&s), None, 0);
+            assert!(parsed >= Duration::from_secs(5) && parsed <= Duration::from_secs(15), "unexpected date wait for {s}: {parsed:?}");
+        }
+        assert_eq!(retry_after_wait_from(None, None, 0), Duration::from_secs(1));
+        assert_eq!(retry_after_wait_from(Some("not-a-date"), None, 2), Duration::from_secs(4));
+    }
+
+    #[test]
+    fn propfind_retries_on_429_with_retry_after() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            for idx in 0..3 {
+                let mut sock = server.accept().unwrap().0;
+                let mut r = BufReader::new(sock.try_clone().unwrap());
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                let mut len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = r.read_exact(&mut body);
+                if idx < 2 {
+                    sock.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                } else {
+                    let xml = r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dir/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/dir/a.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>5</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#;
+                    let head = format!("HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", xml.len());
+                    sock.write_all(head.as_bytes()).unwrap();
+                    sock.write_all(xml.as_bytes()).unwrap();
+                }
+            }
+        });
+        let mut dav = test_dav(port);
+        let items = dav.list("/dir").unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "a.txt");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn download_retries_on_429_initial_and_mid_stream() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        let payload = b"hello world 429 retry payload".to_vec();
+        let served = payload.clone();
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            for idx in 0..4 {
+                let mut sock = server.accept().unwrap().0;
+                let mut r = BufReader::new(sock.try_clone().unwrap());
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                        break;
+                    }
+                }
+                match idx {
+                    0 | 2 => {
+                        sock.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    }
+                    1 => {
+                        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", served.len());
+                        sock.write_all(head.as_bytes()).unwrap();
+                        sock.write_all(&served[..10]).unwrap();
+                    }
+                    _ => {
+                        let slice = &served[10..];
+                        let head = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 10-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            served.len() - 1,
+                            served.len(),
+                            slice.len()
+                        );
+                        sock.write_all(head.as_bytes()).unwrap();
+                        sock.write_all(slice).unwrap();
+                    }
+                }
+            }
+        });
+        let mut dav = test_dav(port);
+        let mut out = Vec::new();
+        dav.download("/retry.bin", &mut out, &mut |_| true).unwrap();
+        assert_eq!(out, payload);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn download_cancel_stops_during_429_retry_after_wait() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let mut sock = server.accept().unwrap().0;
+            let mut r = BufReader::new(sock.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = r.read_line(&mut line);
+            loop {
+                let mut h = String::new();
+                if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                    break;
+                }
+            }
+            let _ = sock.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        });
+        let mut dav = test_dav(port);
+        let started = Instant::now();
+        let mut out = Vec::new();
+        let err = dav.download("/wait.bin", &mut out, &mut |_| false).unwrap_err();
+        assert_eq!(err, CANCELLED);
+        assert!(started.elapsed() < Duration::from_secs(1), "cancel took {:?}", started.elapsed());
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn read_range_retries_on_429() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            for idx in 0..2 {
+                let mut sock = server.accept().unwrap().0;
+                let mut r = BufReader::new(sock.try_clone().unwrap());
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                        break;
+                    }
+                }
+                if idx == 0 {
+                    sock.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                } else {
+                    sock.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/10\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd").unwrap();
+                }
+            }
+        });
+        let mut dav = test_dav(port);
+        let got = dav.read_range("/stream.bin", 1, 0, 4, &|| true).unwrap();
+        assert_eq!(got, b"abcd");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn written_since_does_not_retry_429() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let handle = std::thread::spawn(move || {
+            let mut sock = server.accept().unwrap().0;
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut r = BufReader::new(sock.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = r.read_line(&mut line);
+            let mut len = 0usize;
+            loop {
+                let mut h = String::new();
+                if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = h.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; len];
+            let _ = r.read_exact(&mut body);
+            let _ = sock.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        });
+        let dav = test_dav(port);
+        let started = Instant::now();
+        let res = dav.written_since("/cancelled.bin", started);
+        assert!(res.is_err(), "429 should fail immediately");
+        assert!(started.elapsed() < Duration::from_secs(1), "written_since waited {:?}", started.elapsed());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn download_file_returns_429_after_head_retries_without_get_fallback() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let methods = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let methods_srv = Arc::clone(&methods);
+        let handle = std::thread::spawn(move || {
+            for _ in 0..5 {
+                let mut sock = server.accept().unwrap().0;
+                let mut r = BufReader::new(sock.try_clone().unwrap());
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                let method = line.split_whitespace().next().unwrap_or("").to_string();
+                methods_srv.lock().unwrap().push(method);
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                        break;
+                    }
+                }
+                sock.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            }
+        });
+        let mut dav = test_dav(port);
+        let tmp_path = std::env::temp_dir().join(format!("oe-dav-head-429-{}", std::process::id()));
+        let file = std::fs::OpenOptions::new().create(true).truncate(true).read(true).write(true).open(&tmp_path).unwrap();
+        let cfg = segmented::Config { pieces: 2, ..segmented::Config::default_with(CANCELLED) };
+        let err = dav.download_file_with("/busy.bin", &file, true, 1, cfg, &mut |_| true).unwrap_err();
+        assert!(err.contains("429"), "unexpected error: {err}");
+        let seen = methods.lock().unwrap().clone();
+        assert_eq!(seen, vec!["HEAD"; 5], "expected 5 HEAD attempts and 0 GET fallbacks");
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
         handle.join().unwrap();
     }
 }

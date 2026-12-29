@@ -162,7 +162,7 @@ fn child_place(place: &str, name: &str) -> String {
 /// A file or a folder and all it holds, from `from` to `to`, `depth` folders down.
 /// When `merge` is true, `to` already exists on the destination server and its contents are
 /// merged with conflict prompts via `resolver`. On a failure a new file inside the folder is
-/// taken away; `to` itself is left to the caller.
+/// taken away and a newly created folder is removed only if nothing finished inside it.
 #[allow(clippy::too_many_arguments)]
 fn copy_tree(
     ends: &mut Ends,
@@ -177,6 +177,7 @@ fn copy_tree(
     dst_place: &str,
     resolver: Option<&Resolver>,
     kept: &mut bool,
+    wrote: &mut bool,
     p: &Progress,
     depth: usize,
 ) -> Result<(), String> {
@@ -184,7 +185,9 @@ fn copy_tree(
         return Err(CANCELLED.into());
     }
     if !is_dir {
-        return ends.file(from, to, len, p);
+        ends.file(from, to, len, p)?;
+        *wrote = true;
+        return Ok(());
     }
     if depth > DEEPEST {
         return Err(tr!("relay.from_too_many_folders_inside", from));
@@ -196,73 +199,85 @@ fn copy_tree(
         HashMap::new()
     };
     let mut taken: HashSet<String> = existing.keys().cloned().collect();
-    for it in ends.src().list(from)? {
-        let key = it.name.to_lowercase();
-        let (dst_name, child_merge) = match existing.get(&key) {
-            None => {
-                let chosen = if taken.contains(&key) { free_name(&it.name, it.is_dir, &taken) } else { it.name.clone() };
-                taken.insert(chosen.to_lowercase());
-                (chosen, false)
-            }
-            Some(ex) if it.is_dir && ex.is_dir => (ex.name.clone(), true),
-            Some(ex) => match resolver {
-                Some(res) => {
-                    let renamed = free_name(&it.name, it.is_dir, &taken);
-                    let src_ref = (!it.is_dir).then(|| crate::compare::CompareRef::Server {
-                        server: Box::new(src_server.clone()),
-                        path: child(from, &it.name),
-                    });
-                    let dst_ref = (!ex.is_dir).then(|| crate::compare::CompareRef::Server {
-                        server: Box::new(dst_server.clone()),
-                        path: child(to, &ex.name),
-                    });
-                    match res.resolve_with_refs(FileInfo::remote(&it, src_place.to_string()), FileInfo::remote(ex, dst_place.to_string()), src_ref, dst_ref, renamed, || p.cancelled()) {
-                        Decision::Cancel => return Err(CANCELLED.into()),
-                        Decision::Skip => {
-                            *kept = true;
-                            p.unsize(it.size.unwrap_or(0));
-                            continue;
-                        }
-                        Decision::Replace if !it.is_dir && !ex.is_dir => (ex.name.clone(), false),
-                        Decision::KeepBoth | Decision::Replace => {
-                            let free = free_name(&it.name, it.is_dir, &taken);
-                            taken.insert(free.to_lowercase());
-                            (free, false)
+    let mut child_wrote = false;
+    let listed = ends.src().list(from);
+    let filled = listed.and_then(|items| {
+        for it in items {
+            let key = it.name.to_lowercase();
+            let (dst_name, child_merge) = match existing.get(&key) {
+                None => {
+                    let chosen = if taken.contains(&key) { free_name(&it.name, it.is_dir, &taken) } else { it.name.clone() };
+                    taken.insert(chosen.to_lowercase());
+                    (chosen, false)
+                }
+                Some(ex) if it.is_dir && ex.is_dir => (ex.name.clone(), true),
+                Some(ex) => match resolver {
+                    Some(res) => {
+                        let renamed = free_name(&it.name, it.is_dir, &taken);
+                        let src_ref = (!it.is_dir).then(|| crate::compare::CompareRef::Server {
+                            server: Box::new(src_server.clone()),
+                            path: child(from, &it.name),
+                        });
+                        let dst_ref = (!ex.is_dir).then(|| crate::compare::CompareRef::Server {
+                            server: Box::new(dst_server.clone()),
+                            path: child(to, &ex.name),
+                        });
+                        match res.resolve_with_refs(FileInfo::remote(&it, src_place.to_string()), FileInfo::remote(ex, dst_place.to_string()), src_ref, dst_ref, renamed, || p.cancelled()) {
+                            Decision::Cancel => return Err(CANCELLED.into()),
+                            Decision::Skip => {
+                                *kept = true;
+                                p.unsize(it.size.unwrap_or(0));
+                                continue;
+                            }
+                            Decision::Replace if !it.is_dir && !ex.is_dir => (ex.name.clone(), false),
+                            Decision::KeepBoth | Decision::Replace => {
+                                let free = free_name(&it.name, it.is_dir, &taken);
+                                taken.insert(free.to_lowercase());
+                                (free, false)
+                            }
                         }
                     }
-                }
-                None => {
-                    let free = free_name(&it.name, it.is_dir, &taken);
-                    taken.insert(free.to_lowercase());
-                    (free, false)
-                }
-            },
-        };
-        let next_src = if it.is_dir { child_place(src_place, &it.name) } else { src_place.to_string() };
-        let next_dst = if it.is_dir { child_place(dst_place, &dst_name) } else { dst_place.to_string() };
-        let target = child(to, &dst_name);
-        let done = copy_tree(
-            ends,
-            src_server,
-            dst_server,
-            &child(from, &it.name),
-            &target,
-            it.is_dir,
-            it.size.unwrap_or(0),
-            child_merge,
-            &next_src,
-            &next_dst,
-            resolver,
-            kept,
-            p,
-            depth + 1,
-        );
-        if done.is_err() && !it.is_dir && !existing.contains_key(&dst_name.to_lowercase()) {
-            let _ = ends.dst().remove_file(&target);
+                    None => {
+                        let free = free_name(&it.name, it.is_dir, &taken);
+                        taken.insert(free.to_lowercase());
+                        (free, false)
+                    }
+                },
+            };
+            let next_src = if it.is_dir { child_place(src_place, &it.name) } else { src_place.to_string() };
+            let next_dst = if it.is_dir { child_place(dst_place, &dst_name) } else { dst_place.to_string() };
+            let target = child(to, &dst_name);
+            let done = copy_tree(
+                ends,
+                src_server,
+                dst_server,
+                &child(from, &it.name),
+                &target,
+                it.is_dir,
+                it.size.unwrap_or(0),
+                child_merge,
+                &next_src,
+                &next_dst,
+                resolver,
+                kept,
+                &mut child_wrote,
+                p,
+                depth + 1,
+            );
+            if done.is_err() && !it.is_dir && !existing.contains_key(&dst_name.to_lowercase()) {
+                let _ = ends.dst().remove_file(&target);
+            }
+            done?;
         }
-        done?;
+        Ok(())
+    });
+    if child_wrote {
+        *wrote = true;
     }
-    Ok(())
+    if filled.is_err() && !merge && !child_wrote && ends.dst().list(to).is_ok_and(|items| items.is_empty()) {
+        let _ = ends.dst().remove_dir(to);
+    }
+    filled
 }
 
 /// Whether folder `path` of server `a`, copied into folder `dir` of server `b`, would go into
@@ -368,11 +383,12 @@ pub fn between_servers(s: &mut State, from: &Location, items: Vec<Entry>, to: &L
                 let child_src = if e.is_dir { child_place(&src_place, &e.name) } else { src_place.clone() };
                 let child_dst = if e.is_dir { child_place(&dst_place, to.rsplit('/').next().unwrap_or(&e.name)) } else { dst_place.clone() };
                 let mut kept = false;
+                let mut wrote = false;
                 if one {
                     let mut lease = pool.take(&a, secret_a)?;
-                    let done = copy_tree(&mut Ends::One(&mut *lease), &a, &b, at, &to, e.is_dir, size, merge, &child_src, &child_dst, resolver.as_ref(), &mut kept, p, 0);
-                    if done.is_err() && !merge && !replace {
-                        let _ = lease.remove(&to, e.is_dir);
+                    let done = copy_tree(&mut Ends::One(&mut *lease), &a, &b, at, &to, e.is_dir, size, merge, &child_src, &child_dst, resolver.as_ref(), &mut kept, &mut wrote, p, 0);
+                    if done.is_err() && !e.is_dir && !merge && !replace {
+                        let _ = lease.remove(&to, false);
                     }
                     lease.done();
                     done
@@ -385,13 +401,13 @@ pub fn between_servers(s: &mut State, from: &Location, items: Vec<Entry>, to: &L
                                 p.add_bytes(p.total.load(std::sync::atomic::Ordering::Relaxed));
                                 Ok(())
                             }
-                            Ok(false) => copy_tree(&mut Ends::Two(&mut *la, &mut *lb), &a, &b, at, &to, e.is_dir, size, merge, &child_src, &child_dst, resolver.as_ref(), &mut kept, p, 0),
+                            Ok(false) => copy_tree(&mut Ends::Two(&mut *la, &mut *lb), &a, &b, at, &to, e.is_dir, size, merge, &child_src, &child_dst, resolver.as_ref(), &mut kept, &mut wrote, p, 0),
                             Err(e) => Err(e),
                         },
-                        false => copy_tree(&mut Ends::Two(&mut *la, &mut *lb), &a, &b, at, &to, e.is_dir, size, merge, &child_src, &child_dst, resolver.as_ref(), &mut kept, p, 0),
+                        false => copy_tree(&mut Ends::Two(&mut *la, &mut *lb), &a, &b, at, &to, e.is_dir, size, merge, &child_src, &child_dst, resolver.as_ref(), &mut kept, &mut wrote, p, 0),
                     };
-                    if done.is_err() && !merge && !replace {
-                        let _ = lb.remove(&to, e.is_dir);
+                    if done.is_err() && !e.is_dir && !merge && !replace {
+                        let _ = lb.remove(&to, false);
                     }
                     // Recortar: the original goes once all of it arrived without skipped items.
                     let done = done.and_then(|_| if cut && !kept { la.remove(at, e.is_dir) } else { Ok(()) });
@@ -571,9 +587,10 @@ pub fn server_to_drive(s: &mut State, from: &Location, items: Vec<Entry>, to: &L
                     }
                 };
                 let mut kept = false;
+                let mut wrote = false;
                 let next_src = if e.is_dir { child_place(&src_place, &e.name) } else { src_place.clone() };
                 let next_dst = if e.is_dir { child_place(&dst_place, &name) } else { dst_place.clone() };
-                up(c, d, &server, &dst_email, &paths[i], e.is_dir, &parent, &name, into.as_deref(), replace.as_deref(), shared.as_deref(), &next_src, &next_dst, &resolver, &mut kept, p, 0)?;
+                up(c, d, &server, &dst_email, &paths[i], e.is_dir, &parent, &name, into.as_deref(), replace.as_deref(), shared.as_deref(), &next_src, &next_dst, &resolver, &mut kept, &mut wrote, p, 0)?;
                 if cut && !kept { c.remove(&paths[i], e.is_dir) } else { Ok(()) }
             })
         })
@@ -600,6 +617,7 @@ fn up(
     dst_place: &str,
     resolver: &Resolver,
     kept: &mut bool,
+    wrote: &mut bool,
     p: &Progress,
     depth: usize,
 ) -> Result<(), String> {
@@ -622,6 +640,7 @@ fn up(
                 existing.entry(f.name.clone()).or_insert(f);
             }
         }
+        let mut child_wrote = false;
         let filled = c.list(path).and_then(|items| {
             items.iter().try_for_each(|it| {
                 let at = child(path, &it.name);
@@ -665,11 +684,15 @@ fn up(
                 };
                 let next_src = if it.is_dir { child_place(src_place, &it.name) } else { src_place.to_string() };
                 let next_dst = if it.is_dir { child_place(dst_place, &child_name) } else { dst_place.to_string() };
-                up(c, d, server, email, &at, it.is_dir, &folder_id, &child_name, child_into.as_deref(), child_replace.as_deref(), shared, &next_src, &next_dst, resolver, kept, p, depth + 1)
+                up(c, d, server, email, &at, it.is_dir, &folder_id, &child_name, child_into.as_deref(), child_replace.as_deref(), shared, &next_src, &next_dst, resolver, kept, &mut child_wrote, p, depth + 1)
             })
         });
-        // A copy that stopped leaves no half-filled newly created folder in Drive: it goes to the trash.
-        if filled.is_err() && created && depth == 0 {
+        if child_wrote {
+            *wrote = true;
+        }
+        // Keep a newly created folder once any file arrived inside it (including from another
+        // client); only remove it after confirming it is empty.
+        if filled.is_err() && created && !child_wrote && drive_list(d, &folder_id, shared).is_ok_and(|kids| kids.is_empty()) {
             let _ = d.trash(&folder_id);
         }
         return filled;
@@ -693,7 +716,9 @@ fn up(
         None => d.upload(&tmp.0, parent, name, &mut sent),
     };
     uploaded
-        .map(|_| ())
+        .map(|_| {
+            *wrote = true;
+        })
         .map_err(|e| if p.cancelled() { CANCELLED.into() } else { e })
 }
 
@@ -795,11 +820,12 @@ fn drive_to_server_account(s: &mut State, email: &str, from: &Location, items: V
                 let next_dst = if is_dir { child_place(&dst_place, &name) } else { dst_place.clone() };
                 // A shortcut's target, or an item found in a search, may sit in another shared drive.
                 let item_shared = f.drive_id.as_deref().or(shared.as_deref());
-                let left_out = match down(c, d, &src_email, &server, f, &target, merge, item_shared, &next_src, &next_dst, &resolver, p, 0) {
+                let mut wrote = false;
+                let left_out = match down(c, d, &src_email, &server, f, &target, merge, item_shared, &next_src, &next_dst, &resolver, &mut wrote, p, 0) {
                     Ok(n) => n,
                     Err(e) => {
-                        if !merge && !replace {
-                            let _ = c.remove(&target, is_dir);
+                        if !is_dir && !merge && !replace {
+                            let _ = c.remove(&target, false);
                         }
                         return Err(e);
                     }
@@ -837,6 +863,7 @@ fn down(
     src_place: &str,
     dst_place: &str,
     resolver: &Resolver,
+    wrote: &mut bool,
     p: &Progress,
     depth: usize,
 ) -> Result<usize, String> {
@@ -856,52 +883,67 @@ fn down(
         let folder = f.target.clone().unwrap_or_else(|| f.id.clone());
         let mut taken: HashSet<String> = existing.keys().cloned().collect();
         let mut left_out = 0;
-        for kid in drive_list(d, &folder, shared)? {
-            if !fetchable(&kid) {
-                left_out += 1;
-                continue;
-            }
-            let local_name = shown(&openexplorer_gdrive::download::local_name(&kid));
-            let (name, child_merge) = match existing.get(&local_name.to_lowercase()) {
-                None => {
-                    let chosen = if taken.contains(&local_name.to_lowercase()) { free_name(&local_name, kid.is_dir, &taken) } else { local_name };
-                    taken.insert(chosen.to_lowercase());
-                    (chosen, false)
+        let mut child_wrote = false;
+        let filled = drive_list(d, &folder, shared).and_then(|kids| {
+            for kid in kids {
+                if !fetchable(&kid) {
+                    left_out += 1;
+                    continue;
                 }
-                Some(ex) if kid.is_dir && ex.is_dir => (ex.name.clone(), true),
-                Some(ex) => {
-                    let renamed = free_name(&local_name, kid.is_dir, &taken);
-                    let src_ref = (!kid.is_dir).then(|| crate::compare::CompareRef::Drive {
-                        email: email.to_string(),
-                        file: kid.clone(),
-                    });
-                    let dst_ref = (!ex.is_dir).then(|| crate::compare::CompareRef::Server {
-                        server: Box::new(server.clone()),
-                        path: child(target, &ex.name),
-                    });
-                    match resolver.resolve_with_refs(FileInfo::drive(&kid, src_place.to_string()), FileInfo::remote(ex, dst_place.to_string()), src_ref, dst_ref, renamed, || p.cancelled()) {
-                        Decision::Cancel => return Err(CANCELLED.into()),
-                        Decision::Skip => {
-                            left_out += 1;
-                            if !kid.is_dir {
-                                p.unsize(2 * kid.size.unwrap_or(0));
+                let local_name = shown(&openexplorer_gdrive::download::local_name(&kid));
+                let (name, child_merge) = match existing.get(&local_name.to_lowercase()) {
+                    None => {
+                        let chosen = if taken.contains(&local_name.to_lowercase()) { free_name(&local_name, kid.is_dir, &taken) } else { local_name };
+                        taken.insert(chosen.to_lowercase());
+                        (chosen, false)
+                    }
+                    Some(ex) if kid.is_dir && ex.is_dir => (ex.name.clone(), true),
+                    Some(ex) => {
+                        let renamed = free_name(&local_name, kid.is_dir, &taken);
+                        let src_ref = (!kid.is_dir).then(|| crate::compare::CompareRef::Drive {
+                            email: email.to_string(),
+                            file: kid.clone(),
+                        });
+                        let dst_ref = (!ex.is_dir).then(|| crate::compare::CompareRef::Server {
+                            server: Box::new(server.clone()),
+                            path: child(target, &ex.name),
+                        });
+                        match resolver.resolve_with_refs(FileInfo::drive(&kid, src_place.to_string()), FileInfo::remote(ex, dst_place.to_string()), src_ref, dst_ref, renamed, || p.cancelled()) {
+                            Decision::Cancel => return Err(CANCELLED.into()),
+                            Decision::Skip => {
+                                left_out += 1;
+                                if !kid.is_dir {
+                                    p.unsize(2 * kid.size.unwrap_or(0));
+                                }
+                                continue;
                             }
-                            continue;
-                        }
-                        Decision::Replace if !kid.is_dir && !ex.is_dir => (ex.name.clone(), false),
-                        Decision::KeepBoth | Decision::Replace => {
-                            let free = free_name(&local_name, kid.is_dir, &taken);
-                            taken.insert(free.to_lowercase());
-                            (free, false)
+                            Decision::Replace if !kid.is_dir && !ex.is_dir => (ex.name.clone(), false),
+                            Decision::KeepBoth | Decision::Replace => {
+                                let free = free_name(&local_name, kid.is_dir, &taken);
+                                taken.insert(free.to_lowercase());
+                                (free, false)
+                            }
                         }
                     }
+                };
+                let next_src = if kid.is_dir { child_place(src_place, &kid.name) } else { src_place.to_string() };
+                let next_dst = if kid.is_dir { child_place(dst_place, &name) } else { dst_place.to_string() };
+                let child_target = child(target, &name);
+                let done = down(c, d, email, server, &kid, &child_target, child_merge, shared, &next_src, &next_dst, resolver, &mut child_wrote, p, depth + 1);
+                if done.is_err() && !kid.is_dir && !existing.contains_key(&name.to_lowercase()) {
+                    let _ = c.remove_file(&child_target);
                 }
-            };
-            let next_src = if kid.is_dir { child_place(src_place, &kid.name) } else { src_place.to_string() };
-            let next_dst = if kid.is_dir { child_place(dst_place, &name) } else { dst_place.to_string() };
-            left_out += down(c, d, email, server, &kid, &child(target, &name), child_merge, shared, &next_src, &next_dst, resolver, p, depth + 1)?;
+                left_out += done?;
+            }
+            Ok(left_out)
+        });
+        if child_wrote {
+            *wrote = true;
         }
-        return Ok(left_out);
+        if filled.is_err() && !merge && !child_wrote && c.list(target).is_ok_and(|items| items.is_empty()) {
+            let _ = c.remove_dir(target);
+        }
+        return filled;
     }
     let tmp = Temp::new()?;
     let mut last = 0;
@@ -917,7 +959,10 @@ fn down(
         p.reached(&mut last, n);
         !p.cancelled()
     })
-    .map(|_| 0)
+    .map(|_| {
+        *wrote = true;
+        0
+    })
     .map_err(|e| if p.cancelled() { CANCELLED.into() } else { e })
 }
 
@@ -1026,7 +1071,8 @@ pub fn drive_to_drive(s: &mut State, src: &str, from: &Location, items: Vec<Entr
                 shared_b: shared_to.as_deref(),
             };
             let mut left_out = 0;
-            across(&ends, f, &parent, &name, into.as_deref(), replace.as_deref(), &next_src, &next_dst, &resolver, &mut left_out, p, false, 0)?;
+            let mut wrote = false;
+            across(&ends, f, &parent, &name, into.as_deref(), replace.as_deref(), &next_src, &next_dst, &resolver, &mut left_out, &mut wrote, p, 0)?;
             if cut && left_out == 0 { a.trash(&f.id).map(|_| ()) } else { Ok(()) }
         })
     };
@@ -1048,8 +1094,8 @@ struct Accounts<'a> {
 /// A Drive file or folder of account `a` (a shortcut to a folder as the folder) and all it
 /// holds into folder `parent` of account `b` as `name`, or merging into folder `into`, or as a
 /// new version of file `replace`. Counts in `left_out` what didn't arrive as it is: Google's own
-/// formats (exported, or with nothing to export to) and what was skipped. `in_new` says a folder
-/// around it was made by this copy, and goes with it if the copy stops.
+/// formats (exported, or with nothing to export to) and what was skipped. Sets `wrote` once any
+/// file arrives, so a newly created folder is removed only if it stayed empty.
 #[allow(clippy::too_many_arguments)]
 fn across(
     ends: &Accounts,
@@ -1062,8 +1108,8 @@ fn across(
     dst_place: &str,
     resolver: &Resolver,
     left_out: &mut usize,
+    wrote: &mut bool,
     p: &Progress,
-    in_new: bool,
     depth: usize,
 ) -> Result<(), String> {
     if p.cancelled() {
@@ -1090,6 +1136,7 @@ fn across(
         // it holds, are listed across every drive the account reaches.
         let ends = &Accounts { shared_a: if f.target.is_some() { None } else { ends.shared_a }, ..*ends };
         let source = f.target.clone().unwrap_or_else(|| f.id.clone());
+        let mut child_wrote = false;
         let filled = drive_list(a, &source, ends.shared_a).and_then(|kids| {
             kids.iter().try_for_each(|kid| {
                 if !fetchable(kid) {
@@ -1136,12 +1183,15 @@ fn across(
                 };
                 let next_src = if kid.is_dir { child_place(src_place, &kid.name) } else { src_place.to_string() };
                 let next_dst = if kid.is_dir { child_place(dst_place, &child_name) } else { dst_place.to_string() };
-                across(ends, kid, &folder_id, &child_name, child_into.as_deref(), child_replace.as_deref(), &next_src, &next_dst, resolver, left_out, p, in_new || created, depth + 1)
+                across(ends, kid, &folder_id, &child_name, child_into.as_deref(), child_replace.as_deref(), &next_src, &next_dst, resolver, left_out, &mut child_wrote, p, depth + 1)
             })
         });
-        // A copy that stopped leaves no half-filled folder it made, even one inside a folder
-        // that was there already: the outermost goes to the trash with what it holds.
-        if filled.is_err() && created && !in_new {
+        if child_wrote {
+            *wrote = true;
+        }
+        // Keep a newly created folder once any file arrived inside it (including from another
+        // client); only remove it after confirming it is empty.
+        if filled.is_err() && created && !child_wrote && drive_list(b, &folder_id, ends.shared_b).is_ok_and(|kids| kids.is_empty()) {
             let _ = b.trash(&folder_id);
         }
         return filled;
@@ -1166,7 +1216,11 @@ fn across(
         Some(id) => b.upload_version(id, &tmp.0, &mut sent),
         None => b.upload(&tmp.0, parent, name, &mut sent),
     };
-    uploaded.map(|_| ()).map_err(|e| if p.cancelled() { CANCELLED.into() } else { e })
+    uploaded
+        .map(|_| {
+            *wrote = true;
+        })
+        .map_err(|e| if p.cancelled() { CANCELLED.into() } else { e })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1299,11 +1353,19 @@ mod tests {
         assert!(!into_itself(&other, &cofre, "/srv/Docs", "/"));
     }
 
-    /// A connection whose folders hold `files`, whose downloads break, and which notes what it's
-    /// told to remove.
+    /// A connection whose folders hold `files`, whose downloads break on `fail_on` (or on every
+    /// file when `None`), and which notes what it's told to remove.
     struct Broken {
         files: Vec<&'static str>,
-        removed: Vec<String>,
+        fail_on: Option<&'static str>,
+        removed_files: Vec<String>,
+        removed_dirs: Vec<String>,
+    }
+
+    impl Broken {
+        fn new(files: Vec<&'static str>, fail_on: Option<&'static str>) -> Self {
+            Self { files, fail_on, removed_files: Vec::new(), removed_dirs: Vec::new() }
+        }
     }
 
     impl Conn for Broken {
@@ -1320,14 +1382,19 @@ mod tests {
             Ok(())
         }
         fn remove_file(&mut self, path: &str) -> Result<(), String> {
-            self.removed.push(path.into());
+            self.removed_files.push(path.into());
             Ok(())
         }
-        fn remove_dir(&mut self, _: &str) -> Result<(), String> {
+        fn remove_dir(&mut self, path: &str) -> Result<(), String> {
+            self.removed_dirs.push(path.into());
             Ok(())
         }
-        fn download(&mut self, _: &str, _: &mut dyn io::Write, _: openexplorer_remote::Progress) -> Result<(), String> {
-            Err("connection lost".into())
+        fn download(&mut self, path: &str, out: &mut dyn io::Write, _: openexplorer_remote::Progress) -> Result<(), String> {
+            if self.fail_on.is_none_or(|s| path.ends_with(s)) {
+                Err("connection lost".into())
+            } else {
+                out.write_all(b"data").map_err(|e| e.to_string())
+            }
         }
         fn upload(&mut self, _: &str, src: &mut dyn Read, _: u64, _: openexplorer_remote::Progress) -> Result<(), String> {
             io::copy(src, &mut io::sink()).map(|_| ()).map_err(|e| e.to_string())
@@ -1347,12 +1414,13 @@ mod tests {
     /// at the destination.
     fn removed_by_a_failed_copy(to: &str, is_dir: bool, there: &[&'static str]) -> Vec<String> {
         let sv = Server::mega("ana");
-        let (mut src, mut dst) = (Broken { files: vec!["a.txt"], removed: Vec::new() }, Broken { files: there.to_vec(), removed: Vec::new() });
+        let (mut src, mut dst) = (Broken::new(vec!["a.txt"], None), Broken::new(there.to_vec(), None));
         let replace = Resolver::fixed(crate::conflict::Choice::Replace);
-        let done = copy_tree(&mut Ends::Two(&mut src, &mut dst), &sv, &sv, "/from", to, is_dir, 4, is_dir, "", "", Some(&replace), &mut false, &Progress::new(None), 0);
+        let done = copy_tree(&mut Ends::Two(&mut src, &mut dst), &sv, &sv, "/from", to, is_dir, 4, is_dir, "", "", Some(&replace), &mut false, &mut false, &Progress::new(None), 0);
         assert_eq!(done, Err("connection lost".into()));
-        assert!(src.removed.is_empty());
-        dst.removed
+        assert!(src.removed_files.is_empty());
+        assert!(src.removed_dirs.is_empty());
+        dst.removed_files
     }
 
     /// A copy that fails takes away the new file it left, never the one it was replacing, which
@@ -1363,5 +1431,142 @@ mod tests {
         assert_eq!(removed_by_a_failed_copy("/to/a.txt", false, &["a.txt"]), none);
         assert_eq!(removed_by_a_failed_copy("/to", true, &["A.txt"]), none);
         assert_eq!(removed_by_a_failed_copy("/to", true, &["b.txt"]), ["/to/a.txt"]);
+    }
+
+    #[test]
+    fn a_failed_folder_copy_keeps_completed_files_and_only_removes_the_failed_one() {
+        let sv = Server::mega("ana");
+        let (mut src, mut dst) = (Broken::new(vec!["a.txt", "b.txt"], Some("b.txt")), Broken::new(vec![], Some("b.txt")));
+        let mut wrote = false;
+        let done = copy_tree(&mut Ends::Two(&mut src, &mut dst), &sv, &sv, "/from", "/to", true, 0, false, "", "", None, &mut false, &mut wrote, &Progress::new(None), 0);
+        assert_eq!(done, Err("connection lost".into()));
+        assert!(wrote, "first file finished before the failure");
+        assert_eq!(dst.removed_files, ["/to/b.txt"]);
+        assert!(dst.removed_dirs.is_empty(), "folder with completed files must stay");
+    }
+
+    #[test]
+    fn a_failed_folder_copy_removes_the_folder_when_nothing_finished() {
+        let sv = Server::mega("ana");
+        let (mut src, mut dst) = (Broken::new(vec!["a.txt", "b.txt"], Some("a.txt")), Broken::new(vec![], Some("a.txt")));
+        let mut wrote = false;
+        let done = copy_tree(&mut Ends::Two(&mut src, &mut dst), &sv, &sv, "/from", "/to", true, 0, false, "", "", None, &mut false, &mut wrote, &Progress::new(None), 0);
+        assert_eq!(done, Err("connection lost".into()));
+        assert!(!wrote);
+        assert_eq!(dst.removed_files, ["/to/a.txt"]);
+        assert_eq!(dst.removed_dirs, ["/to"]);
+    }
+
+    #[test]
+    fn a_failed_folder_copy_keeps_folder_if_another_client_added_a_file() {
+        let sv = Server::mega("ana");
+        let (mut src, mut dst) = (Broken::new(vec!["a.txt"], Some("a.txt")), Broken::new(vec!["other.txt"], Some("a.txt")));
+        let mut wrote = false;
+        let done = copy_tree(&mut Ends::Two(&mut src, &mut dst), &sv, &sv, "/from", "/to", true, 0, false, "", "", None, &mut false, &mut wrote, &Progress::new(None), 0);
+        assert_eq!(done, Err("connection lost".into()));
+        assert!(!wrote);
+        assert_eq!(dst.removed_files, ["/to/a.txt"]);
+        assert!(dst.removed_dirs.is_empty(), "non-empty destination folder must not be removed");
+    }
+
+    /// Runs `up` against a fake Drive HTTP server and reports whether the created folder was trashed.
+    fn fake_drive_up_trashed(fail_on: &'static str, list_files_json: &'static str) -> (Vec<String>, Vec<String>) {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let trashed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let trashed_srv = Arc::clone(&trashed);
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_srv = Arc::clone(&seen);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::Relaxed) {
+                let mut sock = match listener.accept() {
+                    Ok((sock, _)) => sock,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = sock.set_nonblocking(false);
+                let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut r = BufReader::new(sock.try_clone().unwrap());
+                let mut req_line = String::new();
+                if r.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut content_len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                let _ = r.read_exact(&mut body);
+                let body_str = String::from_utf8_lossy(&body);
+                seen_srv.lock().unwrap().push(format!("{} {}", req_line.trim(), body_str.trim()));
+                let is_trash = req_line.starts_with("PATCH /files/")
+                    && serde_json::from_str::<serde_json::Value>(&body_str)
+                        .ok()
+                        .and_then(|v| v.get("trashed")?.as_bool())
+                        == Some(true);
+                if is_trash {
+                    let id = req_line
+                        .strip_prefix("PATCH /files/")
+                        .and_then(|s| s.split(['?', ' ']).next())
+                        .unwrap_or("")
+                        .to_string();
+                    trashed_srv.lock().unwrap().push(id);
+                    let resp_body = r#"{"id":"folder-1","name":"Series","mimeType":"application/vnd.google-apps.folder","trashed":true}"#;
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}", resp_body.len());
+                    let _ = sock.write_all(resp.as_bytes());
+                    continue;
+                }
+                let resp_body = if req_line.starts_with("GET /files") {
+                    list_files_json
+                } else if req_line.starts_with("POST /files?") && body_str.contains("application/vnd.google-apps.folder") {
+                    r#"{"id":"folder-1","name":"Series","mimeType":"application/vnd.google-apps.folder"}"#
+                } else {
+                    r#"{"id":"file-1","name":"a.txt","mimeType":"text/plain","size":"4"}"#
+                };
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}", resp_body.len());
+                let _ = sock.write_all(resp.as_bytes());
+            }
+        });
+        let drive = Drive::for_test_server(base);
+        let sv = Server::mega("ana");
+        let mut src = Broken::new(vec!["a.txt", "b.txt"], Some(fail_on));
+        let replace = Resolver::fixed(crate::conflict::Choice::Replace);
+        let mut wrote = false;
+        let done = up(&mut src, &drive, &sv, "ana", "/from", true, "root", "Series", None, None, None, "", "", &replace, &mut false, &mut wrote, &Progress::new(None), 0);
+        assert_eq!(done, Err("connection lost".into()));
+        drop(drive);
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        (trashed.lock().unwrap().clone(), seen.lock().unwrap().clone())
+    }
+
+    #[test]
+    fn server_to_drive_keeps_folder_with_completed_file_and_trashes_empty_one() {
+        let (trashed_with_file, seen_with_file) = fake_drive_up_trashed("b.txt", r#"{"files":[]}"#);
+        assert!(seen_with_file.iter().any(|s| s.contains("a.txt")), "expected a.txt upload; seen={seen_with_file:?}");
+        assert!(trashed_with_file.is_empty(), "folder with uploaded a.txt must not be trashed; trashed={trashed_with_file:?}");
+        let (trashed_empty, seen_empty) = fake_drive_up_trashed("a.txt", r#"{"files":[]}"#);
+        assert_eq!(trashed_empty, ["folder-1"], "empty newly created folder must be trashed; seen={seen_empty:?}");
+        let (trashed_concurrent, seen_concurrent) = fake_drive_up_trashed("a.txt", r#"{"files":[{"id":"other","name":"other.txt","mimeType":"text/plain"}]}"#);
+        assert!(trashed_concurrent.is_empty(), "folder with concurrent file must not be trashed; seen={seen_concurrent:?}");
     }
 }

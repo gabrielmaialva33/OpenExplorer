@@ -809,13 +809,15 @@ pub fn upload(s: &mut State, sources: Vec<PathBuf>, to: &Location, remove: bool,
                 }
                 Action::Send { target, is_dir, merge, replace, .. } => {
                     let mut kept = false;
+                    let mut wrote = false;
                     let place = if is_dir { child_place(&dst_place, &sources[*i].file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()) } else { dst_place.clone() };
-                    let r = send(c, &dst_server, &sources[*i], &target, merge, &place, &resolver, &mut kept, p);
+                    let r = send(c, &dst_server, &sources[*i], &target, merge, &place, &resolver, &mut kept, &mut wrote, p);
                     if let Err(e) = r {
                         // What a cancelled send left is removed, unless it was there before: a
-                        // folder merged into, or a file this one replaces.
-                        if e == CANCELLED && !merge && !replace {
-                            let _ = c.remove(&target, is_dir);
+                        // folder merged into, or a file this one replaces. Completed files inside
+                        // a new folder are kept; `send` removes the folder only if empty.
+                        if e == CANCELLED && !is_dir && !merge && !replace {
+                            let _ = c.remove(&target, false);
                         }
                         return Err(e);
                     }
@@ -906,8 +908,10 @@ pub(crate) fn free_name_avoiding(
 }
 
 /// A file or a folder and all it holds, from the computer to `target` on the server.
+/// Sets `wrote` once any file finishes uploading, so a newly created folder cancelled mid-way
+/// keeps completed files and is removed only if it ended up empty.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn send(c: &mut dyn Conn, server: &Server, src: &Path, target: &str, merge: bool, dst_place: &str, resolver: &Resolver, kept: &mut bool, p: &Progress) -> Result<(), String> {
+pub(super) fn send(c: &mut dyn Conn, server: &Server, src: &Path, target: &str, merge: bool, dst_place: &str, resolver: &Resolver, kept: &mut bool, wrote: &mut bool, p: &Progress) -> Result<(), String> {
     if p.cancelled() {
         return Err(CANCELLED.into());
     }
@@ -919,82 +923,112 @@ pub(super) fn send(c: &mut dyn Conn, server: &Server, src: &Path, target: &str, 
             HashMap::new()
         };
         let mut taken: HashSet<String> = existing.keys().cloned().collect();
-        let items = std::fs::read_dir(src).map_err(|e| tr!("servers.couldnt_read_src_error", src = src.display(), error = e))?;
-        // Where the server takes files in batches, the folder's small files go together.
-        let (most, largest) = c.batches();
-        let mut small = Vec::new();
-        for item in items {
-            let item = item.map_err(|e| tr!("servers.couldnt_read_src_error", src = src.display(), error = e))?;
-            let from = item.path();
-            let raw_name = item.file_name().to_string_lossy().into_owned();
-            let is_dir = from.is_dir();
-            let key = raw_name.to_lowercase();
-            let (child_name, child_merge) = match existing.get(&key) {
-                None => {
-                    let chosen = if taken.contains(&key) { free_name(&raw_name, is_dir, &taken) } else { raw_name.clone() };
-                    taken.insert(chosen.to_lowercase());
-                    (chosen, false)
-                }
-                Some(ex) if is_dir && ex.is_dir => (ex.name.clone(), true),
-                Some(ex) => {
-                    let renamed = free_name(&raw_name, is_dir, &taken);
-                    let src_info = FileInfo::local(&from).unwrap_or_else(|| FileInfo {
-                        name: raw_name.clone(),
-                        place: src.display().to_string(),
-                        is_dir,
-                        size: None,
-                        modified: None,
-                        kind: conflict::kind_of(&raw_name, is_dir, None),
-                    });
-                    let src_ref = (!is_dir).then(|| crate::compare::CompareRef::Local(from.clone()));
-                    let dst_ref = (!ex.is_dir).then(|| crate::compare::CompareRef::Server {
-                        server: Box::new(server.clone()),
-                        path: child(target, &ex.name),
-                    });
-                    match resolver.resolve_with_refs(src_info, FileInfo::remote(ex, dst_place.to_string()), src_ref, dst_ref, renamed, || p.cancelled()) {
-                        Decision::Cancel => return Err(CANCELLED.into()),
-                        Decision::Skip => {
-                            *kept = true;
-                            p.unsize(ops::measure(&from, &|| p.cancelled()));
-                            continue;
+        let mut child_wrote = false;
+        let filled = (|| -> Result<(), String> {
+            let items = std::fs::read_dir(src).map_err(|e| tr!("servers.couldnt_read_src_error", src = src.display(), error = e))?;
+            // Where the server takes files in batches, the folder's small files go together.
+            let (most, largest) = c.batches();
+            let mut small = Vec::new();
+            for item in items {
+                let item = item.map_err(|e| tr!("servers.couldnt_read_src_error", src = src.display(), error = e))?;
+                let from = item.path();
+                let raw_name = item.file_name().to_string_lossy().into_owned();
+                let is_dir = from.is_dir();
+                let key = raw_name.to_lowercase();
+                let (child_name, child_merge) = match existing.get(&key) {
+                    None => {
+                        let chosen = if taken.contains(&key) { free_name(&raw_name, is_dir, &taken) } else { raw_name.clone() };
+                        taken.insert(chosen.to_lowercase());
+                        (chosen, false)
+                    }
+                    Some(ex) if is_dir && ex.is_dir => (ex.name.clone(), true),
+                    Some(ex) => {
+                        let renamed = free_name(&raw_name, is_dir, &taken);
+                        let src_info = FileInfo::local(&from).unwrap_or_else(|| FileInfo {
+                            name: raw_name.clone(),
+                            place: src.display().to_string(),
+                            is_dir,
+                            size: None,
+                            modified: None,
+                            kind: conflict::kind_of(&raw_name, is_dir, None),
+                        });
+                        let src_ref = (!is_dir).then(|| crate::compare::CompareRef::Local(from.clone()));
+                        let dst_ref = (!ex.is_dir).then(|| crate::compare::CompareRef::Server {
+                            server: Box::new(server.clone()),
+                            path: child(target, &ex.name),
+                        });
+                        match resolver.resolve_with_refs(src_info, FileInfo::remote(ex, dst_place.to_string()), src_ref, dst_ref, renamed, || p.cancelled()) {
+                            Decision::Cancel => return Err(CANCELLED.into()),
+                            Decision::Skip => {
+                                *kept = true;
+                                p.unsize(ops::measure(&from, &|| p.cancelled()));
+                                continue;
+                            }
+                            Decision::Replace if !is_dir && !ex.is_dir => (ex.name.clone(), false),
+                            Decision::KeepBoth | Decision::Replace => {
+                                let free = free_name(&raw_name, is_dir, &taken);
+                                taken.insert(free.to_lowercase());
+                                (free, false)
+                            }
                         }
-                        Decision::Replace if !is_dir && !ex.is_dir => (ex.name.clone(), false),
-                        Decision::KeepBoth | Decision::Replace => {
-                            let free = free_name(&raw_name, is_dir, &taken);
-                            taken.insert(free.to_lowercase());
-                            (free, false)
+                    }
+                };
+                let to = child(target, &child_name);
+                match item.metadata() {
+                    Ok(m) if !is_dir && most > 1 && m.is_file() && m.len() <= largest => small.push((to, from)),
+                    _ => {
+                        let next_place = if is_dir { child_place(dst_place, &child_name) } else { dst_place.to_string() };
+                        let done = send(c, server, &from, &to, child_merge, &next_place, resolver, kept, &mut child_wrote, p);
+                        if matches!(&done, Err(e) if e == CANCELLED) && !is_dir && !existing.contains_key(&child_name.to_lowercase()) {
+                            let _ = c.remove_file(&to);
+                        }
+                        done?;
+                    }
+                }
+            }
+            for files in small.chunks(most.max(1)) {
+                if p.cancelled() {
+                    return Err(CANCELLED.into());
+                }
+                let mut last = vec![0u64; files.len()];
+                let sent = c.upload_files(files, &mut |k, n| {
+                    p.reached(&mut last[k], n);
+                    !p.cancelled()
+                });
+                let mut first_err = None;
+                for res in sent {
+                    match res.map_err(cancelled) {
+                        Ok(()) => child_wrote = true,
+                        Err(e) => {
+                            // Atomic batch providers commit nothing on cancel, so avoid firing
+                            // per-file deletes for an uncommitted batch.
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
                         }
                     }
                 }
-            };
-            let to = child(target, &child_name);
-            match item.metadata() {
-                Ok(m) if !is_dir && most > 1 && m.is_file() && m.len() <= largest => small.push((to, from)),
-                _ => {
-                    let next_place = if is_dir { child_place(dst_place, &child_name) } else { dst_place.to_string() };
-                    send(c, server, &from, &to, child_merge, &next_place, resolver, kept, p)?;
+                if let Some(e) = first_err {
+                    return Err(e);
                 }
             }
+            Ok(())
+        })();
+        if child_wrote {
+            *wrote = true;
         }
-        for files in small.chunks(most.max(1)) {
-            if p.cancelled() {
-                return Err(CANCELLED.into());
-            }
-            let mut last = vec![0u64; files.len()];
-            let sent = c.upload_files(files, &mut |k, n| {
-                p.reached(&mut last[k], n);
-                !p.cancelled()
-            });
-            if let Some(e) = sent.into_iter().find_map(Result::err) {
-                return Err(cancelled(e));
-            }
+        if matches!(&filled, Err(e) if e == CANCELLED) && !merge && !child_wrote && c.list(target).is_ok_and(|items| items.is_empty()) {
+            let _ = c.remove_dir(target);
         }
-        return Ok(());
+        return filled;
     }
     let mut last = 0;
     c.upload_file(target, src, &mut |n| {
         p.reached(&mut last, n);
         !p.cancelled()
+    })
+    .map(|_| {
+        *wrote = true;
     })
     .map_err(cancelled)
 }
