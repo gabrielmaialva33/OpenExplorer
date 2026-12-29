@@ -679,3 +679,181 @@ pub fn invert_selection(s: &mut State, p: usize) {
 pub fn refresh(s: &mut State, p: usize) {
     crate::refresh(s, p);
 }
+
+/// Whether Rune provides a native OS share sheet on the current platform.
+///
+/// Matches `rune-shell` (`e6e2dfd5`): macOS implements `NSSharingServicePicker`, while Windows
+/// and Linux return `ShareError::Unsupported`.
+pub fn native_share_supported() -> bool {
+    cfg!(target_os = "macos")
+}
+
+/// Validates that `loc` is a local location and every resolved path is non-UNC, returning those
+/// paths for the OS share sheet.
+pub fn local_share_paths(loc: &Location, selected: &[Entry]) -> Option<Vec<PathBuf>> {
+    let paths = crate::open_with::validate_local_files(loc, selected).ok()?;
+    paths.iter().all(|p| crate::network::unc(p).is_none()).then_some(paths)
+}
+
+/// Whether the context menu should offer the native OS "Share…" action for `groups`.
+pub fn can_native_share_groups(
+    groups: &[(Location, Vec<Entry>)],
+    picker: bool,
+    supported: bool,
+) -> bool {
+    supported
+        && !picker
+        && !groups.is_empty()
+        && groups.iter().all(|(l, items)| local_share_paths(l, items).is_some())
+}
+
+/// Builds a [`rune::Share`] payload from validated local file paths.
+///
+/// Leaves `title` unset because `rune-shell`'s macOS `NSSharingServicePicker` turns `title` into
+/// an extra standalone `NSString` item alongside the `NSURL` file entries.
+pub fn build_native_share(paths: &[PathBuf]) -> Option<rune::Share> {
+    if paths.is_empty() {
+        return None;
+    }
+    let mut share = rune::Share::new();
+    for path in paths {
+        share = share.file(path.clone());
+    }
+    Some(share)
+}
+
+/// Opens the native OS share sheet for the selected local files in pane `p`.
+pub fn share_local_files(s: &mut State, p: usize, anchor: rune::PopupAnchor, tx: &mut Tx) {
+    let mut paths = Vec::new();
+    for (loc, items) in selected_groups(s, p) {
+        let Some(group_paths) = local_share_paths(&loc, &items) else {
+            return;
+        };
+        paths.extend(group_paths);
+    }
+    let Some(share) = build_native_share(&paths) else { return };
+    tx.share(share, anchor, |s: &mut State, result, _| match result {
+        Ok(_) | Err(rune::ShareError::Empty | rune::ShareError::Busy) => {}
+        Err(rune::ShareError::Unsupported(_)) => {
+            crate::fail(s, t!("actions.share_unsupported").into());
+        }
+        Err(rune::ShareError::Failed(why)) => {
+            crate::fail(s, tr!("actions.share_failed", error = why));
+        }
+    });
+}
+
+#[cfg(test)]
+mod share_tests {
+    use super::*;
+
+    fn file(name: &str) -> Entry {
+        Entry {
+            id: name.into(),
+            name: name.into(),
+            is_dir: false,
+            size: Some(12),
+            modified: None,
+            target: None,
+            mime: None,
+            md5: None,
+            starred: false,
+            drive_origin: None,
+        }
+    }
+
+    fn dir(name: &str) -> Entry {
+        Entry { is_dir: true, ..file(name) }
+    }
+
+    #[test]
+    fn native_share_action_visibility_is_strictly_local_files_when_supported() {
+        let local = Location::Local(crate::test_path("Users/Ana/Docs"));
+        let found = Location::Found(Box::new(crate::model::Found {
+            text: "report".into(),
+            within: Some(crate::test_path("Users/Ana")),
+            place: "Ana".into(),
+        }));
+        let drive = Location::drive("ana@example.com", Space::MyDrive);
+        let mock = Location::Mock(vec![]);
+        let server = Location::Server {
+            server: Box::new(openexplorer_remote::Server {
+                id: "s1".into(),
+                name: "SFTP".into(),
+                protocol: openexplorer_remote::Protocol::Sftp,
+                brand: None,
+                host: "example.com".into(),
+                port: 22,
+                user: "u".into(),
+                root: "/".into(),
+                key: None,
+                host_key: None,
+                cert: None,
+                connections: 1,
+                implicit: false,
+                base_id: String::new(),
+                base_path: Vec::new(),
+                base: None,
+            }),
+            path: vec![],
+            find: None,
+        };
+
+        let one = [file("report.pdf")];
+        let two = [file("a.png"), file("b.txt")];
+        let found_item = [Entry {
+            id: crate::test_path("Users/Ana/report.pdf").to_string_lossy().into_owned(),
+            ..file("report.pdf")
+        }];
+
+        let show = |loc: &Location, items: &[Entry], picker: bool, supported: bool| {
+            can_native_share_groups(&[(loc.clone(), items.to_vec())], picker, supported)
+        };
+
+        assert!(show(&local, &one, false, true));
+        assert!(show(&local, &two, false, true));
+        assert!(show(&found, &found_item, false, true));
+
+        // Hidden when unsupported, in picker window, or with empty groups.
+        assert!(!show(&local, &one, false, false));
+        assert!(!show(&local, &one, true, true));
+        assert!(!can_native_share_groups(&[], false, true));
+
+        // Hidden for folders, mixed selections, and empty selection.
+        assert!(!show(&local, &[], false, true));
+        assert!(!show(&local, &[dir("Sub")], false, true));
+        assert!(!show(&local, &[file("a.txt"), dir("Sub")], false, true));
+
+        // Hidden for cloud, remote server, and mock locations.
+        assert!(!show(&drive, &one, false, true));
+        assert!(!show(&server, &one, false, true));
+        assert!(!show(&mock, &one, false, true));
+
+        // Hidden for UNC network shares in both Local and Found results.
+        #[cfg(windows)]
+        {
+            let unc = Location::Local(PathBuf::from(r"\\server\share"));
+            assert!(!show(&unc, &one, false, true));
+            let found_unc = [Entry {
+                id: r"\\server\share\report.pdf".into(),
+                ..file("report.pdf")
+            }];
+            assert!(!show(&found, &found_unc, false, true));
+        }
+    }
+
+    #[test]
+    fn build_native_share_populates_files_without_extra_title() {
+        assert!(build_native_share(&[]).is_none());
+
+        let single = crate::test_path("tmp/photo.png");
+        let share = build_native_share(std::slice::from_ref(&single)).expect("single share");
+        assert_eq!(share.files, vec![single]);
+        assert_eq!(share.title, None);
+
+        let multi = vec![crate::test_path("tmp/a.png"), crate::test_path("tmp/b.pdf")];
+        let share = build_native_share(&multi).expect("multi share");
+        assert_eq!(share.files, multi);
+        assert_eq!(share.title, None);
+    }
+}

@@ -92,6 +92,8 @@ acts! {
         /// item; each place keeps its own function behind the one item.
         CopyLink,
         Share,
+        /// Compartilhar…: OS native share sheet for local files.
+        ShareFile,
         RemoveLink,
         /// A B2 item's every version, for good.
         DeleteEveryVersion,
@@ -160,6 +162,7 @@ impl Act {
             Act::RemoveStar => t!("common.remove_star"),
             Act::CopyLink => t!("common.copy_link"),
             Act::Share => t!("ui.share"),
+            Act::ShareFile => t!("actions.share_ellipsis"),
             Act::RemoveLink => t!("ui.remove_link"),
             Act::DeleteEveryVersion => t!("ui.delete_every_version"),
             Act::UnfinishedUploads => t!("ui.unfinished_uploads"),
