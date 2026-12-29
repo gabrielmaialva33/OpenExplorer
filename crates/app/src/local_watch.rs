@@ -19,7 +19,6 @@ use rune_fs_watch::{Error as WatchError, EventKind, RecursiveMode, Result as Wat
 
 use crate::layout::PICKER_PANE;
 use crate::model::{Location, ViewMode};
-use crate::sync::SyncLocation;
 use crate::{State, expand, miller, model, mounts, scroll_anchor, transfers};
 
 /// Coalescing delay before applying an external directory change.
@@ -121,11 +120,21 @@ impl ReleaseWaiter {
     }
 }
 
-struct AliveGuard(Arc<AtomicBool>);
+struct AliveGuard {
+    alive: Arc<AtomicBool>,
+    shared: Arc<Mutex<SharedWatchState>>,
+    waker: Option<Waker>,
+}
 
 impl Drop for AliveGuard {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.alive.store(false, Ordering::Release);
+        lock(&self.shared).active.clear();
+        if std::thread::panicking()
+            && let Some(wake) = &self.waker
+        {
+            wake();
+        }
     }
 }
 
@@ -143,6 +152,8 @@ pub struct LocalWatch {
     desired: Vec<PathBuf>,
     debounce: HashMap<PathBuf, DebounceEntry>,
     deferred_after_op: HashSet<PathBuf>,
+    pending_catchup: HashSet<PathBuf>,
+    pending_picker_dirs: HashSet<PathBuf>,
     paused: bool,
     started: bool,
     needs_catchup: bool,
@@ -161,6 +172,8 @@ impl Default for LocalWatch {
             desired: Vec::new(),
             debounce: HashMap::new(),
             deferred_after_op: HashSet::new(),
+            pending_catchup: HashSet::new(),
+            pending_picker_dirs: HashSet::new(),
             paused: false,
             started: false,
             needs_catchup: false,
@@ -215,6 +228,8 @@ impl LocalWatch {
         self.desired.clear();
         self.debounce.clear();
         self.deferred_after_op.clear();
+        self.pending_catchup.clear();
+        self.pending_picker_dirs.clear();
         self.needs_catchup = false;
         self.reset_attempts = 0;
         let mut p = lock(&self.pending);
@@ -297,9 +312,20 @@ impl LocalWatch {
                 subtrees: subtrees.clone(),
             }
         };
-        self.desired.retain(|d| !subtrees.iter().any(|r| is_same_or_under(d, r)));
-        self.debounce.retain(|d, _| !subtrees.iter().any(|r| is_same_or_under(d, r)));
-        self.deferred_after_op.retain(|d| !subtrees.iter().any(|r| is_same_or_under(d, r)));
+        let hits_subtree = |d: &PathBuf| subtrees.iter().any(|r| is_same_or_under(d, r));
+        for d in self
+            .desired
+            .iter()
+            .chain(self.debounce.keys())
+            .chain(self.deferred_after_op.iter())
+        {
+            if hits_subtree(d) {
+                self.pending_catchup.insert(d.clone());
+            }
+        }
+        self.desired.retain(|d| !hits_subtree(d));
+        self.debounce.retain(|d, _| !hits_subtree(d));
+        self.deferred_after_op.retain(|d| !hits_subtree(d));
         let waiter = if let Some(tx) = &self.cmd_tx {
             let (done_tx, done_rx) = mpsc::sync_channel(1);
             if tx.send(Cmd::ReleaseUnder { roots: subtrees, done: done_tx }).is_ok() {
@@ -343,7 +369,7 @@ impl LocalWatch {
 
     /// Whether `dir` is currently backed by an active live OS watch (so 1 Hz polling skips it).
     pub fn covers_dir(&self, dir: &Path) -> bool {
-        if !self.started || self.paused {
+        if !self.started || self.paused || !self.worker_alive.load(Ordering::Acquire) {
             return false;
         }
         let norm = normalize_path(dir);
@@ -470,6 +496,12 @@ pub(crate) fn sync(s: &mut State) {
     s.local_watch.desired = targets.clone();
     s.local_watch.debounce.retain(|d, _| targets.iter().any(|t| same_dir(t, d)));
     s.local_watch.deferred_after_op.retain(|d| targets.iter().any(|t| same_dir(t, d)));
+    for t in &targets {
+        if s.local_watch.pending_catchup.iter().any(|d| same_dir(d, t)) {
+            s.local_watch.pending_catchup.retain(|d| !same_dir(d, t));
+            s.local_watch.deferred_after_op.insert(t.clone());
+        }
+    }
     if let Some(tx) = &s.local_watch.cmd_tx {
         let _ = tx.send(Cmd::SetTargets(targets));
     }
@@ -485,6 +517,8 @@ pub(crate) fn set_paused(s: &mut State, paused: bool, tx: &mut Tx) {
         s.local_watch.desired.clear();
         s.local_watch.debounce.clear();
         s.local_watch.deferred_after_op.clear();
+        s.local_watch.pending_catchup.clear();
+        s.local_watch.pending_picker_dirs.clear();
         {
             let mut p = lock(&s.local_watch.pending);
             p.dirty_dirs.clear();
@@ -680,16 +714,45 @@ pub(crate) fn is_dir_suppressed(s: &State, dir: &Path) -> bool {
     {
         return true;
     }
-    if s.sync.is_busy()
-        && s.sync.pairs.iter().any(|pair| {
-            [pair.left.as_ref(), pair.right.as_ref()].into_iter().flatten().any(|side| {
-                matches!(side, SyncLocation::Local(root) if is_same_or_under(dir, root))
-            })
-        })
-    {
-        return true;
-    }
     false
+}
+
+/// Applies queued `PICKER_PANE` refreshes inside `poll_picker_window` so scroll anchors are
+/// captured with the picker window's own `Tx`.
+pub(crate) fn poll_picker(s: &mut State, tx: &mut Tx) -> bool {
+    let pending = std::mem::take(&mut s.local_watch.pending_picker_dirs);
+    if !s.picker_shown || pending.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for dir in pending {
+        if is_dir_suppressed(s, &dir) {
+            s.local_watch.deferred_after_op.insert(dir);
+        } else {
+            changed |= reload_in_pane(s, PICKER_PANE, &dir, tx);
+        }
+    }
+    changed
+}
+
+fn pane_shows_local_dir(pane: &model::Pane, dir: &Path) -> bool {
+    if pane.is_miller_split() {
+        return pane
+            .miller
+            .cols
+            .iter()
+            .any(|c| !c.loading && matches!(&c.loc, Location::Local(d) if same_dir(d, dir)));
+    }
+    let root_match = !pane.loading && matches!(&pane.loc, Location::Local(d) if same_dir(d, dir));
+    root_match
+        || (pane.shown_mode() == ViewMode::Details
+            && pane.expand.expanded.iter().any(|key| {
+                matches!(
+                    pane.expand.nodes.get(key),
+                    Some(expand::ChildState::Ready { loc: Location::Local(d), .. })
+                        if same_dir(d, dir)
+                )
+            }))
 }
 
 fn reload_dir(s: &mut State, dir: &Path, tx: &mut Tx) -> (bool, bool) {
@@ -702,8 +765,9 @@ fn reload_dir(s: &mut State, dir: &Path, tx: &mut Tx) -> (bool, bool) {
         }
         changed |= reload_in_pane(s, p, dir, tx);
     }
-    if s.picker_shown {
-        picker_changed |= reload_in_pane(s, PICKER_PANE, dir, tx);
+    if s.picker_shown && pane_shows_local_dir(&s.panes[PICKER_PANE], dir) {
+        s.local_watch.pending_picker_dirs.insert(normalize_path(dir));
+        picker_changed = true;
     }
     (changed, picker_changed)
 }
@@ -777,8 +841,22 @@ pub(crate) fn is_safe_to_watch(path: &Path) -> bool {
         {
             return false;
         }
+        // Resolve junctions, directory symlinks, and `subst` aliases before checking UNC/drive kind.
+        let Ok(real) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        let real = normalize_path(&real);
+        if crate::network::unc(&real).is_some()
+            || crate::model::drive_kind(&real) != crate::model::DriveKind::Fixed
+        {
+            return false;
+        }
+        mounts::on_local_disk(&real)
     }
-    mounts::on_local_disk(path)
+    #[cfg(not(windows))]
+    {
+        mounts::on_local_disk(path)
+    }
 }
 
 /// Normalizes a path lexically by removing `.` segments, collapsing `..` after normal segments,
@@ -915,7 +993,11 @@ fn worker_loop(
     waker: Option<Waker>,
     alive: Arc<AtomicBool>,
 ) {
-    let _alive = AliveGuard(alive);
+    let _alive = AliveGuard {
+        alive,
+        shared: Arc::clone(&shared),
+        waker: waker.clone(),
+    };
     let mut watcher: Option<Watcher> = None;
     let mut armed: HashSet<PathBuf> = HashSet::new();
     let mut deferred: std::collections::VecDeque<Cmd> = std::collections::VecDeque::new();
@@ -1675,5 +1757,220 @@ mod tests {
 
         s.local_watch.shutdown();
         let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn suspend_subtrees_catches_up_quad_pane_on_rearm() {
+        let parent = temp_dir("suspend-catchup");
+        let child = parent.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(child.join("before.txt"), "b").unwrap();
+
+        let mut s = init();
+        s.settings.pane_layout = settings::PaneLayout::Four;
+        s.local_watch.start(None);
+        navigate(&mut s, 2, Location::Local(child.clone()));
+        sync(&mut s);
+        s.local_watch.wait_synced();
+        assert!(s.local_watch.covers_dir(&child));
+
+        let (guard, waiter) = s.local_watch.suspend_subtrees(vec![parent.clone()]);
+        waiter.wait();
+        assert!(!s.local_watch.covers_dir(&child));
+        std::fs::write(child.join("during.txt"), "d").unwrap();
+        drop(guard);
+
+        let mut now = 10.0;
+        let mut tx = Tx::default();
+        poll(&mut s, now, &mut tx);
+        s.local_watch.wait_synced();
+        now += DEBOUNCE_SECS + 0.05;
+        poll(&mut s, now, &mut tx);
+        assert!(
+            s.panes[2].entry("during.txt").is_some(),
+            "pane 2 must catch up after suspend_subtrees re-arms"
+        );
+
+        s.local_watch.shutdown();
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn hidden_tab_and_layout_restore_catch_up_expanded_details_and_miller() {
+        let root = temp_dir("hidden-catchup");
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("old.txt"), "1").unwrap();
+
+        // Tab 0 on pane 0 watches `root` and expands `sub`.
+        let mut s = init();
+        s.settings.pane_layout = settings::PaneLayout::One;
+        s.settings.expandable_folders = true;
+        s.local_watch.start(None);
+        navigate(&mut s, 0, Location::Local(root.clone()));
+        let mut tx = Tx::default();
+        expand::expand_node(&mut s, &mut tx, 0, "sub");
+        sync(&mut s);
+        s.local_watch.wait_synced();
+
+        // Switch pane 0 to a Mock tab (stashing the Details tab), edit `sub`, then return.
+        // Pane 1 also shows `sub` so `covers_dir(&sub)` is already true (proving skip_covered=false).
+        tabs::open_new_tab(&mut s, 0, Location::Mock(Vec::new()));
+        // Backdate the stashed node's mtime so the test does not depend on filesystem tick speed.
+        if let Some(slot) = s.tabs[0].items.get_mut(0)
+            && let Some(pane) = slot.pane.as_mut()
+            && let Some(expand::ChildState::Ready { folder_time, .. }) = pane.expand.nodes.get_mut("sub")
+        {
+            *folder_time = Some(std::time::UNIX_EPOCH);
+        }
+        std::fs::write(sub.join("new_while_hidden.txt"), "2").unwrap();
+        tabs::select_tab(&mut s, 0, 0);
+        assert!(
+            matches!(
+                s.panes[0].expand.nodes.get("sub"),
+                Some(expand::ChildState::Ready { entries, .. })
+                    if entries.iter().any(|e| e.name == "new_while_hidden.txt")
+            ),
+            "returning to hidden tab must catch up expanded Details subfolder"
+        );
+
+        // Restoring pane 1 via set_pane_layout catches up its expanded Details subfolder.
+        s.settings.pane_layout = settings::PaneLayout::Two;
+        navigate(&mut s, 1, Location::Local(root.clone()));
+        expand::expand_node(&mut s, &mut tx, 1, "sub");
+        s.settings.pane_layout = settings::PaneLayout::One;
+        if let Some(expand::ChildState::Ready { folder_time, .. }) = s.panes[1].expand.nodes.get_mut("sub") {
+            *folder_time = Some(std::time::UNIX_EPOCH);
+        }
+        std::fs::write(sub.join("new_while_pane_hidden.txt"), "3").unwrap();
+        crate::pane::set_pane_layout(&mut s, settings::PaneLayout::Two);
+        assert!(
+            matches!(
+                s.panes[1].expand.nodes.get("sub"),
+                Some(expand::ChildState::Ready { entries, .. })
+                    if entries.iter().any(|e| e.name == "new_while_pane_hidden.txt")
+            ),
+            "restoring hidden pane must catch up expanded Details subfolder"
+        );
+
+        // Hidden tab in Miller split view catches up stale non-root column.
+        tabs::open_new_tab(&mut s, 0, Location::Local(root.clone()));
+        assert!(miller::open_side_column_from_unsplit(&mut s, &mut tx, 0, "sub"));
+        assert_eq!(s.panes[0].miller.cols.len(), 2);
+        let tab_idx = s.tabs[0].active.unwrap();
+        tabs::select_tab(&mut s, 0, 0);
+        if let Some(pane) = s.tabs[0].items[tab_idx].pane.as_mut() {
+            pane.miller.cols[1].folder_time = Some(std::time::UNIX_EPOCH);
+        }
+        std::fs::write(sub.join("new_miller.txt"), "4").unwrap();
+        tabs::select_tab(&mut s, 0, tab_idx);
+        assert!(
+            s.panes[0].miller.cols[1].entries.iter().any(|e| e.name == "new_miller.txt"),
+            "returning to hidden Miller tab must catch up stale non-root column"
+        );
+
+        s.local_watch.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn picker_pane_reload_defers_to_poll_picker_window() {
+        let dir = temp_dir("picker-defer");
+        std::fs::write(dir.join("seed.txt"), "s").unwrap();
+        let mut s = init();
+        s.settings.pane_layout = settings::PaneLayout::One;
+        s.local_watch.start(None);
+        s.picker_shown = true;
+        navigate(&mut s, PICKER_PANE, Location::Local(dir.clone()));
+        s.panes[PICKER_PANE].scroll_anchors = vec![rune::ScrollAnchor {
+            key: "seed.txt".to_string(),
+            local_offset: 12.0,
+        }];
+        sync(&mut s);
+        s.local_watch.wait_synced();
+
+        std::fs::write(dir.join("picked.txt"), "p").unwrap();
+        wait_for_events(&s, Duration::from_secs(5));
+        let mut main_tx = Tx::default();
+        poll(&mut s, 10.0, &mut main_tx);
+        let (_, picker_changed) = poll(&mut s, 10.0 + DEBOUNCE_SECS + 0.05, &mut main_tx);
+        assert!(picker_changed, "poll must signal picker window when PICKER_PANE dir changes");
+        assert!(
+            s.panes[PICKER_PANE].entry("picked.txt").is_none(),
+            "main poll must not reload PICKER_PANE directly with main window Tx"
+        );
+        assert_eq!(s.panes[PICKER_PANE].scroll_anchors.len(), 1);
+
+        let mut picker_tx = Tx::default();
+        assert!(poll_picker(&mut s, &mut picker_tx));
+        assert!(s.panes[PICKER_PANE].entry("picked.txt").is_some());
+
+        s.local_watch.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn programmatic_refresh_keeps_watch_and_backoff_while_manual_rearms() {
+        let dir = temp_dir("prog-refresh");
+        let mut s = started_state(&dir);
+        assert_eq!(s.local_watch.active_watch_count(), 1);
+        s.local_watch.reset_attempts = MAX_AUTO_RESETS;
+
+        crate::refresh(&mut s, 0);
+        s.local_watch.wait_synced();
+        assert_eq!(s.local_watch.active_watch_count(), 1);
+        assert_eq!(
+            s.local_watch.reset_attempts, MAX_AUTO_RESETS,
+            "programmatic refresh must not reset MAX_AUTO_RESETS backoff"
+        );
+
+        crate::pane::refresh_manual(&mut s, 0);
+        s.local_watch.wait_synced();
+        assert_eq!(
+            s.local_watch.reset_attempts, 0,
+            "manual refresh must reset MAX_AUTO_RESETS backoff"
+        );
+        sync(&mut s);
+        s.local_watch.wait_synced();
+        assert_eq!(s.local_watch.active_watch_count(), 1);
+
+        s.local_watch.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_comparing_does_not_suppress_and_dead_worker_falls_back() {
+        let dir = temp_dir("compare-dead");
+        let mut s = started_state(&dir);
+        s.sync.phase = crate::sync::SyncPhase::Comparing;
+        s.sync.pairs = vec![crate::sync::FolderPair {
+            id: 1,
+            left: Some(crate::sync::SyncLocation::Local(dir.clone())),
+            right: None,
+        }];
+        assert!(
+            !is_dir_suppressed(&s, &dir),
+            "read-only SyncPhase::Comparing must not suppress watching"
+        );
+
+        // Dropping AliveGuard simulates unexpected worker death/panic.
+        assert!(s.local_watch.covers_dir(&dir));
+        drop(AliveGuard {
+            alive: Arc::clone(&s.local_watch.worker_alive),
+            shared: Arc::clone(&s.local_watch.shared),
+            waker: None,
+        });
+        assert!(!s.local_watch.worker_alive());
+        assert_eq!(s.local_watch.active_watch_count(), 0);
+        assert!(!s.local_watch.covers_dir(&dir));
+
+        #[cfg(windows)]
+        {
+            assert!(is_safe_to_watch(&dir));
+            assert!(!is_safe_to_watch(&dir.join("missing-subdir")));
+        }
+
+        s.local_watch.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

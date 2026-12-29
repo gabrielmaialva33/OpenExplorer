@@ -1802,9 +1802,9 @@ pub(crate) fn tick_timers(s: &mut State, tx: &mut Tx, now: f64) -> bool {
     changed
 }
 
-/// Checks every open tracked local Miller column in pane `p` (skipping those covered by
+/// Checks every open tracked local Miller column in pane `p` (optionally skipping those covered by
 /// `local_watch`) for filesystem modification-time changes and refreshes modified columns.
-pub(crate) fn refresh_local_if_changed(s: &mut State, p: usize) -> bool {
+pub(crate) fn refresh_local_if_changed(s: &mut State, p: usize, skip_covered: bool) -> bool {
     let indices: Vec<usize> = s.panes[p]
         .miller
         .cols
@@ -1812,7 +1812,7 @@ pub(crate) fn refresh_local_if_changed(s: &mut State, p: usize) -> bool {
         .enumerate()
         .filter_map(|(idx, col)| match (&col.loc, col.folder_time) {
             (Location::Local(d), Some(ft))
-                if !col.loading && !s.local_watch.covers_dir(d) && model::folder_time(d) != Some(ft) =>
+                if !col.loading && (!skip_covered || !s.local_watch.covers_dir(d)) && model::folder_time(d) != Some(ft) =>
             {
                 Some(idx)
             }

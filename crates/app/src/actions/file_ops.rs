@@ -683,5 +683,5 @@ pub fn invert_selection(s: &mut State, p: usize) {
 }
 
 pub fn refresh(s: &mut State, p: usize) {
-    crate::refresh(s, p);
+    crate::pane::refresh_manual(s, p);
 }

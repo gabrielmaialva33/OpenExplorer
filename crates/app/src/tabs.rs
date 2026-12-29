@@ -452,7 +452,14 @@ fn bring_in(s: &mut State, p: usize, idx: usize) {
     let mut dummy_tx = rune::Tx::default();
     let dirty_exp = crate::expand::reload_dirty_nodes(s, &mut dummy_tx, p);
     let dirty_mil = crate::miller::reload_dirty_cols(s, &mut dummy_tx, p);
-    if (dirty_exp || dirty_mil)
+    let stale_children = if s.panes[p].is_miller_split() {
+        crate::miller::refresh_local_if_changed(s, p, false)
+    } else if s.panes[p].shown_mode() == crate::model::ViewMode::Details {
+        crate::expand::refresh_local_if_changed(s, p, false)
+    } else {
+        false
+    };
+    if (dirty_exp || dirty_mil || stale_children)
         && let Some(w) = &s.waker
     {
         w();

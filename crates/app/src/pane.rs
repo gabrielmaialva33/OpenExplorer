@@ -333,6 +333,11 @@ pub(crate) fn set_pane_layout(s: &mut State, layout: settings::PaneLayout) {
     for p in before..count {
         if !s.tabs[p].is_picker() {
             load(s, p);
+            if s.panes[p].is_miller_split() {
+                let _ = crate::miller::refresh_local_if_changed(s, p, false);
+            } else if s.panes[p].shown_mode() == model::ViewMode::Details {
+                let _ = crate::expand::refresh_local_if_changed(s, p, false);
+            }
         }
     }
     if s.renaming.as_ref().is_some_and(|(p, _)| *p >= count) {
@@ -628,7 +633,7 @@ pub(crate) fn local_changed(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             continue;
         }
         if s.panes[p].is_miller_split() {
-            changed |= crate::miller::refresh_local_if_changed(s, p);
+            changed |= crate::miller::refresh_local_if_changed(s, p, true);
             continue;
         }
         let pane = &s.panes[p];
@@ -644,7 +649,7 @@ pub(crate) fn local_changed(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             load(s, p);
             changed = true;
         }
-        changed |= crate::expand::refresh_local_if_changed(s, p);
+        changed |= crate::expand::refresh_local_if_changed(s, p, true);
     }
     changed
 }
@@ -669,9 +674,18 @@ pub(crate) fn computer_entries(s: &State) -> Vec<Entry> {
         .collect()
 }
 
-/// Atualizar: [`load`], with a Dropbox or OneDrive folder read whole rather than from its kept
-/// listing.
+/// Programmatic reload of pane `p`: keeps healthy OS watches and reset backoff intact.
 pub(crate) fn refresh(s: &mut State, p: usize) {
+    refresh_inner(s, p, false);
+}
+
+/// Explicit manual Atualizar (F5 / Ctrl+R / Reload button / context menu): also clears failed
+/// watch marks and forces the watcher to re-arm.
+pub(crate) fn refresh_manual(s: &mut State, p: usize) {
+    refresh_inner(s, p, true);
+}
+
+fn refresh_inner(s: &mut State, p: usize, force_rearm: bool) {
     // Este Computador: the disks read again, a `subst` the system didn't tell about too.
     if s.panes[p].loc == Location::Computer {
         tree::read_drives(s);
@@ -702,7 +716,9 @@ pub(crate) fn refresh(s: &mut State, p: usize) {
     for dir in &local_dirs {
         s.local_watch.on_self_reload(dir);
     }
-    s.local_watch.clear_failed_many(&local_dirs);
+    if force_rearm {
+        s.local_watch.clear_failed_many(&local_dirs);
+    }
     s.panes[p].expand.clear_cache();
     s.panes[p].miller.clear_cache();
     load(s, p);
@@ -762,7 +778,7 @@ pub(crate) fn is_sync_listing(s: &State, loc: &Location) -> bool {
 pub(crate) fn refresh_with_scroll(s: &mut State, p: usize, tx: &mut Tx) {
     let sync_listing = is_sync_listing(s, &s.panes[p].loc);
     scroll_anchor::capture_for_refresh_with_sync(s, p, sync_listing, tx);
-    refresh(s, p);
+    refresh_manual(s, p);
 }
 
 /// Closes tab `idx` on pane `p` and restores any saved scroll anchors for the incoming tab.

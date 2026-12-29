@@ -1604,8 +1604,8 @@ pub(crate) fn next_timer_at(s: &State) -> Option<f64> {
 }
 
 /// Re-reads any expanded local folders in pane `p` whose directory mtime changed on disk
-/// (skipping those covered by `local_watch`), refreshing them in place without collapsing.
-pub(crate) fn refresh_local_if_changed(s: &mut State, p: usize) -> bool {
+/// (optionally skipping those covered by `local_watch`), refreshing them in place without collapsing.
+pub(crate) fn refresh_local_if_changed(s: &mut State, p: usize, skip_covered: bool) -> bool {
     if p >= s.panes.len() || s.panes[p].expand.expanded.is_empty() {
         return false;
     }
@@ -1615,7 +1615,7 @@ pub(crate) fn refresh_local_if_changed(s: &mut State, p: usize) -> bool {
         .iter()
         .filter_map(|key| match s.panes[p].expand.nodes.get(key) {
             Some(ChildState::Ready { loc: Location::Local(dir), folder_time: Some(prev_ft), .. })
-                if !s.local_watch.covers_dir(dir) && model::folder_time(dir) != Some(*prev_ft) =>
+                if (!skip_covered || !s.local_watch.covers_dir(dir)) && model::folder_time(dir) != Some(*prev_ft) =>
             {
                 Some((key.clone(), dir.clone()))
             }

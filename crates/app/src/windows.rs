@@ -1100,6 +1100,7 @@ pub(crate) fn poll_picker_window(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     s.picker_aux.sync(&s.settings, tx);
     let mut changed = std::mem::take(&mut s.picker_dirty);
+    changed |= crate::local_watch::poll_picker(s, tx);
     // What its actions say shows here too, and goes when its time is up.
     changed |= notice(s, now, &mut |text, how| tx.announce(text, how));
     if !s.status.is_empty() && now < s.status_until {
