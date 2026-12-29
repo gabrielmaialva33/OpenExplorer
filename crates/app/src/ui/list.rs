@@ -320,7 +320,7 @@ fn wire_entry_interactions(el: El, p: usize, id: &str) -> El {
             // as before, a canceled drag.
             DragOutcome::Cancelled | DragOutcome::Escaped | DragOutcome::NotAccepted => t!("ui.drag_canceled").into(),
             DragOutcome::Copied => t!("ui.drag_ended_copied").into(),
-            DragOutcome::Moved => t!("common.drag_ended_moved").into(),
+            DragOutcome::Moved | DragOutcome::MovedInferred => t!("common.drag_ended_moved").into(),
             o => tr!("ui.drag_ended_outcome", outcome = format!("{:?}", o)),
         };
         // Explorer moves what it takes (a folder on the same disk, the Recycle Bin) itself, often

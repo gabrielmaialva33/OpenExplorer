@@ -584,7 +584,7 @@ fn wire_miller_row_interactions(el: El, p: usize, col_idx: usize, loc: &Location
         s.status = match outcome {
             DragOutcome::Cancelled | DragOutcome::Escaped | DragOutcome::NotAccepted => t!("ui.drag_canceled").into(),
             DragOutcome::Copied => t!("ui.drag_ended_copied").into(),
-            DragOutcome::Moved => t!("common.drag_ended_moved").into(),
+            DragOutcome::Moved | DragOutcome::MovedInferred => t!("common.drag_ended_moved").into(),
             o => tr!("ui.drag_ended_outcome", outcome = format!("{:?}", o)),
         };
         if let Some((from, paths)) = dragged.filter(|(from, _)| *from == p) {

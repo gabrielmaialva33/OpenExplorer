@@ -381,8 +381,12 @@ fn a_name_here_holds_what_windows_takes() {
 fn rune_gets_the_command_line_and_shown_scroll_bars() {
     let args = |given: &[&str]| rune_args(given.iter().map(|a| a.to_string()));
     let shown: &[&str] = if cfg!(windows) { &["--scroll-bars", "always"] } else { &[] };
-    assert_eq!(args(&["--snap", "a.png"]), [&["--snap", "a.png"][..], shown].concat());
+    assert_eq!(args(&["--snap", "a.png"]), [shown, &["--snap", "a.png"][..]].concat());
     assert_eq!(args(&["--scroll-bars", "when-scrolling"]), ["--scroll-bars", "when-scrolling"]);
+    assert_eq!(args(&["--scroll-bars=when-scrolling"]), ["--scroll-bars=when-scrolling"]);
+    assert_eq!(args(&["--rune-scroll-bars", "when-scrolling"]), ["--rune-scroll-bars", "when-scrolling"]);
+    assert_eq!(args(&["--rune-scroll-bars=when-scrolling"]), ["--rune-scroll-bars=when-scrolling"]);
+    assert_eq!(args(&["--", "--scroll-bars", "when-scrolling"]), [shown, &["--", "--scroll-bars", "when-scrolling"][..]].concat());
 }
 
 /// A right-click elsewhere while the context menu is open, or still fading, opens a menu
