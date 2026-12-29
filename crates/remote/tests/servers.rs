@@ -210,10 +210,8 @@ fn webdav_keeps_a_sent_files_date() {
 }
 
 /// A source that gives a little and then breaks.
-#[cfg(unix)]
 struct Breaks(bool);
 
-#[cfg(unix)]
 impl std::io::Read for Breaks {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if std::mem::replace(&mut self.0, true) {
@@ -301,6 +299,36 @@ fn sftp_keeps_the_old_file_until_the_new_one_arrived() {
     put("fixa.txt", 0o444);
     assert!(c.upload(&on_server("fixa.txt"), &mut &b"mar"[..], 3, &mut |_| true).is_err());
     assert_eq!(read("fixa.txt"), "areia");
+}
+
+/// The same over FTP: an upload over a file that fails leaves the old one and nothing beside it.
+#[test]
+#[ignore]
+fn ftp_keeps_the_old_file_until_the_new_one_arrived() {
+    let served = serve("ftp", 21330);
+    let mut s = server(Protocol::Ftp, 21330);
+    let secret = Some("s3nh@ forte");
+    probe(&mut s, secret).unwrap();
+    let folder = served.dir.join("raiz/Fotos de férias");
+    let files = || {
+        let mut all: Vec<_> = std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap().path()).map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read(&p).unwrap())).collect();
+        all.sort();
+        all
+    };
+    let before = files();
+    let old = "/Fotos de férias/praia #1.txt";
+    // A connection whose transfer stopped midway isn't used again.
+    let connected = || connect(&s, secret).unwrap();
+    let broke = connected().upload(old, &mut Breaks(false), 8, &mut |_| true).unwrap_err();
+    assert!(broke.contains("connection lost"), "{broke}");
+    assert_eq!(files(), before);
+    assert_eq!(connected().upload(old, &mut &b"mar"[..], 3, &mut |_| false).unwrap_err(), openexplorer_remote::CANCELLED);
+    assert_eq!(files(), before);
+    // A new file that fails still leaves nothing.
+    assert!(connected().upload("/Fotos de férias/nova.txt", &mut Breaks(false), 8, &mut |_| true).is_err());
+    assert_eq!(files(), before);
+    connected().upload(old, &mut &b"mar"[..], 3, &mut |_| true).unwrap();
+    assert_eq!(files(), [("praia #1.txt".to_string(), b"mar".to_vec())]);
 }
 
 #[test]

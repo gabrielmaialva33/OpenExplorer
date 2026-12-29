@@ -2,10 +2,11 @@
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use openexplorer_i18n::{t, tr};
-use suppaftp::list::ListParser;
+use suppaftp::list::{ListParser, PosixPexQuery};
 use suppaftp::types::FileType;
 use suppaftp::{FtpError, RustlsConnector, RustlsFtpStream, Status};
 
@@ -113,6 +114,30 @@ impl Ftp {
             None => s.mlst(Some("/")).is_ok(),
         };
         Ok(Ftp { s, mlsd, mfmt: lists("MFMT"), broken: false })
+    }
+
+    /// Whether there's a plain file at `path`, with its permissions where the server lists them.
+    /// Not so a folder, nor a link, whose target is what an upload changes.
+    fn plain_file(&mut self, path: &str) -> Option<Option<u32>> {
+        let sized = match self.s.size(path) {
+            Ok(_) => true,
+            // Most uploads are of new files, and this is the one request they need.
+            Err(FtpError::UnexpectedResponse(r)) if matches!(r.status.code(), 450 | 550) => return None,
+            Err(_) => false,
+        };
+        let (folder, name) = path.rsplit_once('/')?;
+        // The file alone, or its folder for a server that won't list one, or takes the name for
+        // a pattern ("photo [1].jpg").
+        for place in [path, if folder.is_empty() { "/" } else { folder }] {
+            let lines = self.s.list(Some(place)).unwrap_or_default();
+            let mut files = lines.iter().filter_map(|l| ListParser::parse_posix(l).or_else(|_| ListParser::parse_dos(l)).ok());
+            if let Some(old) = files.find(|f| f.name().rsplit('/').next() == Some(name)) {
+                let bits = |who| u32::from(old.can_read(who)) << 2 | u32::from(old.can_write(who)) << 1 | u32::from(old.can_execute(who));
+                return old.is_file().then(|| Some(bits(PosixPexQuery::Owner) << 6 | bits(PosixPexQuery::Group) << 3 | bits(PosixPexQuery::Others)));
+            }
+        }
+        // One the server has but doesn't list, as many do with ".htaccess".
+        sized.then_some(None)
     }
 
     /// Whether `path` is a folder: it can be entered.
@@ -267,18 +292,55 @@ impl Conn for Ftp {
         }
     }
 
+    /// Over a file already there, the new one is sent beside it and takes its place once it
+    /// arrived whole, so one that fails leaves the old one. Written straight over are a link and
+    /// a file in a folder that takes no new ones.
     fn upload(&mut self, path: &str, src: &mut dyn Read, _len: u64, progress: Progress) -> Result<()> {
-        let mut stream = self.s.put_with_stream(path).map_err(|e| said(server(), e))?;
-        match pump(src, &mut stream, progress) {
-            Ok(_) => stream.finish().map_err(|e| said(server(), e)),
-            Err(e) => {
-                self.broken = true;
-                let _ = self.s.abort(stream);
-                // What arrived of the file is no use.
-                let _ = self.s.rm(path);
-                Err(e)
-            }
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let mut beside = self.plain_file(path).map(|mode| {
+            // The start of the name is enough to tell whose it is, and always fits in 255 bytes.
+            let (folder, name) = path.split_at(path.rfind('/').map_or(0, |i| i + 1));
+            let name: String = name.chars().take(48).collect();
+            (format!("{folder}{name}.{}-{}.openexplorer-part", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)), mode)
+        });
+        let mut stream = match &beside {
+            Some((part, _)) => self.s.put_with_stream(part),
+            None => self.s.put_with_stream(path),
+        };
+        if beside.is_some() && matches!(stream, Err(FtpError::UnexpectedResponse(_))) {
+            beside = None;
+            stream = self.s.put_with_stream(path);
         }
+        let mut stream = stream.map_err(|e| said(server(), e))?;
+        let made = beside.as_ref().map_or(path, |(part, _)| part);
+        if let Err(e) = pump(src, &mut stream, progress) {
+            self.broken = true;
+            let _ = self.s.abort(stream);
+            // What arrived of the file is no use.
+            let _ = self.s.rm(made);
+            return Err(e);
+        }
+        if let Err(e) = stream.finish() {
+            if matches!(e, FtpError::UnexpectedResponse(_)) {
+                let _ = self.s.rm(made);
+            }
+            return Err(said(server(), e));
+        }
+        let Some((part, mode)) = &beside else { return Ok(()) };
+        // Not every server has this command: there, the new file has the server's usual ones.
+        if let Some(mode) = mode {
+            let _ = self.s.site(format!("CHMOD {mode:o} {part}"));
+        }
+        let mut renamed = self.s.rename(part.as_str(), path);
+        if matches!(renamed, Err(FtpError::UnexpectedResponse(_))) {
+            // This server doesn't rename over a file, so the old one goes first. `part`, whole by
+            // now, stays if either fails: the old one may be gone.
+            renamed = self.s.rm(path).and_then(|()| self.s.rename(part.as_str(), path));
+        }
+        renamed.map_err(|e| {
+            let name = part.rsplit('/').next().unwrap_or(part);
+            tr!("remote.the_new_file_arrived_as_name", name, error = said(server(), e))
+        })
     }
 
     fn sets_dates(&self) -> bool {
