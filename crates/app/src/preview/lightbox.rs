@@ -153,10 +153,19 @@ pub fn layer(s: &State, k: &Kit, window: [f32; 2], scale: f32, layer: &mut Vec<E
         root
     } else if let Shown::Media(player) = &lb.shown {
         // A video draws even while it opens: it only opens once a frame draws it.
-        let shown = if player.is_audio() { audio_card(k, e, player) } else { video(player) };
+        let is_audio = player.is_audio();
+        let shown = if is_audio { audio_card(k, lb, e, player) } else { video(player) };
         let mut root = waiting_root(None).child(shown).child(header(s, k, lb, e)).child(media_bar(k, lb, player));
         if many {
             root = root.child(counter(k, lb, window, None, MEDIA_BAR_W));
+        }
+        if let Some(info_chip) = media_info_chip(k, lb, window, is_audio) {
+            root = root.child(info_chip);
+        }
+        if !is_audio
+            && let Some(tip) = super::scrubber::popover(k, &lb.scrubber, window)
+        {
+            root = root.child(tip);
         }
         root
     } else if let Shown::Office(office) = &lb.shown {
@@ -419,6 +428,7 @@ pub(super) fn media_bar(k: &Kit, lb: &Lightbox, player: &Player) -> El {
     let elapsed = text(elapsed_txt.clone()).font(tnum).color(k.c.text_muted).px(4.0);
     let total = text(total_txt).font(tnum).color(k.c.text_muted).px(4.0);
 
+    let is_video = !player.is_audio();
     let scrub = Slider::new("preview-media-seek", pos as f32)
         .range(0.0..=dur.unwrap_or(1.0) as f32)
         .control_size(ControlSize::Small)
@@ -428,9 +438,19 @@ pub(super) fn media_bar(k: &Kit, lb: &Lightbox, player: &Player) -> El {
         .value_text(elapsed_txt)
         .keyboard_step(5.0)
         .disabled(dur.is_none())
-        .on_change(|s: &mut State, v, done| seek(s, f64::from(v), done))
+        .on_change(move |s: &mut State, v, done| {
+            seek(s, f64::from(v), done);
+            if is_video {
+                super::scrubber::on_drag(s, f64::from(v), done);
+            }
+        })
         .build(k);
-    let scrub_wrap = row().grow(1.0).min_w(80.0).center_y().child(scrub);
+    let mut scrub_wrap = row().key("preview-media-seek-wrap").grow(1.0).min_w(80.0).h_full().center_y().child(scrub);
+    if is_video {
+        scrub_wrap = scrub_wrap
+            .on_pointer_move_local(|s: &mut State, ev, _| super::scrubber::on_hover_move(s, ev))
+            .on_hover_change(|s: &mut State, h, _| super::scrubber::on_hover_change(s, h));
+    }
 
     let has_sound = player.has_sound().unwrap_or(true);
     let effective_vol = if !has_sound || lb.muted { 0.0 } else { lb.volume };
@@ -488,9 +508,30 @@ pub(super) fn media_bar(k: &Kit, lb: &Lightbox, player: &Player) -> El {
     row().pin(Some(0.0), None, Some(0.0), Some(EDGE)).justify_center().child(k.elevate(bar, &k.elevation.floating))
 }
 
-/// Clean card for an audio file, paired with the shared bottom [`media_bar`]. A press on the card
-/// plays or pauses.
-pub(super) fn audio_card(k: &Kit, e: &Entry, player: &Player) -> El {
+/// Compact metadata pill flanking the right side of the media control bar (symmetric to `counter`).
+pub(super) fn media_info_chip(k: &Kit, lb: &Lightbox, window: [f32; 2], is_audio: bool) -> Option<El> {
+    let summary = lb.media_info.as_ref()?.preview_summary(is_audio)?;
+    let left = window[0] / 2.0 + MEDIA_BAR_W / 2.0 + 8.0;
+    let max_w = (window[0] - left - EDGE).max(0.0);
+    if max_w < 80.0 {
+        return None;
+    }
+    let chip = row()
+        .key("preview-media-info")
+        .h(28.0)
+        .px(10.0)
+        .max_w(max_w)
+        .min_w(0.0)
+        .center_y()
+        .help(summary.clone())
+        .on_background_press(|_: &mut State| {})
+        .child(text(summary).font(k.ty.text_xsmall.features("'tnum' 1")).color(k.c.text_muted).truncate().shrink().min_w(0.0));
+    Some(row().key("preview-media-info-row").pin(Some(left), None, Some(EDGE), Some(EDGE)).justify_start().child(ui::popup_surface(k, chip)))
+}
+
+/// Clean card for an audio file with interactive waveform, paired with the shared bottom
+/// [`media_bar`]. A press on the card header toggles play or pause.
+pub(super) fn audio_card(k: &Kit, lb: &Lightbox, e: &Entry, player: &Player) -> El {
     let (_, badge_fill, badge_ink) = crate::ui::tone(k, crate::ui::Tone::Orange);
     let playing = player.is_playing();
     let status = if playing { t!("preview.playing") } else { t!("preview.paused") };
@@ -507,25 +548,40 @@ pub(super) fn audio_card(k: &Kit, e: &Entry, player: &Player) -> El {
         .radius(11.0)
         .fill(if playing { badge_fill } else { k.c.layer_02 })
         .child(text(pill_text).font(k.ty.text_xsmall.features("'tnum' 1")).color(if playing { badge_ink } else { k.c.text_muted }));
-    let badge = row().size(56.0, 56.0).center().radius(28.0).fill(badge_fill).child(icon(&icons::MUSIC, 26.0).color(badge_ink));
+    let badge = row().size(44.0, 44.0).center().radius(22.0).fill(badge_fill).child(icon(&icons::MUSIC, 22.0).color(badge_ink));
     let meta = facts(e, false);
-    let mut card = col()
+    let mut title_col = col()
+        .grow(1.0)
+        .w(0.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(text(shown(&e.name)).font(k.ty.text_small_medium).color(k.c.text_base).truncate().w_full().min_w(0.0));
+    if !meta.is_empty() {
+        title_col = title_col.child(text(meta).font(k.ty.text_xsmall).color(k.c.text_muted).truncate().w_full().min_w(0.0));
+    }
+    let head = row()
         .key("preview-media-audio")
-        .w(320.0)
-        .px(24.0)
-        .py(24.0)
-        .gap(10.0)
-        .items_center()
+        .w_full()
+        .gap(12.0)
+        .center_y()
         .role("button")
         .label(play_label(player))
         .cursor(Cursor::Pointer)
         .on_press(toggle_play)
         .child(badge)
-        .child(text(shown(&e.name)).font(k.ty.text_small_medium).color(k.c.text_base).align(Align::Center).truncate().w_full().min_w(0.0));
-    if !meta.is_empty() {
-        card = card.child(text(meta).font(k.ty.text_xsmall).color(k.c.text_muted).align(Align::Center).truncate().w_full().min_w(0.0));
+        .child(title_col)
+        .child(pill);
+    let mut card = col()
+        .key("preview-media-audio-card")
+        .w(520.0)
+        .px(24.0)
+        .py(20.0)
+        .gap(14.0)
+        .on_background_press(|_: &mut State| {})
+        .child(head);
+    if let Some(wf) = super::waveform::view(k, &lb.waveform, player) {
+        card = card.child(wf);
     }
-    card = card.child(pill);
     col().key("preview-media-audio-area").pin(Some(EDGE), Some(56.0), Some(EDGE), Some(56.0)).center().child(ui::popup_surface(k, card))
 }
 
