@@ -9,7 +9,7 @@
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use fontique::{Collection, CollectionOptions, FontInfo, FontStyle, Script};
 use rune::{Image, ImageCache, ImageError, ImageLimits, SvgRasterOptions, svg_rgba_with_options};
@@ -332,24 +332,7 @@ pub fn raster_options(max_side: u32, text_font: TextFont, limits: ImageLimits) -
     app_font_bundle(text_font).apply(opts)
 }
 
-static INSTALLED_SVG_FONT: Mutex<Option<TextFont>> = Mutex::new(None);
-
-/// Installs the cached app font bundle as Rune's process-wide default SVG font set once per
-/// `TextFont`. Only call from background worker closures because `app_font_bundle` scans fonts.
-fn sync_default_svg_fonts(text_font: TextFont) -> bool {
-    let mut guard = INSTALLED_SVG_FONT.lock().unwrap_or_else(|e| e.into_inner());
-    if *guard == Some(text_font) {
-        return true;
-    }
-    let opts = app_font_bundle(text_font).apply(SvgRasterOptions::new(0));
-    match ImageCache::set_default_svg_fonts(&opts) {
-        Ok(()) => {
-            *guard = Some(text_font);
-            true
-        }
-        Err(_) => false,
-    }
-}
+static INSTALLED_SVG_FONT: RwLock<Option<TextFont>> = RwLock::new(None);
 
 fn rasterize_svg_rgba(
     bytes: &[u8],
@@ -357,10 +340,27 @@ fn rasterize_svg_rgba(
     text_font: TextFont,
     limits: ImageLimits,
 ) -> Result<(u32, u32, Vec<u8>), ImageError> {
-    if sync_default_svg_fonts(text_font) {
+    // Hold the read lock across rasterization so another worker cannot swap Rune's
+    // process-wide default SVG fonts while this decode reads them.
+    {
+        let guard = INSTALLED_SVG_FONT.read().unwrap_or_else(|e| e.into_inner());
+        if *guard == Some(text_font) {
+            let (w, h, _, rgba) = rune::image::native_svg::svg_rgba_with_size_and_limits(bytes, max_side, limits)?;
+            return Ok((w, h, rgba));
+        }
+    }
+    let mut guard = INSTALLED_SVG_FONT.write().unwrap_or_else(|e| e.into_inner());
+    if *guard == Some(text_font) {
         let (w, h, _, rgba) = rune::image::native_svg::svg_rgba_with_size_and_limits(bytes, max_side, limits)?;
         return Ok((w, h, rgba));
     }
+    let opts = app_font_bundle(text_font).apply(SvgRasterOptions::new(0));
+    if ImageCache::set_default_svg_fonts(&opts).is_ok() {
+        *guard = Some(text_font);
+        let (w, h, _, rgba) = rune::image::native_svg::svg_rgba_with_size_and_limits(bytes, max_side, limits)?;
+        return Ok((w, h, rgba));
+    }
+    drop(guard);
     let opts = raster_options(max_side, text_font, limits);
     svg_rgba_with_options(bytes, &opts)
 }

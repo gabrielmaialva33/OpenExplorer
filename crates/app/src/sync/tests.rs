@@ -2276,3 +2276,32 @@ fn local_copy_item_cancels_immediately_without_polling() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn resolve_local_known_size_handles_regular_none_and_symlink() {
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("oe-sync-symlink-size-{stamp}"));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let target = root.join("target.bin");
+    std::fs::write(&target, vec![0x42u8; 4096]).unwrap();
+
+    let regular = SideMeta { id: "target.bin".into(), size: Some(4096), modified: None, md5: None, drive_file: None };
+    assert_eq!(execute::resolve_local_known_size(&target, Some(&regular)), Some(4096));
+    assert_eq!(execute::resolve_local_known_size(&target, None), None);
+
+    #[cfg(windows)]
+    {
+        let link = root.join("link.bin");
+        match std::os::windows::fs::symlink_file(&target, &link) {
+            Ok(()) => {
+                let link_meta = SideMeta { id: "link.bin".into(), size: Some(0), modified: None, md5: None, drive_file: None };
+                assert_eq!(execute::resolve_local_known_size(&link, Some(&link_meta)), Some(4096));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
+            Err(e) => panic!("unexpected symlink_file error: {e}"),
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}

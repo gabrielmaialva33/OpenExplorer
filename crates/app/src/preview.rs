@@ -26,7 +26,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use openexplorer_i18n::{t, tr};
 use rune::{Align, ByteStream, Cursor, El, Image, ImageCache, ImageLimits, Key, KeyEvent, MediaStream, Mods, Player, PlayerState, SurfaceFit, Tx, Waker, col, el, icon, row, text};
@@ -159,7 +159,20 @@ pub struct Lightbox {
     /// Whether the Save WebP dialog checked "Open after saving".
     open_after_save: bool,
     /// Bounded (`<= 2`) adjacent local images prefetched after the active image lands.
-    prefetch: Vec<(usize, Image)>,
+    prefetch: Vec<Prefetched>,
+}
+
+struct Prefetched {
+    idx: usize,
+    path: PathBuf,
+    stamp: Option<(u64, Option<SystemTime>)>,
+    font: crate::settings::TextFont,
+    image: Image,
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, Option<SystemTime>)> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.len(), m.modified().ok()))
 }
 
 enum Shown {
@@ -495,13 +508,20 @@ fn load_local_image(
     e: &Entry,
     path: PathBuf,
     text_font: crate::settings::TextFont,
+    live_stamp: Option<(u64, Option<SystemTime>)>,
 ) -> Image {
+    let size = live_stamp.map(|(sz, _)| sz).or(e.size).unwrap_or(0);
+    let modified_secs = live_stamp
+        .and_then(|(_, m)| m)
+        .or(e.modified)
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
     if is_tiff_path(&path) {
         load_tiff_file(
             images,
             path,
-            e.size.unwrap_or(0),
-            entry_modified_secs(e),
+            size,
+            modified_secs,
             MAX_SIDE as u32,
             (MAX_SIDE * MAX_SIDE) as u64,
             None,
@@ -513,8 +533,8 @@ fn load_local_image(
         crate::preview_svg::load_svg_file(
             images,
             path,
-            e.size.unwrap_or(0),
-            entry_modified_secs(e),
+            size,
+            modified_secs,
             max_side,
             text_font,
             ImageLimits::new(),
@@ -552,11 +572,24 @@ fn prefetch_neighbors(s: &mut State) {
         {
             continue;
         }
-        if let Some(pos) = old.iter().position(|(i, _)| *i == idx) {
-            kept.push((idx, old[pos].1.clone()));
-        } else if let Some(path) = lb.loc.local_path(e) {
-            kept.push((idx, load_local_image(images, e, path, text_font)));
+        let Some(path) = lb.loc.local_path(e) else { continue };
+        let stamp = file_stamp(&path);
+        if let Some(pos) = old.iter().position(|p| p.idx == idx) {
+            let prev = &old[pos];
+            if prev.path == path && prev.font == text_font && stamp.is_some() && prev.stamp == stamp {
+                kept.push(Prefetched {
+                    idx,
+                    path,
+                    stamp,
+                    font: text_font,
+                    image: prev.image.clone(),
+                });
+                continue;
+            }
+            images.evict(prev.image.id());
         }
+        let image = load_local_image(images, e, path.clone(), text_font, stamp);
+        kept.push(Prefetched { idx, path, stamp, font: text_font, image });
     }
     lb.prefetch = kept;
 }
@@ -629,8 +662,16 @@ pub fn start(s: &mut State) {
                     }
                     from_shell(s, path, seq);
                 } else {
-                    let cached = lb.prefetch.iter().find(|(i, _)| *i == lb.at).map(|(_, img)| img.clone());
-                    lb.shown = Shown::Image(cached.unwrap_or_else(|| load_local_image(images, &e, path, s.settings.font)));
+                    let live_stamp = file_stamp(&path);
+                    let cached = lb.prefetch.iter().find(|p| p.idx == lb.at).and_then(|p| {
+                        if p.path == path && p.font == s.settings.font && live_stamp.is_some() && p.stamp == live_stamp {
+                            Some(p.image.clone())
+                        } else {
+                            images.evict(p.image.id());
+                            None
+                        }
+                    });
+                    lb.shown = Shown::Image(cached.unwrap_or_else(|| load_local_image(images, &e, path, s.settings.font, live_stamp)));
                 }
             }
         }

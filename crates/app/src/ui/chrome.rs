@@ -191,7 +191,7 @@ pub(super) fn transfers(s: &State, k: &Kit) -> El {
             |s: &State, i| Cow::Owned(format!("t-{:p}", std::sync::Arc::as_ptr(&s.transfers[i].progress))),
             move |s: &State, i| queue_row(s, &kit, &s.transfers[i]),
         )
-        .virtual_rows_version((s.queue_version, s.layout.queue_cols.map(f32::to_bits)));
+        .virtual_rows_version((s.queue_version, k.dark, s.settings.language.name(), s.layout.queue_cols.map(f32::to_bits)));
     // One viewport scrolls both ways, as the file list's: sideways when the columns are wider
     // than the window, with the header stuck to the top.
     let table = col().key("queue-table").w_full().min_w(total).child(header).child(rows);

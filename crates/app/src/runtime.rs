@@ -739,6 +739,9 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let big = s.panes[..s.settings.pane_layout.count()].iter().chain(picker).any(|p| sysicons::wants_jumbo(p.shown_mode().tile_metrics().2, ui::text_zoom()));
     s.icons.set_big(big);
     let icons_came = s.icons.settle();
+    if icons_came && !s.transfers.is_empty() {
+        s.queue_version = s.queue_version.wrapping_add(1);
+    }
     let mut changed = std::mem::take(&mut s.main_dirty) | icons_came;
     sync_plugin_roots(s);
     changed |= s.plugins.poll(now, tx);

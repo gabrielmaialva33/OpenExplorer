@@ -537,7 +537,7 @@ impl Run<'_> {
             let from = local_join_rel(src_base, rel_path);
             let to = local_join_rel(dst_base, rel_path);
             let failed = |e| tr!("sync.failed_to_copy_rel_path", rel_path, error = e);
-            let known_size = src_meta.and_then(|m| m.size);
+            let known_size = resolve_local_known_size(&from, src_meta);
             // A big file, or one that replaces another, through a part file: a run cut short leaves
             // the old file whole, never a short one the next comparison could take for done (a
             // scheduled task runs unseen). A small new one is over in a moment, and written into, as
@@ -949,6 +949,18 @@ fn ensure_remote_parents(conn: &mut dyn openexplorer_remote::Conn, server: &Serv
     if let Some((folder, _)) = rel_path.rsplit_once('/') {
         known.server_folders(&server.id, base, folder, &mut |path| drop(conn.mkdir(path)));
     }
+}
+
+pub(super) fn resolve_local_known_size(#[cfg_attr(not(windows), allow(unused_variables))] from: &Path, src_meta: Option<&SideMeta>) -> Option<u64> {
+    let size = src_meta.and_then(|m| m.size);
+    // On Windows, a file symlink's directory-entry size is 0 (not its target's size);
+    // resolve the target's real size so large symlink targets still use `.openexplorer-part`
+    // and keep CopyFile2's cancellation callback enabled.
+    #[cfg(windows)]
+    if size == Some(0) && std::fs::symlink_metadata(from).is_ok_and(|m| m.file_type().is_symlink()) {
+        return std::fs::metadata(from).ok().map(|m| m.len());
+    }
+    size
 }
 
 fn remote_join_rel(server: &Server, base_path: &[String], rel_path: &str) -> String {

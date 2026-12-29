@@ -3213,8 +3213,8 @@ fn stepping_prefetches_adjacent_local_images_and_bounds_cache() {
     let (prefetched_ids, next_id) = {
         let lb = s.preview.as_ref().unwrap();
         assert_eq!(lb.prefetch.len(), 2);
-        let idxs: Vec<usize> = lb.prefetch.iter().map(|(i, _)| *i).collect();
-        let next = lb.prefetch.iter().find(|(i, _)| *i == 1).unwrap().1.id();
+        let idxs: Vec<usize> = lb.prefetch.iter().map(|p| p.idx).collect();
+        let next = lb.prefetch.iter().find(|p| p.idx == 1).unwrap().image.id();
         (idxs, next)
     };
     assert_eq!(prefetched_ids, vec![1, 3]);
@@ -3226,15 +3226,30 @@ fn stepping_prefetches_adjacent_local_images_and_bounds_cache() {
     };
     assert_eq!(current_id, next_id, "step reuses prefetched image handle");
     pump(&mut s);
-    let idxs_after: Vec<usize> = s.preview.as_ref().unwrap().prefetch.iter().map(|(i, _)| *i).collect();
+    let idxs_after: Vec<usize> = s.preview.as_ref().unwrap().prefetch.iter().map(|p| p.idx).collect();
     assert_eq!(idxs_after, vec![2, 0]);
 
+    // Replacing a prefetched file on disk invalidates the stale prefetch handle and reloads it.
+    let replaced_rgba = [200u8, 50, 80, 255].repeat(24 * 12);
+    let replaced_png = rune::encode_png_rgba8(24, 12, &replaced_rgba).unwrap();
+    std::fs::write(dir.join("c.png"), &replaced_png).unwrap();
+    step(&mut s, 1);
+    pump(&mut s);
+    let reloaded = match &s.preview.as_ref().unwrap().shown {
+        Shown::Image(im) => im.clone(),
+        other => panic!("expected image after replace, got {}", matches!(other, Shown::Failed(_))),
+    };
+    assert_eq!(reloaded.intrinsic_size(), Some([24.0, 12.0]), "replaced file must reload new dimensions instead of stale prefetch");
+    let got_px = reloaded.pixels().to_rgba().unwrap();
+    assert_eq!((got_px.0, got_px.1), (24, 12));
+    assert_eq!(&got_px.2[..4], &[200, 50, 80, 255]);
+
     // Oversized neighbors (> CAP) are not prefetched.
-    s.preview.as_mut().unwrap().items[2].size = Some(CAP + 1);
+    s.preview.as_mut().unwrap().items[3].size = Some(CAP + 1);
     s.preview.as_mut().unwrap().prefetch.clear();
     prefetch_neighbors(&mut s);
-    let idxs_capped: Vec<usize> = s.preview.as_ref().unwrap().prefetch.iter().map(|(i, _)| *i).collect();
-    assert_eq!(idxs_capped, vec![0]);
+    let idxs_capped: Vec<usize> = s.preview.as_ref().unwrap().prefetch.iter().map(|p| p.idx).collect();
+    assert_eq!(idxs_capped, vec![1]);
 
     // Non-local locations never prefetch.
     let mut mock_s = state_on(0, &["a.png", "b.png", "c.png"], "a.png");
