@@ -1209,7 +1209,7 @@ fn download_batch(
                     }
                     Ok(())
                 }
-                Then::Open => ops::open(path),
+                Then::Open => crate::opened::arrived(path, f.size, f.modified),
             }
         };
         crate::downloads::run(d, &who, &batch, &files, &dst, &src_root, at_once, segmented, &ticket, resolver.as_ref(), &finish)

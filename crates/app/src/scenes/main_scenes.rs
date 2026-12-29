@@ -500,6 +500,8 @@ pub(crate) const MAIN: &[Scene] = &[
     // of three asked on its own.
     ("clash", |s| clash_scene(s, true)),
     ("clash-each", |s| clash_scene(s, false)),
+    ("edited-copy", |s| edited_scene(s, false)),
+    ("edited-copy-both", |s| edited_scene(s, true)),
     // The transfer queue with a row in each state.
     ("copying", |s| {
         use transfers::{End, Op};

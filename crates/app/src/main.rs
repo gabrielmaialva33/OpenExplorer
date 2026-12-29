@@ -51,6 +51,7 @@ mod network;
 mod notify_badge;
 mod onedrive;
 mod open_with;
+mod opened;
 mod ops;
 mod pane;
 mod pane_keys;

@@ -20,8 +20,7 @@ use crate::{Msg, State, background, catch_panic};
 
 use super::{cancelled, child, end, entry, folder, path_of, pin_all, rename_settled, renamed_on_server, target, with};
 
-/// Opens a file of a server: downloaded to a temp folder first, as a row of the queue, and
-/// opened when it arrives. A copy there from an earlier Abrir, as big and as new, opens at once.
+/// Opens a file of a server, through a copy in a temp folder of its own.
 pub fn open_file(s: &mut State, p: usize, item: &Entry) {
     let loc = s.panes[p].loc.clone();
     let (Location::Server { server, .. }, Some(path)) = (&loc, path_of(&loc, item)) else { return };
@@ -29,20 +28,7 @@ pub fn open_file(s: &mut State, p: usize, item: &Entry) {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (&server.id, &path).hash(&mut h);
     let dir = std::env::temp_dir().join("OpenExplorer-abrir").join(format!("{:016x}", h.finish()));
-    let ready = dir.join(ops::windows_name(&item.name));
-    let fresh = std::fs::metadata(&ready).ok().is_some_and(|m| Some(m.len()) == item.size && item.modified.is_some() && m.modified().ok() == item.modified);
-    if fresh {
-        if let Err(e) = ops::open(&ready) {
-            crate::fail(s, e);
-        }
-        return;
-    }
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        crate::fail(s, tr!("common.couldnt_create_the_temporary_folder", error = e));
-        return;
-    }
-    let _ = std::fs::remove_file(&ready);
-    download(s, &loc, vec![item.clone()], dir, Then::Open, Vec::new());
+    crate::opened::open(s, &loc, item, dir);
 }
 
 /// Runs a server job on a thread, then reloads `reload` and says how it went.
@@ -482,7 +468,7 @@ pub fn download(s: &mut State, from: &Location, items: Vec<Entry>, dst: PathBuf,
         match then {
             Then::Nothing => Ok(()),
             Then::Trash => if !kept { c.remove(&paths[i], e.is_dir) } else { Ok(()) },
-            Then::Open => ops::open(&local),
+            Then::Open => crate::opened::arrived(&local, e.size, e.modified),
         }
     };
     let step = move |c: &mut dyn Conn, shared: &Shared, rows: &[(usize, &Progress)], on_dispatched: &dyn Fn()| rows.iter().map(|(i, p)| one(c, shared, *i, p, on_dispatched)).collect();
