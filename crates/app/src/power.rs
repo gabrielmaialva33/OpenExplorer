@@ -558,4 +558,19 @@ mod tests {
         assert_eq!(s.transfers[0].progress.pause_reason(), crate::ops::PauseReason::Offline);
         drop(batch);
     }
+
+    #[test]
+    fn offline_to_unknown_resumes_after_reconnect_delay() {
+        use crate::ops::PauseReason;
+        assert!(rune::NetworkStatus::UNKNOWN.is_online());
+        let mut s = crate::init();
+        let batch = crate::transfers::queue(&mut s.transfers, None, crate::transfers::Op::Download, [(drive_end(), local_end("u"))]);
+        network_event(&mut s, rune::NetworkStatus::OFFLINE, &mut Tx::default());
+        assert_eq!(s.transfers[0].progress.pause_reason(), PauseReason::Offline);
+        network_event(&mut s, rune::NetworkStatus::UNKNOWN, &mut Tx::default());
+        assert_eq!(poll(&mut s, 10.0), Some(10.0 + RECONNECT_DELAY));
+        assert_eq!(poll(&mut s, 10.0 + RECONNECT_DELAY), None);
+        assert_eq!(s.transfers[0].progress.pause_reason(), PauseReason::None);
+        drop(batch);
+    }
 }

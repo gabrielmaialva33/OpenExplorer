@@ -508,6 +508,14 @@ pub fn download(s: &mut State, from: &Location, items: Vec<Entry>, dst: PathBuf,
         let raw_name = ops::windows_name(&e.name);
         let desired = dst.join(&raw_name);
         let before = placed.lock().unwrap_or_else(|e| e.into_inner()).get(&i).cloned();
+        let before = match before {
+            Some((prev_local, true)) if !e.is_dir && prev_local.exists() => {
+                claimed.lock().unwrap_or_else(|e| e.into_inner()).remove(&prev_local);
+                placed.lock().unwrap_or_else(|e| e.into_inner()).remove(&i);
+                None
+            }
+            other => other,
+        };
         let (local, created) = if let Some(before) = before {
             before
         } else {
@@ -626,9 +634,10 @@ pub fn download(s: &mut State, from: &Location, items: Vec<Entry>, dst: PathBuf,
         let mut kept = false;
         let place = if e.is_dir { child_place(&src_root, &e.name) } else { src_root.clone() };
         if let Err(err) = fetch(c, &src_server, &paths[i], e.is_dir, e.modified, &local, created, &place, resolver.as_ref(), &mut kept, segmented, p, 0) {
-            // What arrived of an item cancelled midway is no use (never remove pre-existing files/folders).
-            if p.cancelled() && created {
-                let _ = if e.is_dir { std::fs::remove_dir_all(&local) } else { std::fs::remove_file(&local) };
+            // What arrived of a newly created folder cancelled midway is no use (single files
+            // write to `.openexplorer-part` and rename atomically, so never unlink `local` here).
+            if p.cancelled() && created && e.is_dir {
+                let _ = std::fs::remove_dir_all(&local);
             }
             return Err(err);
         }

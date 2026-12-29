@@ -354,6 +354,7 @@ fn open_folder(d: &Drive, row: usize, dir: &Path, name: &str, parent: &str, into
 /// Sends one file, as a new file or a new version of `replace`, keeping its row's bar in
 /// step: bytes resent after a dropped connection are taken back first.
 fn send(d: &Drive, path: &Path, name: &str, parent: &str, replace: Option<&str>, p: &Progress) -> Result<(), String> {
+    let idempotent = replace.is_some();
     let mut reported = 0u64;
     let mut sent = |done: u64| {
         if done > reported {
@@ -362,7 +363,7 @@ fn send(d: &Drive, path: &Path, name: &str, parent: &str, replace: Option<&str>,
             p.sub_bytes(reported - done);
         }
         reported = done;
-        !p.cancelled() && !p.is_paused()
+        if idempotent { !p.cancelled() && !p.is_paused() } else { p.wait_if_paused() }
     };
     let result = match replace {
         Some(id) => d.upload_version(id, path, &mut sent),
@@ -660,7 +661,7 @@ pub fn run_with_conflict(
                                     match send(d, &path, &name, &parent, replace.as_deref(), p) {
                                         Ok(()) => {}
                                         Err(_) if p.cancelled() => st.skipped.store(true, Ordering::Relaxed),
-                                        Err(_) if p.is_paused() || p.pause_epoch() != epoch => {
+                                        Err(_) if replace.is_some() && (p.is_paused() || p.pause_epoch() != epoch) => {
                                             drop(slot);
                                             continue;
                                         }
