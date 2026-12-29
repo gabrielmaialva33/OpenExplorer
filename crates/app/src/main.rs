@@ -34,12 +34,14 @@ mod expand;
 mod finder;
 mod history;
 mod icons;
+mod jump_list;
 mod keyboard;
 mod keystore;
 mod lasso;
 mod layout;
 mod layouts;
 mod licenses;
+mod media_probe;
 mod media_rename;
 mod mega;
 mod miller;
@@ -319,6 +321,10 @@ enum Msg {
     /// The bytes of video or audio file number `seq` for the preview, ready for the player (see
     /// [`preview::arrived_media`]), or why not.
     PreviewMedia { seq: u64, result: Result<Arc<[u8]>, String> },
+    /// Container metadata probed off the UI thread for preview item `seq`.
+    PreviewMediaInfo { seq: u64, info: Option<media_probe::MediaMetadata> },
+    /// Background `WaveformBuilder` job started for audio preview `seq`.
+    PreviewWaveform { seq: u64, result: Result<rune::WaveformJob, ()> },
     /// A streaming media source opened for video or audio file number `seq` (see
     /// [`preview::arrived_stream`]), or why not.
     PreviewStream { seq: u64, result: Result<rune::MediaStream, String> },
@@ -330,6 +336,9 @@ enum Msg {
     WebpSaved { seq: u64, path: PathBuf, result: Result<(), String> },
     /// Background WebP (+ optional PNG fallback) encoding completed for clipboard copy.
     WebpReadyForCopy { seq: u64, result: Result<(Vec<u8>, Option<Vec<u8>>), String> },
+    /// Native print job started from Quick Preview finished.
+    #[cfg(not(target_os = "macos"))]
+    PreviewPrinted { seq: u64, result: Result<rune::PrintOutcome, String> },
     /// OS-registered "New" file templates discovered off the UI thread at startup.
     ShellNewLoaded(Vec<shell_new::NewTemplate>),
     /// Background creation of a local file from an OS-registered template finished.
@@ -1045,11 +1054,13 @@ fn main() {
             if s.is_placeholder {
                 windows::SHARED_STATE.with(|c| {
                     c.borrow().as_ref().is_none_or(|st| {
-                        preview::settled(st) && st.plugins.settled() && st.thumbs.settled() && compare::settled(st)
+                        let props_busy = matches!(&st.dialog, Some(actions::Dialog::Properties(p)) if p.media_loading);
+                        !props_busy && preview::settled(st) && st.plugins.settled() && st.thumbs.settled() && compare::settled(st)
                     })
                 })
             } else {
-                preview::settled(s) && s.plugins.settled() && s.thumbs.settled() && compare::settled(s)
+                let props_busy = matches!(&s.dialog, Some(actions::Dialog::Properties(p)) if p.media_loading);
+                !props_busy && preview::settled(s) && s.plugins.settled() && s.thumbs.settled() && compare::settled(s)
             }
         })
         .release_gpu_when_minimized(tray_memory::TRAY_GPU_RELEASE_TIMEOUT)

@@ -43,18 +43,26 @@ pub(crate) mod find;
 mod find_tests;
 mod lightbox;
 mod media;
+mod print;
+mod scrubber;
 #[cfg(test)]
 mod tests;
 mod tiff;
+mod waveform;
 
 pub(crate) use find::{ACTIVE_KEY as FIND_ACTIVE_KEY, FindResult, arrived as arrived_find, pdf_highlights, scene_open as scene_open_find};
 pub use lightbox::layer;
 use media::start_media;
-pub use media::{arrived_media, arrived_stream};
+pub use media::{arrived_media, arrived_media_info, arrived_stream};
+pub(crate) use print::{can_print, print_current};
+#[cfg(not(target_os = "macos"))]
+pub use print::printed;
+pub(crate) use scrubber::set_scene_scrub;
 use tiff::decode_tiff_for_cache;
 #[cfg(test)]
 use tiff::decode_tiff_to_png;
 pub(crate) use tiff::{encode_rgba_for_cache, is_tiff_bytes, is_tiff_path, load_tiff_bytes, load_tiff_file};
+pub use waveform::arrived as arrived_waveform;
 
 /// The most bytes read of an image in a cloud or on a server (or a file here this big), or of a
 /// PDF anywhere: past it, the preview says it's too large instead. A text file's is
@@ -90,6 +98,9 @@ pub struct Previews {
     math: rune_kit::math::Client,
     /// Whether a Markdown document has awakened the math engine during the active preview.
     math_used: bool,
+    /// Bounded `ThumbnailStripPool` shared across video scrub previews.
+    scrub_pool: Option<scrubber::ScrubPool>,
+    scrub_seq: u64,
 }
 
 impl Previews {
@@ -100,6 +111,22 @@ impl Previews {
     /// Connects the window waker so finished background math renders trigger a frame.
     pub fn set_math_waker(&self, waker: Waker) {
         self.math.set_waker(waker);
+    }
+
+    fn ensure_scrub_pool(&mut self) -> &scrubber::ScrubPool {
+        self.scrub_pool.get_or_insert_with(scrubber::ScrubPool::new)
+    }
+
+    pub(crate) fn next_scrub_ids(&mut self) -> (rune::ThumbnailAssetId, rune::StripScopeId) {
+        self.scrub_seq = self.scrub_seq.wrapping_add(1).max(1);
+        // Reuse one scope for the single active lightbox so Rune's internal `scopes` map never grows.
+        (rune::ThumbnailAssetId::new(self.scrub_seq), rune::StripScopeId::new(1))
+    }
+
+    pub(crate) fn trim_scrub_memory(&self) {
+        if let Some(pool) = &self.scrub_pool {
+            pool.trim_memory();
+        }
     }
 
     pub(crate) fn missing_codecs(&self) -> crate::thumbnails::MissingCodecs {
@@ -175,6 +202,13 @@ pub struct Lightbox {
     prefetch: Vec<Prefetched>,
     /// In-preview `FindBar` state (text, code, Markdown and PDF previews).
     pub(crate) find: find::FindState,
+    /// Container metadata probed off the UI thread for the active media file.
+    media_info: Option<crate::media_probe::MediaMetadata>,
+    media_info_loading: bool,
+    /// Interactive audio waveform state (`WaveformBuilder` / `WaveformMipmap`).
+    waveform: waveform::AudioWaveform,
+    /// Video timeline hover/scrub thumbnail state (`ThumbnailStripPool`).
+    scrubber: scrubber::VideoScrubber,
 }
 
 struct Prefetched {
@@ -400,6 +434,10 @@ pub fn open(s: &mut State, p: usize) -> bool {
         open_after_save: false,
         prefetch: Vec::new(),
         find: find::FindState::default(),
+        media_info: None,
+        media_info_loading: false,
+        waveform: Default::default(),
+        scrubber: Default::default(),
     };
     let current_loc = lightbox.loc.clone();
     let current_entry = lightbox.items[lightbox.at].clone();
@@ -622,7 +660,14 @@ fn prefetch_neighbors(s: &mut State) {
 /// a read's answer (a scene): it waits, and `setup` asks again.
 pub fn start(s: &mut State) {
     let seq = s.previews.latest.fetch_add(1, Ordering::Relaxed) + 1;
+    let scene_scrub = s.preview.as_ref().and_then(|lb| {
+        matches!(lb.shown, Shown::Loading).then_some(lb.scrubber.scene_scrub_frac).flatten()
+    });
+    scrubber::release(s);
     let Some(lb) = &mut s.preview else { return };
+    if let Some(frac) = scene_scrub {
+        lb.scrubber.scene_scrub_frac = Some(frac);
+    }
     // The sound of the file left behind stops at once, whatever still holds its player.
     if let Shown::Media(player) = &lb.shown {
         player.pause();
@@ -635,6 +680,9 @@ pub fn start(s: &mut State) {
     lb.reading = false;
     lb.scaled = false;
     lb.media_stamp = (false, 0, None, None);
+    lb.media_info = None;
+    lb.media_info_loading = false;
+    lb.waveform.cancel();
     lb.transform.reset();
     lb.rotated_cache = (seq, [None, None, None]);
     lb.open_after_save = false;
@@ -1240,7 +1288,9 @@ fn step(s: &mut State, by: isize) {
 /// Closes the preview, stopping a read still on its way and the sound of what plays, and gives
 /// the keys back to its pane with the cursor's item in view.
 pub fn close(s: &mut State, tx: &mut Tx) {
+    scrubber::release(s);
     let Some(mut lb) = s.preview.take() else { return };
+    lb.waveform.cancel();
     if let Shown::Media(player) = &lb.shown {
         player.pause();
     }
@@ -1267,7 +1317,9 @@ pub fn close(s: &mut State, tx: &mut Tx) {
 /// ending. What plays stops at once, since the last frame drawn may still hold the video, and a
 /// read on its way stops.
 pub fn end(s: &mut State) {
+    scrubber::release(s);
     let Some(mut lb) = s.preview.take() else { return };
+    lb.waveform.cancel();
     if let Shown::Media(player) = &lb.shown {
         player.pause();
     }
@@ -1469,10 +1521,16 @@ fn open_in_app(s: &mut State, tx: &mut Tx) {
     close(s, tx);
 }
 
-/// The preview's keys, before its own (zoom and Esc): Space closes, Enter opens, Left and Right
-/// step.
-fn key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+/// The preview's keys, before its own (zoom and Esc): Ctrl+P / Cmd+P prints, Space closes,
+/// Enter opens, Left and Right step.
+pub(super) fn key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let m = ev.mods;
+    if ev.is_command('p') && !m.shift && !m.alt {
+        if !tx.key_repeat() && s.preview.as_ref().is_some_and(can_print) {
+            print_current(s);
+        }
+        return true;
+    }
     if m.cmd || m.ctrl || m.alt || m.logo {
         return false;
     }
@@ -1608,11 +1666,14 @@ pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // English and technical). While it plays or seeks, `poll` comes back about 30 times a
     // second, as the time it has played moves on; the view is built again when the clock,
     // duration, sound availability or playing state moves.
+    let mut media_failed = false;
     if let Some(lb) = &mut s.preview
         && let Shown::Media(player) = &lb.shown
     {
         if matches!(player.state(), PlayerState::Failed(_)) {
+            lb.waveform.cancel();
             lb.shown = Shown::Failed(t!("preview.couldnt_play").into());
+            media_failed = true;
             changed = true;
         } else {
             let playing = player.is_playing();
@@ -1625,6 +1686,28 @@ pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             changed |= stamp != lb.media_stamp;
             lb.media_stamp = stamp;
         }
+    }
+    if media_failed {
+        scrubber::release(s);
+    }
+    if let Some(lb) = &mut s.preview
+        && matches!(lb.shown, Shown::Media(_))
+    {
+        changed |= lb.waveform.poll();
+        changed |= lb.scrubber.poll();
+    }
+    if s.preview.as_ref().is_some_and(|lb| lb.scrubber.scene_scrub_frac.is_some()) {
+        scrubber::apply_scene_scrub(s);
+        if let Some(lb) = &mut s.preview
+            && lb.scrubber.scene_scrub_frac.is_some()
+            && (matches!(lb.shown, Shown::Failed(_))
+                || (matches!(lb.shown, Shown::Media(_))
+                    && !lb.media_info_loading
+                    && lb.media_info.as_ref().and_then(|m| m.duration).is_none()))
+        {
+            lb.scrubber.scene_scrub_frac = None;
+        }
+        changed = true;
     }
     if let Some(lb) = &mut s.preview
         && let Shown::Office(office) = &lb.shown
@@ -1752,7 +1835,12 @@ pub fn settled(s: &State) -> bool {
     match &s.preview {
         Some(Lightbox { shown: Shown::Image(image), .. }) => image.is_ready(),
         Some(Lightbox { shown: Shown::Pdf(doc), pdf_zoom, .. }) => doc.settled(*pdf_zoom),
-        Some(Lightbox { shown: Shown::Media(player), .. }) => !matches!(player.state(), PlayerState::Loading | PlayerState::Failed(_)),
+        Some(Lightbox { shown: Shown::Media(player), media_info_loading, waveform, scrubber, .. }) => {
+            let player_ready = !matches!(player.state(), PlayerState::Loading | PlayerState::Failed(_));
+            let wf_ready = !player.is_audio() || !waveform.is_pending();
+            let scrub_ready = scrubber.scene_scrub_frac.is_none() && !scrubber.is_pending();
+            player_ready && !*media_info_loading && wf_ready && scrub_ready
+        }
         Some(Lightbox { shown: Shown::Office(_), .. }) => true,
         Some(Lightbox { shown: Shown::Shell(_), .. }) => false,
         Some(Lightbox { shown: Shown::Loading, reading, .. }) => !reading,

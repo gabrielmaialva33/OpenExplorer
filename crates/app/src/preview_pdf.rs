@@ -174,6 +174,8 @@ struct Shot {
 /// A PDF in the preview.
 pub struct Doc {
     seq: u64,
+    /// Raw PDF bytes retained without copying for native printing.
+    raw_bytes: Arc<Vec<u8>>,
     /// To the thread; dropping it ends the thread.
     ask: Sender<Ask>,
     /// Each page's width and height in PDF points; empty until it opened.
@@ -207,10 +209,13 @@ pub struct Doc {
 /// Starts PDF `seq` from its bytes: a thread opens it and draws its pages from then on, its
 /// answers coming as [`Msg::PreviewPdf`].
 pub fn open(s: &State, seq: u64, bytes: Vec<u8>) -> Doc {
+    let raw_bytes = Arc::new(bytes);
+    let worker_bytes = Arc::clone(&raw_bytes);
     let (ask, asks) = channel();
-    crate::background(s, move |emit| serve(bytes, seq, asks, emit));
+    crate::background(s, move |emit| serve(worker_bytes, seq, asks, emit));
     Doc {
         seq,
+        raw_bytes,
         ask,
         sizes: Vec::new(),
         widest: 0.0,
@@ -229,7 +234,7 @@ pub fn open(s: &State, seq: u64, bytes: Vec<u8>) -> Doc {
 
 /// The thread of one PDF: opens it, then draws what the newest ask wants, one page at a time,
 /// until the window lets go of its end of the channel.
-fn serve(bytes: Vec<u8>, seq: u64, asks: Receiver<Ask>, emit: &dyn Fn(Msg)) {
+fn serve(bytes: Arc<Vec<u8>>, seq: u64, asks: Receiver<Ask>, emit: &dyn Fn(Msg)) {
     let doing = t!("preview.read_the_file");
     let send = |got| emit(Msg::PreviewPdf { seq, got });
     let pdf = match crate::catch_panic(doing, || load(bytes)) {
@@ -630,7 +635,7 @@ fn document_family(family: &str) -> Option<&str> {
 }
 
 /// The PDF in `bytes`, or why it can't be read.
-fn load(bytes: Vec<u8>) -> Result<Pdf, String> {
+fn load(bytes: Arc<Vec<u8>>) -> Result<Pdf, String> {
     Pdf::new(bytes).map_err(|e| match e {
         LoadPdfError::Decryption(DecryptionError::PasswordProtected) => t!("preview.this_pdf_needs_a_password").to_string(),
         _ => t!("preview.couldnt_read_this_pdf").to_string(),
@@ -661,6 +666,11 @@ fn draw<'a>(page: &'a hayro::hayro_syntax::page::Page<'a>, cache: &RenderCache<'
 }
 
 impl Doc {
+    /// Raw PDF bytes retained for native printing.
+    pub fn raw_bytes(&self) -> &[u8] {
+        &self.raw_bytes
+    }
+
     /// Whether it opened: its pages are known.
     pub fn opened(&self) -> bool {
         !self.sizes.is_empty()
@@ -1116,7 +1126,7 @@ mod tests {
 
     /// Opens `bytes` and draws `page` at `scale`, as the thread does.
     fn drawn(bytes: &[u8], page: usize, scale: f32) -> (u32, u32, Arc<[u8]>) {
-        let pdf = load(bytes.to_vec()).expect("opens");
+        let pdf = load(Arc::new(bytes.to_vec())).expect("opens");
         let pages = pdf.pages();
         draw(&pages[page], &RenderCache::new(), &settings(), scale)
     }
@@ -1125,7 +1135,7 @@ mod tests {
     /// quarter (its width and height swapped).
     #[test]
     fn three_pages_open_with_their_sizes() {
-        let pdf = load(THREE.to_vec()).expect("opens");
+        let pdf = load(Arc::new(THREE.to_vec())).expect("opens");
         let sizes: Vec<(f32, f32)> = pdf.pages().iter().map(|p| p.render_dimensions()).collect();
         assert_eq!(sizes, [(595.0, 842.0), (612.0, 792.0), (842.0, 595.0)]);
     }
@@ -1146,14 +1156,14 @@ mod tests {
     /// one that needs a password says so.
     #[test]
     fn damaged_and_locked_files_say_why() {
-        let opened = |bytes: &[u8]| load(bytes.to_vec()).and_then(|pdf| sizes(&pdf)).map(|s| s.len());
+        let opened = |bytes: &[u8]| load(Arc::new(bytes.to_vec())).and_then(|pdf| sizes(&pdf)).map(|s| s.len());
         let unreadable = Err(t!("preview.couldnt_read_this_pdf").to_string());
         assert_eq!(opened(&THREE[..300]), unreadable, "no page left");
         assert_eq!(opened(b"not a pdf"), unreadable);
         assert_eq!(opened(b""), unreadable);
         assert_eq!(opened(THREE), Ok(3));
         let locked = include_bytes!("../tests/data/3-pages-password.pdf");
-        assert_eq!(load(locked.to_vec()).err(), Some(t!("preview.this_pdf_needs_a_password").to_string()));
+        assert_eq!(load(Arc::new(locked.to_vec())).err(), Some(t!("preview.this_pdf_needs_a_password").to_string()));
         assert!(Pdf::new_with_password(locked.to_vec(), "secret").is_ok(), "the file's own password opens it");
     }
 
@@ -1320,7 +1330,7 @@ mod tests {
     fn pdf_pages_to_png() {
         let (Ok(pdf), Ok(png)) = (std::env::var("OPENEXPLORER_PDF"), std::env::var("OPENEXPLORER_PNG")) else { panic!("OPENEXPLORER_PDF and OPENEXPLORER_PNG name no files") };
         let started = std::time::Instant::now();
-        let pdf = load(std::fs::read(pdf).unwrap()).expect("opens");
+        let pdf = load(Arc::new(std::fs::read(pdf).unwrap())).expect("opens");
         let (pages, cache, settings) = (pdf.pages(), RenderCache::new(), settings());
         for (i, page) in pages.iter().take(4).enumerate() {
             let at = std::time::Instant::now();
@@ -1336,7 +1346,7 @@ mod tests {
     #[test]
     fn extracts_text_and_rects_from_manual_pdf() {
         const MANUAL: &[u8] = include_bytes!("../tests/data/manual.pdf");
-        let pdf = load(MANUAL.to_vec()).expect("opens");
+        let pdf = load(Arc::new(MANUAL.to_vec())).expect("opens");
         let cache = InterpreterCache::new();
         let settings = settings();
         let pages = pdf.pages();
@@ -1366,11 +1376,11 @@ mod tests {
         let (ask_tx, ask_rx) = channel();
         let (msg_tx, _msg_rx) = channel();
         let handle = std::thread::spawn(move || {
-            serve(THREE.to_vec(), 42, ask_rx, &|m| {
+            serve(Arc::new(THREE.to_vec()), 42, ask_rx, &|m| {
                 let _ = msg_tx.send(m);
             });
         });
-        let doc = Doc { seq: 42, ask: ask_tx, sizes: vec![[595.0, 842.0]; 3], widest: 595.0, shots: Vec::new(), visible: None, asked: None, page_words: LiveText::new(""), at: 1, placed: Vec::new(), view: [0.0; 2], anchor: None, text_index: None, text_requested: false };
+        let doc = Doc { seq: 42, raw_bytes: Arc::new(THREE.to_vec()), ask: ask_tx, sizes: vec![[595.0, 842.0]; 3], widest: 595.0, shots: Vec::new(), visible: None, asked: None, page_words: LiveText::new(""), at: 1, placed: Vec::new(), view: [0.0; 2], anchor: None, text_index: None, text_requested: false };
         assert_eq!(doc.current_page(), 1);
         let rx = doc.export_page(2);
         // Send a View ask immediately after Export; Export must still be answered.
@@ -1394,7 +1404,7 @@ mod tests {
         let ask_slot = Arc::new(Mutex::new(Some(ask_tx.clone())));
         let ask_for_emit = Arc::clone(&ask_slot);
         let handle = std::thread::spawn(move || {
-            serve(MANUAL.to_vec(), 77, ask_rx, &|m| {
+            serve(Arc::new(MANUAL.to_vec()), 77, ask_rx, &|m| {
                 if let crate::Msg::PreviewPdf { got: Got::Page { page: 0, .. }, .. } = &m
                     && let Some(tx) = ask_for_emit.lock().unwrap().take()
                 {
@@ -1445,6 +1455,6 @@ mod tests {
 
     fn open_doc() -> Doc {
         let (ask, _) = channel();
-        Doc { seq: 1, ask, sizes: Vec::new(), widest: 0.0, shots: Vec::new(), visible: None, asked: None, page_words: LiveText::new(""), at: 0, placed: Vec::new(), view: [0.0; 2], anchor: None, text_index: None, text_requested: false }
+        Doc { seq: 1, raw_bytes: Arc::new(Vec::new()), ask, sizes: Vec::new(), widest: 0.0, shots: Vec::new(), visible: None, asked: None, page_words: LiveText::new(""), at: 0, placed: Vec::new(), view: [0.0; 2], anchor: None, text_index: None, text_requested: false }
     }
 }

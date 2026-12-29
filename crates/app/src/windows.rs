@@ -834,6 +834,7 @@ pub(crate) fn setup(s: &mut State, waker: Waker) {
             });
         }
         tree::read_drive_names(s);
+        crate::jump_list::sync(s);
         tree::read_space(s);
         // The bars of the cloud accounts in the tree.
         ensure_all_quotas(s);

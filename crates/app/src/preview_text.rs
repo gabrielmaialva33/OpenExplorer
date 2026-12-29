@@ -154,6 +154,11 @@ pub(crate) struct Row {
 }
 
 impl Doc {
+    /// The decoded text backing this document, for native printing.
+    pub fn raw_text(&self) -> &str {
+        &self.text
+    }
+
     pub(crate) fn text(&self) -> &Arc<str> {
         &self.text
     }

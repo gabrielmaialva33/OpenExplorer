@@ -3024,6 +3024,7 @@ dependencies = [
  "rune-notify",
  "rune-psychoscript",
  "rune-update",
+ "rune-zstd",
  "semver",
  "serde",
  "serde_json",
@@ -4272,6 +4273,11 @@ version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?branch=dev#e6e2dfd54a708be718558d468791a107df267468"
 
 [[package]]
+name = "rune-audio"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?branch=dev#e6e2dfd54a708be718558d468791a107df267468"
+
+[[package]]
 name = "rune-avif-parse"
 version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?branch=dev#e6e2dfd54a708be718558d468791a107df267468"
@@ -4585,6 +4591,7 @@ source = "git+https://github.com/anomalyco/rune?branch=dev#e6e2dfd54a708be718558
 dependencies = [
  "bytemuck",
  "libc",
+ "rune-audio",
  "rune-core",
  "rune-dbus",
  "rune-gpu",
@@ -4659,6 +4666,11 @@ dependencies = [
  "rune-core",
  "rune-motion",
 ]
+
+[[package]]
+name = "rune-patch"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?branch=dev#e6e2dfd54a708be718558d468791a107df267468"
 
 [[package]]
 name = "rune-present"
@@ -4977,8 +4989,11 @@ dependencies = [
  "rune-core",
  "rune-deflate",
  "rune-json",
+ "rune-patch",
  "rune-sha",
+ "rune-unicode",
  "rune-win32",
+ "rune-zstd",
 ]
 
 [[package]]
@@ -5063,6 +5078,11 @@ source = "git+https://github.com/anomalyco/rune?branch=dev#e6e2dfd54a708be718558
 dependencies = [
  "libc",
 ]
+
+[[package]]
+name = "rune-zstd"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?branch=dev#e6e2dfd54a708be718558d468791a107df267468"
 
 [[package]]
 name = "russh"

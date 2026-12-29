@@ -132,6 +132,7 @@ pub(crate) fn main_memory_warning(s: &mut State, _: &mut Tx) -> bool {
     s.icons.trim_memory(keep);
     let keep_thumbs = s.thumbs.active_keys();
     s.thumbs.trim(&keep_thumbs);
+    s.previews.trim_scrub_memory();
     if !s.batch_rename_shown && s.batch_rename.is_none() {
         s.posters.clear();
     }
@@ -466,11 +467,15 @@ pub(crate) fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed
         Msg::PreviewFind { seq, search_id, result } => preview::arrived_find(s, seq, search_id, result, tx),
         Msg::PreviewPdf { seq, got } => preview::arrived_pdf(s, seq, got),
         Msg::PreviewMedia { seq, result } => preview::arrived_media(s, seq, result),
+        Msg::PreviewMediaInfo { seq, info } => preview::arrived_media_info(s, seq, info),
+        Msg::PreviewWaveform { seq, result } => preview::arrived_waveform(s, seq, result),
         Msg::PreviewStream { seq, result } => preview::arrived_stream(s, seq, result),
         Msg::PreviewOffice { seq, result } => preview::arrived_office(s, seq, result),
         Msg::CompareLoaded { seq, result } => compare::arrived(s, seq, result),
         Msg::WebpSaved { seq, path, result } => preview::webp_saved(s, seq, path, result),
         Msg::WebpReadyForCopy { seq, result } => preview::webp_ready_for_copy(s, seq, result, tx),
+        #[cfg(not(target_os = "macos"))]
+        Msg::PreviewPrinted { seq, result } => preview::printed(s, seq, result),
         Msg::Found { pane, request, result, info } => {
             if s.live[pane].load(Ordering::Relaxed) != request {
                 return;
