@@ -392,7 +392,8 @@ pub fn load(s: &mut State, p: usize, request: u64, fresh: bool) -> bool {
         Some(Account::B2) => b2::load(s, p, request, fresh),
         Some(Account::Seafile) => seafile::load(s, p, request, fresh),
         Some(Account::OneDrive) => return onedrive::load(s, p, request),
-        Some(Account::Mega | Account::Dropbox | Account::Box | Account::Telegram) | None => return false,
+        Some(Account::Box) => return box_cloud::load(s, p, request),
+        Some(Account::Mega | Account::Dropbox | Account::Telegram) | None => return false,
     }
     true
 }

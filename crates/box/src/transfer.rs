@@ -665,6 +665,8 @@ impl Account {
                     }
                 }));
             }
+            // Drop the caller's handle so `tx.send` unblocks immediately if all workers exit early on error.
+            drop(rx);
 
             let mut offset = 0u64;
             let mut read_err: Option<String> = None;

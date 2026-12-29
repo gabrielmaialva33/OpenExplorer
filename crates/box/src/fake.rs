@@ -55,6 +55,7 @@ struct Db {
     force_status: Vec<(u16, u64)>,
     force_dl_202: u32,
     force_commit_202: u32,
+    force_part_status: Option<u16>,
     cut_first_download_at: Option<usize>,
     page_size: usize,
     part_size: u64,
@@ -96,6 +97,7 @@ impl Db {
             force_status: Vec::new(),
             force_dl_202: 0,
             force_commit_202: 0,
+            force_part_status: None,
             cut_first_download_at: None,
             page_size: 1000,
             part_size: 8 * 1024 * 1024,
@@ -387,6 +389,10 @@ impl Fake {
         self.db.lock().unwrap_or_else(PoisonError::into_inner).part_size = size.max(1);
     }
 
+    pub fn fail_upload_parts(&self, status: Option<u16>) {
+        self.db.lock().unwrap_or_else(PoisonError::into_inner).force_part_status = status;
+    }
+
     pub fn force_401(&self, count: u32) {
         self.db.lock().unwrap_or_else(PoisonError::into_inner).force_401 = count;
     }
@@ -664,7 +670,7 @@ fn handle(mut stream: TcpStream, db: &Arc<Mutex<Db>>, base: &str) {
         ("DELETE", p) if (p.starts_with("/files/") || p.starts_with("/folders/")) && p.ends_with("/trash") => {
             let id = p.split('/').nth(2).unwrap_or("");
             let mut g = db.lock().unwrap_or_else(PoisonError::into_inner);
-            if !g.nodes.contains_key(id) {
+            if !g.nodes.get(id).is_some_and(|n| n.trashed) {
                 return err_json(&mut stream, 404, "not_found", "Not Found", Value::Null);
             }
             g.purge_recursive(id);
@@ -832,7 +838,7 @@ fn handle_copy_item(stream: &mut TcpStream, db: &Arc<Mutex<Db>>, req: &Req, id: 
 
 fn handle_restore_item(stream: &mut TcpStream, db: &Arc<Mutex<Db>>, id: &str) {
     let mut g = db.lock().unwrap_or_else(PoisonError::into_inner);
-    if !g.nodes.contains_key(id) {
+    if !g.nodes.get(id).is_some_and(|n| n.trashed) {
         return err_json(stream, 404, "not_found", "Not Found", Value::Null);
     }
     g.set_trashed_recursive(id, false);
@@ -924,6 +930,9 @@ fn handle_upload_part(stream: &mut TcpStream, db: &Arc<Mutex<Db>>, req: &Req, si
         return err_json(stream, 400, "invalid_request_parameters", "Invalid Content-Range", Value::Null);
     };
     let mut g = db.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(status) = g.force_part_status {
+        return err_json(stream, status, "unauthorized", "Part upload rejected", Value::Null);
+    }
     let Some(sess) = g.sessions.get_mut(sid) else {
         return err_json(stream, 404, "not_found", "Session not found", Value::Null);
     };

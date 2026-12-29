@@ -89,7 +89,54 @@ pub fn origin_of(loc: &Location, e: &Entry) -> Option<String> {
     if !bin_top(loc) {
         return None;
     }
-    box_api::cached(&server.user)?.trash_origin(&e.name)
+    let a = box_api::cached(&server.user)?;
+    a.trash_origin_by_id(&e.id)
+}
+
+/// Converts a Box Trash item into a pane/CLI `Entry` carrying the real Box item ID.
+pub fn trash_entry(ti: box_api::TrashItem) -> Entry {
+    Entry {
+        id: ti.id,
+        name: ti.shown_name,
+        is_dir: ti.dir,
+        size: (!ti.dir).then_some(ti.size),
+        modified: ti
+            .trashed_at
+            .filter(|t| *t > 0)
+            .map(|t| std::time::UNIX_EPOCH + std::time::Duration::from_secs(t as u64)),
+        target: None,
+        mime: None,
+        md5: None,
+        starred: false,
+        drive_origin: None,
+    }
+}
+
+/// Loads Box Trash directly so each `Entry` carries its real Box item ID (preventing
+/// positional twin labels from shifting onto another item if Trash refreshes before an action).
+/// Returns `false` for non-Trash locations so `servers.rs` handles them as usual.
+pub fn load(s: &mut State, p: usize, request: u64) -> bool {
+    let Location::Server { server, .. } = s.panes[p].loc.clone() else { return false };
+    if !bin_top(&s.panes[p].loc) {
+        return false;
+    }
+    let show_hidden = s.settings.show_hidden;
+    let pane = &mut s.panes[p];
+    pane.loading = true;
+    pane.error = None;
+    pane.free = None;
+    background(s, move |emit| {
+        let result = catch_panic(t!("common.list"), || {
+            let trashed = box_api::reach(&server.user)?.list_trash()?;
+            Ok(trashed
+                .into_iter()
+                .filter(|ti| show_hidden || !ti.shown_name.starts_with('.'))
+                .map(trash_entry)
+                .collect())
+        });
+        emit(Msg::Listed { pane: p, request, part: crate::Part::WHOLE, result, at: None });
+    });
+    true
 }
 
 fn panes_on(s: &State, id: &str) -> Vec<Location> {
@@ -439,13 +486,13 @@ pub fn restore(s: &mut State, p: usize) {
     }
     let server = server.clone();
     let reload = panes_on(s, &server.id);
-    let names: Vec<String> = items.iter().map(|e| e.name.clone()).collect();
-    let n = names.len();
+    let targets: Vec<(String, bool)> = items.iter().map(|e| (e.id.clone(), e.is_dir)).collect();
+    let n = targets.len();
     task(
         s,
         &server,
         t!("box.restore_task"),
-        move |a| match a.bin_restore(&names) {
+        move |a| match a.bin_restore_ids(&targets) {
             (done, None) => Ok(tr!("common.restored_items", items = crate::actions::count(done.len()))),
             (done, Some(e)) if done.is_empty() => Err(e),
             (done, Some(e)) => Err(tr!("onedrive.error_already_restored_done", error = e, done = done.len())),
@@ -462,12 +509,12 @@ pub fn purge(s: &mut State, loc: &Location, items: Vec<Entry>) {
     }
     let server = server.clone();
     let reload = panes_on(s, &server.id);
-    let names: Vec<String> = items.iter().map(|e| e.name.clone()).collect();
+    let targets: Vec<(String, bool)> = items.iter().map(|e| (e.id.clone(), e.is_dir)).collect();
     task(
         s,
         &server,
         t!("box.purge_task"),
-        move |a| match a.bin_purge(&names) {
+        move |a| match a.bin_purge_ids(&targets) {
             (done, None) => Ok(tr!("common.deleted_forever_items", items = crate::actions::count(done.len()))),
             (done, Some(e)) if done.is_empty() => Err(e),
             (done, Some(e)) => Err(tr!("onedrive.error_already_deleted_forever_done", error = e, done = done.len())),

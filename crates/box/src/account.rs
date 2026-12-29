@@ -560,6 +560,18 @@ impl Account {
         Ok(all)
     }
 
+    /// Original folder path of a trashed item by its Box item ID.
+    pub fn trash_origin_by_id(&self, id: &str) -> Option<String> {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.trash.iter().find(|ti| ti.id == id).map(|ti| {
+            if ti.origin.is_empty() {
+                Area::Files.label().to_string()
+            } else {
+                format!("{}/{}", Area::Files.label(), ti.origin)
+            }
+        })
+    }
+
     /// Original folder path of a trashed item by its displayed name.
     pub fn trash_origin(&self, shown_name: &str) -> Option<String> {
         let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -591,6 +603,36 @@ impl Account {
     pub fn purge_active(&self, path: &str) -> Result<()> {
         let (id, is_dir, _) = self.trash(path)?;
         self.purge_id(&id, is_dir)
+    }
+
+    /// Restores multiple trashed items by `(id, is_dir)`.
+    pub fn bin_restore_ids(&self, items: &[(String, bool)]) -> (Vec<String>, Option<String>) {
+        self.bin_action_ids(items, false)
+    }
+
+    /// Permanently deletes multiple trashed items by `(id, is_dir)`.
+    pub fn bin_purge_ids(&self, items: &[(String, bool)]) -> (Vec<String>, Option<String>) {
+        self.bin_action_ids(items, true)
+    }
+
+    fn bin_action_ids(&self, items: &[(String, bool)], permanent: bool) -> (Vec<String>, Option<String>) {
+        let mut done_ids = Vec::new();
+        for (id, is_dir) in items {
+            let res = if permanent {
+                self.purge_id(id, *is_dir)
+            } else {
+                self.restore_id(id, *is_dir)
+            };
+            match res {
+                Ok(()) => done_ids.push(id.clone()),
+                Err(e) => {
+                    self.remove_trash_ids(&done_ids);
+                    return (done_ids, Some(e));
+                }
+            }
+        }
+        self.remove_trash_ids(&done_ids);
+        (done_ids, None)
     }
 
     /// Restores multiple trashed items by their displayed names.

@@ -401,3 +401,55 @@ fn sealed_cache_roundtrip_and_area_aliases() {
     cache::set_dir(None);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn chunked_upload_returns_error_instead_of_deadlocking_when_all_parts_fail() {
+    let fake = Fake::start();
+    fake.set_part_size(4 * 1024);
+    fake.fail_upload_parts(Some(401));
+    let a = Arc::new(fake.account());
+    let data = vec![b'z'; 4 * 1024 * 16]; // 16 parts (> CHUNK_SENDERS * 2 bounded queue)
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let acc = Arc::clone(&a);
+    let handle = std::thread::spawn(move || {
+        let res = acc.upload_with_limit("/All Files/big.bin", &mut Cursor::new(data), 4 * 1024 * 16, 1024, &mut |_| true);
+        let _ = done_tx.send(res);
+    });
+    let res = done_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("upload_chunked must not deadlock when all workers fail");
+    assert!(res.is_err(), "expected upload error, got {res:?}");
+    handle.join().unwrap();
+}
+
+#[test]
+fn trash_actions_by_id_do_not_shift_onto_refreshed_twin() {
+    let fake = Fake::start();
+    fake.put_file("dup.txt", b"eleven");
+    let a = fake.account();
+    let (id1, _, _) = a.trash("/All Files/dup.txt").unwrap();
+    fake.put_file("dup.txt", b"twelve");
+    let (id2, _, _) = a.trash("/All Files/dup.txt").unwrap();
+
+    // User saw dup.txt = id1, dup (2).txt = id2.
+    let shown = a.list_trash().unwrap();
+    assert_eq!(shown.len(), 2);
+    assert!(shown.iter().any(|t| t.id == id1));
+    assert!(shown.iter().any(|t| t.id == id2));
+
+    // Another device restores id1 and Trash refreshes, so id2 shifts to shown name "dup.txt".
+    a.restore_id(&id1, false).unwrap();
+    let refreshed = a.list_trash().unwrap();
+    assert_eq!(refreshed.len(), 1);
+    assert_eq!(refreshed[0].id, id2);
+    assert_eq!(refreshed[0].shown_name, "dup.txt");
+
+    // Delete forever / Restore carrying the old row's ID (id1) must NOT touch id2.
+    let (purged, err) = a.bin_purge_ids(&[(id1.clone(), false)]);
+    assert!(purged.is_empty() && err.is_some());
+    assert_eq!(a.list_trash().unwrap()[0].id, id2, "id2 must survive purge of id1");
+
+    let (restored, err) = a.bin_restore_ids(&[(id1, false)]);
+    assert!(restored.is_empty() && err.is_some());
+    assert_eq!(a.list_trash().unwrap()[0].id, id2, "id2 must stay in Trash after restore of id1");
+}
