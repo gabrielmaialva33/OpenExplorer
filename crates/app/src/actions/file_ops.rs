@@ -708,16 +708,14 @@ pub fn can_native_share_groups(
 }
 
 /// Builds a [`rune::Share`] payload from validated local file paths.
+///
+/// Leaves `title` unset because `rune-shell`'s macOS `NSSharingServicePicker` turns `title` into
+/// an extra standalone `NSString` item alongside the `NSURL` file entries.
 pub fn build_native_share(paths: &[PathBuf]) -> Option<rune::Share> {
     if paths.is_empty() {
         return None;
     }
     let mut share = rune::Share::new();
-    if paths.len() == 1
-        && let Some(name) = paths[0].file_name().and_then(|n| n.to_str())
-    {
-        share = share.title(name);
-    }
     for path in paths {
         share = share.file(path.clone());
     }
@@ -845,13 +843,13 @@ mod share_tests {
     }
 
     #[test]
-    fn build_native_share_populates_files_and_title() {
+    fn build_native_share_populates_files_without_extra_title() {
         assert!(build_native_share(&[]).is_none());
 
         let single = crate::test_path("tmp/photo.png");
         let share = build_native_share(std::slice::from_ref(&single)).expect("single share");
         assert_eq!(share.files, vec![single]);
-        assert_eq!(share.title.as_deref(), Some("photo.png"));
+        assert_eq!(share.title, None);
 
         let multi = vec![crate::test_path("tmp/a.png"), crate::test_path("tmp/b.pdf")];
         let share = build_native_share(&multi).expect("multi share");

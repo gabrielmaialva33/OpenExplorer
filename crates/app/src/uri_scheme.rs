@@ -1,5 +1,5 @@
-//! Custom URI scheme (`openexplorer://`) parser, security validation, and read-only action
-//! dispatcher (`open` and `search`).
+//! Custom URI scheme (`openexplorer://`) parser, security validation, and action dispatcher
+//! (`open`, `search`, `accounts`, `batch-rename`, and `pinned`).
 
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
@@ -433,7 +433,11 @@ pub fn apply_action(s: &mut State, action: UriAction, tx: &mut Tx) {
                     return;
                 }
             }
-            crate::actions::open_pinned(s, p, &id, tx);
+            if s.tabs[p].is_picker() {
+                crate::tree::open_pinned_in_new_tab(s, p, &id, tx);
+            } else {
+                crate::actions::open_pinned(s, p, &id, tx);
+            }
         }
     }
 }
@@ -775,7 +779,11 @@ mod tests {
         ) else {
             panic!("expected Pinned");
         };
+        // Opening a pinned folder while on the `+` picker tab exits picker mode.
+        s.tabs[0].active = None;
+        assert!(s.tabs[0].is_picker());
         handle_open_url(&mut s, &pinned_uri(&pin_id).unwrap(), &mut tx);
+        assert!(!s.tabs[0].is_picker());
         assert_eq!(s.panes[0].loc, Location::Local(root.clone()));
 
         // A pinned local bookmark pointing to an unsafe path (e.g. crafted tree_bookmarks.json)
