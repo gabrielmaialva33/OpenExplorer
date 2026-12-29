@@ -5,10 +5,11 @@
 //! the pane shows: scrolling brings the folder to drop in into view. The folder lit is unlit
 //! once it scrolls from under the pointer (see `drag_scrolled` in main.rs).
 //!
-//! Rune scrolls a viewport by itself only for a text selection held at its edge, and its tab
-//! strip's drag scroll follows its own pointer drags; a drag of files is an OLE drag the pane
-//! hears through `on_drop_move_within` (over the tree's folders too, drop targets of their
-//! own), which reports where the drag goes but not a pointer held still. So the pane notes
+//! Rune now enables edge auto-scroll (`DragAutoScroll`) on scroll viewports by default; `Watch::on`
+//! disables it on the pane's list and tree viewports so this module keeps header-aware scrolling
+//! and `drag_scrolled` unlit-folder syncing without double-scrolling. A drag of files is an OLE
+//! drag the pane hears through `on_drop_move_within` (over the tree's folders too, drop targets of
+//! their own), which reports where the drag goes but not a pointer held still. So the pane notes
 //! where the drag is, and `poll` steps the scroll each frame while it sits in a band that has
 //! more to show, as the tab strip's (`rune_kit` `auto_scroll`) does: the viewport reports where
 //! it drew and how far it has scrolled, and each step asks for the new offset with
@@ -76,7 +77,10 @@ impl Watch {
     /// Has the scroll viewport `scroll` report where it draws and how far it scrolled here.
     pub fn on(&self, scroll: El) -> El {
         let pos = self.pos.clone();
-        scroll.drawn_rect_into(&self.rect).chain_scroll_offset(move |at| pos.set(at))
+        scroll
+            .scroll_drag_auto_scroll(rune::DragAutoScroll::disabled())
+            .drawn_rect_into(&self.rect)
+            .chain_scroll_offset(move |at| pos.set(at))
     }
 
     /// Where `at` (window points) falls in the viewport's content, its scroll counted; `None`

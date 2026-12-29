@@ -298,9 +298,9 @@ fn files_dragged_onto_a_tree_folder_go_there() {
     assert_eq!(scene.read(|s| (s.drop_row.clone(), s.autoscroll.is_none())), (None, true), "the drag is over");
 }
 
-/// The mouse wheel turned during a drag scrolls the tree under it. The folder lit before is
-/// unlit, as it's no longer under the pointer; the drag's next move lights and names the one
-/// that is (on Windows the app moves the pointer a point for that). Let go with the pointer
+/// The mouse wheel turned during a drag scrolls the tree under it. Rune refreshes drag hover on
+/// scroll, so Pasta 06 is unlit and the folder now under the pointer is lit right away (on
+/// Windows `dragwheel::nudge` still covers hosts that need a move). Let go with the pointer
 /// still, the files go to the folder under it, as its own plan says. Windows only: elsewhere
 /// nothing takes the wheel during a drag (see `dragwheel`).
 #[cfg(windows)]
@@ -320,7 +320,9 @@ fn the_wheel_scrolls_the_tree_under_a_drag() {
     scene.read(|s| s.outbox.send(Msg::DragWheel { delta: -120 }).unwrap());
     scene.frames();
     assert_eq!(scene.rect(&r06)[1], before - 3.0 * ROW_H, "the tree scrolled three rows");
-    assert_eq!(scene.read(|s| s.drop_row.clone()), None, "Pasta 06 isn't lit any more");
+    let key09 = r09.trim_start_matches("t:").to_string();
+    assert_eq!(scene.read(|s| s.drop_row.clone()), Some(DropRow::Tree(0, key09)), "Pasta 06 isn't lit any more; Pasta 09 under the pointer is");
+    assert_eq!(scene.offer().1.map(|d| d.1).as_deref(), Some("Pasta 09"), "and named");
     // Let go there: the files go to Pasta 09, under the pointer now.
     scene.rt.drop_files_with(files.clone(), Some(at), Mods::default(), both(), Some(Op::Move));
     // Rune holds a drop on a view that just changed until it's drawn again.

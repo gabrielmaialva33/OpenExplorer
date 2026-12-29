@@ -124,7 +124,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/rune-cli
-          key: rune-cli-${{ runner.os }}-d9b1726dee64
+          key: rune-cli-${{ runner.os }}-e6e2dfd54a70
 
       # Three downloads: Inno Setup (per-machine Program Files, Start menu, PATH, search service),
       # Rune native per-user setup (`win-setup`), and the standalone portable .exe. One .exe is
@@ -141,7 +141,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $runeRoot = Join-Path $env:RUNNER_TEMP "rune-cli"
           if (-not (Test-Path "$runeRoot\bin\rune.exe")) {
-            cargo install --git https://github.com/anomalyco/rune --rev d9b1726dee640a7468fb1bc678c6d8ba3331fc0b rune-cli --locked --root $runeRoot
+            cargo install --git https://github.com/anomalyco/rune --rev e6e2dfd54a708be718558d468791a107df267468 rune-cli --locked --root $runeRoot
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           $stage = Join-Path $env:RUNNER_TEMP "rune-bundle"
@@ -189,7 +189,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/rune-cli
-          key: rune-cli-${{ runner.os }}-d9b1726dee64
+          key: rune-cli-${{ runner.os }}-e6e2dfd54a70
 
       # Three downloads: a .tar.gz keeping executable permissions, a .deb package, and an .AppImage.
       - name: Package (Linux)
@@ -197,7 +197,7 @@ jobs:
         run: |
           rune_root="$RUNNER_TEMP/rune-cli"
           if [[ ! -x "$rune_root/bin/rune" ]]; then
-            cargo install --git https://github.com/anomalyco/rune --rev d9b1726dee640a7468fb1bc678c6d8ba3331fc0b rune-cli --locked --root "$rune_root"
+            cargo install --git https://github.com/anomalyco/rune --rev e6e2dfd54a708be718558d468791a107df267468 rune-cli --locked --root "$rune_root"
           fi
           mkdir -p "$RUNNER_TEMP/bin"
           curl -fsSL -o "$RUNNER_TEMP/bin/appimagetool" \

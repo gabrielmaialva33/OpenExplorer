@@ -1214,11 +1214,25 @@ fn main() {
 /// Windows' "Always show scrollbars" is off by default) and fades bars out at rest elsewhere; on
 /// Windows, as in Explorer, a list shows where it stands, whatever that setting says.
 fn rune_args(given: impl Iterator<Item = String>) -> Vec<String> {
-    let mut args: Vec<String> = given.collect();
-    if cfg!(windows) && !args.iter().any(|a| a == "--scroll-bars") {
-        args.extend(["--scroll-bars".into(), "always".into()]);
+    let given: Vec<String> = given.collect();
+    let sets_scroll_bars = given
+        .iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| {
+            a == "--scroll-bars"
+                || a.starts_with("--scroll-bars=")
+                || a == "--rune-scroll-bars"
+                || a.starts_with("--rune-scroll-bars=")
+        });
+    if cfg!(windows) && !sets_scroll_bars {
+        let mut args = Vec::with_capacity(given.len() + 2);
+        args.push("--scroll-bars".into());
+        args.push("always".into());
+        args.extend(given);
+        args
+    } else {
+        given
     }
-    args
 }
 
 /// A path from the top of the disk, for tests that run on every system: `"Fotos/2024"` is
