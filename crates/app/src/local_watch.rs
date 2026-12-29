@@ -412,19 +412,24 @@ impl LocalWatch {
     }
 }
 
-/// Computes deduplicated, non-suspended, local-disk directories to watch for visible panes.
-pub(crate) fn desired_targets(s: &State) -> Vec<PathBuf> {
+/// Computes deduplicated, non-suspended, local-disk directories to watch for visible panes,
+/// plus any visible local directories currently skipped because a `suspend_subtrees` guard is held.
+fn collect_targets(s: &State) -> (Vec<PathBuf>, Vec<PathBuf>) {
     if s.local_watch.paused || s.headless || crate::in_scene() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let suspended: Vec<PathBuf> = lock(&s.local_watch.suppressed).subtrees.keys().cloned().collect();
     let mut out = Vec::new();
+    let mut skipped_suspended = Vec::new();
     let mut push = |dir: &Path| {
         if out.len() >= MAX_WATCHED_DIRS {
             return;
         }
         let norm = normalize_path(dir);
         if suspended.iter().any(|root| is_same_or_under(&norm, root)) {
+            if !skipped_suspended.iter().any(|existing: &PathBuf| same_dir(existing, &norm)) {
+                skipped_suspended.push(norm);
+            }
             return;
         }
         if !out.iter().any(|existing: &PathBuf| same_dir(existing, &norm)) {
@@ -480,7 +485,7 @@ pub(crate) fn desired_targets(s: &State) -> Vec<PathBuf> {
             }
         }
     }
-    out
+    (out, skipped_suspended)
 }
 
 /// Synchronizes OS watch registrations with currently visible local panes/nodes.
@@ -488,7 +493,12 @@ pub(crate) fn sync(s: &mut State) {
     if !s.local_watch.started {
         return;
     }
-    let targets = desired_targets(s);
+    let (targets, skipped_suspended) = collect_targets(s);
+    for dir in skipped_suspended {
+        if !s.local_watch.pending_catchup.iter().any(|d| same_dir(d, &dir)) {
+            s.local_watch.pending_catchup.insert(dir);
+        }
+    }
     if targets == s.local_watch.desired {
         return;
     }
@@ -517,7 +527,6 @@ pub(crate) fn set_paused(s: &mut State, paused: bool, tx: &mut Tx) {
         s.local_watch.desired.clear();
         s.local_watch.debounce.clear();
         s.local_watch.deferred_after_op.clear();
-        s.local_watch.pending_catchup.clear();
         s.local_watch.pending_picker_dirs.clear();
         {
             let mut p = lock(&s.local_watch.pending);
@@ -574,6 +583,7 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> (bool, bool) {
             if is_dir_suppressed(s, &dir) {
                 s.local_watch.deferred_after_op.insert(dir);
             } else {
+                s.local_watch.deferred_after_op.retain(|d| !same_dir(d, &dir));
                 let (c, pc) = reload_dir(s, &dir, tx);
                 changed |= c;
                 picker_changed |= pc;
@@ -1790,6 +1800,71 @@ mod tests {
         assert!(
             s.panes[2].entry("during.txt").is_some(),
             "pane 2 must catch up after suspend_subtrees re-arms"
+        );
+
+        s.local_watch.shutdown();
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn suspend_subtrees_catches_up_after_pause_resume() {
+        let parent = temp_dir("suspend-pause-resume");
+        let child = parent.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(child.join("before.txt"), "b").unwrap();
+
+        let mut s = init();
+        s.settings.pane_layout = settings::PaneLayout::Four;
+        s.local_watch.start(None);
+        navigate(&mut s, 2, Location::Local(child.clone()));
+        sync(&mut s);
+        s.local_watch.wait_synced();
+        assert!(s.local_watch.covers_dir(&child));
+
+        // Case 1: pause and resume while a suspend_subtrees guard started before pause is still held.
+        let mut now = 10.0;
+        let mut tx = Tx::default();
+        let (guard, waiter) = s.local_watch.suspend_subtrees(vec![parent.clone()]);
+        waiter.wait();
+        assert!(!s.local_watch.covers_dir(&child));
+        set_paused(&mut s, true, &mut tx);
+        std::fs::write(child.join("during.txt"), "d").unwrap();
+        set_paused(&mut s, false, &mut tx);
+        poll(&mut s, now, &mut tx);
+        assert!(s.panes[2].entry("during.txt").is_none());
+        drop(guard);
+
+        now += 1.0;
+        poll(&mut s, now, &mut tx);
+        s.local_watch.wait_synced();
+        now += MAX_DEBOUNCE_SECS + 0.05;
+        poll(&mut s, now, &mut tx);
+        assert!(s.local_watch.covers_dir(&child));
+        assert!(
+            s.panes[2].entry("during.txt").is_some(),
+            "pane 2 must catch up when suspend_subtrees re-arms after pause/resume"
+        );
+
+        // Case 2: suspend_subtrees started while paused, resumed while guard is still held.
+        set_paused(&mut s, true, &mut tx);
+        let (guard, waiter) = s.local_watch.suspend_subtrees(vec![parent.clone()]);
+        waiter.wait();
+        std::fs::write(child.join("during_paused.txt"), "p").unwrap();
+        set_paused(&mut s, false, &mut tx);
+        now += 1.0;
+        poll(&mut s, now, &mut tx);
+        assert!(s.panes[2].entry("during_paused.txt").is_none());
+        drop(guard);
+
+        now += 1.0;
+        poll(&mut s, now, &mut tx);
+        s.local_watch.wait_synced();
+        now += MAX_DEBOUNCE_SECS + 0.05;
+        poll(&mut s, now, &mut tx);
+        assert!(s.local_watch.covers_dir(&child));
+        assert!(
+            s.panes[2].entry("during_paused.txt").is_some(),
+            "pane 2 must catch up when suspend_subtrees started while paused later re-arms"
         );
 
         s.local_watch.shutdown();
