@@ -464,6 +464,7 @@ pub(crate) fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed
         }
         Msg::Preview { seq, result } => preview::arrived(s, seq, result),
         Msg::PreviewDoc { seq, result } => preview::arrived_doc(s, seq, result),
+        Msg::PreviewFind { seq, search_id, result } => preview::arrived_find(s, seq, search_id, result, tx),
         Msg::PreviewPdf { seq, got } => preview::arrived_pdf(s, seq, got),
         Msg::PreviewMedia { seq, result } => preview::arrived_media(s, seq, result),
         Msg::PreviewMediaInfo { seq, info } => preview::arrived_media_info(s, seq, info),

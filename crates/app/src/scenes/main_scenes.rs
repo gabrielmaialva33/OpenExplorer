@@ -779,6 +779,30 @@ pub(crate) const MAIN: &[Scene] = &[
     }),
     // A Markdown file with a Mermaid diagram, a wide table and a link inside inline code.
     ("text-preview-markdown-rich", |s| text_preview_scene(s, "Arquitetura.md")),
+    // A Markdown file with sandboxed WebAssembly LaTeX math fences and inline math.
+    ("text-preview-markdown-math", |s| text_preview_scene(s, "Formulas.md")),
+    ("text-preview-markdown-math-dark", |s| {
+        text_preview_scene(s, "Formulas.md");
+        s.settings.theme = settings::Theme::Dark;
+    }),
+    // FindBar open over code, Markdown and PDF previews.
+    ("text-preview-find-code", |s| {
+        text_preview_scene(s, "budget.rs");
+        preview::scene_open_find(s, "line", false, false);
+    }),
+    ("text-preview-find-code-dark", |s| {
+        text_preview_scene(s, "budget.rs");
+        s.settings.theme = settings::Theme::Dark;
+        preview::scene_open_find(s, "line", false, false);
+    }),
+    ("text-preview-find-markdown", |s| {
+        text_preview_scene(s, "README.md");
+        preview::scene_open_find(s, "orçamento", false, false);
+    }),
+    ("pdf-preview-find", |s| {
+        text_preview_scene(s, "Manual do usuário.pdf");
+        preview::scene_open_find(s, "capítulo", false, false);
+    }),
     // Meeting notes in the preview: numbered lines wrapped at reading width.
     ("text-preview-plain", |s| text_preview_scene(s, "notas da reunião.txt")),
     // A Rust file in the preview: coloured, numbered, full width.

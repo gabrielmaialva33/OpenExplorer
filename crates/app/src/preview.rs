@@ -38,6 +38,9 @@ use crate::preview_pdf::{self, Zoom};
 use crate::preview_text::{self, Doc, Form};
 use crate::{Msg, State, icons, ui};
 
+pub(crate) mod find;
+#[cfg(test)]
+mod find_tests;
 mod lightbox;
 mod media;
 mod print;
@@ -47,6 +50,7 @@ mod tests;
 mod tiff;
 mod waveform;
 
+pub(crate) use find::{ACTIVE_KEY as FIND_ACTIVE_KEY, FindResult, arrived as arrived_find, pdf_highlights, scene_open as scene_open_find};
 pub use lightbox::layer;
 use media::start_media;
 pub use media::{arrived_media, arrived_media_info, arrived_stream};
@@ -90,6 +94,12 @@ pub struct Previews {
     /// Runtime AV1/AVIF codec was already seen missing in this process, so subsequent AVIF files
     /// skip decoding/downloading and go straight to Windows' thumbnail or the fallback card.
     pub(crate) avif_unavailable: bool,
+    /// Shared client for `rune_kit::math` off-thread WebAssembly LaTeX rendering.
+    math: rune_kit::math::Client,
+    /// Whether a Markdown document has awakened the math engine during the active preview.
+    math_used: bool,
+    /// Monotonic counter bumped whenever background math renders finish (`markdown_table` invalidation).
+    math_gen: u64,
     /// Bounded `ThumbnailStripPool` shared across video scrub previews.
     scrub_pool: Option<scrubber::ScrubPool>,
     scrub_seq: u64,
@@ -98,6 +108,16 @@ pub struct Previews {
 impl Previews {
     pub fn start(&mut self, images: ImageCache) {
         self.images = Some(images);
+    }
+
+    /// Connects the window waker so finished background math renders trigger a frame.
+    pub fn set_math_waker(&self, waker: Waker) {
+        self.math.set_waker(waker);
+    }
+
+    /// Monotonic counter bumped whenever background math renders finish.
+    pub(crate) fn math_gen(&self) -> u64 {
+        self.math_gen
     }
 
     fn ensure_scrub_pool(&mut self) -> &scrubber::ScrubPool {
@@ -187,6 +207,8 @@ pub struct Lightbox {
     open_after_save: bool,
     /// Bounded (`<= 2`) adjacent local images prefetched after the active image lands.
     prefetch: Vec<Prefetched>,
+    /// In-preview `FindBar` state (text, code, Markdown and PDF previews).
+    pub(crate) find: find::FindState,
     /// Container metadata probed off the UI thread for the active media file.
     media_info: Option<crate::media_probe::MediaMetadata>,
     media_info_loading: bool,
@@ -418,6 +440,7 @@ pub fn open(s: &mut State, p: usize) -> bool {
         rotated_cache: (0, [None, None, None]),
         open_after_save: false,
         prefetch: Vec::new(),
+        find: find::FindState::default(),
         media_info: None,
         media_info_loading: false,
         waveform: Default::default(),
@@ -672,6 +695,10 @@ pub fn start(s: &mut State) {
     lb.open_after_save = false;
     let mut e = lb.items[lb.at].clone();
     let loc = lb.loc.clone();
+    lb.find.reset_results();
+    if preview_text::form(&e).is_none() && !preview_pdf::is_pdf(&e) {
+        lb.find.open = false;
+    }
     if matches!(loc, Location::Local(_) | Location::Found(_))
         && s.panes[lb.pane].loc == loc
         && let Some(live) = s.panes[lb.pane].entry(&e.id)
@@ -788,12 +815,18 @@ fn spawn_read_bytes<T: Send + 'static>(
     true
 }
 
+fn fail_preview(lb: &mut Lightbox, why: String) {
+    lb.shown = Shown::Failed(why);
+    lb.find.open = false;
+    lb.find.reset_results();
+}
+
 /// Reads text file `e` in `loc` on a thread and makes it ready to show as `form` there: the
 /// answer comes as [`Msg::PreviewDoc`]. One over [`preview_text::CAP`] isn't read.
 fn start_text(s: &mut State, e: Entry, form: Form, loc: Location, seq: u64) {
     let Some(lb) = &mut s.preview else { return };
     if e.size.is_some_and(|n| n > preview_text::CAP) {
-        lb.shown = Shown::Failed(too_large(preview_text::CAP));
+        fail_preview(lb, too_large(preview_text::CAP));
         return;
     }
     lb.shown = Shown::Loading;
@@ -896,7 +929,7 @@ pub fn arrived_office(s: &mut State, seq: u64, result: Result<crate::preview_off
 fn start_pdf(s: &mut State, e: Entry, loc: Location, seq: u64) {
     let Some(lb) = &mut s.preview else { return };
     if e.size.is_some_and(|n| n > CAP) {
-        lb.shown = Shown::Failed(too_large(CAP));
+        fail_preview(lb, too_large(CAP));
         return;
     }
     lb.shown = Shown::Loading;
@@ -968,10 +1001,19 @@ pub fn arrived_doc(s: &mut State, seq: u64, result: Result<Doc, String>) {
         return;
     }
     lb.reading = false;
-    lb.shown = match result {
-        Ok(doc) => Shown::Doc(doc),
-        Err(e) => Shown::Failed(e),
-    };
+    match result {
+        Ok(doc) => {
+            if doc.is_markdown() || doc.is_markdown_table() {
+                s.previews.math_used = true;
+                s.previews.math.hold();
+            }
+            lb.shown = Shown::Doc(doc);
+        }
+        Err(e) => fail_preview(lb, e),
+    }
+    if matches!(lb.shown, Shown::Doc(_)) && lb.find.open && !lb.find.query.text.is_empty() {
+        find::run_search(s, None);
+    }
 }
 
 /// The text file the preview shows, ready.
@@ -1007,8 +1049,17 @@ pub fn arrived_pdf(s: &mut State, seq: u64, got: preview_pdf::Got) {
         return;
     }
     let Shown::Pdf(doc) = &mut lb.shown else { return };
+    let opened_now = matches!(&got, preview_pdf::Got::Opened(Ok(_)));
+    let text_ready = matches!(&got, preview_pdf::Got::TextIndex(_));
     if let Err(why) = doc.arrived(got, images) {
-        lb.shown = Shown::Failed(why);
+        fail_preview(lb, why);
+        return;
+    }
+    if opened_now && lb.find.open {
+        doc.request_text();
+        lb.find.searching = !lb.find.query.text.is_empty();
+    } else if text_ready && lb.find.open && !lb.find.query.text.is_empty() {
+        find::run_search(s, None);
     }
 }
 
@@ -1080,7 +1131,11 @@ pub fn arrived(s: &mut State, seq: u64, result: Result<Vec<u8>, String>) {
         };
         if let Some(lb) = &mut s.preview {
             lb.reading = false;
-            lb.shown = shown;
+            if let Shown::Failed(why) = shown {
+                fail_preview(lb, why);
+            } else {
+                lb.shown = shown;
+            }
         }
         return;
     }
@@ -1249,6 +1304,11 @@ pub fn close(s: &mut State, tx: &mut Tx) {
     if let Shown::Office(office) = &mut lb.shown {
         office.cleanup();
     }
+    lb.find.reset_results();
+    if s.previews.math_used {
+        s.previews.math.rest();
+        s.previews.math_used = false;
+    }
     s.previews.latest.fetch_add(1, Ordering::Relaxed);
     let p = lb.pane;
     if s.panes[p].moves == lb.moves
@@ -1272,6 +1332,11 @@ pub fn end(s: &mut State) {
     }
     if let Shown::Office(office) = &mut lb.shown {
         office.cleanup();
+    }
+    lb.find.reset_results();
+    if s.previews.math_used {
+        s.previews.math.rest();
+        s.previews.math_used = false;
     }
     s.previews.latest.fetch_add(1, Ordering::Relaxed);
 }
@@ -1494,9 +1559,49 @@ pub(super) fn key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
-/// The keys while there's no picture to zoom: the preview's, then a text file's or a PDF's own
-/// (scrolling and their size), then Esc.
+/// Two-step Esc: closes `FindBar` first when open, and Quick Preview on the second Esc.
+pub(crate) fn escape_or_close(s: &mut State, tx: &mut Tx) {
+    if s.preview.as_ref().is_some_and(|lb| lb.find.open) {
+        find::close(s, tx);
+    } else {
+        close(s, tx);
+    }
+}
+
+/// The header's search button: toggles the `FindBar` open or closed.
+pub(crate) fn toggle_find(s: &mut State, tx: &mut Tx) {
+    if s.preview.as_ref().is_some_and(|lb| lb.find.open) {
+        find::close(s, tx);
+    } else {
+        find::open(s, tx);
+    }
+}
+
+/// The keys while there's no picture to zoom: `FindBar` shortcuts (`Ctrl+F`, `F3`/`Shift+F3`),
+/// Esc (closing `FindBar` first), then the preview's and text/PDF scrolling keys when focus isn't
+/// inside `FindBar`.
 fn waiting_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let can_find = s.preview.as_ref().is_some_and(find::can_find);
+    if can_find && ev.is_command('f') && !ev.mods.alt {
+        find::open(s, tx);
+        return true;
+    }
+    if can_find && ev.key == Key::Function(3) && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt && !ev.mods.logo {
+        let step_now = s.preview.as_ref().is_some_and(|lb| lb.find.open && !lb.find.query.text.is_empty());
+        if step_now {
+            find::step(s, !ev.mods.shift, tx);
+        } else {
+            find::open(s, tx);
+        }
+        return true;
+    }
+    if ev.key == Key::Escape && ev.mods == Mods::default() && !tx.focus_within(find::BAR_KEY) {
+        escape_or_close(s, tx);
+        return true;
+    }
+    if tx.text_focused() || tx.focus_within(find::BAR_KEY) {
+        return false;
+    }
     if key(s, ev, tx) {
         return true;
     }
@@ -1517,21 +1622,25 @@ fn waiting_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
     if ev.key == Key::Escape {
-        close(s, tx);
+        escape_or_close(s, tx);
         return true;
     }
     false
 }
 
 /// What `poll` does for the preview: closes it once its pane moved to another folder, and sees a
-/// decode land or a zoom glide step. Whether the view must be built again.
+/// decode land, math finish, find scrolls pending, or a zoom glide step. Whether the view must be
+/// built again.
 pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
-    let Some(lb) = &mut s.preview else { return false };
+    let mut changed = s.previews.math.changed();
+    if changed {
+        s.previews.math_gen = s.previews.math_gen.wrapping_add(1);
+    }
+    let Some(lb) = &mut s.preview else { return changed };
     if s.panes[lb.pane].moves != lb.moves {
         close(s, tx);
         return true;
     }
-    let mut changed = false;
     let mut landed_ok = false;
     let image_error = if let Shown::Image(image) = &lb.shown
         && !lb.landed
@@ -1632,6 +1741,10 @@ pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         lb.transform.fill_mode = false;
         changed = true;
     }
+    if s.preview.as_ref().is_some_and(|lb| lb.find.pending_scroll) {
+        find::scroll_to_active(s, tx);
+        changed = true;
+    }
     changed
 }
 
@@ -1721,6 +1834,14 @@ fn handle_image_error(s: &mut State, no_heif: bool, no_avif: bool, over_budget: 
 /// thumbnail or a text file on its way, a PDF's pages in view are drawn, and a video or audio
 /// file has opened (a video once a frame drew it), or `tick` has shown why it can't.
 pub fn settled(s: &State) -> bool {
+    if let Some(lb) = &s.preview
+        && lb.find.open
+        && (lb.find.searching
+            || lb.find.pending_scroll
+            || matches!(&lb.shown, Shown::Pdf(doc) if doc.opened() && doc.text_index().is_none()))
+    {
+        return false;
+    }
     match &s.preview {
         Some(Lightbox { shown: Shown::Image(image), .. }) => image.is_ready(),
         Some(Lightbox { shown: Shown::Pdf(doc), pdf_zoom, .. }) => doc.settled(*pdf_zoom),

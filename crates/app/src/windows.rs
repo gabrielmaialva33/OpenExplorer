@@ -771,6 +771,7 @@ pub(crate) fn setup(s: &mut State, waker: Waker) {
         .chain(shell_new_icon_keys(&s.shell_new_templates));
     s.icons.start(rune::ImageCache::new(waker.clone()), s.outbox.clone(), waker.clone(), fixed);
     s.previews.start(rune::ImageCache::new(waker.clone()));
+    s.previews.set_math_waker(waker.clone());
     s.thumbs.start(rune::ImageCache::new(waker.clone()), waker.clone());
     let combined: Waker = Arc::new(move || {
         waker();
