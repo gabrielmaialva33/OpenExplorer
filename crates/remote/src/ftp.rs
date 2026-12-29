@@ -140,6 +140,24 @@ impl Ftp {
         sized.then_some(None)
     }
 
+    /// Gives `part` the name of the file at `path`, which is never deleted before that.
+    fn replace(&mut self, part: &str, path: &str) -> std::result::Result<(), FtpError> {
+        let first = self.s.rename(part, path);
+        if !matches!(first, Err(FtpError::UnexpectedResponse(_))) {
+            return first;
+        }
+        // This server doesn't rename over a file, so the old one steps aside, and comes back if
+        // the new one still can't take its name.
+        let aside = format!("{part}-old");
+        self.s.rename(path, &aside)?;
+        if let Err(e) = self.s.rename(part, path) {
+            let _ = self.s.rename(aside.as_str(), path);
+            return Err(e);
+        }
+        let _ = self.s.rm(&aside);
+        Ok(())
+    }
+
     /// Whether `path` is a folder: it can be entered.
     fn enters(&mut self, path: &str) -> bool {
         self.s.cwd(path).is_ok()
@@ -331,13 +349,7 @@ impl Conn for Ftp {
         if let Some(mode) = mode {
             let _ = self.s.site(format!("CHMOD {mode:o} {part}"));
         }
-        let mut renamed = self.s.rename(part.as_str(), path);
-        if matches!(renamed, Err(FtpError::UnexpectedResponse(_))) {
-            // This server doesn't rename over a file, so the old one goes first. `part`, whole by
-            // now, stays if either fails: the old one may be gone.
-            renamed = self.s.rm(path).and_then(|()| self.s.rename(part.as_str(), path));
-        }
-        renamed.map_err(|e| {
+        self.replace(part, path).map_err(|e| {
             let name = part.rsplit('/').next().unwrap_or(part);
             tr!("remote.the_new_file_arrived_as_name", name, error = said(server(), e))
         })
@@ -424,6 +436,11 @@ mod tests {
                     "MLST" | "MFMT" if verb.eq_ignore_ascii_case("MLST") || features.contains(&"no MFMT") => say("500 no such command"),
                     "MFMT" if rest.contains("locked") => say("550 not allowed"),
                     "MFMT" => say(&format!("213 Modify={}", rest.replacen(' ', "; ", 1))),
+                    "RNFR" if features.contains(&"no rename") => say("550 not allowed"),
+                    "RNFR" => say("350 to what?"),
+                    // The name is free once the old file was renamed to "…-old".
+                    "RNTO" if features.contains(&"no rename over") && rest == "/a.txt" && !log.lock().unwrap().iter().any(|l| l.ends_with("-old")) => say("550 already there"),
+                    "RNTO" | "DELE" => say("250 done"),
                     "QUIT" => return,
                     _ => say("200 fine"),
                 };
@@ -484,6 +501,22 @@ mod tests {
         assert!(c.mfmt == Some(false) && !c.mlsd);
         assert_eq!(c.set_modified("/a.txt", at), Ok(false));
         assert!(!heard.lock().unwrap().iter().any(|l| l.starts_with("MFMT") || l.starts_with("MLST")), "{:?}", heard.lock().unwrap());
+    }
+
+    /// Where the server doesn't rename over a file, the old one is deleted only once the new one
+    /// has its name; where it renames nothing, the old one stays.
+    #[test]
+    fn a_refused_rename_never_deletes_the_old_file() {
+        let swap = |features| {
+            let (server, heard) = fake(features);
+            let mut c = Ftp::connect(&server, "p", &crate::tls::Trust::default()).unwrap();
+            let done = c.replace("/a.part", "/a.txt").is_ok();
+            let said: Vec<String> = heard.lock().unwrap().iter().filter(|l| ["RNFR", "RNTO", "DELE"].contains(&&l[..4])).cloned().collect();
+            (done, said.join(", "))
+        };
+        assert_eq!(swap(&["UTF8"]), (true, "RNFR /a.part, RNTO /a.txt".into()));
+        assert_eq!(swap(&["UTF8", "no rename over"]), (true, "RNFR /a.part, RNTO /a.txt, RNFR /a.txt, RNTO /a.part-old, RNFR /a.part, RNTO /a.txt, DELE /a.part-old".into()));
+        assert_eq!(swap(&["UTF8", "no rename"]), (false, "RNFR /a.part, RNFR /a.txt".into()));
     }
 
     /// A list of features that can't be read (a blank line in it, as rclone's has) says nothing
