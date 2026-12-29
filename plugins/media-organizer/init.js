@@ -708,13 +708,29 @@ function rootCount() {
     return n;
 }
 
-function cacheKeyFor(provider, mediaType, q) {
-    return `${provider}:${mediaType}:${normQuery(q)}`;
+function cacheKeyFor(provider, mediaType, q, year) {
+    const y = year != null && year !== "" ? `:${year}` : "";
+    return `${provider}:${mediaType}:${normQuery(q)}${y}`;
 }
 
-function lookupCache(provider, mediaType, q) {
-    const key = cacheKeyFor(provider, mediaType, q);
-    return Object.hasOwn(searchCache, key) ? searchCache[key].results : null;
+function lookupLegacyCache(provider, mediaType, q, year) {
+    if (year == null || year === "") return null;
+    const legacyKey = cacheKeyFor(provider, mediaType, q, null);
+    if (!Object.hasOwn(searchCache, legacyKey)) return null;
+    const results = searchCache[legacyKey].results;
+    if (!Array.isArray(results) || !results.some((r) => Number(r && r.year) === Number(year))) {
+        return null;
+    }
+    return results;
+}
+
+function lookupCache(provider, mediaType, q, year) {
+    const key = cacheKeyFor(provider, mediaType, q, year);
+    if (Object.hasOwn(searchCache, key)) {
+        return sortByYearBoost(searchCache[key].results, year);
+    }
+    const legacy = lookupLegacyCache(provider, mediaType, q, year);
+    return legacy ? sortByYearBoost(legacy, year) : null;
 }
 
 function activeEntriesOf(work) {
@@ -833,7 +849,7 @@ function createWorkFromGroup(key, groupEntries) {
         folderName: sanitizeSegment(p.cleanTitle + (p.year ? ` (${p.year})` : ""), MAX_SEGMENT_LEN),
         errorText: "",
     };
-    const cached = lookupCache(catObj.provider, catObj.mediaType, cacheQ);
+    const cached = lookupCache(catObj.provider, catObj.mediaType, cacheQ, p.year);
     if (cached && cached.length > 0) {
         work.searchResults = cached.slice(0, MAX_MATCHES);
         work.searchAttempted = true;
@@ -896,10 +912,14 @@ function runSearchForWork(work, overrideQuery, opts) {
     const direct = parseDirectQuery(q, catObj);
     const effectiveProvider = direct ? direct.provider : catObj.provider;
     const effectiveType = direct ? direct.mediaType : catObj.mediaType;
-    const cKey = cacheKeyFor(effectiveProvider, effectiveType, direct ? `${direct.id}` : q);
+    const yearKey = direct ? null : work.parsedYearHint;
+    const cKey = cacheKeyFor(effectiveProvider, effectiveType, direct ? `${direct.id}` : q, yearKey);
+    const cachedRaw = Object.hasOwn(searchCache, cKey)
+        ? searchCache[cKey].results
+        : lookupLegacyCache(effectiveProvider, effectiveType, q, yearKey);
 
-    if (Object.hasOwn(searchCache, cKey)) {
-        const hits = searchCache[cKey].results.slice(0, MAX_MATCHES);
+    if (cachedRaw) {
+        const hits = sortByYearBoost(cachedRaw, yearKey).slice(0, MAX_MATCHES);
         work.searchResults = hits;
         work.searchAttempted = true;
         work.searching = false;

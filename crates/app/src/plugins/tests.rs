@@ -3578,3 +3578,162 @@ fn media_organizer_switching_category_strips_old_provider_tag() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn media_organizer_cache_separates_same_title_movies_by_year() {
+    let repo_plugins = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+    let tmp = make_temp_dir("media-org-cache-year");
+    let dir_1984 = tmp.join("Old");
+    let dir_2021 = tmp.join("New");
+    let storage_dir = tmp.join("plugins-storage");
+    std::fs::create_dir_all(&dir_1984).unwrap();
+    std::fs::create_dir_all(&dir_2021).unwrap();
+    std::fs::create_dir_all(&storage_dir).unwrap();
+    std::fs::write(dir_1984.join("Dune (1984).mkv"), b"1984").unwrap();
+    std::fs::write(dir_2021.join("Dune (2021).mkv"), b"2021").unwrap();
+
+    // Case A: legacy un-yeared cache ordered with 1984 first must still re-sort for 2021.
+    let storage_json = serde_json::json!({
+        "prefs": { "category": "filmes", "keepOriginal": true },
+        "driveRoots": {
+            "filmes": { "token": "dest-f", "label": "Google Drive (user@example.com) / Filmes", "shortLabel": "Filmes" }
+        },
+        "searchCache": {
+            "tmdb:movie:dune": {
+                "t": 1,
+                "results": [
+                    { "id": "841", "provider": "tmdb", "mediaType": "movie", "title": "Duna", "originalTitle": "Dune", "year": 1984, "rating": 6.2, "posterUrl": null },
+                    { "id": "438631", "provider": "tmdb", "mediaType": "movie", "title": "Duna", "originalTitle": "Dune", "year": 2021, "rating": 7.8, "posterUrl": null }
+                ]
+            },
+            "tmdb:movie:blade runner:1982": {
+                "t": 2,
+                "results": [
+                    { "id": "78", "provider": "tmdb", "mediaType": "movie", "title": "Blade Runner", "originalTitle": "Blade Runner", "year": 1982, "rating": 8.1, "posterUrl": null }
+                ]
+            },
+            "tmdb:movie:blade runner:2017": {
+                "t": 3,
+                "results": [
+                    { "id": "335984", "provider": "tmdb", "mediaType": "movie", "title": "Blade Runner 2049", "originalTitle": "Blade Runner 2049", "year": 2017, "rating": 8.0, "posterUrl": null }
+                ]
+            },
+            "tmdb:movie:total recall": {
+                "t": 4,
+                "results": [
+                    { "id": "861", "provider": "tmdb", "mediaType": "movie", "title": "Total Recall", "originalTitle": "Total Recall", "year": 1990, "rating": 7.5, "posterUrl": null }
+                ]
+            }
+        }
+    });
+    std::fs::write(
+        storage_dir.join("media-organizer.json"),
+        serde_json::to_vec_pretty(&storage_json).unwrap(),
+    )
+    .unwrap();
+
+    let mut s = State::placeholder();
+    s.is_placeholder = false;
+    s.plugins.set_state_path(tmp.join("plugins-state.json"));
+    s.plugins.start(&repo_plugins, dummy_cache(), Arc::new(|| {}), Some(s.outbox.clone()));
+    let mi = s.plugins.index_of("media-organizer").expect("media-organizer plugin");
+    s.plugins.set_permissions(
+        "media-organizer",
+        PluginPermissions { read_files: false, open_files: false, write_remote: true, network: Vec::new() },
+    );
+
+    fn render_mo(s: &State, cx: &mut rune::Cx<State>) -> El {
+        let Some((pi, ci, _)) = s.panes[0].plugin_view else { return rune::el() };
+        let Location::Local(ref dir) = s.panes[0].loc else { return rune::el() };
+        s.plugins.render_pane_view(0, pi, ci, dir, s.panes[0].version, s.settings.theme.dark(cx.system_dark()))
+    }
+
+    let transfer_subfolder = |rt: &mut rune::Runtime<State>, dir: &Path, expect_file: &str| {
+        rt.update(|st, _| {
+            st.panes[0].go(Location::Local(dir.to_path_buf()));
+            st.panes[0].plugin_view = Some((mi, 0, st.panes[0].moves));
+            st.plugins.sync_roots(&[dir], &[dir]);
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        rt.update(|st, tx| { let _ = st.plugins.poll(0.05, tx); });
+        rt.frame(1.0 / 60.0);
+        while Instant::now() < deadline {
+            let els = rt.elements();
+            let loaded = els.iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains(expect_file)));
+            let ready = rt.presented("match-0").is_some();
+            if loaded && ready {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            rt.update(|st, tx| { let _ = st.plugins.poll(0.05, tx); });
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.presented("match-0").is_some(), "expected cached match-0 for {}", dir.display());
+        rt.click("btn-transfer");
+        rt.frame(1.0 / 60.0);
+        let d = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < d {
+            rt.update(|st, tx| { let _ = st.plugins.poll(0.05, tx); });
+            while let Ok(msg) = rt.state.inbox.try_recv() {
+                if let crate::Msg::PluginTransfer(p) = msg {
+                    return p.groups[0].subfolders[0].clone();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("expected Msg::PluginTransfer for {}", dir.display());
+    };
+
+    let mut rt = rune::Runtime::new(s, render_mo, (860.0, 760.0), rune::Env::new(false, 1.0));
+    let sf_1984 = transfer_subfolder(&mut rt, &dir_1984, "Dune (1984).mkv");
+    assert!(sf_1984.contains("1984") && sf_1984.contains("841"), "got 1984 subfolder {sf_1984:?}");
+    let sf_2021 = transfer_subfolder(&mut rt, &dir_2021, "Dune (2021).mkv");
+    assert!(sf_2021.contains("2021") && sf_2021.contains("438631"), "got 2021 subfolder {sf_2021:?}");
+
+    // Case B: year-qualified cache entries stay isolated for same-title films.
+    let dir_br_1982 = tmp.join("BR1982");
+    let dir_br_2017 = tmp.join("BR2017");
+    std::fs::create_dir_all(&dir_br_1982).unwrap();
+    std::fs::create_dir_all(&dir_br_2017).unwrap();
+    std::fs::write(dir_br_1982.join("Blade Runner (1982).mkv"), b"1982").unwrap();
+    std::fs::write(dir_br_2017.join("Blade Runner (2017).mkv"), b"2017").unwrap();
+    let sf_br_1982 = transfer_subfolder(&mut rt, &dir_br_1982, "Blade Runner (1982).mkv");
+    assert!(sf_br_1982.contains("1982") && sf_br_1982.contains("tmdb-movie-78"), "got {sf_br_1982:?}");
+    let sf_br_2017 = transfer_subfolder(&mut rt, &dir_br_2017, "Blade Runner (2017).mkv");
+    assert!(sf_br_2017.contains("2017") && sf_br_2017.contains("tmdb-movie-335984"), "got {sf_br_2017:?}");
+
+    // Case C: legacy un-yeared entry holding only 1990 must not match a 2012 file.
+    let dir_tr_2012 = tmp.join("TR2012");
+    std::fs::create_dir_all(&dir_tr_2012).unwrap();
+    std::fs::write(dir_tr_2012.join("Total Recall (2012).mkv"), b"2012").unwrap();
+    rt.update(|st, _| {
+        st.panes[0].go(Location::Local(dir_tr_2012.clone()));
+        st.panes[0].plugin_view = Some((mi, 0, st.panes[0].moves));
+        st.plugins.sync_roots(&[&dir_tr_2012], &[&dir_tr_2012]);
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        rt.update(|st, tx| { let _ = st.plugins.poll(0.05, tx); });
+        rt.frame(1.0 / 60.0);
+        if rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains("Total Recall"))) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains("Total Recall"))),
+        "expected Total Recall (2012) work to load"
+    );
+    let texts: Vec<_> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(
+        texts.iter().any(|t| t.contains("0 prontas"))
+            && texts.iter().any(|t| t.contains("Total Recall (2012)")),
+        "expected Total Recall (2012) to remain unmatched; texts: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|t| t.contains("tmdb-movie-861") || t == "1990"),
+        "legacy 1990-only cache must not match Total Recall (2012); texts: {texts:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

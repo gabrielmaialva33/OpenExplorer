@@ -62,7 +62,7 @@
       "descriptions": {
         "pt-BR": "Organiza filmes, séries, desenhos, novelas e animes baixados em pastas do Google Drive identificáveis pelo TMDB e AniList"
       },
-      "size_bytes": 78988,
+      "size_bytes": 79893,
       "permissions": {
         "writeRemote": true,
         "network": [
@@ -76,7 +76,7 @@
         {
           "path": "init.js",
           "url": "https://raw.githubusercontent.com/orezraey/OpenExplorer/main/plugins/media-organizer/init.js",
-          "sha256": "0ab4ded8765228e2644833367fee6647610eb7628e6735276dfa1ed5782aa6dd"
+          "sha256": "0d563539767c8a335ed56a782e3d8e2d09466250d112bc0704076b6f85aacdcb"
         }
       ]
     }
