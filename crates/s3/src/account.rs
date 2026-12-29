@@ -254,7 +254,7 @@ impl Account {
     }
 
     pub fn list(&self, path: &str) -> Result<Vec<Item>> {
-        self.read_dir(path, true, &|| true).map(|(items, _)| items).map_err(String::from)
+        self.read_dir(path, true, true, &|| true).map(|(items, _)| items).map_err(String::from)
     }
 
     pub fn list_fresh(&self, path: &str) -> Result<Vec<Item>> {
@@ -266,7 +266,7 @@ impl Account {
     }
 
     pub fn reread_while(&self, path: &str, alive: &dyn Fn() -> bool) -> Result<Fresh> {
-        self.read_dir(path, true, alive)
+        self.read_dir(path, true, false, alive)
             .map(|(items, same)| if same { Fresh::Same } else { Fresh::Changed(items) })
             .map_err(String::from)
     }
@@ -346,7 +346,7 @@ impl Account {
             .take(AHEAD)
             .collect();
         openexplorer_cloud::each(&dirs, AT_ONCE, |d| {
-            let _ = self.read_dir(d, false, &|| true);
+            let _ = self.read_dir(d, false, false, &|| true);
         });
     }
 
@@ -362,7 +362,7 @@ impl Account {
         if let Err(wait) = self.budget.lock().unwrap_or_else(|e| e.into_inner()).take(now, cost) {
             return wait;
         }
-        match self.read_dir(path, false, &|| true) {
+        match self.read_dir(path, false, false, &|| true) {
             Ok((_, true)) => Polled::Same,
             Ok((items, false)) => Polled::Changed(items),
             Err(f) if f.rate_limited() => Polled::Wait(self.api.paused(cache::now()).unwrap_or(watch::EVERY.as_secs())),
@@ -370,7 +370,7 @@ impl Account {
         }
     }
 
-    fn read_dir(&self, path: &str, patient: bool, alive: &dyn Fn() -> bool) -> std::result::Result<(Vec<Item>, bool), Fail> {
+    fn read_dir(&self, path: &str, patient: bool, strict: bool, alive: &dyn Fn() -> bool) -> std::result::Result<(Vec<Item>, bool), Fail> {
         let Some(s) = Spot::of(path) else {
             let kept = self.lists.get("", "");
             let items: Vec<Item> = self.buckets_fresh().map_err(Fail::Network)?.iter().map(Bucket::to_item).collect();
@@ -389,6 +389,9 @@ impl Account {
                 return Err(Fail::Cancelled);
             }
             let page = self.fetch_list_page(&s.bucket, &prefix, Some("/"), token.as_deref(), PAGE_SIZE, patient)?;
+            if strict && let Some(bad) = first_unrepresentable_key(&page, &prefix) {
+                return Err(Fail::Network(tr!("s3.folder_has_unsupported_key", key = bad)));
+            }
             items.extend(page_to_items(&page, &prefix));
             if page.is_truncated && let Some(next) = page.next_continuation_token {
                 token = Some(next);
@@ -549,12 +552,12 @@ impl Account {
         Ok(())
     }
 
-    /// Removes a folder only when empty (no keys under `{key}/` except the `{key}/` marker).
+    /// Removes a folder only when empty (no keys under `{key}/` except a 0-byte `{key}/` marker).
     pub fn remove_dir(&self, path: &str) -> Result<()> {
         let s = Self::spot_for_change(path)?;
         let prefix = s.prefix();
         let page = self.fetch_list_page(&s.bucket, &prefix, None, None, 2, true).map_err(String::from)?;
-        if page.contents.iter().any(|o| o.key != prefix) {
+        if page.contents.iter().any(|o| o.key != prefix || o.size > 0) {
             return Err(tr!("s3.folder_not_empty_name", name = s.parent().1));
         }
         if page.contents.iter().any(|o| o.key == prefix) {
@@ -813,6 +816,29 @@ fn is_safe_segment(seg: &str) -> bool {
 
 fn is_safe_rel(rel: &str) -> bool {
     rel.split('/').all(is_safe_segment)
+}
+
+fn first_unrepresentable_key(page: &xml::ListPage, prefix: &str) -> Option<String> {
+    for cp in &page.common_prefixes {
+        let Some(rest) = cp.strip_prefix(prefix) else { continue };
+        let name = rest.trim_end_matches('/');
+        if name.contains('/') || !is_safe_segment(name) {
+            return Some(cp.clone());
+        }
+    }
+    for obj in &page.contents {
+        if obj.key == prefix {
+            if obj.size > 0 {
+                return Some(obj.key.clone());
+            }
+            continue;
+        }
+        let Some(rest) = obj.key.strip_prefix(prefix) else { continue };
+        if rest.contains('/') || !is_safe_segment(rest) {
+            return Some(obj.key.clone());
+        }
+    }
+    None
 }
 
 fn page_to_items(page: &xml::ListPage, prefix: &str) -> Vec<Item> {

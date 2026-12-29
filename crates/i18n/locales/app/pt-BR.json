@@ -2145,6 +2145,7 @@
   "s3.enter_the_access_key": "Informe o Access Key ID.",
   "s3.enter_the_endpoint": "Informe a URL do endpoint S3.",
   "s3.enter_the_secret_key": "Informe a Secret Access Key.",
+  "s3.folder_has_unsupported_key": "Não é possível ler esta pasta por completo porque ela contém uma chave incompatível ({{key}})",
   "s3.folder_not_empty_name": "A pasta \"{{name}}\" não está vazia.",
   "s3.how_s3_connects": "Como o S3 se conecta",
   "s3.how_s3_step_1": "Crie uma chave de acesso com as permissões necessárias no bucket:",

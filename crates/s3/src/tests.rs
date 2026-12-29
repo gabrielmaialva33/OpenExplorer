@@ -340,3 +340,39 @@ fn delete_keys_count_and_stat_propagates_non_404_error() {
     let bad_acc = crate::account::Account::new("bad".into(), bad_api, None, None);
     assert!(bad_acc.stat("/bucket-a").is_err());
 }
+
+#[test]
+fn strict_listing_rejects_unrepresentable_keys_and_non_empty_folder_markers() {
+    let fake = Fake::start();
+    fake.put_object("bucket-a", "p/ok.txt", b"ok");
+    fake.put_object("bucket-a", "p//other.txt", b"hidden");
+    let acc = fake.account();
+
+    // Strict listing (used by cut/copy/move/sync) fails so `remove` never deletes unseen keys.
+    let err = acc.list("/bucket-a/p").unwrap_err();
+    assert!(err.contains("p//"), "expected unsupported key error, got: {err}");
+
+    // Paged UI browsing still yields representable items.
+    let mut browsed = Vec::new();
+    acc.list_pages("/bucket-a/p", &mut |items, _| {
+        browsed.extend(items.into_iter().map(|i| i.name));
+        true
+    })
+    .unwrap();
+    assert_eq!(browsed, vec!["ok.txt"]);
+
+    // Non-empty trailing-slash object `q/sub/` must fail strict listing and refuse remove_dir.
+    fake.put_object("bucket-a", "q/ok.txt", b"ok");
+    fake.put_object("bucket-a", "q/sub/", b"secret data");
+    let err = acc.list("/bucket-a/q/sub").unwrap_err();
+    assert!(err.contains("q/sub/"), "expected non-empty marker error, got: {err}");
+    assert!(acc.remove_dir("/bucket-a/q/sub").is_err(), "non-empty folder marker must not be deleted");
+    assert_eq!(fake.get_object("bucket-a", "q/sub/").as_deref(), Some(b"secret data".as_slice()));
+
+    // A normal 0-byte folder marker still lists cleanly.
+    fake.put_object("bucket-a", "r/sub/", b"");
+    fake.put_object("bucket-a", "r/sub/a.txt", b"hi");
+    let items = acc.list("/bucket-a/r/sub").unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].name, "a.txt");
+}

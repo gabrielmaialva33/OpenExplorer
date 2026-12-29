@@ -2145,6 +2145,7 @@
   "s3.enter_the_access_key": "Enter the Access Key ID.",
   "s3.enter_the_endpoint": "Enter the S3 endpoint URL.",
   "s3.enter_the_secret_key": "Enter the Secret Access Key.",
+  "s3.folder_has_unsupported_key": "Cannot read this folder completely because it contains an unsupported key ({{key}})",
   "s3.folder_not_empty_name": "The folder \"{{name}}\" is not empty.",
   "s3.how_s3_connects": "How S3 connects",
   "s3.how_s3_step_1": "Create an access key with the required bucket permissions:",
