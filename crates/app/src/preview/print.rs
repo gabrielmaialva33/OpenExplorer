@@ -245,23 +245,22 @@ mod tests {
 
     #[test]
     fn preview_header_shows_print_button_only_when_printable() {
-        let mut s = state_on(&["notes.txt"], "notes.txt");
-        s.previews.start(ImageCache::new(Arc::new(|| {})));
-        assert!(preview::open(&mut s, 0));
-        s.preview.as_mut().unwrap().shown = Shown::Loading;
+        let has_print = |shown: Shown| {
+            let mut s = state_on(&["notes.txt"], "notes.txt");
+            s.previews.start(ImageCache::new(Arc::new(|| {})));
+            assert!(preview::open(&mut s, 0));
+            s.preview.as_mut().unwrap().shown = shown;
+            let mut rt = rune::Runtime::new(s, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+            rt.frame(1.0 / 60.0);
+            rt.find("image-preview-print").is_some()
+        };
 
-        let mut rt = rune::Runtime::new(s, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
-        rt.frame(1.0 / 60.0);
-        assert!(rt.find("image-preview-print").is_none(), "loading preview must omit print button");
+        assert!(!has_print(Shown::Loading), "loading preview must omit print button");
 
         let doc = preview_text::prepare(b"hello".to_vec(), preview_text::Form::Plain, None).unwrap();
-        rt.state.preview.as_mut().unwrap().shown = Shown::Doc(doc);
-        rt.frame(1.0 / 60.0);
         let expect_doc_print = cfg!(any(target_os = "windows", target_os = "macos"));
-        assert_eq!(rt.find("image-preview-print").is_some(), expect_doc_print, "text preview print button must match platform HTML support");
+        assert_eq!(has_print(Shown::Doc(doc)), expect_doc_print, "text preview print button must match platform HTML support");
 
-        rt.state.preview.as_mut().unwrap().shown = Shown::Failed("err".into());
-        rt.frame(1.0 / 60.0);
-        assert!(rt.find("image-preview-print").is_none(), "failed preview must omit print button");
+        assert!(!has_print(Shown::Failed("err".into())), "failed preview must omit print button");
     }
 }
