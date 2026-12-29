@@ -1715,6 +1715,11 @@ pub(crate) fn update_local_modified_files(
         let ChildState::Ready { entries, .. } = s.panes[p].expand.nodes.get_mut(&key)? else {
             return None;
         };
+        if matches!(sort.0, model::SortCol::Size | model::SortCol::Modified)
+            && entries.windows(2).any(|w| !model::sorted_pair(sort, &w[0], &w[1]))
+        {
+            model::sort_entries(&Location::Local(node_dir.clone()), sort, entries);
+        }
         let (node_changed, reordered) =
             crate::local_watch::apply_modified_in_place(entries, sort, show_hidden, files)?;
         if !node_changed {
@@ -2861,6 +2866,88 @@ mod tests {
             _ => None,
         });
         assert_eq!(updated_size, Some(30), "expected reordered row size updated to 30");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn update_local_modified_files_reorders_unsorted_ready_entries() {
+        let base = std::env::temp_dir().join(format!("oe-expand-mod-unsorted-{}", std::process::id()));
+        let sub = base.join("sub");
+        let a = sub.join("a.txt");
+        let b = sub.join("b.txt");
+        let c = sub.join("c.txt");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(&a, [b'a'; 10]).unwrap();
+        std::fs::write(&b, [b'b'; 20]).unwrap();
+        std::fs::write(&c, [b'c'; 30]).unwrap();
+
+        let mut s = State::placeholder();
+        s.panes[0].loc = Location::Local(base.clone());
+        s.panes[0].sort = (model::SortCol::Size, true);
+        let sub_entry = crate::model::read_local(&base, false).unwrap().into_iter().next().unwrap();
+        s.panes[0].entries = vec![sub_entry];
+        let mut sub_entries = crate::model::read_local(&sub, false).unwrap();
+        // Keep raw Ready.entries intentionally unsorted by Size ascending: [b (20), a (10), c (30)].
+        sub_entries.sort_by_key(|e| match e.name.as_str() {
+            "b.txt" => 0,
+            "a.txt" => 1,
+            _ => 2,
+        });
+        assert_eq!(
+            sub_entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            vec!["b.txt", "a.txt", "c.txt"]
+        );
+        let initial_ft = model::folder_time(&sub);
+        s.panes[0].expand.expanded.insert("sub".into());
+        s.panes[0].expand.nodes.insert(
+            "sub".into(),
+            ChildState::Ready {
+                loc: Location::Local(sub.clone()),
+                entries: sub_entries,
+                folder_time: initial_ft,
+            },
+        );
+        rebuild_pane(&mut s, 0);
+        let key_a = child_key("sub", "a.txt");
+        let key_b = child_key("sub", "b.txt");
+        let key_c = child_key("sub", "c.txt");
+        let row_order = |rows: &[VisibleRow]| -> Vec<String> {
+            rows.iter()
+                .filter_map(|r| match r {
+                    VisibleRow::Item { key, .. } if key == &key_a || key == &key_b || key == &key_c => {
+                        Some(key.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            row_order(&s.panes[0].expand.rows),
+            vec![key_a.clone(), key_b.clone(), key_c.clone()]
+        );
+
+        // Grow a.txt from 10 to 25: raw [b (20), a (25), c (30)] still looks locally sorted to
+        // immediate-neighbor checks, so unsorted Ready.entries would skip rebuild_pane.
+        std::fs::write(&a, [b'a'; 25]).unwrap();
+        if let Some(ChildState::Ready { folder_time, .. }) = s.panes[0].expand.nodes.get_mut("sub") {
+            *folder_time = model::folder_time(&sub);
+        }
+        let ver_before = s.panes[0].version;
+        let files = std::collections::HashSet::from([a]);
+        let mut tx = Tx::default();
+        let res = update_local_modified_files(&mut s, 0, &sub, &files, &mut tx);
+        assert_eq!(res, Some(true), "expected reordered expanded child to update in place");
+        assert_eq!(s.panes[0].version, ver_before + 1, "expected pane version bump after reorder rebuild");
+        assert_eq!(
+            row_order(&s.panes[0].expand.rows),
+            vec![key_b, key_a.clone(), key_c]
+        );
+        let updated_size = s.panes[0].expand.rows.iter().find_map(|r| match r {
+            VisibleRow::Item { key, entry, .. } if key == &key_a => entry.size,
+            _ => None,
+        });
+        assert_eq!(updated_size, Some(25), "expected reordered row size updated to 25");
         let _ = std::fs::remove_dir_all(&base);
     }
 }
