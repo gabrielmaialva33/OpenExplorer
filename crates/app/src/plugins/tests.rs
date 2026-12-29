@@ -882,6 +882,7 @@ commands: [{ id: "go", label: "Go", run() {} }]
     let partial = PluginPermissions {
         read_files: true,
         open_files: false,
+        write_remote: false,
         network: vec!["store.steampowered.com".into(), "extra.com".into()],
     };
     plugins.set_permissions("reader", partial);
@@ -894,6 +895,7 @@ commands: [{ id: "go", label: "Go", run() {} }]
         PluginPermissions {
             read_files: false,
             open_files: true,
+            write_remote: false,
             network: Vec::new(),
         }
     );
@@ -1020,7 +1022,7 @@ getLog() { return log; }
     // Grant readFiles (leave openFiles false), verify readText succeeds while big/outside fail.
     s.plugins.set_permissions(
         "apicheck",
-        PluginPermissions { read_files: true, open_files: false, network: Vec::new() },
+        PluginPermissions { read_files: true, open_files: false, write_remote: false, network: Vec::new() },
     );
     s.plugins
         .run_command(0, 0, &root, &[root.join("note.txt")], None)
@@ -1120,6 +1122,7 @@ fn api_fetch_respects_permissions_redirects_and_limits() {
     let perms_local = PluginPermissions {
         read_files: false,
         open_files: false,
+        write_remote: false,
         network: vec!["127.0.0.1".into()],
     };
     let ok = fetch_confined(
@@ -1259,6 +1262,7 @@ fn network_hardening_ip_filters_redirects_headers_and_action_revalidation() {
     let perms_local = PluginPermissions {
         read_files: false,
         open_files: false,
+        write_remote: false,
         network: vec!["127.0.0.1".into()],
     };
     let ok = fetch_confined(
@@ -1480,7 +1484,7 @@ setTarget(u, w, h) {{ curUrl = u; curW = w; curH = h; }}
     rt.update(|s, _| {
         s.plugins.set_permissions(
             "netimg",
-            PluginPermissions { read_files: false, open_files: false, network: vec!["127.0.0.1".into()] },
+            PluginPermissions { read_files: false, open_files: false, write_remote: false, network: vec!["127.0.0.1".into()] },
         );
     });
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -1633,7 +1637,7 @@ commands: [{{
     s.plugins.start(&plugins_dir, dummy_cache(), Arc::new(|| {}), None);
     s.plugins.set_permissions(
         "netcool",
-        PluginPermissions { read_files: false, open_files: false, network: vec!["127.0.0.1".into()] },
+        PluginPermissions { read_files: false, open_files: false, write_remote: false, network: vec!["127.0.0.1".into()] },
     );
     s.panes[0].go(Location::Local(root.clone()));
     s.panes[0].plugin_view = Some((0, 0, s.panes[0].moves));
@@ -1988,6 +1992,1748 @@ commands: [{ id: "games", label: "Show as games", view() { return ui.text("games
     let loaded = StoredPluginState::load(&state_path);
     assert_eq!(loaded.folder_views.len(), MAX_SAVED_FOLDER_VIEWS);
     assert!(!loaded.folder_views.keys().any(|k| k.contains("relative") || k.contains("..")));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn write_remote_permission_tokens_and_sanitization() {
+    use crate::sync::SyncLocation;
+
+    let tmp = make_temp_dir("write-remote");
+    let plugins_dir = tmp.join("plugins");
+    let state_path = tmp.join("plugins-state.json");
+    let p_a = plugins_dir.join("alpha");
+    let p_b = plugins_dir.join("beta");
+    std::fs::create_dir_all(&p_a).unwrap();
+    std::fs::create_dir_all(&p_b).unwrap();
+    let script = r#"
+module.exports = {
+  name: "Remote",
+  permissions: { writeRemote: true },
+  commands: [{ id: "main", label: "Main", view() { return null; } }]
+};
+"#;
+    std::fs::write(p_a.join("init.js"), script).unwrap();
+    std::fs::write(p_b.join("init.js"), script).unwrap();
+
+    let mut plugins = Plugins::default();
+    plugins.set_state_path(state_path.clone());
+    plugins.start(&plugins_dir, dummy_cache(), Arc::new(|| {}), None);
+
+    assert!(plugins.plugins[0].declared_permissions().write_remote);
+    assert!(!plugins.plugin_allows_write_remote("alpha"));
+    assert!(plugins.plugins[0].pending_permissions().write_remote);
+
+    plugins.set_permissions(
+        "alpha",
+        PluginPermissions { read_files: false, open_files: false, write_remote: true, network: Vec::new() },
+    );
+    assert!(plugins.plugin_allows_write_remote("alpha"));
+    assert!(!plugins.plugin_allows_write_remote("beta"));
+
+    // Opaque destination tokens are scoped strictly per plugin and deduplicated on re-pick.
+    let drive_loc = SyncLocation::Drive {
+        email: "user@example.com".into(),
+        shared_drive_id: None,
+        shared_drive_name: None,
+        path: vec![("id-1".into(), "Filmes".into())],
+    };
+    let tok1 = plugins.register_drive_destination("alpha", drive_loc.clone()).expect("mint tok1");
+    let tok1_again = plugins.register_drive_destination("alpha", drive_loc.clone()).expect("dedup tok1");
+    assert_eq!(tok1, tok1_again);
+    assert_eq!(plugins.resolve_drive_destination("alpha", &tok1), Some(drive_loc.clone()));
+    assert_eq!(plugins.resolve_drive_destination("beta", &tok1), None, "cross-plugin token must be rejected");
+    assert_eq!(plugins.resolve_drive_destination("alpha", "dest-999"), None, "unissued token must be rejected");
+    assert_eq!(
+        plugins.register_drive_destination("alpha", SyncLocation::Local(tmp.clone())),
+        None,
+        "non-Drive destination must be rejected"
+    );
+
+    // Reload persists grants and tokens; uninstall clears tokens.
+    let mut reloaded = Plugins::default();
+    reloaded.set_state_path(state_path.clone());
+    reloaded.start(&plugins_dir, dummy_cache(), Arc::new(|| {}), None);
+    assert!(reloaded.plugin_allows_write_remote("alpha"));
+    assert_eq!(reloaded.resolve_drive_destination("alpha", &tok1), Some(drive_loc.clone()));
+
+    let _ = reloaded.uninstall("alpha").unwrap();
+    assert_eq!(reloaded.resolve_drive_destination("alpha", &tok1), None);
+
+    // StoredPluginState::load drops non-Drive entries, invalid tokens, and unsafe plugin ids.
+    let poisoned = serde_json::json!({
+        "remote_destinations": {
+            "../evil": { "dest-1": { "Local": "C:/bad" } },
+            "beta": {
+                "bad-key": { "Drive": { "email": "a@b.com", "shared_drive_id": null, "shared_drive_name": null, "path": [] } },
+                "dest-2": { "Local": "C:/nope" },
+                "dest-7": { "Drive": { "email": "a@b.com", "shared_drive_id": null, "shared_drive_name": null, "path": [["x", "Animes"]] } }
+            }
+        }
+    });
+    std::fs::write(&state_path, serde_json::to_vec(&poisoned).unwrap()).unwrap();
+    let loaded = StoredPluginState::load(&state_path);
+    assert_eq!(loaded.remote_destinations.len(), 1);
+    assert_eq!(loaded.remote_destinations["beta"].len(), 1);
+    assert!(loaded.remote_destinations["beta"].contains_key("dest-7"));
+    assert!(loaded.next_dest_seq >= 7);
+
+    // Catalog update keeps previously revoked writeRemote unchecked.
+    let entry = crate::plugin_catalog::CatalogPlugin {
+        id: "alpha".into(),
+        name: "Alpha".into(),
+        version: "2.0".into(),
+        author: "Test".into(),
+        official: true,
+        kind: crate::plugin_catalog::PluginKind::View,
+        description: "Desc".into(),
+        descriptions: HashMap::new(),
+        size_bytes: 10,
+        permissions: PluginPermissions { read_files: false, open_files: false, write_remote: true, network: Vec::new() },
+        files: Vec::new(),
+    };
+    let prev_decl = PluginPermissions { read_files: false, open_files: false, write_remote: true, network: Vec::new() };
+    let dlg_upd = crate::plugin_catalog::PermissionsDialog::for_catalog(entry.clone(), true, prev_decl, PluginPermissions::default());
+    assert!(!dlg_upd.draft.write_remote);
+    let dlg_new = crate::plugin_catalog::PermissionsDialog::for_catalog(entry, false, PluginPermissions::default(), PluginPermissions::default());
+    assert!(dlg_new.draft.write_remote);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn transfer_validation_subfolders_and_file_clash() {
+    let tmp = make_temp_dir("transfer-val");
+    let root = tmp.join("root");
+    let outside = tmp.join("outside");
+    std::fs::create_dir_all(root.join("FolderA")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let f1 = root.join("movie.mkv");
+    let f2 = root.join("sub.srt");
+    let out_file = outside.join("secret.mkv");
+    std::fs::write(&f1, b"abc").unwrap();
+    std::fs::write(&f2, b"srt").unwrap();
+    std::fs::write(&out_file, b"sec").unwrap();
+    let link_dir = root.join("link_out");
+    make_dir_link(&outside, &link_dir);
+
+    let roots = vec![root.clone()];
+
+    // Valid request with subfolders + rename.
+    let mut renames = BTreeMap::new();
+    renames.insert(f1.to_string_lossy().into_owned(), "Film (2024).mkv".into());
+    let ok = remote::validate_transfer_request(
+        &[f1.to_string_lossy().into_owned(), f2.to_string_lossy().into_owned()],
+        &["Film (2024) [tmdb-movie-1]".into(), "Extras".into()],
+        &renames,
+        &roots,
+    )
+    .expect("valid transfer");
+    assert_eq!(ok.items.len(), 2);
+    assert_eq!(ok.items[0].effective_name(), "Film (2024).mkv");
+    assert_eq!(ok.items[0].original_name, "movie.mkv");
+
+    // Rejects out-of-root, symlink, traversal, bad subfolders, depth > 8, bad renames, duplicate names.
+    assert!(remote::validate_transfer_request(&[out_file.to_string_lossy().into_owned()], &[], &BTreeMap::new(), &roots).is_err());
+    assert!(remote::validate_transfer_request(&[link_dir.to_string_lossy().into_owned()], &[], &BTreeMap::new(), &roots).is_err());
+    assert!(remote::validate_transfer_request(&[f1.to_string_lossy().into_owned()], &["../escape".into()], &BTreeMap::new(), &roots).is_err());
+    assert!(remote::validate_transfer_request(&[f1.to_string_lossy().into_owned()], &["a/b".into()], &BTreeMap::new(), &roots).is_err());
+    assert!(remote::validate_transfer_request(&[f1.to_string_lossy().into_owned()], &["bad\0name".into()], &BTreeMap::new(), &roots).is_err());
+    let too_deep: Vec<String> = (0..9).map(|i| format!("d{i}")).collect();
+    assert!(remote::validate_transfer_request(&[f1.to_string_lossy().into_owned()], &too_deep, &BTreeMap::new(), &roots).is_err());
+
+    let mut dup_renames = BTreeMap::new();
+    dup_renames.insert(f1.to_string_lossy().into_owned(), "sub.srt".into());
+    assert!(
+        remote::validate_transfer_request(
+            &[f1.to_string_lossy().into_owned(), f2.to_string_lossy().into_owned()],
+            &[],
+            &dup_renames,
+            &roots,
+        )
+        .is_err(),
+        "duplicate target names in one batch must be rejected"
+    );
+
+    // Drive exact-match: `Docs` vs `docs` and NFC vs NFD are distinct target names in Drive.
+    let f_upper = root.join("Docs.txt");
+    let f_nfc = root.join("c\u{00e7}ao.txt");
+    std::fs::write(&f_upper, b"1").unwrap();
+    std::fs::write(&f_nfc, b"2").unwrap();
+    let mut case_renames = BTreeMap::new();
+    case_renames.insert(f_upper.to_string_lossy().into_owned(), "docs.txt".into());
+    case_renames.insert(f_nfc.to_string_lossy().into_owned(), "cc\u{0327}ao.txt".into());
+    let distinct = remote::validate_transfer_request(
+        &[f_upper.to_string_lossy().into_owned(), f_nfc.to_string_lossy().into_owned()],
+        &[],
+        &case_renames,
+        &roots,
+    )
+    .expect("distinct exact Drive names allowed");
+    assert_eq!(distinct.items.len(), 2);
+
+    // ensure_subfolders_with reuses existing folder, creates missing, and fails on file/shortcut clash.
+    let mut created = Vec::new();
+    let target = ensure_subfolders_with(
+        "root",
+        &["Show".into(), "Temporada 01".into()],
+        &|| false,
+        |parent, seg| match (parent, seg) {
+            ("root", "Show") => Ok(Some(("show-id".into(), true, false))),
+            _ => Ok(None),
+        },
+        |seg, parent| {
+            created.push((seg.to_string(), parent.to_string()));
+            Ok("s01-id".into())
+        },
+    )
+    .expect("reuse + create");
+    assert_eq!(target, "s01-id");
+    assert_eq!(created, vec![("Temporada 01".into(), "show-id".into())]);
+
+    let cancelled_res = ensure_subfolders_with(
+        "root",
+        &["NewShow".into()],
+        &|| true,
+        |_, _| panic!("must not query Drive when cancelled"),
+        |_, _| panic!("must not create folder when cancelled"),
+    );
+    assert_eq!(cancelled_res.as_deref(), Err(&crate::ops::CANCELLED.to_string()));
+
+    let clash_file = ensure_subfolders_with(
+        "root",
+        &["Show".into()],
+        &|| false,
+        |_, _| Ok(Some(("file-id".into(), false, false))),
+        |_, _| panic!("must not create folder over existing file"),
+    );
+    assert!(clash_file.is_err());
+
+    let clash_shortcut = ensure_subfolders_with(
+        "root",
+        &["Show".into()],
+        &|| false,
+        |_, _| Ok(Some(("sc-id".into(), true, true))),
+        |_, _| panic!("must not follow shortcut as subfolder"),
+    );
+    assert!(clash_shortcut.is_err());
+
+    // Overlapping folder and descendant file in one batch must be rejected.
+    let nested = root.join("FolderA").join("ep01.mkv");
+    std::fs::write(&nested, b"ep").unwrap();
+    assert!(
+        remote::validate_transfer_request(
+            &[
+                root.join("FolderA").to_string_lossy().into_owned(),
+                nested.to_string_lossy().into_owned(),
+            ],
+            &[],
+            &BTreeMap::new(),
+            &roots,
+        )
+        .is_err(),
+        "overlapping folder and child item must be rejected"
+    );
+
+    // Allowed root folder itself must be rejected (prevents moving/trashing the root).
+    assert!(
+        remote::validate_transfer_request(
+            &[root.to_string_lossy().into_owned()],
+            &[],
+            &BTreeMap::new(),
+            &roots,
+        )
+        .is_err(),
+        "allowed root folder itself must be rejected"
+    );
+    assert!(
+        remote::revalidate_items(
+            &[TransferItem {
+                path: root.clone(),
+                original_name: "root".into(),
+                rename_to: None,
+                is_dir: true,
+            }],
+            &roots,
+        )
+        .is_err(),
+        "revalidate_items must reject allowed root folder itself"
+    );
+
+    // Unicode bidi override control characters must be rejected in subfolder/rename names.
+    assert!(
+        remote::validate_segment("movie\u{202E}vkm.exe", "rename target").is_err(),
+        "bidi override control character must be rejected"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn ui_input_renders_edits_resets_and_cleans_up() {
+    let tmp = make_temp_dir("ui-input");
+    let plugins_dir = tmp.join("plugins");
+    let p_dir = plugins_dir.join("inp");
+    let root = tmp.join("root");
+    std::fs::create_dir_all(&p_dir).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        p_dir.join("init.js"),
+        r#"const ui = require("@rune/ui");
+let q = "initial";
+let lastSubmit = "";
+module.exports = {
+  name: "Input Test",
+  commands: [
+    {
+      id: "main",
+      label: "Main",
+      view() {
+        return ui.col([
+          ui.input({
+            id: "search",
+            value: q,
+            placeholder: "Search...",
+            onChange(ev) { q = ev.value; },
+            onSubmit(ev) { lastSubmit = ev.value; },
+          }),
+          ui.text(`q=${q}|s=${lastSubmit}`, { key: "readout" }),
+        ]);
+      },
+    },
+    { id: "state", label: "State", run() { return `${q}|${lastSubmit}`; } },
+    { id: "setval", label: "SetVal", run() { q = "reset from js"; } },
+  ]
+};
+"#,
+    )
+    .unwrap();
+
+    let mut s = State::placeholder();
+    s.is_placeholder = false;
+    s.plugins.set_state_path(tmp.join("state.json"));
+    s.plugins.start(&plugins_dir, dummy_cache(), Arc::new(|| {}), Some(s.outbox.clone()));
+    s.panes[0].go(Location::Local(root.clone()));
+    s.panes[0].plugin_view = Some((0, 0, s.panes[0].moves));
+    s.plugins.sync_roots(&[root.as_path()], &[root.as_path()]);
+
+    let read_state = |st: &State| -> String {
+        let sc = st.plugins.plugins[0].script.as_ref().unwrap();
+        let f = st.plugins.plugins[0].meta.borrow().commands[1].run.clone().unwrap();
+        match sc.eval_fn(&f, &[]) {
+            Ok(Data::String(v)) => v,
+            _ => String::new(),
+        }
+    };
+
+    fn render_inp(s: &State, cx: &mut rune::Cx<State>) -> El {
+        let dark = s.settings.theme.dark(cx.system_dark());
+        s.plugins.render_pane_view(0, 0, 0, &match &s.panes[0].loc {
+            Location::Local(d) => d.clone(),
+            _ => PathBuf::new(),
+        }, s.panes[0].version, dark)
+    }
+
+    let mut rt = rune::Runtime::new(s, render_inp, (600.0, 200.0), rune::Env::new(false, 1.0));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("plugin-input:inp:search")));
+
+    rt.update(|s, tx| {
+        let _ = s.plugins.poll(0.05, tx);
+    });
+    assert_eq!(
+        rt.state.plugins.input_edits.get("plugin-input:inp:search").map(|e| e.text.as_str()),
+        Some("initial")
+    );
+
+    // Drive real typing and Enter through rune::Runtime to verify onChange / onSubmit wiring.
+    rt.click("input");
+    rt.frame(1.0 / 60.0);
+    rt.key(rune::KeyEvent { key: rune::Key::Text("!".into()), mods: rune::Mods::default() });
+    rt.frame(1.0 / 60.0);
+    rt.key(rune::KeyEvent { key: rune::Key::Enter, mods: rune::Mods::default() });
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, tx| {
+        let _ = s.plugins.poll(0.05, tx);
+    });
+    let after_type = rt
+        .state
+        .plugins
+        .input_edits
+        .get("plugin-input:inp:search")
+        .map(|e| e.text.clone())
+        .unwrap_or_default();
+    assert!(after_type.contains('!'), "real key input must update input_edits: {after_type:?}");
+    let js_state = read_state(&rt.state);
+    let (js_q, js_submit) = js_state.split_once('|').unwrap_or_default();
+    assert!(js_q.contains('!'), "onChange must deliver typed text to JS: {js_state:?}");
+    assert!(js_submit.contains('!'), "onSubmit must deliver typed text to JS: {js_state:?}");
+
+    // An extra render frame without a JS value change preserves the user's edited text.
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.plugins.input_edits.get("plugin-input:inp:search").map(|e| e.text.as_str()),
+        Some(after_type.as_str())
+    );
+
+    // Programmatic JS value change queues a reset applied by poll without being dropped.
+    rt.update(|s, _| {
+        let sc = s.plugins.plugins[0].script.as_ref().unwrap();
+        let f = s.plugins.plugins[0].meta.borrow().commands[2].run.clone().unwrap();
+        sc.eval_fn(&f, &[]).unwrap();
+        s.plugins.bump_verify_ver();
+    });
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, tx| {
+        let _ = s.plugins.poll(0.10, tx);
+    });
+    assert_eq!(
+        rt.state.plugins.input_edits.get("plugin-input:inp:search").map(|e| e.text.as_str()),
+        Some("reset from js")
+    );
+
+    // Disabling plugin clears its input_edits cleanly.
+    rt.update(|s, _| s.plugins.set_enabled("inp", false).unwrap());
+    assert!(!rt.state.plugins.input_edits.contains_key("plugin-input:inp:search"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn plugin_transfer_and_permissions_dialogs_render() {
+    // 1. Headless scenes render cleanly in Light, Dark, and narrow 900x700.
+    for (dark, size) in [(false, (1280.0, 800.0)), (true, (1280.0, 800.0)), (false, (900.0, 700.0))] {
+        let mut s = State::placeholder();
+        s.is_placeholder = false;
+        s.settings.theme = if dark { crate::settings::Theme::Dark } else { crate::settings::Theme::Light };
+        crate::plugins_transfer_confirm_scene(&mut s);
+        let mut rt = rune::Runtime::new(s, crate::ui::view, size, rune::Env::new(dark, 1.0));
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        for key in ["plugin-transfer-dialog", "plugin-transfer-dest", "plugin-transfer-items", "plugin-transfer-confirm", "plugin-transfer-cancel"] {
+            let found = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key} (dark={dark}, size={size:?})"));
+            assert!(found.rect[2] > 0.0 && found.rect[3] > 0.0, "{key} empty rect");
+            assert!(found.rect[0] + found.rect[2] <= size.0 + 1.0, "{key} overflows width");
+        }
+    }
+
+    // Permissions dialog displays the writeRemote row.
+    let mut s = State::placeholder();
+    s.is_placeholder = false;
+    crate::plugins_permissions_scene(&mut s);
+    let mut rt = rune::Runtime::new(s, crate::ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("perm-row-write-remote")));
+}
+
+#[test]
+fn plugin_transfer_queues_and_pick_folder_lifecycle() {
+    use crate::sync::SyncLocation;
+    const TX_JS: &str = r#"const oe = require("@openexplorer");
+let log = [];
+module.exports = {
+  name: "Tx",
+  permissions: { writeRemote: true },
+  commands: [
+    { id: "pick", label: "Pick", async run() {
+      try { const r = await oe.pickFolder({ title: "Pick Drive" }); log.push(r && r.cancelled ? "pick:cancelled" : "pick:ok"); }
+      catch (e) { log.push("pick:err:" + String(e && e.message ? e.message : e)); }
+    } },
+    { id: "send", label: "Send", async run(folder, sel) {
+      try { await oe.transfer({ sources: sel, destination: "dest-1", mode: "move" }); log.push("tx:ok"); }
+      catch (e) { log.push("tx:err:" + String(e && e.message ? e.message : e)); }
+    } },
+    { id: "readlog", label: "Read", run() { return log.join("|"); } },
+  ]
+};
+"#;
+    let tmp = make_temp_dir("transfer-queue");
+    let plugins_dir = tmp.join("plugins");
+    let p_dir = plugins_dir.join("tx");
+    let root = tmp.join("root");
+    std::fs::create_dir_all(&p_dir).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(p_dir.join("init.js"), TX_JS).unwrap();
+
+    let mut s = State::placeholder();
+    s.is_placeholder = false;
+    s.accounts.push(openexplorer_gdrive::store::StoredAccount {
+        email: "user@example.com".into(),
+        name: "User".into(),
+        client_id: String::new(),
+    });
+    s.plugins.set_state_path(tmp.join("state.json"));
+    s.plugins.start(&plugins_dir, dummy_cache(), Arc::new(|| {}), Some(s.outbox.clone()));
+
+    let read_log = |st: &State| -> String {
+        let sc = st.plugins.plugins[0].script.as_ref().unwrap();
+        let f = st.plugins.plugins[0].meta.borrow().commands[2].run.clone().unwrap();
+        match sc.eval_fn(&f, &[]) {
+            Ok(Data::String(v)) => v,
+            _ => String::new(),
+        }
+    };
+
+    // 1. Without writeRemote, both pickFolder and transfer reject immediately.
+    s.plugins.run_command(0, 0, &root, &[], None).unwrap();
+    s.plugins.run_command(0, 1, &root, &[root.join("a.mkv")], None).unwrap();
+    pump_state_until(&mut s, 3, |st| {
+        let l = read_log(st);
+        l.contains("pick:err:") && l.contains("tx:err:")
+    });
+    let denied = read_log(&s);
+    assert!(denied.contains("permission required: writeRemote"), "{denied}");
+
+    // 2. Grant writeRemote: pickFolder opens s.plugin_browse; close_picker settles { cancelled: true }.
+    s.plugins.set_permissions(
+        "tx",
+        PluginPermissions { read_files: false, open_files: false, write_remote: true, network: Vec::new() },
+    );
+    s.plugins.run_command(0, 0, &root, &[], None).unwrap();
+    pump_state_until(&mut s, 3, |st| st.plugin_browse.is_some());
+    assert!(s.plugin_browse.is_some());
+    s.close_picker();
+    assert!(s.plugin_browse.is_none());
+    pump_state_until(&mut s, 3, |st| read_log(st).contains("pick:cancelled"));
+
+    // 3. Forged token rejected; valid token queues behind an open dialog and advances on close.
+    let tok = s
+        .plugins
+        .register_drive_destination(
+            "tx",
+            SyncLocation::Drive {
+                email: "user@example.com".into(),
+                shared_drive_id: None,
+                shared_drive_name: None,
+                path: vec![("d1".into(), "Filmes".into())],
+            },
+        )
+        .unwrap();
+    let bad = TransferPrompt::new(
+        "tx".into(),
+        "Tx".into(),
+        vec![TransferGroup::new("dest-9999".into(), Vec::new(), Vec::new())],
+        false,
+        Vec::new(),
+        None,
+        None,
+    );
+    crate::actions::enqueue_plugin_transfer(&mut s, bad);
+    assert!(s.dialog.is_none());
+    assert!(s.plugin_transfer_waiting.is_empty());
+
+    s.dialog = Some(crate::actions::Dialog::EmptyTrash { email: "user@example.com".into() });
+    let good = TransferPrompt::new(
+        "tx".into(),
+        "Tx".into(),
+        vec![TransferGroup::new(
+            tok,
+            vec!["Show".into()],
+            vec![TransferItem { path: root.join("a.mkv"), original_name: "a.mkv".into(), rename_to: None, is_dir: false }],
+        )],
+        true,
+        Vec::new(),
+        None,
+        None,
+    );
+    crate::actions::enqueue_plugin_transfer(&mut s, good);
+    assert_eq!(s.plugin_transfer_waiting.len(), 1);
+    s.dialog = None;
+    crate::actions::next_plugin_transfer(&mut s);
+    assert!(matches!(s.dialog, Some(crate::actions::Dialog::PluginTransfer(_))));
+    crate::actions::cancel_plugin_transfer(&mut s);
+    assert!(s.dialog.is_none());
+
+    // 4. pickFolder busy-rejects when sync picker is already open.
+    s.sync.browse = Some(Box::new(crate::sync::BrowseDialog {
+        pair_id: 1,
+        side: crate::sync::Side::Left,
+        error: None,
+    }));
+    let action = PluginAction::PickFolder {
+        plugin_id: "tx".into(),
+        title: Some("Pick".into()),
+        initial_token: None,
+        completer: None,
+        guard: None,
+    };
+    crate::pane::handle_plugin_action(&mut s, action);
+    assert!(s.plugin_browse.is_none(), "pickFolder must not hijack active sync picker");
+    s.sync.browse = None;
+
+    // 5. Opening Sync picker while plugin picker is open clears plugin_browse (cancels plugin promise).
+    s.plugins.run_command(0, 0, &root, &[], None).unwrap();
+    pump_state_until(&mut s, 3, |st| st.plugin_browse.is_some());
+    crate::sync::open_browse_at(&mut s, 1, crate::sync::Side::Left, Location::Computer);
+    assert!(s.plugin_browse.is_none(), "sync::open_browse_at must clear plugin_browse");
+    assert!(s.sync.browse.is_some());
+    s.close_picker();
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+fn seed_media_organizer_fixture(tmp: &Path) -> (PathBuf, PathBuf) {
+    let media_dir = tmp.join("Downloads");
+    let storage_dir = tmp.join("plugins-storage");
+    std::fs::create_dir_all(&media_dir).unwrap();
+    std::fs::create_dir_all(&storage_dir).unwrap();
+    std::fs::write(media_dir.join("Duna.Parte.2.2024.1080p.DUAL.mkv"), b"movie").unwrap();
+    std::fs::write(media_dir.join("Duna.Parte.2.2024.1080p.DUAL.srt"), b"sub").unwrap();
+    std::fs::write(media_dir.join("Z.Series.S01E01.1080p.DUAL.mkv"), b"ep1").unwrap();
+    let storage_json = serde_json::json!({
+        "prefs": { "category": "filmes", "keepOriginal": true },
+        "driveRoots": {
+            "filmes": { "token": "dest-1", "label": "Google Drive (user@example.com) / Filmes", "shortLabel": "Filmes" },
+            "series": { "token": "dest-2", "label": "Google Drive (user@example.com) / Séries", "shortLabel": "Séries" }
+        },
+        "searchCache": {
+            "tmdb:movie:duna parte 2": {
+                "t": 1,
+                "results": [
+                    { "id": "693134", "provider": "tmdb", "mediaType": "movie", "title": "Duna: Parte Dois", "originalTitle": "Dune: Part Two", "year": 2024, "rating": 8.2, "posterUrl": null }
+                ]
+            },
+            "tmdb:tv:duna parte 2": {
+                "t": 2,
+                "results": [
+                    { "id": "1396", "provider": "tmdb", "mediaType": "tv", "title": "Breaking Bad", "originalTitle": "Breaking Bad", "year": 2008, "rating": 8.9, "posterUrl": null }
+                ]
+            }
+        }
+    });
+    std::fs::write(
+        storage_dir.join("media-organizer.json"),
+        serde_json::to_vec_pretty(&storage_json).unwrap(),
+    )
+    .unwrap();
+    let state_path = tmp.join("plugins-state.json");
+    (media_dir, state_path)
+}
+
+#[test]
+fn media_organizer_sample_plugin_loads_renders_and_emits_actions() {
+    let repo_plugins = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+    assert!(repo_plugins.join("media-organizer").join("init.js").is_file());
+    let tmp = make_temp_dir("media-org");
+    let (media_dir, state_path) = seed_media_organizer_fixture(&tmp);
+
+    let mut s = State::placeholder();
+    s.is_placeholder = false;
+    s.plugins.set_state_path(state_path);
+    s.plugins.start(&repo_plugins, dummy_cache(), Arc::new(|| {}), Some(s.outbox.clone()));
+    let mi = s.plugins.index_of("media-organizer").expect("media-organizer plugin");
+    let meta = &s.plugins.plugins[mi];
+    assert_eq!(meta.version().as_deref(), Some("1.0"));
+    assert!(meta.declared_permissions().write_remote);
+    assert_eq!(
+        meta.declared_permissions().network,
+        vec![
+            "api.themoviedb.org".to_string(),
+            "graphql.anilist.co".to_string(),
+            "image.tmdb.org".to_string(),
+            "s4.anilist.co".to_string(),
+        ]
+    );
+    let defs = meta.settings_defs();
+    assert_eq!(defs.len(), 1);
+    assert_eq!(defs[0].id, "tmdbApiKey");
+    assert!(defs[0].secret);
+
+    s.plugins.set_permissions(
+        "media-organizer",
+        PluginPermissions {
+            read_files: false,
+            open_files: false,
+            write_remote: true,
+            network: vec!["api.themoviedb.org".into(), "graphql.anilist.co".into()],
+        },
+    );
+    s.panes[0].go(Location::Local(media_dir.clone()));
+    s.panes[0].plugin_view = Some((mi, 0, s.panes[0].moves));
+    s.plugins.sync_roots(&[media_dir.as_path()], &[media_dir.as_path()]);
+
+    fn render_mo(s: &State, cx: &mut rune::Cx<State>) -> El {
+        let Some((pi, ci, _)) = s.panes[0].plugin_view else { return rune::el() };
+        let Location::Local(ref dir) = s.panes[0].loc else { return rune::el() };
+        s.plugins.render_pane_view(0, pi, ci, dir, s.panes[0].version, s.settings.theme.dark(cx.system_dark()))
+    }
+
+    let mut rt = rune::Runtime::new(s, render_mo, (840.0, 720.0), rune::Env::new(false, 1.0));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    rt.update(|st, tx| { let _ = st.plugins.poll(0.0, tx); });
+    rt.frame(1.0 / 60.0);
+    while Instant::now() < deadline && rt.presented("match-0").is_none() {
+        std::thread::sleep(Duration::from_millis(10));
+        rt.update(|st, tx| { let _ = st.plugins.poll(0.05, tx); });
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.state.plugins.plugins[mi].error().is_none(), "{:?}", rt.state.plugins.plugins[mi].error());
+    for key in ["btn-toggle-roots", "btn-refresh", "cat-filmes", "cat-animes", "match-0", "btn-transfer"] {
+        let el = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing {key}"));
+        assert!(el.rect[2] > 0.0 && el.rect[3] > 0.0, "{key} empty rect");
+    }
+
+    // Movie transfer keeps original names by default and sends [tmdb-movie-693134].
+    rt.click("match-0");
+    rt.frame(1.0 / 60.0);
+    rt.click("btn-transfer");
+    rt.frame(1.0 / 60.0);
+    let tx_deadline = Instant::now() + Duration::from_secs(3);
+    let mut got_tx = None;
+    while Instant::now() < tx_deadline && got_tx.is_none() {
+        rt.update(|st, tx| { let _ = st.plugins.poll(0.05, tx); });
+        while let Ok(msg) = rt.state.inbox.try_recv() {
+            if let crate::Msg::PluginTransfer(p) = msg {
+                got_tx = Some(p);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let prompt = got_tx.expect("expected Msg::PluginTransfer for movie");
+    assert_eq!(prompt.groups.len(), 1);
+    let g = &prompt.groups[0];
+    assert_eq!(g.destination_token, "dest-1");
+    assert!(prompt.remove_local);
+    assert_eq!(g.subfolders, vec!["Duna - Parte Dois (2024) [tmdb-movie-693134]"]);
+    assert_eq!(g.items.len(), 2);
+    assert!(g.items.iter().all(|i| i.rename_to.is_none()));
+    drop(prompt);
+
+    // Wide layout: pickFolder action works cleanly from action footer.
+    rt.click("btn-pick-active-root");
+    rt.frame(1.0 / 60.0);
+    let pick_deadline = Instant::now() + Duration::from_secs(3);
+    let mut got_pick = false;
+    while Instant::now() < pick_deadline && !got_pick {
+        rt.update(|st, tx| { let _ = st.plugins.poll(0.05, tx); });
+        while let Ok(msg) = rt.state.inbox.try_recv() {
+            if let crate::Msg::PluginAction(act) = msg
+                && matches!(&*act, PluginAction::PickFolder { plugin_id, .. } if plugin_id == "media-organizer")
+            {
+                got_pick = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(got_pick, "btn-pick-active-root must emit PluginAction::PickFolder");
+
+    // Narrow layout renders cleanly without horizontal overflow.
+    let mut narrow = rune::Runtime::new(rt.state, render_mo, (420.0, 700.0), rune::Env::new(true, 1.0));
+    for _ in 0..3 {
+        narrow.update(|st, tx| { let _ = st.plugins.poll(0.05, tx); });
+        narrow.frame(1.0 / 60.0);
+    }
+    for key in ["btn-toggle-roots", "btn-refresh", "cat-filmes", "cat-animes"] {
+        let el = narrow
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing narrow {key}"));
+        assert!(el.rect[0] + el.rect[2] <= 421.0, "narrow overflow on {key}: {:?}", el.rect);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn media_organizer_series_season_and_rename_toggle() {
+    let repo_plugins = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+    let tmp = make_temp_dir("media-org-series");
+    let media_dir = tmp.join("Downloads");
+    let storage_dir = tmp.join("plugins-storage");
+    std::fs::create_dir_all(&media_dir).unwrap();
+    std::fs::create_dir_all(&storage_dir).unwrap();
+    std::fs::write(media_dir.join("Breaking.Bad.S01E01.1080p.DUAL.mkv"), b"ep1").unwrap();
+    let storage_json = serde_json::json!({
+        "prefs": { "category": "filmes", "keepOriginal": true },
+        "driveRoots": {
+            "series": { "token": "dest-2", "label": "Google Drive (user@example.com) / Séries", "shortLabel": "Séries" }
+        },
+        "searchCache": {
+            "tmdb:tv:breaking bad": {
+                "t": 1,
+                "results": [
+                    { "id": "1396", "provider": "tmdb", "mediaType": "tv", "title": "Breaking Bad", "originalTitle": "Breaking Bad", "year": 2008, "rating": 8.9, "posterUrl": null }
+                ]
+            }
+        }
+    });
+    std::fs::write(
+        storage_dir.join("media-organizer.json"),
+        serde_json::to_vec_pretty(&storage_json).unwrap(),
+    )
+    .unwrap();
+
+    let mut s = State::placeholder();
+    s.is_placeholder = false;
+    s.plugins.set_state_path(tmp.join("plugins-state.json"));
+    s.plugins.start(&repo_plugins, dummy_cache(), Arc::new(|| {}), Some(s.outbox.clone()));
+    let mi = s.plugins.index_of("media-organizer").expect("media-organizer plugin");
+    s.plugins.set_permissions(
+        "media-organizer",
+        PluginPermissions {
+            read_files: false,
+            open_files: false,
+            write_remote: true,
+            network: vec!["api.themoviedb.org".into(), "graphql.anilist.co".into()],
+        },
+    );
+    s.panes[0].go(Location::Local(media_dir.clone()));
+    s.panes[0].plugin_view = Some((mi, 0, s.panes[0].moves));
+    s.plugins.sync_roots(&[media_dir.as_path()], &[media_dir.as_path()]);
+
+    fn render_mo(s: &State, cx: &mut rune::Cx<State>) -> El {
+        let Some((pi, ci, _)) = s.panes[0].plugin_view else { return rune::el() };
+        let Location::Local(ref dir) = s.panes[0].loc else { return rune::el() };
+        s.plugins.render_pane_view(0, pi, ci, dir, s.panes[0].version, s.settings.theme.dark(cx.system_dark()))
+    }
+
+    let mut rt = rune::Runtime::new(s, render_mo, (840.0, 760.0), rune::Env::new(false, 1.0));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    rt.update(|st, tx| { let _ = st.plugins.poll(0.0, tx); });
+    rt.frame(1.0 / 60.0);
+    while Instant::now() < deadline && rt.presented("match-0").is_none() {
+        std::thread::sleep(Duration::from_millis(10));
+        rt.update(|st, tx| { let _ = st.plugins.poll(0.05, tx); });
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.presented("match-0").is_some(), "expected auto-detected series match-0");
+
+    rt.click("toggle-keep-original");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("rename-preview")), "expected rename-preview when keepOriginal is OFF");
+
+    rt.click("btn-transfer");
+    rt.frame(1.0 / 60.0);
+    let tx_deadline = Instant::now() + Duration::from_secs(3);
+    let mut got_tx = None;
+    while Instant::now() < tx_deadline && got_tx.is_none() {
+        rt.update(|st, tx| { let _ = st.plugins.poll(0.05, tx); });
+        while let Ok(msg) = rt.state.inbox.try_recv() {
+            if let crate::Msg::PluginTransfer(p) = msg {
+                got_tx = Some(p);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let prompt = got_tx.expect("expected Msg::PluginTransfer for series");
+    assert_eq!(prompt.groups.len(), 1);
+    let g = &prompt.groups[0];
+    assert_eq!(g.destination_token, "dest-2");
+    assert!(prompt.remove_local);
+    assert_eq!(g.subfolders, vec!["Breaking Bad (2008) [tmdb-tv-1396]", "Temporada 01"]);
+    assert_eq!(g.items.len(), 1);
+    assert_eq!(g.items[0].rename_to.as_deref(), Some("Breaking Bad - S01E01 [1080p DUAL].mkv"));
+    drop(prompt);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn media_organizer_parses_release_tags_and_selects_series_group() {
+    let repo_plugins = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+    let tmp = make_temp_dir("media-org-group");
+    let media_dir = tmp.join("Downloads");
+    let storage_dir = tmp.join("plugins-storage");
+    std::fs::create_dir_all(&media_dir).unwrap();
+    std::fs::create_dir_all(&storage_dir).unwrap();
+    std::fs::write(media_dir.join("Dreamland.S01E01.1080p.CR.WEB-DL.DDP2.0.mkv"), b"e1").unwrap();
+    std::fs::write(media_dir.join("Dreamland.S01E02.1080p.CR.WEB-DL.DDP2.0.mkv"), b"e2").unwrap();
+    std::fs::write(media_dir.join("Transformers.A.Era.Da.Extincao.2014.1080p.AMZN.WEB-DL.DDP5.1.H.264-RARBR.mkv"), b"tf").unwrap();
+    let storage_json = serde_json::json!({
+        "prefs": { "category": "filmes", "keepOriginal": true },
+        "driveRoots": {
+            "filmes": { "token": "dest-1", "label": "Google Drive / Filmes", "shortLabel": "Filmes" },
+            "series": { "token": "dest-2", "label": "Google Drive / Séries", "shortLabel": "Séries" }
+        },
+        "searchCache": {
+            "tmdb:tv:dreamland": {
+                "t": 1,
+                "results": [
+                    { "id": "9999", "provider": "tmdb", "mediaType": "tv", "title": "Dreamland", "originalTitle": "Dreamland", "year": 2023, "rating": 7.5, "posterUrl": null }
+                ]
+            },
+            "tmdb:movie:transformers a era da extincao": {
+                "t": 2,
+                "results": [
+                    { "id": "91314", "provider": "tmdb", "mediaType": "movie", "title": "Transformers: A Era da Extinção", "originalTitle": "Transformers: Age of Extinction", "year": 2014, "rating": 5.9, "posterUrl": null }
+                ]
+            }
+        }
+    });
+    std::fs::write(
+        storage_dir.join("media-organizer.json"),
+        serde_json::to_vec_pretty(&storage_json).unwrap(),
+    )
+    .unwrap();
+
+    let mut s = State::placeholder();
+    s.is_placeholder = false;
+    s.plugins.set_state_path(tmp.join("plugins-state.json"));
+    s.plugins.start(&repo_plugins, dummy_cache(), Arc::new(|| {}), Some(s.outbox.clone()));
+    let mi = s.plugins.index_of("media-organizer").expect("media-organizer plugin");
+    s.plugins.set_permissions(
+        "media-organizer",
+        PluginPermissions { read_files: false, open_files: false, write_remote: true, network: Vec::new() },
+    );
+    s.panes[0].go(Location::Local(media_dir.clone()));
+    s.panes[0].plugin_view = Some((mi, 0, s.panes[0].moves));
+    s.plugins.sync_roots(&[media_dir.as_path()], &[media_dir.as_path()]);
+
+    fn render_mo(s: &State, cx: &mut rune::Cx<State>) -> El {
+        let Some((pi, ci, _)) = s.panes[0].plugin_view else { return rune::el() };
+        let Location::Local(ref dir) = s.panes[0].loc else { return rune::el() };
+        s.plugins.render_pane_view(0, pi, ci, dir, s.panes[0].version, s.settings.theme.dark(cx.system_dark()))
+    }
+
+    let mut rt = rune::Runtime::new(s, render_mo, (860.0, 760.0), rune::Env::new(false, 1.0));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    rt.update(|st, tx| { let _ = st.plugins.poll(0.0, tx); });
+    rt.frame(1.0 / 60.0);
+    while Instant::now() < deadline && rt.presented("work-check-1").is_none() {
+        std::thread::sleep(Duration::from_millis(10));
+        rt.update(|st, tx| { let _ = st.plugins.poll(0.05, tx); });
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.presented("work-row-0").is_some(), "expected grouped Dreamland work-row-0");
+    assert!(rt.presented("work-row-1").is_some(), "expected Transformers work-row-1");
+    assert!(rt.presented("btn-identify-batch").is_some(), "expected btn-identify-batch");
+
+    // Check Transformers alongside Dreamland, identify the batch from cache, then move all in ONE prompt.
+    rt.click("work-check-1");
+    rt.frame(1.0 / 60.0);
+    rt.click("btn-identify-batch");
+    let id_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < id_deadline {
+        rt.update(|st, tx| { let _ = st.plugins.poll(0.05, tx); });
+        rt.frame(1.0 / 60.0);
+        if rt.elements().into_iter().any(|e| {
+            e.key.as_deref() == Some("btn-transfer")
+                && e.label.as_deref().is_some_and(|l| l.contains("2 obras"))
+        }) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    rt.click("btn-transfer");
+    rt.frame(1.0 / 60.0);
+    let tx_deadline = Instant::now() + Duration::from_secs(3);
+    let mut got_tx = None;
+    while Instant::now() < tx_deadline && got_tx.is_none() {
+        rt.update(|st, tx| { let _ = st.plugins.poll(0.05, tx); });
+        while let Ok(msg) = rt.state.inbox.try_recv() {
+            if let crate::Msg::PluginTransfer(p) = msg {
+                got_tx = Some(p);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let prompt = got_tx.expect("expected single batch Msg::PluginTransfer for Dreamland + Transformers");
+    assert_eq!(prompt.groups.len(), 2, "must combine both works into one batch confirmation");
+    assert_eq!(prompt.total_items(), 3);
+    assert_eq!(prompt.groups[0].destination_token, "dest-2");
+    assert_eq!(prompt.groups[0].items.len(), 2);
+    assert_eq!(prompt.groups[0].subfolders, vec!["Dreamland (2023) [tmdb-tv-9999]", "Temporada 01"]);
+    assert_eq!(prompt.groups[1].destination_token, "dest-1");
+    assert_eq!(prompt.groups[1].items.len(), 1);
+    assert_eq!(prompt.groups[1].subfolders, vec!["Transformers - A Era da Extinção (2014) [tmdb-movie-91314]"]);
+    drop(prompt);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn transfer_batch_rejects_cross_group_dupes_and_renders_dialog() {
+    use super::remote::{RawTransferGroup, validate_transfer_batch};
+
+    let tmp = make_temp_dir("tx-batch");
+    let root = tmp.join("Downloads");
+    let sub = root.join("ShowDir");
+    std::fs::create_dir_all(&sub).unwrap();
+    let f1 = root.join("movie1.mkv");
+    let f2 = root.join("movie2.mkv");
+    let f3 = sub.join("ep1.mkv");
+    std::fs::write(&f1, b"m1").unwrap();
+    std::fs::write(&f2, b"m2").unwrap();
+    std::fs::write(&f3, b"e1").unwrap();
+
+    // Cross-group duplicate source must fail.
+    let dup = vec![
+        RawTransferGroup { destination: "dest-1".into(), sources: vec![f1.to_string_lossy().into()], subfolders: vec!["A".into()], renames: BTreeMap::new() },
+        RawTransferGroup { destination: "dest-2".into(), sources: vec![f1.to_string_lossy().into()], subfolders: vec!["B".into()], renames: BTreeMap::new() },
+    ];
+    let err = validate_transfer_batch(&dup, std::slice::from_ref(&root)).err().unwrap();
+    assert!(err.contains("multiple batches"), "unexpected error: {err}");
+
+    // Cross-group overlapping folder/child must fail.
+    let overlap = vec![
+        RawTransferGroup { destination: "dest-1".into(), sources: vec![sub.to_string_lossy().into()], subfolders: vec!["Show".into()], renames: BTreeMap::new() },
+        RawTransferGroup { destination: "dest-1".into(), sources: vec![f3.to_string_lossy().into()], subfolders: vec!["Ep".into()], renames: BTreeMap::new() },
+    ];
+    let err_ov = validate_transfer_batch(&overlap, std::slice::from_ref(&root)).err().unwrap();
+    assert!(err_ov.contains("overlapping"), "unexpected error: {err_ov}");
+
+    // Same target folder name collision across two groups must fail.
+    let clash = vec![
+        RawTransferGroup { destination: "dest-1".into(), sources: vec![f1.to_string_lossy().into()], subfolders: vec!["Same".into()], renames: BTreeMap::from([(f1.to_string_lossy().into(), "dup.mkv".into())]) },
+        RawTransferGroup { destination: "dest-1".into(), sources: vec![f2.to_string_lossy().into()], subfolders: vec!["same".into()], renames: BTreeMap::from([(f2.to_string_lossy().into(), "dup.mkv".into())]) },
+    ];
+    let err_cl = validate_transfer_batch(&clash, std::slice::from_ref(&root)).err().unwrap();
+    assert!(err_cl.contains("duplicate destination name"), "unexpected error: {err_cl}");
+
+    // Valid multi-group batch passes validation and renders one batch confirmation dialog.
+    let ok_groups = vec![
+        RawTransferGroup { destination: "dest-1".into(), sources: vec![f1.to_string_lossy().into()], subfolders: vec!["Movie 1".into()], renames: BTreeMap::new() },
+        RawTransferGroup { destination: "dest-2".into(), sources: vec![f2.to_string_lossy().into()], subfolders: vec!["Movie 2".into()], renames: BTreeMap::new() },
+    ];
+    let (groups, _reload) = validate_transfer_batch(&ok_groups, std::slice::from_ref(&root)).unwrap();
+    assert_eq!(groups.len(), 2);
+
+    let mut s = State::placeholder();
+    s.is_placeholder = false;
+    s.dialog = Some(crate::actions::Dialog::PluginTransfer(Box::new(TransferPrompt::preview_batch(
+        "Media Organizer".into(),
+        groups,
+        true,
+    ))));
+    let mut rt = rune::Runtime::new(s, crate::ui::view, (1000.0, 720.0), rune::Env::new(false, 1.0));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("plugin-transfer-batches").is_some(), "expected batch destinations card");
+    assert!(rt.presented("plugin-transfer-confirm").is_some(), "expected confirm button");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn native_plugin_ui_nodes_render_interact_and_respect_disabled() {
+    let tmp = make_temp_dir("native-ui-nodes");
+    let plugins_dir = tmp.join("plugins");
+    let p_dir = plugins_dir.join("native-ui");
+    let root = tmp.join("root");
+    std::fs::create_dir_all(&p_dir).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        p_dir.join("init.js"),
+        r#"const ui = require("@rune/ui");
+let clicks = 0;
+let disabledClicks = 0;
+let swOn = false;
+let chkOn = false;
+let segVal = "a";
+module.exports = {
+    name: "NativeUI",
+    state() {
+        return { clicks, disabledClicks, swOn, chkOn, segVal };
+    },
+    commands: [{
+        id: "show",
+        label: "Show",
+        view() {
+            return ui.col({ w: "full", h: "full", pad: 12, gap: 8 }, [
+                ui.button("Click me", { key: "btn-ok", variant: "primary", icon: "upload", onPress() { clicks += 1; } }),
+                ui.button("Blocked", { key: "btn-dis", variant: "primary", disabled: true, onPress() { disabledClicks += 1; } }),
+                ui.switch({ key: "sw-ok", checked: swOn, label: "Flag", onToggle() { swOn = !swOn; } }),
+                ui.switch({ key: "sw-dis", checked: true, label: "Locked", disabled: true, onToggle() { disabledClicks += 1; } }),
+                ui.checkbox({ key: "chk-ok", checked: chkOn, label: "Pick", onToggle() { chkOn = !chkOn; } }),
+                ui.checkbox({ key: "chk-dis", checked: true, label: "LockedCheck", disabled: true, onToggle() { disabledClicks += 1; } }),
+                ui.segmented({
+                    key: "seg",
+                    label: "Tabs",
+                    value: segVal,
+                    w: 220,
+                    items: [
+                        { id: "a", label: "Alpha", key: "seg-a" },
+                        { id: "b", label: "Beta", key: "seg-b" },
+                    ],
+                    onChange(ev) { segVal = ev.value; },
+                }),
+                ui.row({ gap: 6, align: "center" }, [
+                    ui.badge("Tag", { key: "bdg", tone: "blue", icon: "star" }),
+                    ui.icon({ key: "ico", name: "film", size: 14, tone: "orange" }),
+                    ui.loader({ key: "ldr", size: 14, tone: "blue" }),
+                ]),
+                ui.input({ id: "q", icon: "search", loading: true, value: "", placeholder: "Find" }),
+            ]);
+        }
+    }]
+};"#,
+    )
+    .unwrap();
+
+    let mut s = State::placeholder();
+    s.is_placeholder = false;
+    s.plugins.set_state_path(tmp.join("plugins-state.json"));
+    s.plugins.start(&plugins_dir, dummy_cache(), Arc::new(|| {}), None);
+    s.panes[0].go(Location::Local(root.clone()));
+    s.panes[0].plugin_view = Some((0, 0, s.panes[0].moves));
+    s.plugins.sync_roots(&[root.as_path()], &[root.as_path()]);
+
+    fn render_ui(s: &State, cx: &mut rune::Cx<State>) -> El {
+        let Some((pi, ci, _)) = s.panes[0].plugin_view else { return rune::el() };
+        let Location::Local(ref dir) = s.panes[0].loc else { return rune::el() };
+        s.plugins.render_pane_view(0, pi, ci, dir, s.panes[0].version, cx.system_dark())
+    }
+
+    let read_state = |st: &State| {
+        let sc = st.plugins.plugins[0].script.as_ref().unwrap();
+        let f = sc.module().and_then(|m| sc.with_ctx(|ctx| m.get_fn(ctx, "state")).flatten()).unwrap();
+        sc.eval_fn(&f, &[]).unwrap()
+    };
+
+    let mut rt = rune::Runtime::new(s, render_ui, (480.0, 420.0), rune::Env::new(false, 1.0));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.plugins.plugins[0].error().is_none(), "{:?}", rt.state.plugins.plugins[0].error());
+    for key in ["btn-ok", "btn-dis", "sw-ok", "sw-dis", "chk-ok", "chk-dis", "seg-a", "seg-b", "bdg", "ico", "ldr"] {
+        assert!(rt.presented(key).is_some(), "missing {key}");
+    }
+
+    rt.click("btn-ok");
+    rt.frame(1.0 / 60.0);
+    rt.click("btn-dis");
+    rt.frame(1.0 / 60.0);
+    rt.click("sw-ok");
+    rt.frame(1.0 / 60.0);
+    rt.click("sw-dis");
+    rt.frame(1.0 / 60.0);
+    rt.click("chk-ok");
+    rt.frame(1.0 / 60.0);
+    rt.click("chk-dis");
+    rt.frame(1.0 / 60.0);
+    rt.click("seg-b");
+    rt.frame(1.0 / 60.0);
+
+    let st = read_state(&rt.state);
+    assert_eq!(st.get("clicks").as_f64(), Some(1.0));
+    assert_eq!(st.get("disabledClicks").as_f64(), Some(0.0), "disabled button/switch/checkbox must not fire");
+    assert_eq!(st.get("swOn").as_bool(), Some(true));
+    assert_eq!(st.get("chkOn").as_bool(), Some(true));
+    assert_eq!(st.get("segVal").as_str(), Some("b"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn media_organizer_same_folder_refresh_keeps_live_work_state() {
+    let repo_plugins = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+    let tmp = make_temp_dir("media-org-refresh-live");
+    let media_dir = tmp.join("Downloads");
+    let storage_dir = tmp.join("plugins-storage");
+    std::fs::create_dir_all(&media_dir).unwrap();
+    std::fs::create_dir_all(&storage_dir).unwrap();
+    std::fs::write(media_dir.join("[SubsPlease] Sousou no Frieren - 01.mkv"), b"ep1").unwrap();
+    let storage_json = serde_json::json!({
+        "prefs": { "category": "animes", "keepOriginal": true },
+        "driveRoots": {},
+        "searchCache": {}
+    });
+    std::fs::write(
+        storage_dir.join("media-organizer.json"),
+        serde_json::to_vec_pretty(&storage_json).unwrap(),
+    )
+    .unwrap();
+
+    let mut s = State::placeholder();
+    s.is_placeholder = false;
+    s.plugins.set_state_path(tmp.join("plugins-state.json"));
+    s.plugins.start(&repo_plugins, dummy_cache(), Arc::new(|| {}), Some(s.outbox.clone()));
+    let mi = s.plugins.index_of("media-organizer").expect("media-organizer plugin");
+    s.plugins.set_permissions(
+        "media-organizer",
+        PluginPermissions { read_files: false, open_files: false, write_remote: true, network: Vec::new() },
+    );
+    s.panes[0].go(Location::Local(media_dir.clone()));
+    s.panes[0].plugin_view = Some((mi, 0, s.panes[0].moves));
+    s.plugins.sync_roots(&[media_dir.as_path()], &[media_dir.as_path()]);
+
+    fn render_mo(s: &State, cx: &mut rune::Cx<State>) -> El {
+        let Some((pi, ci, _)) = s.panes[0].plugin_view else { return rune::el() };
+        let Location::Local(ref dir) = s.panes[0].loc else { return rune::el() };
+        s.plugins.render_pane_view(0, pi, ci, dir, s.panes[0].version, s.settings.theme.dark(cx.system_dark()))
+    }
+
+    let mut rt = rune::Runtime::new(s, render_mo, (860.0, 760.0), rune::Env::new(false, 1.0));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    rt.update(|st, tx| { let _ = st.plugins.poll(0.0, tx); });
+    rt.frame(1.0 / 60.0);
+    while Instant::now() < deadline && rt.presented("btn-search").is_none() {
+        std::thread::sleep(Duration::from_millis(10));
+        rt.update(|st, tx| { let _ = st.plugins.poll(0.05, tx); });
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.presented("btn-search").is_some());
+
+    // Start a search and immediately trigger a same-folder refresh while it is in flight.
+    // While searching, batchTargets() skips the work so btn-identify-batch says "Todas identificadas".
+    // If buildWorksFromEntries clones instead of mutating in place, the in-flight response lands
+    // on a detached object and btn-identify-batch stays stuck forever.
+    rt.click("btn-search");
+    rt.state.panes[0].version += 1;
+    rt.frame(1.0 / 60.0);
+    let during_label = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("btn-identify-batch"))
+        .and_then(|e| e.label);
+    assert_eq!(
+        during_label.as_deref(),
+        Some("Todas identificadas"),
+        "expected search to be in flight during same-folder refresh"
+    );
+
+    let settle = Instant::now() + Duration::from_secs(3);
+    let mut settled = false;
+    let mut last_label = None;
+    while Instant::now() < settle {
+        rt.update(|st, tx| { let _ = st.plugins.poll(0.05, tx); });
+        rt.frame(1.0 / 60.0);
+        let btn_label = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("btn-identify-batch"))
+            .and_then(|e| e.label);
+        if btn_label.as_deref() == Some("Identificar selecionadas (1)") {
+            settled = true;
+            break;
+        }
+        last_label = btn_label;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        settled,
+        "work must not stay stuck in 'Buscando' after same-folder refresh during search; btn-identify-batch={last_label:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn transfer_batch_rejects_excess_raw_sources_before_validation() {
+    let tmp = make_temp_dir("tx-raw-cap");
+    let plugins_dir = tmp.join("plugins");
+    let p_dir = plugins_dir.join("cap-tx");
+    let root = tmp.join("root");
+    std::fs::create_dir_all(&p_dir).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    let sample = root.join("same.mkv");
+    std::fs::write(&sample, b"video").unwrap();
+    let sample_js = serde_json::to_string(&sample.to_string_lossy().into_owned()).unwrap();
+    std::fs::write(
+        p_dir.join("init.js"),
+        format!(
+            r#"const oe = require("@openexplorer");
+let result = "";
+module.exports = {{
+    name: "CapTx",
+    permissions: {{ writeRemote: true }},
+    getResult() {{ return result; }},
+    commands: [{{
+        id: "go",
+        label: "Go",
+        run() {{
+            const arr = [];
+            for (let i = 0; i < 300; i++) arr.push({sample_js});
+            oe.transfer({{
+                mode: "copy",
+                batches: [
+                    {{ destination: "dest-1", sources: arr, subfolders: ["A"] }},
+                    {{ destination: "dest-1", sources: arr, subfolders: ["B"] }}
+                ]
+            }}).then(() => {{ result = "unexpected-ok"; }}, (e) => {{ result = String(e && e.message ? e.message : e); }});
+        }}
+    }}]
+}};"#
+        ),
+    )
+    .unwrap();
+
+    let mut s = State::placeholder();
+    s.is_placeholder = false;
+    s.plugins.set_state_path(tmp.join("plugins-state.json"));
+    s.plugins.start(&plugins_dir, dummy_cache(), Arc::new(|| {}), Some(s.outbox.clone()));
+    s.plugins.set_permissions(
+        "cap-tx",
+        PluginPermissions { read_files: false, open_files: false, write_remote: true, network: Vec::new() },
+    );
+    s.plugins.sync_roots(&[root.as_path()], &[root.as_path()]);
+    s.plugins.run_command(0, 0, &root, &[], None).unwrap();
+
+    let read_res = |st: &State| -> String {
+        let sc = st.plugins.plugins[0].script.as_ref().unwrap();
+        let f = sc.module().and_then(|m| sc.with_ctx(|ctx| m.get_fn(ctx, "getResult")).flatten()).unwrap();
+        match sc.eval_fn(&f, &[]) {
+            Ok(Data::String(v)) => v,
+            _ => String::new(),
+        }
+    };
+    pump_state_until(&mut s, 3, |st| !read_res(st).is_empty());
+    let msg = read_res(&s);
+    assert!(msg.contains("too many sources across batches"), "unexpected rejection: {msg}");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn confirm_plugin_transfer_rejects_batch_when_second_account_missing() {
+    use crate::sync::SyncLocation;
+    let tmp = make_temp_dir("tx-batch-all-or-nothing");
+    let plugins_dir = tmp.join("plugins");
+    let p_dir = plugins_dir.join("tx-batch");
+    let root = tmp.join("Downloads");
+    std::fs::create_dir_all(&p_dir).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    let f1 = root.join("one.mkv");
+    let f2 = root.join("two.mkv");
+    std::fs::write(&f1, b"1").unwrap();
+    std::fs::write(&f2, b"2").unwrap();
+    let f1_js = serde_json::to_string(&f1.to_string_lossy().into_owned()).unwrap();
+    let f2_js = serde_json::to_string(&f2.to_string_lossy().into_owned()).unwrap();
+    std::fs::write(
+        p_dir.join("init.js"),
+        format!(
+            r#"const oe = require("@openexplorer");
+let result = "";
+module.exports = {{
+    name: "TxBatch",
+    permissions: {{ writeRemote: true }},
+    getResult() {{ return result; }},
+    commands: [{{
+        id: "go",
+        label: "Go",
+        run(folder) {{
+            oe.transfer({{
+                mode: "move",
+                batches: [
+                    {{ destination: "dest-1", sources: [{f1_js}], subfolders: ["Movie 1"] }},
+                    {{ destination: "dest-2", sources: [{f2_js}], subfolders: ["Movie 2"] }}
+                ]
+            }}).then(() => {{ result = "unexpected-ok"; }}, (e) => {{ result = String(e && e.message ? e.message : e); }});
+        }}
+    }}]
+}};"#
+        ),
+    )
+    .unwrap();
+
+    let mut s = State::placeholder();
+    s.is_placeholder = false;
+    s.accounts.push(openexplorer_gdrive::store::StoredAccount {
+        email: "connected@example.com".into(),
+        name: "Connected".into(),
+        client_id: String::new(),
+    });
+    s.accounts.push(openexplorer_gdrive::store::StoredAccount {
+        email: "missing@example.com".into(),
+        name: "Second".into(),
+        client_id: String::new(),
+    });
+    s.plugins.set_state_path(tmp.join("plugins-state.json"));
+    s.plugins.start(&plugins_dir, dummy_cache(), Arc::new(|| {}), Some(s.outbox.clone()));
+    s.plugins.set_permissions(
+        "tx-batch",
+        PluginPermissions { read_files: false, open_files: false, write_remote: true, network: Vec::new() },
+    );
+    let tok1 = s
+        .plugins
+        .register_drive_destination(
+            "tx-batch",
+            SyncLocation::Drive {
+                email: "connected@example.com".into(),
+                shared_drive_id: None,
+                shared_drive_name: None,
+                path: vec![("id1".into(), "Filmes".into())],
+            },
+        )
+        .unwrap();
+    let tok2 = s
+        .plugins
+        .register_drive_destination(
+            "tx-batch",
+            SyncLocation::Drive {
+                email: "missing@example.com".into(),
+                shared_drive_id: None,
+                shared_drive_name: None,
+                path: vec![("id2".into(), "Filmes".into())],
+            },
+        )
+        .unwrap();
+    assert_eq!(tok1, "dest-1");
+    assert_eq!(tok2, "dest-2");
+
+    s.plugins.sync_roots(&[root.as_path()], &[root.as_path()]);
+    s.plugins.run_command(0, 0, &root, &[], None).unwrap();
+    pump_state_until(&mut s, 3, |st| matches!(st.dialog, Some(crate::actions::Dialog::PluginTransfer(_))));
+    assert!(matches!(s.dialog, Some(crate::actions::Dialog::PluginTransfer(_))));
+
+    // Disconnect the second account after enqueue opened the dialog.
+    s.accounts.retain(|a| a.email == "connected@example.com");
+
+    crate::actions::confirm_plugin_transfer(&mut s);
+    assert!(s.dialog.is_none(), "dialog must close after validation failure");
+    assert!(s.transfers.is_empty(), "group 1 must not be queued when group 2 account is disconnected");
+
+    let read_res = |st: &State| -> String {
+        let sc = st.plugins.plugins[0].script.as_ref().unwrap();
+        let f = sc.module().and_then(|m| sc.with_ctx(|ctx| m.get_fn(ctx, "getResult")).flatten()).unwrap();
+        match sc.eval_fn(&f, &[]) {
+            Ok(Data::String(v)) => v,
+            _ => String::new(),
+        }
+    };
+    pump_state_until(&mut s, 3, |st| !read_res(st).is_empty());
+    let msg = read_res(&s);
+    assert!(
+        msg.contains("Google Drive account is not connected"),
+        "expected disconnected-account error, got: {msg}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn ensure_subfolders_locks_each_parent_segment_separately() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let email = "overlap-lock-test@example.com";
+    let show_id = Mutex::new(None::<String>);
+    let creates = AtomicUsize::new(0);
+    let a_in_f1 = (Mutex::new(false), std::sync::Condvar::new());
+    let root_unlocked_in_f1 = AtomicBool::new(false);
+
+    let (res_a, res_b) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| {
+            remote::ensure_subfolders_locked(
+                "root",
+                &["Filmes".into(), "Show".into()],
+                &|| false,
+                |cur| remote::mkdir_lock_for(email, cur),
+                |cur, seg| match (cur, seg) {
+                    ("root", "Filmes") => Ok(Some(("f1".into(), true, false))),
+                    ("f1", "Show") => {
+                        let unlocked = remote::mkdir_lock_for(email, "root").try_lock().is_ok();
+                        root_unlocked_in_f1.store(unlocked, Ordering::SeqCst);
+                        *a_in_f1.0.lock().unwrap() = true;
+                        a_in_f1.1.notify_all();
+                        std::thread::sleep(Duration::from_millis(80));
+                        let found = show_id.lock().unwrap().clone();
+                        Ok(found.map(|id| (id, true, false)))
+                    }
+                    other => panic!("unexpected lookup: {other:?}"),
+                },
+                |seg, cur| {
+                    assert_eq!((seg, cur), ("Show", "f1"));
+                    creates.fetch_add(1, Ordering::SeqCst);
+                    let id = "show-id".to_string();
+                    *show_id.lock().unwrap() = Some(id.clone());
+                    Ok(id)
+                },
+            )
+        });
+        let b = scope.spawn(|| {
+            let mut started = a_in_f1.0.lock().unwrap();
+            while !*started {
+                started = a_in_f1.1.wait(started).unwrap();
+            }
+            drop(started);
+            remote::ensure_subfolders_locked(
+                "f1",
+                &["Show".into()],
+                &|| false,
+                |cur| remote::mkdir_lock_for(email, cur),
+                |cur, seg| {
+                    assert_eq!((cur, seg), ("f1", "Show"));
+                    let found = show_id.lock().unwrap().clone();
+                    Ok(found.map(|id| (id, true, false)))
+                },
+                |seg, cur| {
+                    assert_eq!((seg, cur), ("Show", "f1"));
+                    creates.fetch_add(1, Ordering::SeqCst);
+                    let id = "show-id-dup".to_string();
+                    *show_id.lock().unwrap() = Some(id.clone());
+                    Ok(id)
+                },
+            )
+        });
+        (a.join().unwrap(), b.join().unwrap())
+    });
+
+    assert!(root_unlocked_in_f1.load(Ordering::SeqCst), "previous segment lock must be released before locking next segment");
+    assert_eq!(res_a.unwrap(), "show-id");
+    assert_eq!(res_b.unwrap(), "show-id");
+    assert_eq!(creates.load(Ordering::SeqCst), 1, "overlapping roots must not create duplicate sibling folders");
+}
+
+#[test]
+fn media_organizer_switching_category_strips_old_provider_tag() {
+    let repo_plugins = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+    let tmp = make_temp_dir("media-org-cat-strip-tag");
+    let media_dir = tmp.join("Downloads");
+    let storage_dir = tmp.join("plugins-storage");
+    std::fs::create_dir_all(&media_dir).unwrap();
+    std::fs::create_dir_all(&storage_dir).unwrap();
+    std::fs::write(media_dir.join("[SubsPlease] Sousou no Frieren - 01.mkv"), b"ep1").unwrap();
+    let storage_json = serde_json::json!({
+        "prefs": { "category": "animes", "keepOriginal": true },
+        "driveRoots": {
+            "animes": { "token": "dest-1", "label": "Google Drive (user@example.com) / Animes", "shortLabel": "Animes" },
+            "filmes": { "token": "dest-2", "label": "Google Drive (user@example.com) / Filmes", "shortLabel": "Filmes" }
+        },
+        "searchCache": {
+            "anilist:anime:sousou no frieren": {
+                "t": 1,
+                "results": [
+                    { "id": "154587", "provider": "anilist", "mediaType": "anime", "title": "Sousou no Frieren", "originalTitle": "Frieren", "year": 2023, "rating": 9.1, "posterUrl": null }
+                ]
+            }
+        }
+    });
+    std::fs::write(
+        storage_dir.join("media-organizer.json"),
+        serde_json::to_vec_pretty(&storage_json).unwrap(),
+    )
+    .unwrap();
+
+    let mut s = State::placeholder();
+    s.is_placeholder = false;
+    s.plugins.set_state_path(tmp.join("plugins-state.json"));
+    s.plugins.start(&repo_plugins, dummy_cache(), Arc::new(|| {}), Some(s.outbox.clone()));
+    let mi = s.plugins.index_of("media-organizer").expect("media-organizer plugin");
+    s.plugins.set_permissions(
+        "media-organizer",
+        PluginPermissions { read_files: false, open_files: false, write_remote: true, network: Vec::new() },
+    );
+    s.panes[0].go(Location::Local(media_dir.clone()));
+    s.panes[0].plugin_view = Some((mi, 0, s.panes[0].moves));
+    s.plugins.sync_roots(&[media_dir.as_path()], &[media_dir.as_path()]);
+
+    fn render_mo(s: &State, cx: &mut rune::Cx<State>) -> El {
+        let Some((pi, ci, _)) = s.panes[0].plugin_view else { return rune::el() };
+        let Location::Local(ref dir) = s.panes[0].loc else { return rune::el() };
+        s.plugins.render_pane_view(0, pi, ci, dir, s.panes[0].version, s.settings.theme.dark(cx.system_dark()))
+    }
+
+    let mut rt = rune::Runtime::new(s, render_mo, (860.0, 760.0), rune::Env::new(false, 1.0));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    rt.update(|st, tx| { let _ = st.plugins.poll(0.0, tx); });
+    rt.frame(1.0 / 60.0);
+    while Instant::now() < deadline && (rt.presented("cat-filmes").is_none() || rt.presented("match-0").is_none()) {
+        std::thread::sleep(Duration::from_millis(10));
+        rt.update(|st, tx| { let _ = st.plugins.poll(0.05, tx); });
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.presented("cat-filmes").is_some());
+    assert!(rt.presented("match-0").is_some(), "expected cached AniList match-0");
+
+    let batch_label = |rt: &rune::Runtime<State>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("btn-identify-batch"))
+            .and_then(|e| e.label)
+    };
+    assert_eq!(
+        batch_label(&rt).as_deref(),
+        Some("Todas identificadas"),
+        "expected cached AniList match to start identified"
+    );
+
+    rt.click("cat-filmes");
+    rt.update(|st, tx| { let _ = st.plugins.poll(0.05, tx); });
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(
+        batch_label(&rt).as_deref(),
+        Some("Identificar selecionadas (1)"),
+        "work must no longer count as matched after switching category without TMDB key"
+    );
+
+    rt.click("btn-transfer");
+    rt.frame(1.0 / 60.0);
+    let tx_deadline = Instant::now() + Duration::from_secs(3);
+    let mut got_tx = None;
+    while Instant::now() < tx_deadline && got_tx.is_none() {
+        rt.update(|st, tx| { let _ = st.plugins.poll(0.05, tx); });
+        while let Ok(msg) = rt.state.inbox.try_recv() {
+            if let crate::Msg::PluginTransfer(p) = msg {
+                got_tx = Some(p);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let prompt = got_tx.expect("expected Msg::PluginTransfer after switching to filmes");
+    assert_eq!(prompt.groups.len(), 1);
+    let g = &prompt.groups[0];
+    assert_eq!(g.destination_token, "dest-2");
+    assert_eq!(
+        g.subfolders,
+        vec!["Sousou no Frieren (2023)"],
+        "switching category must strip previous provider tag while preserving year"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn media_organizer_cache_separates_same_title_movies_by_year() {
+    let repo_plugins = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+    let tmp = make_temp_dir("media-org-cache-year");
+    let dir_1984 = tmp.join("Old");
+    let dir_2021 = tmp.join("New");
+    let storage_dir = tmp.join("plugins-storage");
+    std::fs::create_dir_all(&dir_1984).unwrap();
+    std::fs::create_dir_all(&dir_2021).unwrap();
+    std::fs::create_dir_all(&storage_dir).unwrap();
+    std::fs::write(dir_1984.join("Dune (1984).mkv"), b"1984").unwrap();
+    std::fs::write(dir_2021.join("Dune (2021).mkv"), b"2021").unwrap();
+
+    // Case A: legacy un-yeared cache ordered with 1984 first must still re-sort for 2021.
+    let storage_json = serde_json::json!({
+        "prefs": { "category": "filmes", "keepOriginal": true },
+        "driveRoots": {
+            "filmes": { "token": "dest-f", "label": "Google Drive (user@example.com) / Filmes", "shortLabel": "Filmes" }
+        },
+        "searchCache": {
+            "tmdb:movie:dune": {
+                "t": 1,
+                "results": [
+                    { "id": "841", "provider": "tmdb", "mediaType": "movie", "title": "Duna", "originalTitle": "Dune", "year": 1984, "rating": 6.2, "posterUrl": null },
+                    { "id": "438631", "provider": "tmdb", "mediaType": "movie", "title": "Duna", "originalTitle": "Dune", "year": 2021, "rating": 7.8, "posterUrl": null }
+                ]
+            },
+            "tmdb:movie:blade runner:1982": {
+                "t": 2,
+                "results": [
+                    { "id": "78", "provider": "tmdb", "mediaType": "movie", "title": "Blade Runner", "originalTitle": "Blade Runner", "year": 1982, "rating": 8.1, "posterUrl": null }
+                ]
+            },
+            "tmdb:movie:blade runner:2017": {
+                "t": 3,
+                "results": [
+                    { "id": "335984", "provider": "tmdb", "mediaType": "movie", "title": "Blade Runner 2049", "originalTitle": "Blade Runner 2049", "year": 2017, "rating": 8.0, "posterUrl": null }
+                ]
+            },
+            "tmdb:movie:total recall": {
+                "t": 4,
+                "results": [
+                    { "id": "861", "provider": "tmdb", "mediaType": "movie", "title": "Total Recall", "originalTitle": "Total Recall", "year": 1990, "rating": 7.5, "posterUrl": null }
+                ]
+            }
+        }
+    });
+    std::fs::write(
+        storage_dir.join("media-organizer.json"),
+        serde_json::to_vec_pretty(&storage_json).unwrap(),
+    )
+    .unwrap();
+
+    let mut s = State::placeholder();
+    s.is_placeholder = false;
+    s.plugins.set_state_path(tmp.join("plugins-state.json"));
+    s.plugins.start(&repo_plugins, dummy_cache(), Arc::new(|| {}), Some(s.outbox.clone()));
+    let mi = s.plugins.index_of("media-organizer").expect("media-organizer plugin");
+    s.plugins.set_permissions(
+        "media-organizer",
+        PluginPermissions { read_files: false, open_files: false, write_remote: true, network: Vec::new() },
+    );
+
+    fn render_mo(s: &State, cx: &mut rune::Cx<State>) -> El {
+        let Some((pi, ci, _)) = s.panes[0].plugin_view else { return rune::el() };
+        let Location::Local(ref dir) = s.panes[0].loc else { return rune::el() };
+        s.plugins.render_pane_view(0, pi, ci, dir, s.panes[0].version, s.settings.theme.dark(cx.system_dark()))
+    }
+
+    let transfer_subfolder = |rt: &mut rune::Runtime<State>, dir: &Path, expect_file: &str| {
+        rt.update(|st, _| {
+            st.panes[0].go(Location::Local(dir.to_path_buf()));
+            st.panes[0].plugin_view = Some((mi, 0, st.panes[0].moves));
+            st.plugins.sync_roots(&[dir], &[dir]);
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        rt.update(|st, tx| { let _ = st.plugins.poll(0.05, tx); });
+        rt.frame(1.0 / 60.0);
+        while Instant::now() < deadline {
+            let els = rt.elements();
+            let loaded = els.iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains(expect_file)));
+            let ready = rt.presented("match-0").is_some();
+            if loaded && ready {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            rt.update(|st, tx| { let _ = st.plugins.poll(0.05, tx); });
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.presented("match-0").is_some(), "expected cached match-0 for {}", dir.display());
+        rt.click("btn-transfer");
+        rt.frame(1.0 / 60.0);
+        let d = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < d {
+            rt.update(|st, tx| { let _ = st.plugins.poll(0.05, tx); });
+            while let Ok(msg) = rt.state.inbox.try_recv() {
+                if let crate::Msg::PluginTransfer(p) = msg {
+                    return p.groups[0].subfolders[0].clone();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("expected Msg::PluginTransfer for {}", dir.display());
+    };
+
+    let mut rt = rune::Runtime::new(s, render_mo, (860.0, 760.0), rune::Env::new(false, 1.0));
+    let sf_1984 = transfer_subfolder(&mut rt, &dir_1984, "Dune (1984).mkv");
+    assert!(sf_1984.contains("1984") && sf_1984.contains("841"), "got 1984 subfolder {sf_1984:?}");
+    let sf_2021 = transfer_subfolder(&mut rt, &dir_2021, "Dune (2021).mkv");
+    assert!(sf_2021.contains("2021") && sf_2021.contains("438631"), "got 2021 subfolder {sf_2021:?}");
+
+    // Case B: year-qualified cache entries stay isolated for same-title films.
+    let dir_br_1982 = tmp.join("BR1982");
+    let dir_br_2017 = tmp.join("BR2017");
+    std::fs::create_dir_all(&dir_br_1982).unwrap();
+    std::fs::create_dir_all(&dir_br_2017).unwrap();
+    std::fs::write(dir_br_1982.join("Blade Runner (1982).mkv"), b"1982").unwrap();
+    std::fs::write(dir_br_2017.join("Blade Runner (2017).mkv"), b"2017").unwrap();
+    let sf_br_1982 = transfer_subfolder(&mut rt, &dir_br_1982, "Blade Runner (1982).mkv");
+    assert!(sf_br_1982.contains("1982") && sf_br_1982.contains("tmdb-movie-78"), "got {sf_br_1982:?}");
+    let sf_br_2017 = transfer_subfolder(&mut rt, &dir_br_2017, "Blade Runner (2017).mkv");
+    assert!(sf_br_2017.contains("2017") && sf_br_2017.contains("tmdb-movie-335984"), "got {sf_br_2017:?}");
+
+    // Case C: legacy un-yeared entry holding only 1990 must not match a 2012 file.
+    let dir_tr_2012 = tmp.join("TR2012");
+    std::fs::create_dir_all(&dir_tr_2012).unwrap();
+    std::fs::write(dir_tr_2012.join("Total Recall (2012).mkv"), b"2012").unwrap();
+    rt.update(|st, _| {
+        st.panes[0].go(Location::Local(dir_tr_2012.clone()));
+        st.panes[0].plugin_view = Some((mi, 0, st.panes[0].moves));
+        st.plugins.sync_roots(&[&dir_tr_2012], &[&dir_tr_2012]);
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        rt.update(|st, tx| { let _ = st.plugins.poll(0.05, tx); });
+        rt.frame(1.0 / 60.0);
+        if rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains("Total Recall"))) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains("Total Recall"))),
+        "expected Total Recall (2012) work to load"
+    );
+    let texts: Vec<_> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(
+        texts.iter().any(|t| t.contains("0 prontas"))
+            && texts.iter().any(|t| t.contains("Total Recall (2012)")),
+        "expected Total Recall (2012) to remain unmatched; texts: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|t| t.contains("tmdb-movie-861") || t == "1990"),
+        "legacy 1990-only cache must not match Total Recall (2012); texts: {texts:?}"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

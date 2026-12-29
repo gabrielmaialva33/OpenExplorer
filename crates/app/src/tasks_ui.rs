@@ -1437,8 +1437,9 @@ fn use_pane(s: &mut State, end: End, pane: usize) {
 /// Opens Procurar pasta at `loc` for one of the task's folders.
 fn open_browse(s: &mut State, end: End, loc: Location) {
     close_menu(s);
-    // The window is the task's now, not a pair's of Sincronizar.
+    // The window is the task's now, not a pair's of Sincronizar or a plugin's picker.
     s.sync.browse = None;
+    s.plugin_browse = None;
     s.tasks.browse = Some(Browse { end, error: None });
     s.open_picker(loc);
 }

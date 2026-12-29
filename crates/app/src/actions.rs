@@ -250,6 +250,8 @@ pub enum Dialog {
     Edited(Box<crate::opened::Edited>),
     /// Confirmation prompt before a community plugin moves files between local folders.
     PluginMove(Box<crate::plugins::MovePrompt>),
+    /// Confirmation prompt before a community plugin uploads/moves local items to Google Drive.
+    PluginTransfer(Box<crate::plugins::TransferPrompt>),
     /// Compartilhar: who has access to a Drive item.
     Share(Box<crate::sharing::Share>),
     /// Copiar link on a private item: open it to anyone with the link first?

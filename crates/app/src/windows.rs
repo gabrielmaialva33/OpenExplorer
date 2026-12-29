@@ -136,9 +136,15 @@ thread_local! {
     pub(crate) static DIALOG_BEFORE_TURN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Procurar pasta's window: choosing a folder for a scheduled task, or for a pair of Sincronizar.
+/// Procurar pasta's window: choosing a folder for a plugin, a scheduled task, or a pair of Sincronizar.
 pub(crate) fn picker_window_view(s: &State, cx: &mut rune::Cx<State>) -> rune::El {
-    if s.tasks.browse.is_some() { tasks_ui::picker_window_view(s, cx) } else { sync_ui::picker_window_view(s, cx) }
+    if s.plugin_browse.is_some() {
+        crate::plugins::picker_window_view(s, cx)
+    } else if s.tasks.browse.is_some() {
+        tasks_ui::picker_window_view(s, cx)
+    } else {
+        sync_ui::picker_window_view(s, cx)
+    }
 }
 
 fn logical_window_size(window: &rune::WindowHandle) -> Option<[f32; 2]> {
@@ -244,6 +250,8 @@ impl State {
             acrylic: false,
             conflict_waiting: Default::default(),
             plugin_move_waiting: Default::default(),
+            plugin_transfer_waiting: Default::default(),
+            plugin_browse: None,
             name_edit: rune::TextEdit::new(""),
             renaming: None,
             renaming_loc: None,
@@ -540,6 +548,7 @@ impl State {
         }
         self.sync.browse = None;
         self.tasks.browse = None;
+        self.plugin_browse = None;
         if self.menu.as_ref().is_some_and(|(mp, _)| *mp == p) {
             self.menu = None;
         }
@@ -818,10 +827,14 @@ pub(crate) fn setup(s: &mut State, waker: Waker) {
             combined.clone(),
             Some(s.outbox.clone()),
         );
-        if s.panes[0].has_active_plugin_view()
-            && let Some(gi) = s.plugins.index_of("games")
-        {
-            s.panes[0].plugin_view = Some((gi, 0, s.panes[0].moves));
+        let requested_scene = s.plugins.take_scene_plugin();
+        let scene_plugin = requested_scene.unwrap_or("games");
+        if s.panes[0].has_active_plugin_view() {
+            if let Some(pi) = s.plugins.index_of(scene_plugin) {
+                s.panes[0].plugin_view = Some((pi, 0, s.panes[0].moves));
+            } else if requested_scene.is_some() {
+                s.panes[0].plugin_view = None;
+            }
         }
         s.plugins.apply_saved_views(&mut s.panes, &mut s.tabs);
         sync_plugin_roots(s);
@@ -1117,10 +1130,17 @@ pub(crate) fn poll_picker_window(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         tx.resize_window_instant((w.max(layout::BROWSE_MIN[0]), h.max(layout::BROWSE_MIN[1])));
         tx.center_window();
     }
-    let title = if s.tasks.browse.is_some() { tasks_ui::picker_title(s) } else { sync_ui::picker_title(s) };
-    if s.picker_title != Some(title) {
-        s.picker_title = Some(title);
-        tx.set_title(title);
+    let title = if s.plugin_browse.is_some() {
+        crate::plugins::picker_title(s)
+    } else if s.tasks.browse.is_some() {
+        tasks_ui::picker_title(s)
+    } else {
+        sync_ui::picker_title(s)
+    };
+    if s.picker_title.as_deref() != Some(title) {
+        let owned = title.to_string();
+        tx.set_title(&owned);
+        s.picker_title = Some(owned);
     }
     s.picker_aux.sync(&s.settings, tx);
     let mut changed = std::mem::take(&mut s.picker_dirty);

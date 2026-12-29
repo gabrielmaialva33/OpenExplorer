@@ -16,6 +16,7 @@ pub(crate) fn plugins_options_scene(s: &mut State, subtab: plugin_catalog::SubTa
             permissions: plugins::PluginPermissions {
                 read_files: false,
                 open_files: false,
+                write_remote: false,
                 network: vec![
                     "store.steampowered.com".into(),
                     "api.steampowered.com".into(),
@@ -27,6 +28,7 @@ pub(crate) fn plugins_options_scene(s: &mut State, subtab: plugin_catalog::SubTa
             granted: plugins::PluginPermissions {
                 read_files: false,
                 open_files: false,
+                write_remote: false,
                 network: vec![
                     "store.steampowered.com".into(),
                     "api.steampowered.com".into(),
@@ -74,6 +76,7 @@ pub(crate) fn plugins_options_scene(s: &mut State, subtab: plugin_catalog::SubTa
                 permissions: plugins::PluginPermissions {
                     read_files: false,
                     open_files: false,
+                    write_remote: false,
                     network: vec![
                         "store.steampowered.com".into(),
                         "api.steampowered.com".into(),
@@ -116,6 +119,7 @@ pub(crate) fn plugins_options_scene(s: &mut State, subtab: plugin_catalog::SubTa
                 permissions: plugins::PluginPermissions {
                     read_files: true,
                     open_files: false,
+                    write_remote: false,
                     network: Vec::new(),
                 },
                 files: Vec::new(),
@@ -136,6 +140,7 @@ pub(crate) fn plugins_options_scene(s: &mut State, subtab: plugin_catalog::SubTa
                 permissions: plugins::PluginPermissions {
                     read_files: true,
                     open_files: false,
+                    write_remote: false,
                     network: Vec::new(),
                 },
                 files: Vec::new(),
@@ -152,6 +157,7 @@ pub(crate) fn plugins_permissions_scene(s: &mut State) {
     let steam_declared = plugins::PluginPermissions {
         read_files: true,
         open_files: true,
+        write_remote: true,
         network: vec![
             "store.steampowered.com".into(),
             "cdn.akamai.steamstatic.com".into(),
@@ -160,6 +166,7 @@ pub(crate) fn plugins_permissions_scene(s: &mut State) {
     let steam_granted = plugins::PluginPermissions {
         read_files: true,
         open_files: false,
+        write_remote: false,
         network: vec!["store.steampowered.com".into()],
     };
     s.plugins.set_preview_plugins(vec![
@@ -354,4 +361,163 @@ pub(crate) fn plugins_flatten_confirm_scene(s: &mut State) {
         128,
         folders,
     ))));
+}
+
+pub(crate) fn plugins_transfer_confirm_scene(s: &mut State) {
+    showcase::main_scene(s);
+    s.transfers.clear();
+    let item = |ep: u8, rename: Option<&str>| {
+        let name = format!("Breaking.Bad.S01E{ep:02}.1080p.DUAL.mkv");
+        plugins::TransferItem {
+            path: PathBuf::from(format!("C:/Downloads/{name}")),
+            original_name: name,
+            rename_to: rename.map(str::to_string),
+            is_dir: false,
+        }
+    };
+    let items = vec![
+        item(1, Some("Breaking Bad - S01E01 - Piloto.mkv")),
+        item(2, None),
+        item(3, None),
+        item(4, None),
+        item(5, None),
+        item(6, None),
+    ];
+    s.dialog = Some(actions::Dialog::PluginTransfer(Box::new(plugins::TransferPrompt::preview(
+        "Media Organizer".into(),
+        "Google Drive (voce@gmail.com) / Meu Drive/Séries".into(),
+        vec!["Breaking Bad (2008) [tmdb-tv-1396]".into(), "Temporada 01".into()],
+        items,
+        true,
+    ))));
+}
+
+pub(crate) fn plugins_media_organizer_scene(s: &mut State) {
+    showcase::main_scene(s);
+    s.transfers.clear();
+    s.show_tree[0] = false;
+
+    let base = std::env::temp_dir().join("openexplorer-plugins-media-organizer-scene");
+    let _ = std::fs::remove_dir_all(&base);
+    let media_dir = base.join("Downloads");
+    let storage_dir = base.join("plugins-storage");
+    let _ = std::fs::create_dir_all(&media_dir);
+    let _ = std::fs::create_dir_all(&storage_dir);
+
+    let files = [
+        ("Transformers.A.Era.Da.Extincao.2014.1080p.AMZN.WEB-DL.mkv", 128u64),
+        ("Transformers.O.Lado.Oculto.Da.Lua.2011.1080p.BluRay.mkv", 128u64),
+        ("Duna.Parte.2.2024.1080p.DUAL.mkv", 128u64),
+        ("Duna.Parte.2.2024.1080p.DUAL.srt", 48u64),
+        ("Breaking.Bad.S01E01.1080p.DUAL.mkv", 128u64),
+        ("Breaking.Bad.S01E02.1080p.DUAL.mkv", 128u64),
+        ("[SubsPlease] Sousou no Frieren - 01 (1080p).mkv", 128u64),
+    ];
+    let mut entries = Vec::new();
+    for (name, len) in files {
+        let _ = std::fs::write(media_dir.join(name), vec![0u8; len as usize]);
+        entries.push(Entry {
+            id: name.into(),
+            name: name.into(),
+            is_dir: false,
+            size: Some(len),
+            modified: None,
+            target: None,
+            mime: None,
+            md5: None,
+            starred: false,
+            drive_origin: None,
+        });
+    }
+
+    let drive_dest = |id: &str, name: &str| {
+        serde_json::json!({
+            "Drive": {
+                "email": "voce@gmail.com",
+                "shared_drive_id": null,
+                "shared_drive_name": null,
+                "path": [[id, name]]
+            }
+        })
+    };
+    let state_json = serde_json::json!({
+        "granted": {
+            "media-organizer": {
+                "writeRemote": true,
+                "network": ["api.themoviedb.org", "graphql.anilist.co", "image.tmdb.org", "s4.anilist.co"]
+            }
+        },
+        "remote_destinations": {
+            "media-organizer": {
+                "dest-1": drive_dest("f1", "Filmes"),
+                "dest-2": drive_dest("f2", "Séries"),
+                "dest-3": drive_dest("f3", "Desenhos"),
+                "dest-4": drive_dest("f4", "Novelas"),
+                "dest-5": drive_dest("f5", "Animes")
+            }
+        },
+        "next_dest_seq": 6
+    });
+    let state_path = base.join("plugins-state.json");
+    let _ = std::fs::write(&state_path, serde_json::to_vec_pretty(&state_json).unwrap());
+
+    let storage_json = serde_json::json!({
+        "prefs": { "category": "filmes", "keepOriginal": true },
+        "driveRoots": {
+            "filmes": { "token": "dest-1", "label": "Google Drive (voce@gmail.com) / Meu Drive/Filmes", "shortLabel": "Meu Drive/Filmes" },
+            "series": { "token": "dest-2", "label": "Google Drive (voce@gmail.com) / Meu Drive/Séries", "shortLabel": "Meu Drive/Séries" },
+            "desenhos": { "token": "dest-3", "label": "Google Drive (voce@gmail.com) / Meu Drive/Desenhos", "shortLabel": "Meu Drive/Desenhos" },
+            "novelas": { "token": "dest-4", "label": "Google Drive (voce@gmail.com) / Meu Drive/Novelas", "shortLabel": "Meu Drive/Novelas" },
+            "animes": { "token": "dest-5", "label": "Google Drive (voce@gmail.com) / Meu Drive/Animes", "shortLabel": "Meu Drive/Animes" }
+        },
+        "searchCache": {
+            "tmdb:movie:transformers a era da extincao": {
+                "t": 1,
+                "results": [
+                    { "id": "91314", "provider": "tmdb", "mediaType": "movie", "title": "Transformers: A Era da Extinção", "originalTitle": "Transformers: Age of Extinction", "year": 2014, "rating": 5.9, "posterUrl": null },
+                    { "id": "38356", "provider": "tmdb", "mediaType": "movie", "title": "Transformers: O Lado Oculto da Lua", "originalTitle": "Transformers: Dark of the Moon", "year": 2011, "rating": 6.2, "posterUrl": null }
+                ]
+            },
+            "tmdb:movie:transformers o lado oculto da lua": {
+                "t": 2,
+                "results": [
+                    { "id": "38356", "provider": "tmdb", "mediaType": "movie", "title": "Transformers: O Lado Oculto da Lua", "originalTitle": "Transformers: Dark of the Moon", "year": 2011, "rating": 6.2, "posterUrl": null }
+                ]
+            },
+            "tmdb:tv:breaking bad": {
+                "t": 3,
+                "results": [
+                    { "id": "1396", "provider": "tmdb", "mediaType": "tv", "title": "Breaking Bad: A Química do Mal", "originalTitle": "Breaking Bad", "year": 2008, "rating": 8.9, "posterUrl": null },
+                    { "id": "60059", "provider": "tmdb", "mediaType": "tv", "title": "Better Call Saul", "originalTitle": "Better Call Saul", "year": 2015, "rating": 8.7, "posterUrl": null }
+                ]
+            },
+            "tmdb:movie:duna parte 2": {
+                "t": 4,
+                "results": [
+                    { "id": "693134", "provider": "tmdb", "mediaType": "movie", "title": "Duna: Parte Dois", "originalTitle": "Dune: Part Two", "year": 2024, "rating": 8.2, "posterUrl": null },
+                    { "id": "438631", "provider": "tmdb", "mediaType": "movie", "title": "Duna", "originalTitle": "Dune", "year": 2021, "rating": 7.8, "posterUrl": null }
+                ]
+            },
+            "anilist:anime:sousou no frieren": {
+                "t": 5,
+                "results": [
+                    { "id": "154587", "provider": "anilist", "mediaType": "anime", "title": "Sousou no Frieren", "originalTitle": "Frieren: Beyond Journey's End", "year": 2023, "rating": 9.1, "posterUrl": null }
+                ]
+            }
+        }
+    });
+    let _ = std::fs::write(
+        storage_dir.join("media-organizer.json"),
+        serde_json::to_vec_pretty(&storage_json).unwrap(),
+    );
+
+    s.panes[0].go(Location::Local(media_dir));
+    s.panes[0].set_entries(Ok(entries));
+    s.panes[0].free = Some(684_500_000_000);
+    s.plugins.set_scene(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../plugins"),
+        "media-organizer",
+        Some(state_path),
+    );
+    s.panes[0].plugin_view = Some((0, 0, s.panes[0].moves));
 }

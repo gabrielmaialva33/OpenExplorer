@@ -167,13 +167,26 @@ pub(super) fn normalize_lexical(path: &Path) -> Option<PathBuf> {
     (!out.as_os_str().is_empty()).then_some(out)
 }
 
-/// Verifies `clean_path` sits inside a root both canonically and lexically with no intermediate symlinks.
-pub(super) fn check_confined_no_symlinks(clean_path: &Path, roots: &[PathBuf]) -> Result<PathBuf, String> {
-    let canon = check_confined_disk(clean_path, roots)?;
-    for root in roots {
-        if let Some(norm_root) = normalize_lexical(root)
-            && is_within_root(clean_path, &norm_root)
-        {
+/// Pre-canonicalized `(normalized_lexical, canonical)` root pair for fast batch confinement checks.
+pub(super) fn prepare_roots(roots: &[PathBuf]) -> Vec<(PathBuf, PathBuf)> {
+    roots
+        .iter()
+        .filter_map(|root| {
+            let norm = normalize_lexical(root)?;
+            let canon = std::fs::canonicalize(root).ok()?;
+            Some((norm, canon))
+        })
+        .collect()
+}
+
+/// Checks `clean_path` against pre-canonicalized roots with no intermediate symlinks.
+pub(super) fn check_confined_no_symlinks_prepared(
+    clean_path: &Path,
+    prepared: &[(PathBuf, PathBuf)],
+) -> Result<PathBuf, String> {
+    let canon = std::fs::canonicalize(clean_path).map_err(|e| e.to_string())?;
+    for (norm_root, canon_root) in prepared {
+        if is_within_root(&canon, canon_root) && is_within_root(clean_path, norm_root) {
             let root_comps = norm_root.components().count();
             let mut cur = PathBuf::new();
             for (i, comp) in clean_path.components().enumerate() {
@@ -189,6 +202,12 @@ pub(super) fn check_confined_no_symlinks(clean_path: &Path, roots: &[PathBuf]) -
         }
     }
     Err("path is outside allowed plugin roots".into())
+}
+
+/// Verifies `clean_path` sits inside a root both canonically and lexically with no intermediate symlinks.
+pub(super) fn check_confined_no_symlinks(clean_path: &Path, roots: &[PathBuf]) -> Result<PathBuf, String> {
+    let prepared = prepare_roots(roots);
+    check_confined_no_symlinks_prepared(clean_path, &prepared)
 }
 
 /// Zero-I/O lexical pre-check for `ui.image` on the UI thread (full symlink safety is checked off-thread).

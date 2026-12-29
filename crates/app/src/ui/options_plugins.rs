@@ -109,6 +109,23 @@ pub(super) fn plugin_permissions_dialog(
             },
         ));
     }
+    if pd.declared.write_remote {
+        rows.push(perm_row(
+            k,
+            "write-remote".into(),
+            &icons::UPLOAD,
+            t!("plugins.perm_write_remote_title").into(),
+            t!("plugins.perm_write_remote_desc").into(),
+            (pd.initially_pending.write_remote, pd.draft.write_remote),
+            |s: &mut State| {
+                if let Some(Dialog::Options(opt)) = &mut s.dialog
+                    && let Some(d) = &mut opt.plugins.perm_dialog
+                {
+                    d.draft.write_remote = !d.draft.write_remote;
+                }
+            },
+        ));
+    }
     for host in &pd.declared.network {
         let host_toggle = host.clone();
         rows.push(perm_row(

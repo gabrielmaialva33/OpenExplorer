@@ -20,6 +20,11 @@ use super::sandbox::{
     json_to_data, list_dir_confined, load_plugin_storage, read_text_confined, validate_move_request,
     verify_image_path, walk_dir_confined,
 };
+use super::remote::{
+    MAX_PLUGIN_INPUTS_PER_PLUGIN, MAX_TRANSFER_GROUPS, MAX_TRANSFER_SOURCES, PluginInputSync,
+    RawTransferGroup, TransferPrompt, clamp_input_text, input_prefix, is_valid_input_id,
+    validate_transfer_batch,
+};
 use super::{
     CommandScope, LoadedMeta, MAX_NETWORK_HOSTS, MAX_PLUGIN_SETTINGS, MAX_STORAGE_BYTES, MAX_STORAGE_KEYS,
     MovePrompt, PendingGuard, PluginAction, PluginCommand, PluginPermissions, PluginSettingDef,
@@ -51,6 +56,7 @@ pub(super) struct HostCtx {
     pub(super) storage_path: Option<PathBuf>,
     pub(super) image_cache_dir: Option<PathBuf>,
     pub(super) last_error: Arc<Mutex<Option<String>>>,
+    pub(super) input_sync: Rc<RefCell<PluginInputSync>>,
 }
 
 pub(super) fn load_script(folder: &Path, hctx: HostCtx) -> Result<Script, String> {
@@ -67,7 +73,8 @@ pub(super) fn load_script(folder: &Path, hctx: HostCtx) -> Result<Script, String
 
     let setup_ctx = hctx.clone();
     let start_ctx = hctx.clone();
-    let node_ctx = hctx.clone();
+    let img_ctx = hctx.clone();
+    let input_ctx = hctx.clone();
 
     let opts = ScriptOptions::new()
         .on_log(move |level, msg| {
@@ -88,9 +95,19 @@ pub(super) fn load_script(folder: &Path, hctx: HostCtx) -> Result<Script, String
             Ok(())
         })
         .node(
-            HostNode::new("image", move |args| build_image_node(args, &node_ctx))
+            HostNode::new("image", move |args| build_image_node(args, &img_ctx))
                 .props(|name| matches!(name, "path" | "url" | "w" | "h" | "radius")),
+        )
+        .node(
+            HostNode::new("input", move |args| build_input_node(args, &input_ctx))
+                .props(|name| {
+                    matches!(
+                        name,
+                        "id" | "value" | "placeholder" | "disabled" | "w" | "h" | "icon" | "loading" | "onChange" | "onSubmit"
+                    )
+                }),
         );
+    let opts = super::ui_nodes::register_ui_nodes(opts);
 
     let script = Script::with_options(&hctx.id, sources, opts);
     if let Some(waker) = &hctx.waker {
@@ -334,6 +351,8 @@ fn register_host_module(host: &mut Host<'_>, hctx: HostCtx) -> Result<(), JsErro
 
     let open_fn = register_path_action(host, "open", false, true, hctx.clone())?;
     let navigate_fn = register_path_action(host, "navigate", true, false, hctx.clone())?;
+    let pick_folder_fn = register_pick_folder(host, hctx.clone())?;
+    let transfer_fn = register_transfer(host, hctx.clone())?;
 
     let h = hctx.clone();
     let fetch_fn = host.async_function("fetch", move |ctx, args, done| {
@@ -463,6 +482,8 @@ fn register_host_module(host: &mut Host<'_>, hctx: HostCtx) -> Result<(), JsErro
     let read_text_k = host.ctx().key("readText");
     let open_k = host.ctx().key("open");
     let nav_k = host.ctx().key("navigate");
+    let pick_folder_k = host.ctx().key("pickFolder");
+    let transfer_k = host.ctx().key("transfer");
     let fetch_k = host.ctx().key("fetch");
     let storage_k = host.ctx().key("storage");
     let settings_k = host.ctx().key("settings");
@@ -473,6 +494,8 @@ fn register_host_module(host: &mut Host<'_>, hctx: HostCtx) -> Result<(), JsErro
         (read_text_k, read_text_fn),
         (open_k, open_fn),
         (nav_k, navigate_fn),
+        (pick_folder_k, pick_folder_fn),
+        (transfer_k, transfer_fn),
         (fetch_k, fetch_fn),
         (storage_k, storage_obj),
         (settings_k, settings_obj),
@@ -519,6 +542,9 @@ fn parse_loaded_meta(
             let open_files = perms_obj
                 .get(ctx, "openFiles")
                 .is_some_and(|v| Data::from_val(ctx, v).as_bool() == Some(true));
+            let write_remote = perms_obj
+                .get(ctx, "writeRemote")
+                .is_some_and(|v| Data::from_val(ctx, v).as_bool() == Some(true));
             let mut network = Vec::new();
             if let Some(net_val) = perms_obj.get(ctx, "network")
                 && let Some(len) = ctx.array_len(net_val)
@@ -534,6 +560,7 @@ fn parse_loaded_meta(
             next.permissions = PluginPermissions {
                 read_files,
                 open_files,
+                write_remote,
                 network,
             }
             .normalized();
@@ -780,6 +807,328 @@ fn build_image_node(args: &mut NodeArgs, h: &HostCtx) -> Result<El, String> {
         }
     }
     Ok(node)
+}
+
+fn build_input_node(args: &mut NodeArgs, h: &HostCtx) -> Result<El, String> {
+    let Some(raw_id) = args.string("id").filter(|id| is_valid_input_id(id)) else {
+        return Err("ui.input requires a valid ASCII `id` (1-64 chars)".into());
+    };
+    let prefix = input_prefix(&h.id);
+    let full_key = format!("{prefix}{raw_id}");
+    let js_val = args.string("value").map(clamp_input_text);
+    let display_edit = {
+        let mut sync = h.input_sync.borrow_mut();
+        if !sync.last_js_value.contains_key(&full_key)
+            && sync.plugin_count(&prefix) >= MAX_PLUGIN_INPUTS_PER_PLUGIN
+        {
+            return Err("too many ui.input fields for this plugin (max 64)".into());
+        }
+        if let Some(ref v) = js_val {
+            let changed = sync.last_js_value.get(&full_key).map(String::as_str) != Some(v.as_str());
+            if changed {
+                sync.last_js_value.insert(full_key.clone(), v.clone());
+                sync.pending_resets.insert(full_key.clone(), v.clone());
+                rune::TextEdit::new(v.clone())
+            } else {
+                sync.snapshot
+                    .get(&full_key)
+                    .cloned()
+                    .unwrap_or_else(|| rune::TextEdit::new(v.clone()))
+            }
+        } else {
+            sync.last_js_value.entry(full_key.clone()).or_default();
+            sync.snapshot
+                .get(&full_key)
+                .cloned()
+                .unwrap_or_else(|| rune::TextEdit::new(""))
+        }
+    };
+    let placeholder = args.string("placeholder").unwrap_or("").to_owned();
+    let disabled = args.flag("disabled");
+    let w_opt = args
+        .number("w")
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .map(|n| (n as f32).clamp(48.0, 1200.0));
+    let h_px = args
+        .number("h")
+        .filter(|n| n.is_finite())
+        .map_or(28.0, |n| (n as f32).clamp(24.0, 44.0));
+    let on_change = args.press_later("onChange");
+    let on_submit = args.press_later("onSubmit");
+
+    let k = crate::ui::kit(args.dark());
+    let pid_edit = h.id.clone();
+    let key_edit = full_key.clone();
+    let key_chg = full_key.clone();
+    let key_sub = full_key.clone();
+    let mut input = rune_kit::TextInput::new(&display_edit)
+        .width(w_opt)
+        .height(h_px)
+        .disabled(disabled)
+        .on_edit_opt(move |s: &mut crate::State| s.plugins.input_edit_mut(&pid_edit, &key_edit))
+        .on_change(move |s: &mut crate::State, tx: &mut rune::Tx| {
+            let val = s.plugins.record_input_value(&key_chg);
+            if let Some(cb) = &on_change {
+                cb.run::<crate::State>(s, tx, vec![("value", Data::String(val))]);
+                s.plugins.bump_verify_ver();
+            }
+        })
+        .on_submit(move |s: &mut crate::State, tx: &mut rune::Tx| {
+            let val = s.plugins.record_input_value(&key_sub);
+            if let Some(cb) = &on_submit {
+                cb.run::<crate::State>(s, tx, vec![("value", Data::String(val))]);
+                s.plugins.bump_verify_ver();
+            }
+        });
+    if !placeholder.is_empty() {
+        input = input.placeholder(placeholder);
+    }
+    if let Some(glyph) = args.string("icon").and_then(|n| super::ui_nodes::lookup_icon(n, &k)) {
+        input = input.leading_icon(glyph).leading_icon_size(14.0);
+    }
+    if args.flag("loading") {
+        input = input.trailing(
+            rune_kit::Loader::new()
+                .size(14.0)
+                .color(k.c.text_accent)
+                .build(&k),
+        );
+    }
+    let mut wrap = el().key(full_key).min_w(0.0);
+    wrap = match w_opt {
+        Some(w) => wrap.w(w),
+        None => wrap.w_full(),
+    };
+    Ok(wrap.child(input.build(&k)))
+}
+
+fn register_pick_folder(host: &mut Host<'_>, h: HostCtx) -> Result<Val, JsError> {
+    host.async_function("pickFolder", move |ctx, args, done| {
+        if !effective_perms(&h.declared_perms, &h.granted_perms).write_remote {
+            done.reject("permission required: writeRemote");
+            return Ok(());
+        }
+        let mut title = None;
+        let mut initial_token = None;
+        if let Some(opts) = args.first().copied().filter(|v| !v.is_nullish()) {
+            if !ctx.is_plain_object(opts) {
+                return Err(JsError::type_error("pickFolder(options?): options must be an object"));
+            }
+            if let Some(t_val) = ctx.obj_get_str(opts, "title").filter(|v| !v.is_nullish()) {
+                let Some(t_str) = ctx.as_str(t_val) else {
+                    return Err(JsError::type_error("pickFolder: title must be a string"));
+                };
+                let clean = clean_meta_str(&t_str, 96);
+                if !clean.is_empty() {
+                    title = Some(clean);
+                }
+            }
+            if let Some(i_val) = ctx.obj_get_str(opts, "initial").filter(|v| !v.is_nullish()) {
+                let Some(i_str) = ctx.as_str(i_val) else {
+                    return Err(JsError::type_error("pickFolder: initial must be a string token"));
+                };
+                if !i_str.trim().is_empty() {
+                    initial_token = Some(i_str.trim().to_string());
+                }
+            }
+        }
+        let guard = PendingGuard::new(&h.pending_ops);
+        send_plugin_action(
+            h.outbox.clone(),
+            h.waker.clone(),
+            PluginAction::PickFolder {
+                plugin_id: h.id.clone(),
+                title,
+                initial_token,
+                completer: Some(done),
+                guard: Some(guard),
+            },
+        );
+        Ok(())
+    })
+}
+
+fn parse_string_array(
+    ctx: &mut rune_psychoscript::bridge::HostCtx<'_>,
+    val: Val,
+    err_msg: &'static str,
+    max_len: usize,
+) -> Result<Vec<String>, JsError> {
+    let Some(len) = ctx.array_len(val) else {
+        return Err(JsError::type_error(err_msg));
+    };
+    if len > max_len {
+        return Err(JsError::type_error(format!("{err_msg} (max {max_len})")));
+    }
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let Some(elem) = ctx.array_get(val, i).and_then(|v| ctx.as_str(v)) else {
+            return Err(JsError::type_error(err_msg));
+        };
+        out.push(elem);
+    }
+    Ok(out)
+}
+
+fn parse_transfer_group(
+    ctx: &mut rune_psychoscript::bridge::HostCtx<'_>,
+    obj: Val,
+) -> Result<RawTransferGroup, JsError> {
+    if !ctx.is_plain_object(obj) {
+        return Err(JsError::type_error("transfer: batch entry must be an object"));
+    }
+    let Some(sources_val) = ctx.obj_get_str(obj, "sources") else {
+        return Err(JsError::type_error("transfer: sources must be an array of paths"));
+    };
+    let sources = parse_string_array(
+        ctx,
+        sources_val,
+        "transfer: sources must be an array of string paths",
+        MAX_TRANSFER_SOURCES,
+    )?;
+    let Some(destination) = ctx
+        .obj_get_str(obj, "destination")
+        .and_then(|v| ctx.as_str(v))
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return Err(JsError::type_error("transfer: destination must be a non-empty token string"));
+    };
+    let subfolders = match ctx.obj_get_str(obj, "subfolders").filter(|v| !v.is_nullish()) {
+        Some(v) => parse_string_array(
+            ctx,
+            v,
+            "transfer: subfolders must be an array of folder names",
+            super::remote::MAX_SUBFOLDER_DEPTH,
+        )?,
+        None => Vec::new(),
+    };
+    let mut renames = BTreeMap::new();
+    if let Some(r_val) = ctx.obj_get_str(obj, "renames").filter(|v| !v.is_nullish()) {
+        if !ctx.is_plain_object(r_val) {
+            return Err(JsError::type_error("transfer: renames must be an object"));
+        }
+        let mut bad: Option<&'static str> = None;
+        ctx.obj_for_each(r_val, |k, v| {
+            if bad.is_some() {
+                return;
+            }
+            if renames.len() >= MAX_TRANSFER_SOURCES {
+                bad = Some("transfer: too many rename entries");
+                return;
+            }
+            let Some(target) = ctx.as_str(v) else {
+                bad = Some("transfer: rename values must be strings");
+                return;
+            };
+            renames.insert(k.to_string(), target);
+        });
+        if let Some(msg) = bad {
+            return Err(JsError::type_error(msg));
+        }
+    }
+    Ok(RawTransferGroup {
+        destination: destination.trim().to_string(),
+        sources,
+        subfolders,
+        renames,
+    })
+}
+
+fn register_transfer(host: &mut Host<'_>, h: HostCtx) -> Result<Val, JsError> {
+    host.async_function("transfer", move |ctx, args, done| {
+        if !effective_perms(&h.declared_perms, &h.granted_perms).write_remote {
+            done.reject("permission required: writeRemote");
+            return Ok(());
+        }
+        let Some(req) = args.first().copied().filter(|v| ctx.is_plain_object(*v)) else {
+            return Err(JsError::type_error("transfer(req): expected request object"));
+        };
+        let remove_local = match ctx.obj_get_str(req, "mode").filter(|v| !v.is_nullish()) {
+            Some(v) => match ctx.as_str(v).as_deref() {
+                Some("move") => true,
+                Some("copy") => false,
+                _ => return Err(JsError::type_error("transfer: mode must be \"move\" or \"copy\"")),
+            },
+            None => false,
+        };
+        let raw_groups = match ctx.obj_get_str(req, "batches").filter(|v| !v.is_nullish()) {
+            Some(arr_val) => {
+                let Some(len) = ctx.array_len(arr_val) else {
+                    return Err(JsError::type_error("transfer: batches must be an array"));
+                };
+                if len == 0 {
+                    return Err(JsError::type_error("transfer: batches must not be empty"));
+                }
+                if len > MAX_TRANSFER_GROUPS {
+                    return Err(JsError::type_error(format!(
+                        "transfer: too many batches (max {MAX_TRANSFER_GROUPS})"
+                    )));
+                }
+                let mut groups = Vec::with_capacity(len);
+                let mut total_raw_sources = 0usize;
+                for i in 0..len {
+                    let Some(elem) = ctx.array_get(arr_val, i) else {
+                        return Err(JsError::type_error("transfer: batch entry must be an object"));
+                    };
+                    let group = parse_transfer_group(ctx, elem)?;
+                    total_raw_sources = total_raw_sources.saturating_add(group.sources.len());
+                    if total_raw_sources > MAX_TRANSFER_SOURCES {
+                        return Err(JsError::type_error(format!(
+                            "transfer: too many sources across batches (max {MAX_TRANSFER_SOURCES})"
+                        )));
+                    }
+                    groups.push(group);
+                }
+                groups
+            }
+            None => vec![parse_transfer_group(ctx, req)?],
+        };
+        let plugin_id = h.id.clone();
+        let plugin_name = h.meta.borrow().name.clone();
+        let roots = effective_roots(&h.allowed_roots, &h.action_roots);
+        let outbox_bg = h.outbox.clone();
+        let waker_bg = h.waker.clone();
+        let guard = PendingGuard::new(&h.pending_ops);
+        rune_psychoscript::spawn_blocking(move || {
+            if !done.is_live() {
+                return;
+            }
+            match validate_transfer_batch(&raw_groups, &roots) {
+                Ok((groups, reload)) => {
+                    let Some(outbox) = outbox_bg else {
+                        drop(guard);
+                        done.reject("host unavailable");
+                        return;
+                    };
+                    let prompt = TransferPrompt::new(
+                        plugin_id,
+                        plugin_name,
+                        groups,
+                        remove_local,
+                        reload,
+                        Some(done),
+                        Some(guard),
+                    );
+                    match outbox.send(crate::Msg::PluginTransfer(Box::new(prompt))) {
+                        Ok(()) => {
+                            if let Some(waker) = &waker_bg {
+                                waker();
+                            }
+                        }
+                        Err(std::sync::mpsc::SendError(crate::Msg::PluginTransfer(mut rejected))) => {
+                            rejected.settle_err("host unavailable");
+                        }
+                        Err(_) => {}
+                    }
+                }
+                Err(err) => {
+                    drop(guard);
+                    done.reject(err);
+                }
+            }
+        });
+        Ok(())
+    })
 }
 
 fn send_plugin_action(

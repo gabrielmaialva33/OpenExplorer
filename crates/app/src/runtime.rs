@@ -408,20 +408,29 @@ pub(crate) fn poll_wait(s: &mut State, now: f64, tx: &mut Tx, wait: std::time::D
 }
 
 pub(crate) fn dismiss_and_advance_dialogs(s: &mut State, changed: &mut bool) {
-    // Dismiss a conflict or plugin move dialog if its worker/script was cancelled externally.
+    // Dismiss a conflict, plugin move, plugin transfer, or plugin folder picker if cancelled externally.
     if matches!(&s.dialog, Some(actions::Dialog::Conflict(p)) if p.is_stale())
         || matches!(&s.dialog, Some(actions::Dialog::PluginMove(p)) if p.is_stale())
+        || matches!(&s.dialog, Some(actions::Dialog::PluginTransfer(p)) if p.is_stale())
     {
         s.dialog = None;
         *changed = true;
     }
-    // A transfer conflict or plugin move prompt waiting for another dialog to close.
+    if s.plugin_browse.as_ref().is_some_and(|b| !b.is_live()) {
+        s.close_picker();
+        *changed = true;
+    }
+    // A transfer conflict or plugin prompt waiting for another dialog to close.
     if s.dialog.is_none() && !s.conflict_waiting.is_empty() {
         actions::next_conflict(s);
         *changed = true;
     }
     if s.dialog.is_none() && !s.plugin_move_waiting.is_empty() {
         actions::next_plugin_move(s);
+        *changed = true;
+    }
+    if s.dialog.is_none() && !s.plugin_transfer_waiting.is_empty() {
+        actions::next_plugin_transfer(s);
         *changed = true;
     }
 }
@@ -747,6 +756,7 @@ pub(crate) fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed
         Msg::Icon { key, rgba } => s.icons.arrived(key, rgba),
         Msg::Conflict(prompt) => actions::enqueue_conflict(s, *prompt),
         Msg::PluginMove(prompt) => actions::enqueue_plugin_move(s, *prompt),
+        Msg::PluginTransfer(prompt) => actions::enqueue_plugin_transfer(s, *prompt),
         Msg::PluginCatalog(answer) => plugin_catalog::arrived(s, answer),
         Msg::PluginAction(action) => handle_plugin_action(s, *action),
         Msg::LoggedIn { pane, attempt, result } => {

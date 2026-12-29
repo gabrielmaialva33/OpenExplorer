@@ -151,7 +151,7 @@ pub(crate) use runtime::{
 #[cfg(test)]
 pub(crate) use scenes::{
     plugins_flatten_confirm_scene, plugins_options_scene, plugins_permissions_scene,
-    plugins_settings_scene, tone_wav,
+    plugins_settings_scene, plugins_transfer_confirm_scene, tone_wav,
 };
 pub(crate) use windows::{
     AuxWindow, enter_main_turn, init, init_cli, leave_main_turn, setup, shell_new_icon_keys,
@@ -236,6 +236,8 @@ enum Msg {
     Conflict(Box<conflict::Prompt>),
     /// A community plugin requested a local move confirmation dialog.
     PluginMove(Box<plugins::MovePrompt>),
+    /// A community plugin requested a Google Drive upload/move confirmation dialog.
+    PluginTransfer(Box<plugins::TransferPrompt>),
     /// An account's storage, for the status bar.
     Quota { email: String, result: Result<Quota, String> },
     /// What changed in `email`'s Drive since it was last asked (see [`watch`]).
@@ -515,6 +517,10 @@ struct State {
     conflict_waiting: std::collections::VecDeque<conflict::Prompt>,
     /// Plugin move confirmations waiting for the active dialog to close.
     plugin_move_waiting: std::collections::VecDeque<plugins::MovePrompt>,
+    /// Plugin Drive upload/move confirmations waiting for the active dialog to close.
+    plugin_transfer_waiting: std::collections::VecDeque<plugins::TransferPrompt>,
+    /// Active Google Drive folder picker opened by `@openexplorer.pickFolder`.
+    plugin_browse: Option<Box<plugins::PluginBrowse>>,
     /// The name typed in Renomear or Nova pasta, or the e-mail typed in Compartilhar.
     name_edit: rune::TextEdit,
     /// The item being renamed in place, and its pane.
@@ -723,7 +729,7 @@ struct State {
     picker_dirty: bool,
     picker_shown: bool,
     /// The title Procurar pasta's window was given, which names the side it chooses for.
-    picker_title: Option<&'static str>,
+    picker_title: Option<String>,
     /// The main window's active pane, given back when Procurar pasta's stops being the active one.
     main_active: usize,
     /// `dialog` was opened from Procurar pasta's window, which draws it.

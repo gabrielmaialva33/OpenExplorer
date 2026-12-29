@@ -116,6 +116,255 @@ fn plugin_move_dialog(k: &Kit, prompt: &crate::plugins::MovePrompt, layer: &mut 
     );
 }
 
+fn plugin_transfer_items_card(k: &Kit, items: &[crate::plugins::TransferItem]) -> El {
+    let mut items_card = opt_card(k, "plugin-transfer-items").child(
+        row()
+            .w_full()
+            .px(12.0)
+            .py(6.0)
+            .center_y()
+            .child(text(t!("plugins.transfer_items_label")).font(k.ty.caption()).color(k.c.text_muted)),
+    );
+    for item in items.iter().take(4) {
+        let glyph = if item.is_dir { &icons::FOLDER } else { &icons::FILE };
+        let label_col = if let Some(new_name) = &item.rename_to {
+            col()
+                .grow(1.0)
+                .w(0.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(text(shown(&item.original_name)).font(k.ty.caption()).color(k.c.text_muted).truncate().w_full().min_w(0.0))
+                .child(
+                    text(format!("→ {}", shown(new_name)))
+                        .font(k.ty.text_xsmall_medium)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .w_full()
+                        .min_w(0.0),
+                )
+        } else {
+            col().grow(1.0).w(0.0).min_w(0.0).child(
+                text(shown(&item.original_name))
+                    .font(k.ty.text_xsmall)
+                    .color(k.c.text_base)
+                    .truncate()
+                    .w_full()
+                    .min_w(0.0),
+            )
+        };
+        items_card = items_card.child(opt_divider(k)).child(
+            row()
+                .w_full()
+                .px(12.0)
+                .py(7.0)
+                .gap(8.0)
+                .center_y()
+                .child(icon(glyph, 14.0).color(k.c.icon_muted))
+                .child(label_col),
+        );
+    }
+    if items.len() > 4 {
+        let more = items.len() - 4;
+        items_card = items_card.child(opt_divider(k)).child(
+            row()
+                .w_full()
+                .h(28.0)
+                .px(12.0)
+                .center_y()
+                .child(
+                    text(tn!("plugins.transfer_and_more", more, number = ui_count(more)))
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.text_muted),
+                ),
+        );
+    }
+    items_card
+}
+
+/// Card listing multiple destination folders and item counts for a batch plugin transfer.
+fn plugin_transfer_batches_card(k: &Kit, groups: &[crate::plugins::TransferGroup]) -> El {
+    let mut card = opt_card(k, "plugin-transfer-batches").child(
+        row()
+            .w_full()
+            .px(12.0)
+            .py(8.0)
+            .center_y()
+            .child(
+                text(tr!(
+                    "plugins.transfer_destinations_label",
+                    number = ui_count(groups.len())
+                ))
+                .font(k.ty.caption())
+                .color(k.c.text_muted),
+            ),
+    );
+    for g in groups.iter().take(5) {
+        let title_col = if !g.subfolders.is_empty() {
+            col()
+                .grow(1.0)
+                .w(0.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(
+                    text(g.subfolders.join(" › "))
+                        .font(k.ty.text_xsmall_medium)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .w_full()
+                        .min_w(0.0),
+                )
+                .child(
+                    text(g.destination_label.clone())
+                        .font(k.ty.caption())
+                        .color(k.c.text_muted)
+                        .truncate()
+                        .w_full()
+                        .min_w(0.0),
+                )
+        } else {
+            col().grow(1.0).w(0.0).min_w(0.0).child(
+                text(g.destination_label.clone())
+                    .font(k.ty.text_xsmall_medium)
+                    .color(k.c.text_base)
+                    .truncate()
+                    .w_full()
+                    .min_w(0.0),
+            )
+        };
+        card = card.child(opt_divider(k)).child(
+            row()
+                .w_full()
+                .px(12.0)
+                .py(7.0)
+                .gap(8.0)
+                .center_y()
+                .child(icon(&icons::FOLDER, 13.0).color(k.c.text_accent))
+                .child(title_col)
+                .child(
+                    text(tn!(
+                        "plugins.transfer_group_count",
+                        g.items.len(),
+                        number = ui_count(g.items.len())
+                    ))
+                    .font(k.ty.caption())
+                    .color(k.c.text_muted),
+                ),
+        );
+    }
+    if groups.len() > 5 {
+        let more = groups.len() - 5;
+        card = card.child(opt_divider(k)).child(
+            row().w_full().h(28.0).px(12.0).center_y().child(
+                text(tn!(
+                    "plugins.transfer_and_more_destinations",
+                    more,
+                    number = ui_count(more)
+                ))
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_muted),
+            ),
+        );
+    }
+    card
+}
+
+/// Confirmation dialog for `@openexplorer.transfer(req)`, showing either one destination folder
+/// with up to four items or multiple destination folders with item counts for a batch request.
+fn plugin_transfer_dialog(k: &Kit, prompt: &crate::plugins::TransferPrompt, layer: &mut Vec<El>) {
+    let count = prompt.total_items();
+    let title = if prompt.remove_local {
+        tn!("plugins.transfer_confirm_title_move", count, number = ui_count(count))
+    } else {
+        tn!("plugins.transfer_confirm_title_copy", count, number = ui_count(count))
+    };
+    let note = if prompt.remove_local {
+        tn!("plugins.transfer_confirm_note_move", count, plugin = prompt.plugin_name, number = ui_count(count))
+    } else {
+        tn!("plugins.transfer_confirm_note_copy", count, plugin = prompt.plugin_name, number = ui_count(count))
+    };
+
+    let (extra, width) = if prompt.groups.len() > 1 {
+        (vec![plugin_transfer_batches_card(k, &prompt.groups)], 480.0)
+    } else if let Some(group) = prompt.groups.first() {
+        let mut dest_card = opt_card(k, "plugin-transfer-dest").child(
+            col()
+                .w_full()
+                .px(12.0)
+                .py(9.0)
+                .gap(2.0)
+                .child(text(t!("plugins.transfer_dest_label")).font(k.ty.caption()).color(k.c.text_muted))
+                .child(
+                    text(group.destination_label.clone())
+                        .font(k.ty.text_xsmall_medium)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                ),
+        );
+        if !group.subfolders.is_empty() {
+            let chain = group.subfolders.join(" › ");
+            dest_card = dest_card.child(opt_divider(k)).child(
+                col()
+                    .w_full()
+                    .px(12.0)
+                    .py(9.0)
+                    .gap(2.0)
+                    .child(text(t!("plugins.transfer_subfolders_label")).font(k.ty.caption()).color(k.c.text_muted))
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .center_y()
+                            .child(icon(&icons::FOLDER, 13.0).color(k.c.text_accent))
+                            .child(
+                                text(chain)
+                                    .font(k.ty.text_xsmall_medium)
+                                    .color(k.c.text_base)
+                                    .wrap()
+                                    .grow(1.0)
+                                    .w(0.0)
+                                    .min_w(0.0),
+                            ),
+                    ),
+            );
+        }
+        let items_card = plugin_transfer_items_card(k, &group.items);
+        (vec![dest_card, items_card], 440.0)
+    } else {
+        (Vec::new(), 440.0)
+    };
+
+    let cancel = Button::new(t!("common.cancel"))
+        .variant(ButtonVariant::Neutral)
+        .on_press(actions::cancel_plugin_transfer)
+        .build(k)
+        .cursor(Cursor::Pointer)
+        .key("plugin-transfer-cancel");
+    let confirm_label = if prompt.remove_local { t!("common.move") } else { t!("transfers.upload") };
+    let confirm = Button::new(confirm_label)
+        .variant(ButtonVariant::Submit)
+        .on_press(actions::confirm_plugin_transfer)
+        .build(k)
+        .default_button()
+        .cursor(Cursor::Pointer)
+        .key("plugin-transfer-confirm");
+    small_dialog(
+        k,
+        "plugin-transfer",
+        &title,
+        &note,
+        &icons::UPLOAD,
+        k.c.text_accent,
+        extra,
+        el(),
+        vec![cancel, confirm],
+        width,
+        actions::cancel_plugin_transfer,
+        layer,
+    );
+}
+
 /// A small dialog in the app's look backed by [`rune_kit::Dialog`]: a round badge (`glyph` on a
 /// tint of `ink`) by the title and its note, `extra` under them, and a tinted footer band with
 /// `lead` at the bottom left and `buttons` at the bottom right.
@@ -312,6 +561,7 @@ pub(crate) fn dialog(s: &State, k: &Kit, window: Option<[f32; 2]>, backdrop: boo
         Dialog::Conflict(prompt) => conflict_dialog(k, prompt, layer),
         Dialog::Edited(e) => edited_dialog(k, e, layer),
         Dialog::PluginMove(prompt) => plugin_move_dialog(k, prompt, layer),
+        Dialog::PluginTransfer(prompt) => plugin_transfer_dialog(k, prompt, layer),
         Dialog::Share(sh) => crate::sharing::share_dialog(s, k, sh, layer),
         Dialog::MakePublic(m) => crate::sharing::public_dialog(k, m, layer),
         Dialog::MegaLink(m) => crate::mega::link_dialog(k, m, layer),
