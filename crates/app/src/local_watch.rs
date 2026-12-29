@@ -997,7 +997,7 @@ fn apply_modified_in_place_inner(
     mut updates: Option<&mut Vec<EntryMetaUpdate>>,
     changed: &mut bool,
 ) -> Option<bool> {
-    let mut reordered = false;
+    let mut staged: Vec<(usize, Option<u64>, Option<std::time::SystemTime>)> = Vec::new();
     for path in files {
         let name = path.file_name()?.to_string_lossy();
         let meta = std::fs::symlink_metadata(path).ok()?;
@@ -1031,19 +1031,31 @@ fn apply_modified_in_place_inner(
         if entries[idx].size == new_size && entries[idx].modified == new_mod {
             continue;
         }
+        staged.push((idx, new_size, new_mod));
+    }
+    for &(idx, new_size, new_mod) in &staged {
+        // Skip duplicate paths resolving to the same entry (e.g. differing only by case).
+        if entries[idx].size == new_size && entries[idx].modified == new_mod {
+            continue;
+        }
         entries[idx].size = new_size;
         entries[idx].modified = new_mod;
         *changed = true;
-        if matches!(sort.0, model::SortCol::Size | model::SortCol::Modified) {
+        if let Some(list) = updates.as_deref_mut() {
+            list.push((entries[idx].id.clone(), new_size, new_mod));
+        }
+    }
+    let mut reordered = false;
+    if matches!(sort.0, model::SortCol::Size | model::SortCol::Modified) {
+        for &(idx, _, _) in &staged {
             if idx > 0 && !model::sorted_pair(sort, &entries[idx - 1], &entries[idx]) {
                 reordered = true;
+                break;
             }
             if idx + 1 < entries.len() && !model::sorted_pair(sort, &entries[idx], &entries[idx + 1]) {
                 reordered = true;
+                break;
             }
-        }
-        if let Some(list) = updates.as_deref_mut() {
-            list.push((entries[idx].id.clone(), new_size, new_mod));
         }
     }
     Some(reordered)
@@ -2497,5 +2509,55 @@ mod tests {
 
         s.local_watch.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mixed_modified_batch_with_invalid_path_leaves_entries_intact_for_fallback_reload() {
+        for round in 0..5 {
+            let dir = temp_dir(&format!("inplace-rollback-{round}"));
+            let names: Vec<String> = (0..8).map(|i| format!("f{i}.bin")).collect();
+            for name in &names {
+                std::fs::write(dir.join(name), "1").unwrap();
+            }
+            let mut s = started_state(&dir);
+            s.panes[0].sort = (model::SortCol::Name, true);
+            s.panes[0].sort_entries();
+            s.panes[0].view_mode = ViewMode::Details;
+            expand::rebuild_pane(&mut s, 0);
+
+            let before_ft = model::folder_time(&dir);
+            let mut files = HashSet::new();
+            for name in &names {
+                std::fs::write(dir.join(name), "1234567890").unwrap();
+                files.insert(normalize_path(&dir.join(name)));
+            }
+            assert_eq!(model::folder_time(&dir), before_ft, "content writes must not change folder mtime");
+            // Spurious path not on disk makes `apply_modified_in_place_inner` return `None`.
+            files.insert(normalize_path(&dir.join("vanished.bin")));
+
+            let ver_before = s.panes[0].version;
+            let mut tx = Tx::default();
+            assert_eq!(update_pane_modified_files(&mut s, 0, &dir, &files, &mut tx), None);
+            for name in &names {
+                assert_eq!(
+                    s.panes[0].entry(name).unwrap().size,
+                    Some(1),
+                    "entries must remain unmutated when another path in the batch requires fallback"
+                );
+            }
+            assert_eq!(s.panes[0].version, ver_before);
+
+            assert!(refresh_modified_in_pane(&mut s, 0, &dir, &files, &mut tx));
+            assert!(s.panes[0].version > ver_before);
+            for name in &names {
+                assert_eq!(s.panes[0].entry(name).unwrap().size, Some(10));
+                assert!(s.panes[0].expand.rows.iter().any(|r| {
+                    matches!(r, expand::VisibleRow::Item { entry, .. } if entry.name == *name && entry.size == Some(10))
+                }));
+            }
+
+            s.local_watch.shutdown();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
