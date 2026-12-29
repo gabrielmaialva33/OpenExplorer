@@ -20,6 +20,20 @@
 - **Compare across refs** via `git diff <ref> -- <file>`, never `cmp` against `git show
   <ref>:<file>` (which reports every line different due to CRLF vs LF).
 
+## PowerShell Markdown & Quoting
+
+- In PowerShell double-quoted strings (`"..."`), the backtick (`` ` ``) is the escape
+  character, **not** backslash (`\`). Writing `` \`anomalyco/rune\` `` or `` \`e6e2dfd5\` ``
+  inside `--body "..."` leaves literal `\` characters, turns `` `a ``/`` `r ``/`` `e `` into
+  BEL/CR/ESC control bytes (`\x07`/`\x0d`/`\x1b`), strips Markdown code spans, and breaks
+  `**bold**` formatting.
+- **Always** write PR descriptions, comments, issue bodies, and release notes to a UTF-8 file
+  (e.g. in the scratch directory) and pass **`--body-file <path>`** to `gh pr create`,
+  `gh pr edit`, `gh pr comment`, `gh issue`, and `gh release` (or pipe via `--body-file -`).
+- Use `git commit -F <file>` whenever a commit message contains backticks or multiline
+  Markdown in PowerShell.
+- After creating or editing a PR, verify the stored Markdown with `gh pr view <N> --json body`.
+
 ## Git Bash & Python Quirks
 
 - Git Bash rewrites arguments that look like paths: prefix `MSYS_NO_PATHCONV=1` to
