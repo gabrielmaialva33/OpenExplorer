@@ -1731,22 +1731,24 @@ pub(crate) fn update_local_modified_files(
             model::sort_entries(&Location::Local(node_dir.clone()), sort, entries);
         }
         let updated = entries.clone();
-        s.panes[p]
-            .expand
-            .cache_put(Location::Local(node_dir), updated.clone(), recorded_ft);
         if !needs_rebuild && !s.panes[p].expand.rows.is_empty() {
+            let by_id: HashMap<&str, &Entry> =
+                updated.iter().map(|e| (e.id.as_str(), e)).collect();
             let prefix = format!("{key}{KEY_SEP}");
             for row in &mut s.panes[p].expand.rows {
                 if let VisibleRow::Item { key: rkey, entry, .. } = row
                     && let Some(child_id) = rkey.strip_prefix(&prefix)
                     && !child_id.contains(KEY_SEP)
-                    && let Some(src) = updated.iter().find(|e| e.id == child_id)
+                    && let Some(src) = by_id.get(child_id)
                 {
                     entry.size = src.size;
                     entry.modified = src.modified;
                 }
             }
         }
+        s.panes[p]
+            .expand
+            .cache_put(Location::Local(node_dir), updated, recorded_ft);
     }
     if needs_rebuild {
         crate::scroll_anchor::capture_for_refresh(s, p, tx);
