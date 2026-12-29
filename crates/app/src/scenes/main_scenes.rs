@@ -709,6 +709,7 @@ pub(crate) const MAIN: &[Scene] = &[
             size: 18_400_000,
             sha256: None,
             signed: None,
+            delta: None,
         });
         s.updater.download = updater::DownloadState::Idle;
         s.dialog = Some(actions::Dialog::Update);
@@ -724,6 +725,7 @@ pub(crate) const MAIN: &[Scene] = &[
             size: 18_400_000,
             sha256: None,
             signed: None,
+            delta: None,
         });
         s.updater.download = updater::DownloadState::Downloading { received: 11_200_000, total: 18_400_000 };
         s.dialog = Some(actions::Dialog::Update);
@@ -835,6 +837,7 @@ pub(crate) const MAIN: &[Scene] = &[
             size: 18_400_000,
             sha256: None,
             signed: None,
+            delta: None,
         });
         s.updater.download = updater::DownloadState::Ready(updater::Staged {
             version: "0.5.0".into(),

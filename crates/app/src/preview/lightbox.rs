@@ -332,6 +332,23 @@ pub(super) fn header(s: &State, k: &Kit, lb: &Lightbox, e: &Entry) -> El {
     } else {
         bar
     };
+    let bar = if can_print(lb) {
+        let print_keys: &[&str] = if cfg!(target_os = "macos") { &["⌘", "P"] } else { &["Ctrl", "P"] };
+        let print_btn = crate::rules_ui::icon_btn(
+            k,
+            "image-preview-print".into(),
+            &icons::PRINTER,
+            t!("preview.print"),
+            true,
+            false,
+            print_current,
+        )
+        .size(24.0, 24.0)
+        .help_keys(print_keys.iter().copied());
+        bar.child(print_btn)
+    } else {
+        bar
+    };
     let bar = bar.child(open);
     row().key("image-preview-top").pin(Some(EDGE), Some(EDGE), Some(EDGE), None).justify_center().child(ui::popup_surface(k, bar))
 }

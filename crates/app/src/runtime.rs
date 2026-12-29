@@ -473,6 +473,8 @@ pub(crate) fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed
         Msg::CompareLoaded { seq, result } => compare::arrived(s, seq, result),
         Msg::WebpSaved { seq, path, result } => preview::webp_saved(s, seq, path, result),
         Msg::WebpReadyForCopy { seq, result } => preview::webp_ready_for_copy(s, seq, result, tx),
+        #[cfg(not(target_os = "macos"))]
+        Msg::PreviewPrinted { seq, result } => preview::printed(s, seq, result),
         Msg::Found { pane, request, result, info } => {
             if s.live[pane].load(Ordering::Relaxed) != request {
                 return;

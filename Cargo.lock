@@ -3018,6 +3018,7 @@ dependencies = [
  "rune-notify",
  "rune-psychoscript",
  "rune-update",
+ "rune-zstd",
  "semver",
  "serde",
  "serde_json",
@@ -4653,6 +4654,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-patch"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?branch=dev#e6e2dfd54a708be718558d468791a107df267468"
+
+[[package]]
 name = "rune-present"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?branch=dev#e6e2dfd54a708be718558d468791a107df267468"
@@ -4969,8 +4975,11 @@ dependencies = [
  "rune-core",
  "rune-deflate",
  "rune-json",
+ "rune-patch",
  "rune-sha",
+ "rune-unicode",
  "rune-win32",
+ "rune-zstd",
 ]
 
 [[package]]
@@ -5055,6 +5064,11 @@ source = "git+https://github.com/anomalyco/rune?branch=dev#e6e2dfd54a708be718558
 dependencies = [
  "libc",
 ]
+
+[[package]]
+name = "rune-zstd"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?branch=dev#e6e2dfd54a708be718558d468791a107df267468"
 
 [[package]]
 name = "russh"
