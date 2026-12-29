@@ -96,24 +96,9 @@ pub fn open_file_in(s: &mut State, p: usize, loc: &Location, item: &Entry) {
             }
         }
         Location::Drive { .. } | Location::DriveSearch(_) => {
-            // Each file in its own folder, so two files of the same name don't meet. A copy
-            // already there from an earlier Abrir, as big as the file and as new, opens at once.
+            // Each file in its own folder, so two files of the same name don't meet.
             let dir = std::env::temp_dir().join("OpenExplorer-abrir").join(ops::windows_name(&item.id));
-            let ready = dir.join(ops::windows_name(&item.name));
-            let fresh = std::fs::metadata(&ready).ok().is_some_and(|m| Some(m.len()) == item.size && item.modified.is_some() && m.modified().ok() == item.modified);
-            if fresh {
-                if let Err(e) = ops::open(&ready) {
-                    crate::fail(s, e);
-                }
-                return;
-            }
-            if let Err(e) = std::fs::create_dir_all(&dir) {
-                crate::fail(s, tr!("common.couldnt_create_the_temporary_folder", error = e));
-                return;
-            }
-            // An older copy goes, so the new one takes its name.
-            let _ = std::fs::remove_file(&ready);
-            download(s, loc, vec![item.clone()], dir, Then::Open, Vec::new());
+            crate::opened::open(s, loc, item, dir);
         }
         Location::Server { .. } => {
             if s.panes[p].loc == *loc {

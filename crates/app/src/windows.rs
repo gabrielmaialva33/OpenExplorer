@@ -124,6 +124,8 @@ thread_local! {
     pub(crate) static PENDING_MAIN_FOCUS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Sleep, wake, lock and user switch events that came before the window's state was made.
     pub(crate) static PENDING_POWER: std::cell::RefCell<Vec<rune::PowerEvent>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Network connectivity changes that came before the window's state was made.
+    pub(crate) static PENDING_NETWORK: std::cell::RefCell<Vec<rune::NetworkStatus>> = const { std::cell::RefCell::new(Vec::new()) };
     static RULE_EDITOR_NATIVE: std::cell::RefCell<Option<rune::WindowHandle>> = const { std::cell::RefCell::new(None) };
     static RULE_EDITOR_LAST_SIZE: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
     static PICKER_NATIVE: std::cell::RefCell<Option<rune::WindowHandle>> = const { std::cell::RefCell::new(None) };
@@ -324,6 +326,7 @@ impl State {
             posters: Default::default(),
             icons_for: [u64::MAX; MAX_PANES],
             local_check_at: 0.0,
+            local_watch: crate::local_watch::LocalWatch::default(),
             account_form: None,
             main_win: None,
             tray: None,
@@ -783,6 +786,7 @@ pub(crate) fn setup(s: &mut State, waker: Waker) {
         .chain(shell_new_icon_keys(&s.shell_new_templates));
     s.icons.start(rune::ImageCache::new(waker.clone()), s.outbox.clone(), waker.clone(), fixed);
     s.previews.start(rune::ImageCache::new(waker.clone()));
+    s.previews.set_math_waker(waker.clone());
     s.thumbs.start(rune::ImageCache::new(waker.clone()), waker.clone());
     let combined: Waker = Arc::new(move || {
         waker();
@@ -845,6 +849,7 @@ pub(crate) fn setup(s: &mut State, waker: Waker) {
             });
         }
         tree::read_drive_names(s);
+        crate::jump_list::sync(s);
         tree::read_space(s);
         // The bars of the cloud accounts in the tree.
         ensure_all_quotas(s);
@@ -856,6 +861,10 @@ pub(crate) fn setup(s: &mut State, waker: Waker) {
                 wake();
             }
         });
+        if !in_scene() {
+            s.local_watch.start(Some(combined.clone()));
+            crate::local_watch::sync(s);
+        }
     }
     // A window Ctrl+N opened shows its folder, once the window shows (a network folder may
     // take a while to list).
@@ -1115,6 +1124,7 @@ pub(crate) fn poll_picker_window(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     s.picker_aux.sync(&s.settings, tx);
     let mut changed = std::mem::take(&mut s.picker_dirty);
+    changed |= crate::local_watch::poll_picker(s, tx);
     // What its actions say shows here too, and goes when its time is up.
     let (notice_changed, notice_now) = crate::runtime::notice_picker(s, now, &mut |text, how| tx.announce(text, how));
     changed |= notice_changed;

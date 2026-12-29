@@ -42,8 +42,20 @@ pub fn start_sync(s: &mut State) {
     let pairs = s.sync.pairs.clone();
     let mut setup = Setup::of(s, &pairs);
     let known = Known::from_comparison(&s.sync.rows, &pairs);
+    let local_roots: Vec<PathBuf> = pairs
+        .iter()
+        .flat_map(|p| [p.left.as_ref(), p.right.as_ref()])
+        .flatten()
+        .filter_map(|side| match side {
+            SyncLocation::Local(dir) => Some(dir.clone()),
+            _ => None,
+        })
+        .collect();
+    let (watch_guard, release) = s.local_watch.suspend_subtrees(local_roots);
 
     background(s, move |emit| {
+        let _watch_guard = watch_guard;
+        release.wait();
         if let Err(e) = setup.open(emit) {
             for r in &planned {
                 emit(Msg::Sync(Answer::RowStatus {

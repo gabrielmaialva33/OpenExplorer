@@ -114,6 +114,8 @@ pub struct Account {
     from_cache: AtomicBool,
     /// Cached download URL and key material per path for one preview stream session.
     pub(crate) stream_urls: Mutex<HashMap<String, StreamTarget>>,
+    /// What [`Account::catch_up`] took in and [`Account::poll`] hasn't told yet.
+    pub(crate) untold: Mutex<crate::Changes>,
 }
 
 #[derive(Clone)]
@@ -170,7 +172,7 @@ impl Account {
         let mark = cache::mark();
         let kept = file.map(|f| (f, cache::Secret::of(&session.user, &session.master, &session.sek)));
         let keys = session_keys(&session);
-        let account = Account { email: session::normal_email(email), api, session, inner: Mutex::new(Inner { keys, tree: Tree::default(), refetch: false }), kept, saved: Mutex::default(), forgotten: AtomicBool::new(false), mark, from_cache: AtomicBool::new(false), stream_urls: Mutex::default() };
+        let account = Account { email: session::normal_email(email), api, session, inner: Mutex::new(Inner { keys, tree: Tree::default(), refetch: false }), kept, saved: Mutex::default(), forgotten: AtomicBool::new(false), mark, from_cache: AtomicBool::new(false), stream_urls: Mutex::default(), untold: Mutex::default() };
         if !account.resume_kept()? {
             account.fetch()?;
         }
@@ -187,7 +189,7 @@ impl Account {
     #[cfg(test)]
     pub(crate) fn offline_at(keys: Keys, tree: Tree, api: Api) -> Account {
         let session = Session { user: keys.user.clone(), master: keys.master, sek: [0; 16], sid: String::new(), rsa: None };
-        Account { email: "ana@exemplo.com".into(), api, session, inner: Mutex::new(Inner { keys, tree, refetch: false }), kept: None, saved: Mutex::default(), forgotten: AtomicBool::new(false), mark: cache::mark(), from_cache: AtomicBool::new(false), stream_urls: Mutex::default() }
+        Account { email: "ana@exemplo.com".into(), api, session, inner: Mutex::new(Inner { keys, tree, refetch: false }), kept: None, saved: Mutex::default(), forgotten: AtomicBool::new(false), mark: cache::mark(), from_cache: AtomicBool::new(false), stream_urls: Mutex::default(), untold: Mutex::default() }
     }
 
     /// Whether this start read the kept tree and only the changes since, not the whole tree.
@@ -1190,6 +1192,23 @@ mod tests {
         l["f"].as_array_mut().unwrap().push(crate::nodes::tests::raw(&k, "LATER001", "ROOT0000", 1, "Feita depois", (k.user.as_str(), k.master)));
         l["sn"] = "SN000000009".into();
         l
+    }
+
+    #[test]
+    fn catching_up_leaves_the_changes_for_the_next_poll_to_tell() {
+        let mut k = keys();
+        let tree = { let l = listing(&k); Tree::from_listing(&mut k, &l) };
+        let new = crate::nodes::tests::raw(&k, "NEWFILE1", "FOLDER01", 0, "nova.jpg", (k.user.as_str(), k.master));
+        let mut sc = HashMap::new();
+        sc.insert("SN000000001", json!({"a": [{"a": "t", "t": {"f": [new]}}], "sn": "SN000000002"}));
+        sc.insert("SN000000002", json!({"w": "https://example.invalid/wait", "sn": "SN000000002"}));
+        let mega = FakeMega::start(sc, fresh_listing());
+        let a = Account::offline_at(k, tree, mega.api());
+        assert!(a.stat("/Drive na nuvem/Fotos/nova.jpg").is_none());
+        a.catch_up().unwrap();
+        assert!(a.stat("/Drive na nuvem/Fotos/nova.jpg").is_some());
+        assert!(a.poll().unwrap().touches("FOLDER01"));
+        assert!(a.poll().unwrap().is_empty());
     }
 
     #[test]

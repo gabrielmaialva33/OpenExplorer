@@ -1682,9 +1682,11 @@ fn tab_terms(tab: crate::settings::OptionsTab) -> Vec<&'static str> {
             t!("ui.google_drive_listings"),
             t!("ui.mega_accounts"),
             t!("ui.dropbox_accounts"),
+            t!("ui.box_accounts"),
             t!("ui.backblaze_b2_listings"),
             t!("ui.onedrive_accounts"),
             t!("ui.telegram_accounts"),
+            t!("ui.s3_accounts"),
             t!("ui.seafile_accounts"),
         ],
         OptionsTab::Plugins => vec![
@@ -1777,11 +1779,15 @@ fn cache_page(k: &Kit, page: &crate::caches::Page) -> El {
         .child(divider())
         .child(line("cache-dropbox", t!("ui.dropbox_accounts"), openexplorer_dropbox::cache::dir().map_or_else(String::new, |d| d.display().to_string()), usage.map(|u| u.dropbox)))
         .child(divider())
+        .child(line("cache-box", t!("ui.box_accounts"), openexplorer_box::cache::dir().map_or_else(String::new, |d| d.display().to_string()), usage.map(|u| u.box_cloud)))
+        .child(divider())
         .child(line("cache-b2", t!("ui.backblaze_b2_listings"), openexplorer_b2::cache::dir().map_or_else(String::new, |d| d.display().to_string()), usage.map(|u| u.b2)))
         .child(divider())
         .child(line("cache-onedrive", t!("ui.onedrive_accounts"), openexplorer_onedrive::cache::dir().map_or_else(String::new, |d| d.display().to_string()), usage.map(|u| u.onedrive)))
         .child(divider())
         .child(line("cache-telegram", t!("ui.telegram_accounts"), openexplorer_telegram::cache::dir().map_or_else(String::new, |d| d.display().to_string()), usage.map(|u| u.telegram)))
+        .child(divider())
+        .child(line("cache-s3", t!("ui.s3_accounts"), openexplorer_s3::cache::dir().map_or_else(String::new, |d| d.display().to_string()), usage.map(|u| u.s3)))
         .child(divider())
         .child(line("cache-seafile", t!("ui.seafile_accounts"), openexplorer_seafile::cache::dir().map_or_else(String::new, |d| d.display().to_string()), usage.map(|u| u.seafile)))
         .child(divider())
@@ -1794,9 +1800,11 @@ fn cache_page(k: &Kit, page: &crate::caches::Page) -> El {
             (t!("ui.google_drive_listings"), u.drive),
             (t!("ui.mega_accounts"), u.mega),
             (t!("ui.dropbox_accounts"), u.dropbox),
+            (t!("ui.box_accounts"), u.box_cloud),
             (t!("ui.backblaze_b2_listings"), u.b2),
             (t!("ui.onedrive_accounts"), u.onedrive),
             (t!("ui.telegram_accounts"), u.telegram),
+            (t!("ui.s3_accounts"), u.s3),
             (t!("ui.seafile_accounts"), u.seafile),
         ]
         .into_iter()

@@ -4,12 +4,14 @@
 //! Everything here blocks; the app runs it on background threads.
 
 mod b2;
+mod box_cloud;
 mod crypt;
 mod dav;
 mod dropbox;
 mod ftp;
 mod mega;
 mod onedrive;
+mod s3;
 mod seafile;
 mod sftp;
 mod telegram;
@@ -60,10 +62,14 @@ pub enum Protocol {
     Dropbox,
     /// A Backblaze B2 application key (see `b2.rs`); kept apart like MEGA.
     B2,
+    /// A Box account (see `box_cloud.rs`), kept apart like Dropbox.
+    Box,
     /// A OneDrive account (see `onedrive.rs`), kept apart from `servers.json` as MEGA is.
     OneDrive,
     /// A Telegram account's storage channel (see `telegram.rs`), kept apart as MEGA is.
     Telegram,
+    /// An S3-compatible account (see `s3.rs`), kept apart from `servers.json` as B2 is.
+    S3,
     /// A Seafile account (see `seafile.rs`), kept apart from `servers.json` as MEGA is.
     Seafile,
     /// An encrypted folder on another server or account, in rclone's crypt format (see
@@ -84,8 +90,10 @@ impl Protocol {
             Protocol::Mega => "MEGA",
             Protocol::Dropbox => "Dropbox",
             Protocol::B2 => "Backblaze B2",
+            Protocol::Box => "Box",
             Protocol::OneDrive => "OneDrive",
             Protocol::Telegram => "Telegram",
+            Protocol::S3 => "S3",
             Protocol::Seafile => "Seafile",
             Protocol::Crypt => "Crypt",
         }
@@ -111,8 +119,10 @@ impl Protocol {
             Protocol::Mega => "mega",
             Protocol::Dropbox => "dropbox",
             Protocol::B2 => "b2",
+            Protocol::Box => "box",
             Protocol::OneDrive => "onedrive",
             Protocol::Telegram => "telegram",
+            Protocol::S3 => "s3",
             Protocol::Seafile => "seafile",
             Protocol::Crypt => "crypt",
         }
@@ -134,7 +144,7 @@ impl Protocol {
             Protocol::Ftp | Protocol::Ftps => 21,
             Protocol::Sftp => 22,
             Protocol::Dav => 80,
-            Protocol::Davs | Protocol::Mega | Protocol::Dropbox | Protocol::B2 | Protocol::OneDrive | Protocol::Telegram | Protocol::Seafile => 443,
+            Protocol::Davs | Protocol::Mega | Protocol::Dropbox | Protocol::B2 | Protocol::Box | Protocol::OneDrive | Protocol::Telegram | Protocol::S3 | Protocol::Seafile => 443,
             // Reached through another server's connection: no port of its own.
             Protocol::Crypt => 0,
         }
@@ -174,10 +184,16 @@ pub enum Brand {
     PCloud,
     PCloudEu,
     MailCom,
+    AwsS3,
+    Wasabi,
+    IdriveE2,
+    CloudflareR2,
+    AlibabaOss,
+    FlexibleEngine,
 }
 
 impl Brand {
-    pub const ALL: [Brand; 15] = [
+    pub const ALL: [Brand; 21] = [
         Brand::Nextcloud,
         Brand::OwnCloud,
         Brand::Koofr,
@@ -193,6 +209,12 @@ impl Brand {
         Brand::PCloud,
         Brand::PCloudEu,
         Brand::MailCom,
+        Brand::AwsS3,
+        Brand::Wasabi,
+        Brand::IdriveE2,
+        Brand::CloudflareR2,
+        Brand::AlibabaOss,
+        Brand::FlexibleEngine,
     ];
 
     /// How `servers.json` names it (serde's lowercase name).
@@ -213,6 +235,50 @@ impl Brand {
             Brand::PCloud => "pcloud",
             Brand::PCloudEu => "pcloudeu",
             Brand::MailCom => "mailcom",
+            Brand::AwsS3 => "awss3",
+            Brand::Wasabi => "wasabi",
+            Brand::IdriveE2 => "idrivee2",
+            Brand::CloudflareR2 => "cloudflarer2",
+            Brand::AlibabaOss => "alibabaoss",
+            Brand::FlexibleEngine => "flexibleengine",
+        }
+    }
+
+    pub fn from_s3_preset(preset: openexplorer_s3::Preset) -> Option<Brand> {
+        match preset {
+            openexplorer_s3::Preset::Aws => Some(Brand::AwsS3),
+            openexplorer_s3::Preset::Wasabi => Some(Brand::Wasabi),
+            openexplorer_s3::Preset::IdriveE2 => Some(Brand::IdriveE2),
+            openexplorer_s3::Preset::CloudflareR2 => Some(Brand::CloudflareR2),
+            openexplorer_s3::Preset::AlibabaOss => Some(Brand::AlibabaOss),
+            openexplorer_s3::Preset::FlexibleEngine => Some(Brand::FlexibleEngine),
+            openexplorer_s3::Preset::Custom => None,
+        }
+    }
+
+    pub fn s3_preset(self) -> Option<openexplorer_s3::Preset> {
+        match self {
+            Brand::AwsS3 => Some(openexplorer_s3::Preset::Aws),
+            Brand::Wasabi => Some(openexplorer_s3::Preset::Wasabi),
+            Brand::IdriveE2 => Some(openexplorer_s3::Preset::IdriveE2),
+            Brand::CloudflareR2 => Some(openexplorer_s3::Preset::CloudflareR2),
+            Brand::AlibabaOss => Some(openexplorer_s3::Preset::AlibabaOss),
+            Brand::FlexibleEngine => Some(openexplorer_s3::Preset::FlexibleEngine),
+            Brand::Nextcloud
+            | Brand::OwnCloud
+            | Brand::Koofr
+            | Brand::InfiniCloud
+            | Brand::MagentaCloud
+            | Brand::MailRu
+            | Brand::Yandex
+            | Brand::Stack
+            | Brand::Onlime
+            | Brand::HiDrive
+            | Brand::HiDriveIonos
+            | Brand::KDrive
+            | Brand::PCloud
+            | Brand::PCloudEu
+            | Brand::MailCom => None,
         }
     }
 }
@@ -338,6 +404,16 @@ impl Server {
         self.protocol == Protocol::B2
     }
 
+    /// The server a Box account shows as in the panes: its e-mail is the user, its refresh
+    /// token in the Box crate's own store.
+    pub fn box_cloud(email: &str) -> Server {
+        Server { id: format!("box:{email}"), protocol: Protocol::Box, host: "api.box.com".into(), ..Server::mega(email) }
+    }
+
+    pub fn is_box(&self) -> bool {
+        self.protocol == Protocol::Box
+    }
+
     /// The server a OneDrive account shows as: the drive's id is the user (the account's key in
     /// the OneDrive crate), its e-mail the name.
     pub fn onedrive(drive: &str, email: &str) -> Server {
@@ -356,6 +432,32 @@ impl Server {
 
     pub fn is_telegram(&self) -> bool {
         self.protocol == Protocol::Telegram
+    }
+
+    /// The server an S3-compatible account shows as in the panes: `id` is the account key
+    /// (stored in `user` for `openexplorer_s3::reach`), `endpoint` is the service URL, and
+    /// `name` is what the tree shows.
+    pub fn s3(id: &str, endpoint: &str, name: &str) -> Server {
+        let (host, port) = parse_host_port(endpoint);
+        Server {
+            id: format!("s3:{id}"),
+            name: name.to_string(),
+            protocol: Protocol::S3,
+            host,
+            port,
+            user: id.to_string(),
+            connections: 6,
+            ..Server::mega("")
+        }
+    }
+
+    pub fn is_s3(&self) -> bool {
+        self.protocol == Protocol::S3
+    }
+
+    pub fn with_s3_preset(mut self, preset: openexplorer_s3::Preset) -> Server {
+        self.brand = Brand::from_s3_preset(preset);
+        self
     }
 
     /// The server a Seafile account shows as in the panes: `id` is the account key (stored in
@@ -387,6 +489,9 @@ impl Server {
         if self.is_dropbox() {
             return format!("dropbox://{}", self.user);
         }
+        if self.is_box() {
+            return format!("box://{}", self.user);
+        }
         // Bucket names are unique across B2: an address names the bucket, not the key.
         if self.is_b2() {
             return "b2://".into();
@@ -397,6 +502,9 @@ impl Server {
         // The user id: a name on Telegram is neither unique nor fixed.
         if self.is_telegram() {
             return format!("telegram://{}", self.user);
+        }
+        if self.is_s3() {
+            return format!("s3://{}", self.user);
         }
         if self.is_seafile() {
             return format!("seafile://{}", self.user);
@@ -428,7 +536,9 @@ impl Server {
             | Protocol::Mega
             | Protocol::Dropbox
             | Protocol::B2
-            | Protocol::OneDrive => true,
+            | Protocol::Box
+            | Protocol::OneDrive
+            | Protocol::S3 => true,
             Protocol::Ftp | Protocol::Ftps | Protocol::Telegram | Protocol::Seafile | Protocol::Crypt => false,
         }
     }
@@ -529,6 +639,10 @@ pub trait Conn: Send {
     }
     /// The item at `path`, or `None` when there's nothing there.
     fn stat(&mut self, path: &str) -> Result<Option<Item>>;
+    /// [`Conn::stat`] asked of the service now, where the account would answer from what it keeps.
+    fn stat_now(&mut self, path: &str) -> Result<Option<Item>> {
+        self.stat(path)
+    }
     fn mkdir(&mut self, path: &str) -> Result<()>;
     /// Renames or moves, within the server. Fails if `to` exists.
     fn rename(&mut self, from: &str, to: &str) -> Result<()>;
@@ -691,8 +805,10 @@ fn open(server: &Server, secret: &str, trust: &tls::Trust) -> Result<Box<dyn Con
         Protocol::Mega => Ok(Box::new(mega::Mega::connect(server)?)),
         Protocol::Dropbox => Ok(Box::new(dropbox::Dropbox::connect(server)?)),
         Protocol::B2 => Ok(Box::new(b2::B2::connect(server)?)),
+        Protocol::Box => Ok(Box::new(box_cloud::BoxConn::connect(server)?)),
         Protocol::OneDrive => Ok(Box::new(onedrive::OneDrive::connect(server)?)),
         Protocol::Telegram => Ok(Box::new(telegram::Telegram::connect(server)?)),
+        Protocol::S3 => Ok(Box::new(s3::S3::connect(server)?)),
         Protocol::Seafile => Ok(Box::new(seafile::Seafile::connect(server)?)),
         Protocol::Crypt => Ok(Box::new(crypt::connect(server, secret)?)),
     }
@@ -1175,6 +1291,21 @@ mod tests {
         assert_eq!(serde_json::from_str::<Server>(&text).unwrap().brand, None);
     }
 
+    #[test]
+    fn s3_presets_roundtrip_through_brand() {
+        for preset in openexplorer_s3::Preset::ALL {
+            let brand = Brand::from_s3_preset(preset);
+            if preset == openexplorer_s3::Preset::Custom {
+                assert_eq!(brand, None);
+            } else {
+                let b = brand.expect("named S3 preset has a Brand");
+                assert_eq!(b.s3_preset(), Some(preset));
+            }
+            let sv = Server::s3("id", "https://s3.example.com", "Test").with_s3_preset(preset);
+            assert_eq!(sv.brand, brand);
+        }
+    }
+
     /// A list saved before servers had certificates, a connection limit or implicit FTPS
     /// still loads, with the usual values.
     #[test]
@@ -1196,7 +1327,7 @@ mod tests {
 
     #[test]
     fn supports_stream_matches_protocol() {
-        for p in [Protocol::Sftp, Protocol::Dav, Protocol::Davs, Protocol::Mega, Protocol::Dropbox, Protocol::B2, Protocol::OneDrive] {
+        for p in [Protocol::Sftp, Protocol::Dav, Protocol::Davs, Protocol::Mega, Protocol::Dropbox, Protocol::B2, Protocol::Box, Protocol::OneDrive, Protocol::S3] {
             assert!(server(p, 443).supports_stream(), "{p:?}");
         }
         for p in [Protocol::Ftp, Protocol::Ftps, Protocol::Telegram, Protocol::Seafile, Protocol::Crypt] {

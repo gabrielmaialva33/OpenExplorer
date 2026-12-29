@@ -490,14 +490,14 @@ fn copying_from_drive_to_a_server() {
     s.servers.store.remove(&server.id).unwrap();
 }
 
-struct MemConn {
-    files: std::collections::BTreeMap<String, Vec<u8>>,
+pub(crate) struct MemConn {
+    pub(crate) files: std::collections::BTreeMap<String, Vec<u8>>,
     dirs: std::collections::BTreeSet<String>,
     case_insensitive: bool,
 }
 
 impl MemConn {
-    fn new(case_insensitive: bool) -> Self {
+    pub(crate) fn new(case_insensitive: bool) -> Self {
         let mut dirs = std::collections::BTreeSet::new();
         dirs.insert("/".into());
         Self {

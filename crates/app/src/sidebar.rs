@@ -461,7 +461,9 @@ pub(crate) fn place_drag_handler(
                 let keys: Vec<String> = crate::tree::ordered_place_nodes(s).into_iter().map(|(k, _)| k).collect();
                 if s.settings.sidebar.move_place_slot(&keys, drag.from_index, drag.dest_index) {
                     let pin_ids: Vec<&str> = s.settings.sidebar.places_order.iter().filter_map(|k| k.strip_prefix("pin:")).collect();
-                    s.bookmarks.reorder_by_ids(&pin_ids);
+                    if s.bookmarks.reorder_by_ids(&pin_ids) {
+                        crate::jump_list::sync(s);
+                    }
                     s.settings.save();
                 }
             }
@@ -660,7 +662,7 @@ pub(crate) fn clouds_preview_icons(s: &State) -> Vec<&'static rune::Icon> {
         push_unique(&mut out, &icons::PROVIDER_GDRIVE);
     }
     for sv in s.servers.list.iter().filter(|sv| !crate::servers::is_encrypted(sv)) {
-        push_unique(&mut out, crate::servers::Provider::of_server(sv).icon());
+        push_unique(&mut out, crate::servers::Provider::server_icon(sv));
         if out.len() >= 3 {
             break;
         }

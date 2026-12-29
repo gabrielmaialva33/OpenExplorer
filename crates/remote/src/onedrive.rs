@@ -49,6 +49,10 @@ impl Conn for OneDrive {
         Ok(self.account.stat(path)?.map(item))
     }
 
+    fn stat_now(&mut self, path: &str) -> Result<Option<Item>> {
+        Ok(self.account.stat_now(path)?.map(item))
+    }
+
     fn mkdir(&mut self, path: &str) -> Result<()> {
         self.account.mkdir(path).map(|_| ())
     }

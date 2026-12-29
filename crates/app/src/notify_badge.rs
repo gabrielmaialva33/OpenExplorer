@@ -54,15 +54,21 @@ impl BadgeSnapshot {
 
     /// Computes the current badge snapshot from application state.
     pub fn of(s: &State) -> Self {
-        let active_transfers = s
-            .transfers
-            .iter()
-            .filter(|t| matches!(t.progress.stage(), ops::Stage::Waiting | ops::Stage::Running))
-            .count();
+        let mut active_transfers = 0usize;
+        let mut paused_transfers = 0usize;
+        for t in &s.transfers {
+            if matches!(t.progress.stage(), ops::Stage::Waiting | ops::Stage::Running) {
+                active_transfers += 1;
+                if t.progress.is_paused() {
+                    paused_transfers += 1;
+                }
+            }
+        }
         let sync_running = s.sync.phase == sync::SyncPhase::Running;
         let task_running = s.tasks.sched.running.is_some();
         let conflict_open = matches!(s.dialog, Some(actions::Dialog::Conflict(_)));
-        Self::from_parts(active_transfers, sync_running, task_running, conflict_open)
+        let all_paused = active_transfers > 0 && paused_transfers == active_transfers && !sync_running && !task_running;
+        Self::from_parts(active_transfers, sync_running, task_running, conflict_open || all_paused)
     }
 
     /// Returns the macOS Dock app-badge override for this snapshot (`None` clears the override).
@@ -641,6 +647,32 @@ mod tests {
         tracker.on_task_ended(false, "Nightly", &mk(tasks::RunResult::Done, ""));
         assert!(tracker.take_recorded().is_empty());
         assert!(tracker.sync_badge_with(BadgeSnapshot::from_parts(1, false, false, false), |_, _| {}));
+        drop(batch);
+    }
+
+    #[test]
+    fn badge_snapshot_pauses_when_all_active_transfers_are_paused() {
+        let mut s = crate::init();
+        let batch = transfers::queue(
+            &mut s.transfers,
+            None,
+            transfers::Op::Copy,
+            [(end("a"), end("b")), (end("c"), end("d"))],
+        );
+        s.transfers[0].progress.pause_offline();
+        s.transfers[1].progress.pause_manual();
+        let snap = BadgeSnapshot::of(&s);
+        assert_eq!(snap.badge_count, 2);
+        assert_eq!(snap.progress, rune::TaskbarProgress::Paused);
+
+        // One running row switches back to Busy.
+        s.transfers[0].progress.resume_offline();
+        assert_eq!(BadgeSnapshot::of(&s).progress, rune::TaskbarProgress::Busy);
+
+        // Both paused again, but an active sync keeps Busy.
+        s.transfers[0].progress.pause_offline();
+        s.sync.phase = sync::SyncPhase::Running;
+        assert_eq!(BadgeSnapshot::of(&s).progress, rune::TaskbarProgress::Busy);
         drop(batch);
     }
 

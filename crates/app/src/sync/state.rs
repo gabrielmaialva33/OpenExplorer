@@ -963,6 +963,7 @@ pub fn cancel_current(s: &mut State) {
         flag.store(true, Ordering::Relaxed);
         s.sync.progress_text = t!("sync.cancelling").into();
     }
+    crate::power::sync_keep_awake(s);
 }
 
 pub fn toggle_row(s: &mut State, row_id: usize) {
@@ -1000,7 +1001,7 @@ pub fn browse_starts(s: &State) -> Vec<(String, Option<crate::sysicons::IconKey>
     // Not the encrypted folders, which are found in the folders that hold them.
     for sv in s.servers.list.iter().filter(|sv| !crate::servers::is_encrypted(sv)) {
         let provider = servers::Provider::of_server(sv);
-        out.push((named(&sv.name, provider.label()), None, provider.icon(), servers::folder(sv, Vec::new())));
+        out.push((named(&sv.name, provider.label()), None, servers::Provider::server_icon(sv), servers::folder(sv, Vec::new())));
     }
     out
 }

@@ -13,6 +13,8 @@ mod sync_cmd;
 mod transfer;
 
 #[cfg(test)]
+mod s3_tests;
+#[cfg(test)]
 mod tests;
 
 use std::io::{IsTerminal, Write};

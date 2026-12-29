@@ -800,7 +800,7 @@ pub(super) fn new_tab_picker(s: &State, k: &Kit, p: usize, layer: &mut Vec<El>) 
                     .press(k.c.pressed)
                     .cursor(Cursor::Pointer)
                     .on_press(move |s: &mut State| crate::tabs::open_new_tab(s, p, loc.clone()))
-                    .child(icon(c.provider.icon(), 18.0))
+                    .child(icon(c.icon, 18.0))
                     .child(text(c.drive_name.clone()).font(k.ty.text_small).color(k.c.text_muted));
 
                 if let Some(user_name) = &c.user_name {

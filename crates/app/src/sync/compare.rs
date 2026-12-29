@@ -45,7 +45,7 @@ pub(super) fn ignores_case(loc: &SyncLocation, servers_list: &[Server]) -> bool 
         SyncLocation::Server { server_id, .. } => servers_list
             .iter()
             .find(|sv| sv.id == *server_id)
-            .is_some_and(|sv| matches!(sv.protocol, Protocol::OneDrive | Protocol::Dropbox | Protocol::Telegram)),
+            .is_some_and(|sv| matches!(sv.protocol, Protocol::OneDrive | Protocol::Dropbox | Protocol::Box | Protocol::Telegram)),
     }
 }
 

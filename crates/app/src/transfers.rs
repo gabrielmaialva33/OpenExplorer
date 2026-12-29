@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering;
 use openexplorer_i18n::{t, tn, tr};
 
 use crate::model::{Location, crumbs};
-use crate::ops::{CANCELLED, Progress, Stage};
+use crate::ops::{CANCELLED, PauseReason, Progress, Stage};
 
 /// What a row does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +57,15 @@ impl End {
     pub fn local(path: &Path) -> End {
         let disk = path.ancestors().last().map(Path::to_path_buf);
         End { text: path.display().to_string(), disk }
+    }
+
+    /// Whether this end is a remote cloud/server account or a network path (UNC share other than
+    /// WSL, or mapped network drive).
+    pub fn is_remote(&self) -> bool {
+        match &self.disk {
+            None => true,
+            Some(_) => crate::network::is_network_path(Path::new(&self.text)),
+        }
     }
 
     /// Item `name` in a Drive folder (`None` for the folder itself).
@@ -257,10 +266,12 @@ pub struct Shown {
     pub fill: rune::Live<[f32; 4]>,
     pub speed: rune::LiveText,
     pub left: rune::LiveText,
-    /// The look, bar width (its bits), and size state it was last set for: a row over or still
-    /// waiting with unchanged size is set again only when one of them changes.
-    seen: std::cell::Cell<Option<(Look, u32, bool, u64)>>,
+    /// The look, bar width (its bits), size state, and byte count it was last set for: a row over
+    /// or still waiting/paused with unchanged size and bytes is set again only when one changes.
+    seen: std::cell::Cell<Option<SeenKey>>,
 }
+
+type SeenKey = (Look, u32, bool, u64, u64);
 
 impl Default for Shown {
     fn default() -> Shown {
@@ -283,19 +294,27 @@ impl Default for Shown {
 pub struct Look {
     stage: Stage,
     cancelled: bool,
+    pause: PauseReason,
 }
 
 impl Transfer {
+    pub fn is_remote(&self) -> bool {
+        self.from.is_remote() || self.to.is_remote()
+    }
+
     pub fn look(&self) -> Look {
-        Look { stage: self.progress.stage(), cancelled: self.progress.cancelled() }
+        Look { stage: self.progress.stage(), cancelled: self.progress.cancelled(), pause: self.progress.pause_reason() }
     }
 
     /// The Estado column's words: the stage, a folder's count while running, Telegram's wait,
     /// or why it failed.
     pub fn state_text(&self) -> String {
         let p = &self.progress;
+        let pause = p.pause_reason();
         let stage = match p.stage() {
             Stage::Waiting | Stage::Running if p.cancelled() => t!("transfers.canceling"),
+            Stage::Waiting | Stage::Running if pause == PauseReason::Offline => t!("transfers.paused_offline"),
+            Stage::Waiting | Stage::Running if pause == PauseReason::Manual => t!("transfers.paused"),
             Stage::Waiting => t!("transfers.waiting"),
             Stage::Running => t!("transfers.in_progress"),
             Stage::Done => t!("common.done"),
@@ -304,7 +323,7 @@ impl Transfer {
             Stage::Skipped => t!("common.skipped"),
         };
         let items = p.items.load(Ordering::Relaxed);
-        if p.stage() == Stage::Running {
+        if p.stage() == Stage::Running && pause == PauseReason::None {
             // Telegram asked to wait: the row says for how long, rather than look stuck.
             if let Some(note) = crate::telegram::waiting_note(&self.from.text, &self.to.text) {
                 return note;
@@ -329,7 +348,8 @@ impl Transfer {
         let s = &self.shown;
         let sized = p.sized.load(Ordering::Relaxed);
         let total = p.total.load(Ordering::Relaxed);
-        s.seen.set(Some((self.look(), bar_w.to_bits(), sized, total)));
+        let bytes = p.bytes.load(Ordering::Relaxed);
+        s.seen.set(Some((self.look(), bar_w.to_bits(), sized, total, bytes)));
         s.state.set(self.state_text());
         if p.stage() == Stage::Skipped {
             s.size.set(String::new());
@@ -340,7 +360,6 @@ impl Transfer {
             s.left.set(String::new());
             return None;
         }
-        let bytes = p.bytes.load(Ordering::Relaxed);
         s.size.set(if sized { pair(bytes, total) } else { String::new() });
         let fraction = self.fraction();
         s.percent.set(fraction.map(|f| format!("{}%", (f * 100.0).floor())).unwrap_or_else(|| "…".into()));
@@ -374,6 +393,9 @@ impl Transfer {
     /// Bytes per second while running, once a moment has gone by.
     pub fn speed(&self) -> Option<f64> {
         let p = &self.progress;
+        if p.is_paused() {
+            return None;
+        }
         let secs = p.running_for().filter(|s| *s >= 0.5 && p.stage() == Stage::Running)?;
         let bytes = p.bytes.load(Ordering::Relaxed);
         (bytes > 0).then(|| bytes as f64 / secs)
@@ -433,8 +455,8 @@ pub fn refresh(list: &[Transfer], totals: &Totals, bar_w: f32) {
         let bytes = p.bytes.load(Ordering::Relaxed);
         let row_total = p.total.load(Ordering::Relaxed);
         let sized = p.sized.load(Ordering::Relaxed);
-        let key = (t.look(), bar_bits, sized, row_total);
-        let unchanged_idle = (over || (stage == Stage::Waiting && bytes == 0)) && t.shown.seen.get() == Some(key);
+        let key = (t.look(), bar_bits, sized, row_total, bytes);
+        let unchanged_idle = (over || p.is_paused() || (stage == Stage::Waiting && bytes == 0)) && t.shown.seen.get() == Some(key);
         let row_speed = if unchanged_idle { None } else { t.refresh(bar_w) };
         if !over {
             done += bytes;
@@ -463,6 +485,12 @@ impl Drop for Batch {
     }
 }
 
+/// Returned by [`Batch::try_next_unpaused`].
+pub enum NextRow<'a> {
+    Ready(usize, &'a Progress),
+    Paused(usize, &'a Progress),
+}
+
 impl Batch {
     pub fn rows(&self) -> &[Arc<Progress>] {
         &self.rows
@@ -472,7 +500,28 @@ impl Batch {
     /// and sums it up: "Copiado: 3 itens.", or what went wrong.
     pub fn run(&self, mut each: impl FnMut(usize, &Progress) -> Result<(), String>) -> Result<String, String> {
         for (i, p) in self.rows.iter().enumerate() {
-            if p.cancelled() || !p.begin() {
+            if !p.wait_if_paused() || !p.begin() {
+                p.end(Err(CANCELLED.into()));
+                continue;
+            }
+            let result = each(i, p);
+            if p.stage() != Stage::Skipped {
+                p.end(result);
+            }
+        }
+        self.summary()
+    }
+
+    /// Like [`Batch::run`], yielding `ticket`'s FIFO slot priority while waiting on a paused row.
+    pub fn run_yielded(&self, ticket: &crate::work::SlotTicket, mut each: impl FnMut(usize, &Progress) -> Result<(), String>) -> Result<String, String> {
+        for (i, p) in self.rows.iter().enumerate() {
+            let keep = if p.is_paused() {
+                let _yield = ticket.pause_yield();
+                p.wait_if_paused()
+            } else {
+                true
+            };
+            if !keep || !p.begin() {
                 p.end(Err(CANCELLED.into()));
                 continue;
             }
@@ -489,7 +538,7 @@ impl Batch {
     pub fn run_rows(&self, rows: &[usize], mut each: impl FnMut(usize, &Progress) -> Result<(), String>) {
         for &i in rows {
             let p = &self.rows[i];
-            if p.cancelled() || !p.begin() {
+            if !p.wait_if_paused() || !p.begin() {
                 p.end(Err(CANCELLED.into()));
                 continue;
             }
@@ -511,11 +560,28 @@ impl Batch {
         loop {
             let i = at.fetch_add(1, Ordering::AcqRel);
             let p = self.rows.get(i)?;
-            if p.cancelled() || !p.begin() {
+            if !p.wait_if_paused() || !p.begin() {
                 p.end(Err(CANCELLED.into()));
                 continue;
             }
             return Some((i, p));
+        }
+    }
+
+    /// Like [`Batch::next`], without blocking on a paused row so callers holding a pooled
+    /// connection or slot can release it before waiting.
+    pub fn try_next_unpaused(&self, at: &std::sync::atomic::AtomicUsize) -> Option<NextRow<'_>> {
+        loop {
+            let i = at.fetch_add(1, Ordering::AcqRel);
+            let p = self.rows.get(i)?;
+            if p.is_paused() {
+                return Some(NextRow::Paused(i, p));
+            }
+            if p.cancelled() || !p.begin() {
+                p.end(Err(CANCELLED.into()));
+                continue;
+            }
+            return Some(NextRow::Ready(i, p));
         }
     }
 
@@ -806,5 +872,91 @@ mod tests {
         assert!((2..=20).contains(&total_wakes), "expected throttled wakes (2..=20), got {total_wakes}");
         refresh(&list, &totals, 100.0);
         assert!(list.iter().all(|t| t.progress.stage() == Stage::Done));
+    }
+
+    #[test]
+    fn paused_rows_update_look_state_speed_and_wait_in_batch() {
+        let local = End::local(&crate::test_path("a.txt"));
+        let cloud = End::drive(&Location::drive("ana@example.com", crate::model::Space::MyDrive), Some("b.txt"));
+        assert!(!local.is_remote());
+        assert!(cloud.is_remote());
+
+        let mut list = Vec::new();
+        let batch = queue(&mut list, None, Op::Download, [(cloud.clone(), local.clone()), (cloud, local)]);
+        let mut seen = Vec::new();
+        assert!(sync_looks(&list, &mut seen));
+
+        let p0 = list[0].progress.clone();
+        p0.pause_offline();
+        assert_eq!(list[0].state_text(), t!("transfers.paused_offline"));
+        assert!(sync_looks(&list, &mut seen));
+        assert_eq!(list[0].speed(), None);
+
+        // Pausing before begin() must exclude pre-resume paused duration from running_for().
+        assert!(p0.begin());
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert!(p0.running_for().unwrap_or(1.0) < 0.05, "paused time must not count toward running_for");
+        // Rewinding bytes while paused must refresh the row's bar and percentage.
+        let totals = Totals::default();
+        p0.size(100);
+        p0.add_bytes(50);
+        refresh(&list, &totals, 100.0);
+        assert_eq!(&*list[0].shown.percent.get(), "50%");
+        p0.sub_bytes(50);
+        refresh(&list, &totals, 100.0);
+        assert_eq!(&*list[0].shown.percent.get(), "0%");
+        assert!(p0.resume_manual());
+        assert_eq!(list[0].state_text(), t!("transfers.in_progress"));
+        assert!(sync_looks(&list, &mut seen));
+
+        // try_next_unpaused returns Paused without blocking when a row is paused.
+        let p1 = list[1].progress.clone();
+        p1.pause_manual();
+        assert_eq!(list[1].state_text(), t!("transfers.paused"));
+        let at = std::sync::atomic::AtomicUsize::new(1);
+        assert!(matches!(batch.try_next_unpaused(&at), Some(NextRow::Paused(1, _))));
+        p1.resume_manual();
+        let at2 = std::sync::atomic::AtomicUsize::new(1);
+        assert!(matches!(batch.try_next_unpaused(&at2), Some(NextRow::Ready(1, _))));
+
+        // Batch::run waits while paused and completes on resume.
+        let mut list2 = Vec::new();
+        let b2 = queue(&mut list2, None, Op::Copy, [(End::local(&crate::test_path("x")), End::local(&crate::test_path("y")))]);
+        let r0 = list2[0].progress.clone();
+        r0.pause_manual();
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_c = ran.clone();
+        std::thread::scope(|scope| {
+            let h = scope.spawn(move || {
+                b2.run(|_, _| {
+                    ran_c.store(true, Ordering::SeqCst);
+                    Ok(())
+                })
+            });
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            assert!(!ran.load(Ordering::SeqCst), "Batch::run must wait while paused");
+            r0.resume_manual();
+            assert!(h.join().unwrap().is_ok());
+            assert!(ran.load(Ordering::SeqCst));
+        });
+    }
+
+    #[test]
+    fn run_offline_resilient_retries_when_resumed_during_unwind() {
+        let p = Progress::new(None);
+        let mut attempts = 0usize;
+        let out = p.run_offline_resilient(|| {
+            attempts += 1;
+            if attempts == 1 {
+                // Simulate pause triggered during transfer, then resumed before Err returns.
+                assert!(p.pause_offline());
+                assert!(p.resume_offline());
+                Err("aborted while unwinding".into())
+            } else {
+                Ok("done")
+            }
+        });
+        assert_eq!(out, Ok("done"));
+        assert_eq!(attempts, 2, "must retry when pause_epoch advanced even if already resumed");
     }
 }

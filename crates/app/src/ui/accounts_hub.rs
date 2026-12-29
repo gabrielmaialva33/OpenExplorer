@@ -13,6 +13,7 @@ pub(crate) enum HubQuota {
 pub(crate) struct HubCard {
     pub key: String,
     pub provider: crate::servers::Provider,
+    pub icon: &'static Icon,
     pub drive_name: String,
     pub user_name: Option<String>,
     pub email_or_addr: String,
@@ -89,6 +90,21 @@ pub(crate) fn server_quota(s: &State, sv: &openexplorer_remote::Server) -> HubQu
             },
             Some(None) | None => HubQuota::Loading,
         },
+        Provider::Box => match s.servers.box_quotas.get(&sv.id) {
+            Some(Some(q)) => match q.total.filter(|&t| t > 0) {
+                Some(total) => HubQuota::Known {
+                    total,
+                    free: total.saturating_sub(q.used),
+                    used_frac: (q.used as f64 / total as f64).clamp(0.0, 1.0) as f32,
+                    help: tr!("common.used_size_of_whole_size", size = format_size(q.used), whole_size = whole_size(total)),
+                },
+                None => HubQuota::UnlimitedUsed {
+                    used: q.used,
+                    help: tr!("ui.used_size", size = format_size(q.used)),
+                },
+            },
+            Some(None) | None => HubQuota::Loading,
+        },
         Provider::Mega => match s.servers.mega_quotas.get(&sv.id) {
             Some(Some(q)) if q.total > 0 => {
                 let free = q.total.saturating_sub(q.used);
@@ -106,6 +122,7 @@ pub(crate) fn server_quota(s: &State, sv: &openexplorer_remote::Server) -> HubQu
             Some(None) | None => HubQuota::Loading,
         },
         Provider::B2 => HubQuota::Info(t!("ui.pay_as_you_go_storage").into()),
+        Provider::S3 => HubQuota::Info(t!("ui.pay_as_you_go_storage").into()),
         Provider::Telegram => HubQuota::Info(t!("ui.unlimited_storage_private_channel").into()),
         Provider::Seafile => match s.servers.seafile_quotas.get(&sv.id) {
             Some(Some(q)) => match q.limit() {
@@ -143,6 +160,7 @@ pub(crate) fn hub_cards(s: &State) -> Vec<HubCard> {
         out.push(HubCard {
             key: format!("gdrive:{}", a.email),
             provider: Provider::GoogleDrive,
+            icon: &icons::PROVIDER_GDRIVE,
             drive_name: "GoogleDrive".into(),
             user_name,
             email_or_addr: a.email.clone(),
@@ -180,6 +198,14 @@ pub(crate) fn hub_cards(s: &State) -> Vec<HubCard> {
                     .map(str::to_string);
                 ("Dropbox".into(), user_name, sv.user.clone(), crate::dropbox::top(sv), None)
             }
+            Provider::Box => {
+                let meta = s.servers.box_accounts.iter().find(|a| a.email.eq_ignore_ascii_case(&sv.user));
+                let user_name = meta
+                    .map(|m| m.name.trim())
+                    .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case(&sv.user))
+                    .map(str::to_string);
+                ("Box".into(), user_name, sv.user.clone(), crate::box_cloud::files(sv), None)
+            }
             Provider::Mega => ("Mega".into(), None, sv.user.clone(), crate::mega::cloud(sv), None),
             Provider::B2 => {
                 let user_name = (!sv.name.trim().is_empty() && !sv.name.eq_ignore_ascii_case("Backblaze B2") && sv.name != sv.user).then(|| sv.name.clone());
@@ -188,6 +214,13 @@ pub(crate) fn hub_cards(s: &State) -> Vec<HubCard> {
             Provider::Telegram => {
                 let user_name = (!sv.name.trim().is_empty() && sv.name != sv.user).then(|| sv.name.clone());
                 ("Telegram".into(), user_name, format!("ID {}", sv.user), crate::servers::folder(sv, Vec::new()), None)
+            }
+            Provider::S3 => {
+                let meta = s.servers.s3_accounts.iter().find(|a| a.id == sv.user);
+                let label = meta.map_or("S3", |a| a.preset.label()).to_string();
+                let addr = meta.map_or_else(|| sv.host.clone(), |a| a.endpoint.clone());
+                let user_name = (!sv.name.trim().is_empty() && sv.name != label && sv.name != addr).then(|| sv.name.clone());
+                (label, user_name, addr, crate::s3::top(sv), None)
             }
             Provider::Seafile => ("Seafile".into(), None, sv.name.clone(), crate::seafile::top(sv), None),
             Provider::Nextcloud | Provider::OwnCloud | Provider::Sftp | Provider::Ftp | Provider::WebDav | Provider::GoogleDrive | Provider::Service(_) => {
@@ -213,6 +246,7 @@ pub(crate) fn hub_cards(s: &State) -> Vec<HubCard> {
         out.push(HubCard {
             key: format!("srv:{}", sv.id),
             provider,
+            icon: Provider::server_icon(sv),
             drive_name,
             user_name,
             email_or_addr,
@@ -338,7 +372,7 @@ pub(super) fn accounts_hub(s: &State, k: &Kit) -> El {
         )
         .child(if s.accounts_search.text.is_empty() { el() } else { search_trailing });
 
-    let waiting_oauth = s.login.is_some() || s.servers.onedrive.login.is_some() || s.servers.dropbox_login.is_some();
+    let waiting_oauth = s.login.is_some() || s.servers.onedrive.login.is_some() || s.servers.dropbox_login.is_some() || s.servers.box_login.is_some();
     let title = match active_filter {
         None => t!("common.accounts"),
         Some(Provider::GoogleDrive) => "GoogleDrive",
@@ -631,7 +665,7 @@ pub(super) fn accounts_hub(s: &State, k: &Kit) -> El {
                 .py(13.0)
                 .gap(14.0)
                 .center_y()
-                .child(row().size(36.0, 36.0).center().child(icon(c.provider.icon(), 30.0)))
+                .child(row().size(36.0, 36.0).center().child(icon(c.icon, 30.0)))
                 .child(col().grow(1.0).w(0.0).min_w(0.0).gap(5.0).child(head).child(quota_row))
                 .child(actions_bar);
 

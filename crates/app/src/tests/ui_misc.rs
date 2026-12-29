@@ -1251,8 +1251,10 @@ fn options_cache_renders_bar_chart_and_callouts() {
             mega: 48_211_968,
             dropbox: 0,
             b2: 0,
+            box_cloud: 0,
             onedrive: 0,
             telegram: 0,
+            s3: 0,
             seafile: 0,
         });
         p.confirming = true;
