@@ -319,7 +319,7 @@ fn retries_429_503_and_ignores_untrusted_region_redirect_host() {
 
     // 301 region redirect on Custom preset never rewrites the host away from the configured endpoint.
     let api = Api::new(Preset::Custom, &fake.endpoint, "us-east-1", &fake.access_key, &fake.secret_key, true);
-    assert!(api.apply_redirect("bucket-a", "us-east-1", "ap-southeast-1"));
+    assert!(api.apply_redirect("bucket-a", "us-east-1", &fake.endpoint, "ap-southeast-1"));
     let target = api.build_target(Some("bucket-a"), Some("r.txt"), &[]).unwrap();
     assert!(target.url.starts_with(&fake.endpoint), "{}", target.url);
 }

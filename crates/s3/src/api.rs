@@ -211,6 +211,7 @@ pub struct RequestTarget {
     pub host: String,
     pub canonical_path: String,
     pub region: String,
+    pub(crate) base_endpoint: String,
 }
 
 /// Shared blocking S3 API client. One `ureq::Agent` pools keep-alive connections across transfers.
@@ -288,13 +289,33 @@ impl Api {
         self.paused_until.fetch_max(target, Ordering::Relaxed);
     }
 
-    pub(crate) fn effective_region(&self, bucket: Option<&str>) -> String {
-        if let Some(b) = bucket
-            && let Some(r) = self.bucket_regions.lock().unwrap_or_else(|e| e.into_inner()).get(b)
-        {
-            return r.clone();
+    pub(crate) fn target_region_and_endpoint(&self, bucket: Option<&str>) -> (String, String) {
+        let Some(b) = bucket else {
+            return (self.region.clone(), self.endpoint.clone());
+        };
+        let learned = self.bucket_regions.lock().unwrap_or_else(|e| e.into_inner()).get(b).cloned();
+        match learned {
+            Some(r) => {
+                let ep = self.regional_endpoint_if_trusted(&r);
+                (r, ep)
+            }
+            None => (self.region.clone(), self.endpoint.clone()),
         }
-        self.region.clone()
+    }
+
+    fn regional_endpoint_if_trusted(&self, region: &str) -> String {
+        let Ok(parsed) = Url::parse(&self.endpoint) else {
+            return self.endpoint.clone();
+        };
+        let Some(host) = parsed.host_str() else {
+            return self.endpoint.clone();
+        };
+        if self.preset.host_matches_domain(host)
+            && let Some(regional) = self.preset.regional_endpoint(region)
+        {
+            return regional;
+        }
+        self.endpoint.clone()
     }
 
     /// Chooses whether a request to `bucket` uses path-style URLs.
@@ -328,8 +349,7 @@ impl Api {
         {
             return Err(t!("common.that_name_cant_be_used").into());
         }
-        let region = self.effective_region(bucket);
-        let base_str = self.resolve_bucket_endpoint(bucket, &region);
+        let (region, base_str) = self.target_region_and_endpoint(bucket);
         let parsed = Url::parse(&base_str).map_err(|_| t!("s3.invalid_endpoint").to_string())?;
         let scheme = parsed.scheme();
         let raw_host = parsed.host_str().ok_or_else(|| t!("s3.invalid_endpoint").to_string())?;
@@ -372,51 +392,25 @@ impl Api {
             url.push('?');
             url.push_str(&sigv4::canonical_query(query));
         }
-        Ok(RequestTarget { url, host, canonical_path, region })
-    }
-
-    /// Rewrites the endpoint ONLY when the bucket received an explicit redirect (or differs from
-    /// `self.region`), the region matches a fixed preset template, and our configured endpoint
-    /// belongs to that preset's trusted base domain.
-    fn resolve_bucket_endpoint(&self, bucket: Option<&str>, region: &str) -> String {
-        let Some(b) = bucket else {
-            return self.endpoint.clone();
-        };
-        let redirected = self.bucket_regions.lock().unwrap_or_else(|e| e.into_inner()).contains_key(b);
-        if !redirected && region == self.region {
-            return self.endpoint.clone();
-        }
-        let Ok(parsed) = Url::parse(&self.endpoint) else {
-            return self.endpoint.clone();
-        };
-        let Some(host) = parsed.host_str() else {
-            return self.endpoint.clone();
-        };
-        if self.preset.host_matches_domain(host)
-            && let Some(regional) = self.preset.regional_endpoint(region)
-        {
-            return regional;
-        }
-        self.endpoint.clone()
+        Ok(RequestTarget { url, host, canonical_path, region, base_endpoint: base_str })
     }
 
     /// Records a valid bucket region redirect and returns `true` when either the caller's
-    /// `sent_region` or the resolved regional endpoint changes (so concurrent siblings and
-    /// global-endpoint redirects each retry once).
-    pub fn apply_redirect(&self, bucket: &str, sent_region: &str, new_region: &str) -> bool {
+    /// `sent_region` or `sent_endpoint` differs from the post-redirect target (so concurrent
+    /// siblings hitting a global or old-region endpoint each retry once).
+    pub fn apply_redirect(&self, bucket: &str, sent_region: &str, sent_endpoint: &str, new_region: &str) -> bool {
         let r = new_region.trim();
         if !crate::preset::is_valid_region(r) {
             return false;
         }
-        let before = self.resolve_bucket_endpoint(Some(bucket), sent_region);
         {
             let mut map = self.bucket_regions.lock().unwrap_or_else(|e| e.into_inner());
             if map.get(bucket).map(String::as_str) != Some(r) {
                 map.insert(bucket.to_string(), r.to_string());
             }
         }
-        let after = self.resolve_bucket_endpoint(Some(bucket), r);
-        sent_region != r || before != after
+        let after = self.regional_endpoint_if_trusted(r);
+        sent_region != r || sent_endpoint != after
     }
 
     /// Signs headers for a request target and payload hash.
@@ -513,7 +507,7 @@ impl Api {
             if stop() {
                 return Err(Fail::Cancelled);
             }
-            let sent_region = self.effective_region(bucket);
+            let (sent_region, sent_ep) = self.target_region_and_endpoint(bucket);
             let fail = match self.send_once(method, bucket, key, query, extra_headers, body, None) {
                 Ok(mut resp) => {
                     let status = resp.status().as_u16();
@@ -530,7 +524,7 @@ impl Api {
             if !redirected
                 && let Some(b) = bucket
                 && let Some(region) = fail.redirect_region()
-                && self.apply_redirect(b, &sent_region, region)
+                && self.apply_redirect(b, &sent_region, &sent_ep, region)
             {
                 redirected = true;
                 log(&format!("S3 bucket {b}: redirect para região {region}"));
@@ -605,13 +599,13 @@ mod tests {
         assert_eq!(t_dot.url, "https://s3.us-east-1.amazonaws.com/my.dotted.bucket/x.txt");
 
         // Trusted AWS region rewrite succeeds.
-        assert!(api.apply_redirect("eu-bkt", "us-east-1", "eu-west-1"));
+        assert!(api.apply_redirect("eu-bkt", "us-east-1", "https://s3.us-east-1.amazonaws.com", "eu-west-1"));
         let t_eu = api.build_target(Some("eu-bkt"), Some("x.txt"), &[]).unwrap();
         assert_eq!(t_eu.host, "eu-bkt.s3.eu-west-1.amazonaws.com");
 
         // Custom/untrusted endpoint never rewrites host on region hint.
         let custom = Api::new(Preset::Custom, "https://s3.internal:9443/prefix", "us-east-1", "ak", "sk", false);
-        assert!(custom.apply_redirect("bkt", "us-east-1", "eu-west-1"));
+        assert!(custom.apply_redirect("bkt", "us-east-1", "https://s3.internal:9443/prefix", "eu-west-1"));
         let t_c = custom.build_target(Some("bkt"), Some("x.txt"), &[]).unwrap();
         assert_eq!(t_c.host, "s3.internal:9443");
         assert_eq!(t_c.canonical_path, "/prefix/bkt/x.txt");
@@ -629,14 +623,16 @@ mod tests {
         assert!(api.build_target(Some("bucket-a"), Some("a/../b"), &[]).is_err());
 
         // Concurrent siblings sent to the old region both get redirected once.
-        assert!(api.apply_redirect("shared-bkt", "us-east-1", "ap-northeast-1"));
-        assert!(api.apply_redirect("shared-bkt", "us-east-1", "ap-northeast-1"));
-        assert!(!api.apply_redirect("shared-bkt", "ap-northeast-1", "ap-northeast-1"));
-        assert!(!api.apply_redirect("shared-bkt", "us-east-1", "bad/region"));
+        assert!(api.apply_redirect("shared-bkt", "us-east-1", "https://s3.us-east-1.amazonaws.com", "ap-northeast-1"));
+        assert!(api.apply_redirect("shared-bkt", "us-east-1", "https://s3.us-east-1.amazonaws.com", "ap-northeast-1"));
+        assert!(!api.apply_redirect("shared-bkt", "ap-northeast-1", "https://s3.ap-northeast-1.amazonaws.com", "ap-northeast-1"));
+        assert!(!api.apply_redirect("shared-bkt", "us-east-1", "https://s3.us-east-1.amazonaws.com", "bad/region"));
 
-        // Global/mismatched endpoint still rewrites when redirect matches self.region.
+        // Concurrent siblings on global/mismatched endpoint both retry when redirect matches self.region.
         let global = Api::new(Preset::Aws, "https://s3.amazonaws.com", "eu-west-1", "ak", "sk", false);
-        assert!(global.apply_redirect("eu-only", "eu-west-1", "eu-west-1"));
+        assert!(global.apply_redirect("eu-only", "eu-west-1", "https://s3.amazonaws.com", "eu-west-1"));
+        assert!(global.apply_redirect("eu-only", "eu-west-1", "https://s3.amazonaws.com", "eu-west-1"));
+        assert!(!global.apply_redirect("eu-only", "eu-west-1", "https://s3.eu-west-1.amazonaws.com", "eu-west-1"));
         assert_eq!(global.build_target(Some("eu-only"), Some("a.bin"), &[]).unwrap().host, "eu-only.s3.eu-west-1.amazonaws.com");
     }
 }

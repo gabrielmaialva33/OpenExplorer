@@ -72,7 +72,7 @@ impl Account {
                     extra.push(("If-Match", &etag_hdr));
                 }
             }
-            let sent_region = self.api.effective_region(Some(&s.bucket));
+            let (sent_region, sent_ep) = self.api.target_region_and_endpoint(Some(&s.bucket));
             let fail = match self.api.send_once("GET", Some(&s.bucket), Some(&s.key), &[], &extra, None, None) {
                 Err(f) => f,
                 Ok(mut resp) => {
@@ -129,7 +129,7 @@ impl Account {
             }
             if !redirected
                 && let Some(new_region) = fail.redirect_region()
-                && self.api.apply_redirect(&s.bucket, &sent_region, new_region)
+                && self.api.apply_redirect(&s.bucket, &sent_region, &sent_ep, new_region)
             {
                 redirected = true;
                 continue;
@@ -311,7 +311,7 @@ impl Account {
             if let Some(et) = &pinned_etag {
                 extra.push(("If-Match", et.as_str()));
             }
-            let sent_region = self.api.effective_region(Some(&s.bucket));
+            let (sent_region, sent_ep) = self.api.target_region_and_endpoint(Some(&s.bucket));
             let fail = match self.api.send_once("GET", Some(&s.bucket), Some(&s.key), &[], &extra, None, None) {
                 Err(f) => f,
                 Ok(mut resp) => {
@@ -372,7 +372,7 @@ impl Account {
             }
             if !redirected
                 && let Some(new_region) = fail.redirect_region()
-                && self.api.apply_redirect(&s.bucket, &sent_region, new_region)
+                && self.api.apply_redirect(&s.bucket, &sent_region, &sent_ep, new_region)
             {
                 redirected = true;
                 continue;
@@ -413,7 +413,7 @@ fn open_s3_range(
     }
     let mut redirected = false;
     loop {
-        let sent_region = api.effective_region(Some(bucket));
+        let (sent_region, sent_ep) = api.target_region_and_endpoint(Some(bucket));
         let mut resp = match api.send_once("GET", Some(bucket), Some(key), &[], &extra, None, Some(stall)) {
             Ok(r) => r,
             Err(f) => return RangeOpen::Retry { reason: f.text(), wait: None },
@@ -457,7 +457,7 @@ fn open_s3_range(
         let fail = failure_from_response(&mut resp);
         if !redirected
             && let Some(new_region) = fail.redirect_region()
-            && api.apply_redirect(bucket, &sent_region, new_region)
+            && api.apply_redirect(bucket, &sent_region, &sent_ep, new_region)
         {
             redirected = true;
             continue;

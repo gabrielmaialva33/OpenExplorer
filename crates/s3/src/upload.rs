@@ -169,7 +169,7 @@ impl Account {
             };
             if !redirected
                 && let Some(new_region) = fail.redirect_region()
-                && self.api.apply_redirect(&s.bucket, &target.region, new_region)
+                && self.api.apply_redirect(&s.bucket, &target.region, &target.base_endpoint, new_region)
             {
                 redirected = true;
                 continue;
@@ -282,7 +282,7 @@ impl Account {
             sent.fetch_sub(counted, Ordering::Relaxed);
             if !redirected
                 && let Some(new_region) = fail.redirect_region()
-                && self.api.apply_redirect(&s.bucket, &target.region, new_region)
+                && self.api.apply_redirect(&s.bucket, &target.region, &target.base_endpoint, new_region)
             {
                 redirected = true;
                 continue;
