@@ -85,7 +85,7 @@ fn a_count_that_goes_back_neither_wraps_nor_counts_twice() {
     send(&mut Resends(vec![10, 20, 5, 30]), &server, &local, "/x.bin", false, "", &Resolver::fixed(conflict::Choice::Replace), &mut false, &mut false, &p).unwrap();
     assert_eq!(p.bytes.load(Ordering::Relaxed), 30);
     let p = Progress::new(None);
-    fetch(&mut Resends(vec![10, 20, 5, 30]), &server, "/x.bin", false, None, &dir.join("y.bin"), true, "", None, &mut false, false, &p, 0).unwrap();
+    fetch(&mut Resends(vec![10, 20, 5, 30]), &server, "/x.bin", false, None, &dir.join("y.bin"), true, &mut false, "", None, &mut false, false, &p, 0).unwrap();
     assert_eq!(p.bytes.load(Ordering::Relaxed), 30);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -239,7 +239,7 @@ fn fetch_passes_segmented_and_read_write_file() {
     for (name, segmented) in [("on.bin", true), ("off.bin", false)] {
         let p = Progress::new(None);
         let dst = dir.join(name);
-        fetch(&mut conn, &server, &format!("/{name}"), false, None, &dst, true, "", None, &mut false, segmented, &p, 0).unwrap();
+        fetch(&mut conn, &server, &format!("/{name}"), false, None, &dst, true, &mut false, "", None, &mut false, segmented, &p, 0).unwrap();
         assert_eq!(std::fs::read(&dst).unwrap(), b"verified-bytes");
         assert_eq!(p.bytes.load(Ordering::Relaxed), b"verified-bytes".len() as u64);
     }

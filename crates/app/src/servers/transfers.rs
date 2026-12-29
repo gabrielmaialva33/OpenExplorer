@@ -632,11 +632,11 @@ pub fn download(s: &mut State, from: &Location, items: Vec<Entry>, dst: PathBuf,
         };
         on_dispatched();
         let mut kept = false;
+        let mut dir_created = false;
         let place = if e.is_dir { child_place(&src_root, &e.name) } else { src_root.clone() };
-        if let Err(err) = fetch(c, &src_server, &paths[i], e.is_dir, e.modified, &local, created, &place, resolver.as_ref(), &mut kept, segmented, p, 0) {
-            // What arrived of a newly created folder cancelled midway is no use (single files
-            // write to `.openexplorer-part` and rename atomically, so never unlink `local` here).
-            if p.cancelled() && created && e.is_dir {
+        if let Err(err) = fetch(c, &src_server, &paths[i], e.is_dir, e.modified, &local, created, &mut dir_created, &place, resolver.as_ref(), &mut kept, segmented, p, 0) {
+            // Single-file downloads write to `.openexplorer-part`, so only clean up a folder this transfer actually created.
+            if p.cancelled() && created && e.is_dir && dir_created {
                 let _ = std::fs::remove_dir_all(&local);
             }
             return Err(err);
@@ -668,6 +668,7 @@ pub(super) fn fetch(
     modified: Option<SystemTime>,
     local: &Path,
     created: bool,
+    dir_created: &mut bool,
     src_place: &str,
     resolver: Option<&Resolver>,
     kept: &mut bool,
@@ -686,7 +687,17 @@ pub(super) fn fetch(
             return Err(tr!("common.path_too_many_folders_inside", path));
         }
         if created || !local.exists() {
-            std::fs::create_dir_all(local).map_err(|e| tr!("servers.couldnt_create_local_error", local = local.display(), error = e))?;
+            if let Some(parent) = local.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).map_err(|e| tr!("servers.couldnt_create_local_error", local = local.display(), error = e))?;
+            }
+            match std::fs::create_dir(local) {
+                Ok(()) if depth == 0 => *dir_created = true,
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && local.is_dir() => {}
+                Err(e) => return Err(tr!("servers.couldnt_create_local_error", local = local.display(), error = e)),
+            }
         }
         let mut child_taken = HashSet::<PathBuf>::new();
         for it in c.list(path)? {
@@ -752,7 +763,8 @@ pub(super) fn fetch(
                 }
             };
             let next_place = if it.is_dir { child_place(src_place, &it.name) } else { src_place.to_string() };
-            fetch(c, server, &child(path, &it.name), it.is_dir, it.modified, &to, child_created, &next_place, resolver, kept, segmented, p, depth + 1)?;
+            let mut child_dir_created = false;
+            fetch(c, server, &child(path, &it.name), it.is_dir, it.modified, &to, child_created, &mut child_dir_created, &next_place, resolver, kept, segmented, p, depth + 1)?;
         }
         return Ok(());
     }
