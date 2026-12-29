@@ -16,6 +16,7 @@ mod archive;
 mod autoscroll;
 mod b2;
 mod batch_rename;
+mod box_cloud;
 mod cache;
 mod caches;
 mod cli;
@@ -254,6 +255,8 @@ enum Msg {
     Dropbox(dropbox::Answer),
     /// Something background work on a B2 key brought back.
     B2(b2::Answer),
+    /// Something background work on a Box account brought back.
+    Box(box_cloud::Answer),
     /// Something background work on a OneDrive account brought back.
     OneDrive(onedrive::Answer),
     /// Something background work on a Telegram account brought back.

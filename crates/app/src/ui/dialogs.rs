@@ -283,6 +283,7 @@ pub(crate) fn dialog(s: &State, k: &Kit, window: Option<[f32; 2]>, backdrop: boo
         Dialog::MegaLink(m) => crate::mega::link_dialog(k, m, layer),
         Dialog::DropboxLink(m) => crate::dropbox::link_dialog(k, m, layer),
         Dialog::DropboxDeleted(v) => crate::dropbox::deleted_dialog(k, v, layer),
+        Dialog::BoxLink(m) => crate::box_cloud::link_dialog(k, m, layer),
         Dialog::OneDriveLink(m) => crate::onedrive::link_dialog(k, m, layer),
         Dialog::B2Unfinished(d) => crate::b2::unfinished_dialog(k, d, layer),
         Dialog::SeafileUnlock(d) => crate::seafile::unlock_dialog(k, d, layer),

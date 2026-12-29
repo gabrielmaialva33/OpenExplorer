@@ -198,6 +198,15 @@ redirecionamento `http://localhost:53719`. Depois salve `{"app_key": "…"}` em
 
 </details>
 
+### Box
+
+Crie um Custom App (OAuth 2.0 padrão) no [Box Developer Console](https://app.box.com/developers/console)
+com a URI de redirecionamento `http://localhost:53721`. Informe o Client ID e o Client Secret em
+Adicionar conta → Box e conclua o login no navegador, ou salve
+`{"client_id": "…", "client_secret": "…"}` em `%APPDATA%\OpenExplorer\box-client.json`
+(ou defina `OPENEXPLORER_BOX_CLIENT_ID` e `OPENEXPLORER_BOX_CLIENT_SECRET`).
+Excluir move os itens para a Lixeira do Box, de onde podem ser restaurados ou excluídos permanentemente.
+
 ### Backblaze B2
 
 Crie uma chave em Application Keys, no site da Backblaze. Ela pode valer para todos os buckets,

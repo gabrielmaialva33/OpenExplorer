@@ -839,6 +839,7 @@ pub fn in_any_trash(loc: &Location) -> bool {
         Location::Server { server, .. } => {
             (server.is_mega() && crate::mega::in_bin(loc))
                 || (server.is_onedrive() && crate::onedrive::in_bin(loc))
+                || (server.is_box() && crate::box_cloud::in_bin(loc))
         }
         _ => false,
     }

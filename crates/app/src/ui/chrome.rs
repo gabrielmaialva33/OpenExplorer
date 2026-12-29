@@ -443,7 +443,7 @@ pub(super) fn explorer_titlebar(s: &State, k: &Kit, insets: rune::ChromeInsets, 
 fn more_button(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let anchor = "title-more";
     let open = s.more_menu_open;
-    let waiting_oauth = s.login.is_some() || s.servers.onedrive.login.is_some() || s.servers.dropbox_login.is_some();
+    let waiting_oauth = s.login.is_some() || s.servers.onedrive.login.is_some() || s.servers.dropbox_login.is_some() || s.servers.box_login.is_some();
     let tasks_running = s.tasks.sched.running.is_some() || s.tasks.sched.background_task().is_some();
     let label = t!("ui.more");
     let mut button = k
@@ -506,7 +506,7 @@ fn more_button(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
 
 pub(super) fn toolbar(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let sep = || el().w(1.0).h(20.0).mx(6.0).fill(k.c.border_weak);
-    let waiting_oauth = s.login.is_some() || s.servers.onedrive.login.is_some() || s.servers.dropbox_login.is_some();
+    let waiting_oauth = s.login.is_some() || s.servers.onedrive.login.is_some() || s.servers.dropbox_login.is_some() || s.servers.box_login.is_some();
     let total_accounts = s.accounts.len() + s.servers.list.iter().filter(|sv| !crate::servers::is_encrypted(sv)).count();
 
     // `running`: words in a blue pill after the label, as Agendar's while a task runs.

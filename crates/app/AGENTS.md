@@ -79,7 +79,7 @@ New UI screens/components must follow [open-explorer-design](../../.agents/skill
 - `accounts.rs` — unified traits/differences for non-Drive cloud accounts (`servers.rs` connections)
 - `servers.rs` + `servers/` — pane listing/encrypted check (`servers.rs`), `transfers.rs`, account catalog/form (`form.rs`), `address.rs`, `tests.rs`, `real.rs`
 - `services.rs` — pre-filled WebDAV cloud presets (Stack, kDrive, Onlime, InfiniCLOUD, etc.)
-- `b2.rs`, `dropbox.rs`, `mega.rs`, `onedrive.rs`, `seafile.rs`, `telegram.rs` — per-provider account UI/tree/auth hooks
+- `b2.rs`, `box_cloud.rs`, `dropbox.rs`, `mega.rs`, `onedrive.rs`, `seafile.rs`, `telegram.rs` — per-provider account UI/tree/auth hooks
 - `encrypted.rs` — encrypted folders UI, folder padlocks, password prompt, and entry tracking (`remote::crypt`)
 - `sharing.rs` — Google Drive link copy and sharing permissions dialog
 - `cache.rs` — Google Drive folder listing cache (`%LOCALAPPDATA%\OpenExplorer\cache`)

@@ -862,6 +862,11 @@ fn in_any_trash_covers_drive_mega_and_onedrive_bins() {
         &mega_sv,
         vec!["Cloud Drive".into()]
     )));
+
+    let box_sv = Server::box_cloud("ana@box.com");
+    assert!(in_any_trash(&crate::servers::folder(&box_sv, vec!["Trash".into()])));
+    assert!(in_any_trash(&crate::servers::folder(&box_sv, vec!["Lixeira".into()])));
+    assert!(!in_any_trash(&crate::servers::folder(&box_sv, vec!["All Files".into()])));
 }
 
 #[test]

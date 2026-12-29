@@ -15,7 +15,7 @@ use rune::{Key, Mods, Tx, Waker};
 use crate::layout::{MAX_PANES, PICKER_PANE};
 use crate::model::{Entry, Location, SortCol, Space};
 use crate::{
-    MainTab, Msg, Part, State, accounts, actions, anim, background, cache, catch_panic, dropbox,
+    MainTab, Msg, Part, State, accounts, actions, anim, background, box_cloud, cache, catch_panic, dropbox,
     encrypted, fail, finder, layout, layouts, model, mounts, network, onedrive, plugins,
     scroll_anchor, servers, settings, tabs, tree, ui, watch,
 };
@@ -666,6 +666,7 @@ pub(crate) fn refresh(s: &mut State, p: usize) {
     }
     dropbox::forget_shown(s, p);
     onedrive::forget_shown(s, p);
+    box_cloud::forget_shown(s, p);
     s.panes[p].expand.clear_cache();
     s.panes[p].miller.clear_cache();
     load(s, p);

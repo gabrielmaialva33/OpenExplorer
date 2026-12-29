@@ -689,15 +689,15 @@ fn unified_catalog_filters_and_configures_presets() {
     let mut f = Form::new();
     assert_eq!(f.step, Step::Pick);
     let services = crate::services::all().len();
-    assert_eq!(f.visible_providers().len(), 12 + services);
-    assert_eq!(f.visible_variants().len(), 18 + services);
+    assert_eq!(f.visible_providers().len(), 13 + services);
+    assert_eq!(f.visible_variants().len(), 20 + services);
     assert_eq!(f.visible_popular().len(), 8);
     // The built-in providers per category; the WebDAV services are checked on their own.
     let built_in = |f: &Form| f.visible_providers().into_iter().filter(|p| !matches!(p, Provider::Service(_))).collect::<Vec<_>>();
     f.category = Category::Personal;
-    assert_eq!(built_in(&f), [Provider::GoogleDrive, Provider::OneDrive, Provider::Dropbox, Provider::Mega, Provider::Telegram, Provider::Seafile, Provider::Nextcloud, Provider::OwnCloud]);
+    assert_eq!(built_in(&f), [Provider::GoogleDrive, Provider::OneDrive, Provider::Dropbox, Provider::Box, Provider::Mega, Provider::Telegram, Provider::Seafile, Provider::Nextcloud, Provider::OwnCloud]);
     f.category = Category::Business;
-    assert_eq!(built_in(&f), [Provider::GoogleDrive, Provider::OneDrive, Provider::Dropbox, Provider::B2, Provider::Seafile, Provider::Nextcloud, Provider::OwnCloud, Provider::Sftp, Provider::WebDav]);
+    assert_eq!(built_in(&f), [Provider::GoogleDrive, Provider::OneDrive, Provider::Dropbox, Provider::Box, Provider::B2, Provider::Seafile, Provider::Nextcloud, Provider::OwnCloud, Provider::Sftp, Provider::WebDav]);
     f.category = Category::Nas;
     assert_eq!(f.visible_providers(), [Provider::Seafile, Provider::Nextcloud, Provider::OwnCloud, Provider::Sftp, Provider::Ftp, Provider::WebDav]);
     f.category = Category::All;

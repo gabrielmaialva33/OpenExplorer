@@ -12,7 +12,7 @@ use rune::Tx;
 
 use crate::model::{Entry, Location, Pane, SortCol, Space};
 use crate::{
-    AccountRef, Msg, Part, State, actions, background, cache, catch_panic, encrypted, entry_of,
+    AccountRef, Msg, Part, State, actions, background, box_cloud, cache, catch_panic, encrypted, entry_of,
     folder_in, layout, model, mounts, network, onedrive, servers,
 };
 
@@ -563,7 +563,7 @@ pub(crate) fn loc_can_expand(parent: &Location) -> bool {
         Location::Computer | Location::Found(_) | Location::DriveSearch(_) => false,
         Location::Server { find: Some(_), .. } => false,
         Location::Drive { space: Space::Search(_), path, .. } if path.is_empty() => false,
-        Location::Server { find: None, .. } => !onedrive::in_bin(parent),
+        Location::Server { find: None, .. } => !onedrive::in_bin(parent) && !box_cloud::in_bin(parent),
         Location::Local(_) | Location::Mock(_) | Location::Drive { .. } => true,
     }
 }
@@ -575,7 +575,7 @@ pub(crate) fn is_expandable(parent: &Location, entry: &Entry) -> bool {
     match parent {
         Location::Server { server, find: None, .. } => {
             let segs = servers::segs_of(parent, entry);
-            !onedrive::bin_node(server, &segs)
+            !onedrive::bin_node(server, &segs) && !box_cloud::bin_node(server, &segs)
         }
         _ => true,
     }

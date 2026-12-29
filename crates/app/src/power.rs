@@ -56,6 +56,7 @@ pub fn event(s: &mut State, event: PowerEvent, tx: &mut Tx) {
                 s.servers.pool.woke();
                 openexplorer_telegram::reconnect_all();
                 openexplorer_dropbox::woke();
+                openexplorer_box::woke();
             }
             s.power.woke = true;
             tx.wake_after(Duration::ZERO);

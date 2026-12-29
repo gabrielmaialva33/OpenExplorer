@@ -75,6 +75,10 @@ pub enum Step {
     OneDriveTrash { server: Server, id: String, name: String },
     /// OneDrive item `id`, named `name`, comes back from the recycle bin (personal accounts).
     OneDriveRestore { server: Server, id: String, name: String },
+    /// Box item `id` of account `server`, named `name`, goes to Trash.
+    BoxTrash { server: Server, id: String, is_dir: bool, name: String },
+    /// Box item `id`, named `name`, comes back from Trash.
+    BoxRestore { server: Server, id: String, is_dir: bool, name: String },
 }
 
 /// What undoes one action, or redoes one undone.
@@ -740,6 +744,7 @@ impl Step {
             Step::B2Hide { .. } | Step::B2Unhide { .. } => crate::b2::check(self),
             // OneDrive says itself what's no longer there (or no longer in the bin).
             Step::OneDriveTrash { .. } | Step::OneDriveRestore { .. } => Ok(()),
+            Step::BoxTrash { .. } | Step::BoxRestore { .. } => Ok(()),
             Step::ServerRemoveDir { server, path } => reach.server(server, &mut |c| match c.stat(path)? {
                 None => Err(tr!("undo.server_name_is_no_longer_on_the", server_name = server_name(path))),
                 Some(it) if !it.is_dir || it.link => Err(tr!("undo.server_name_is_no_longer", server_name = server_name(path))),
@@ -839,6 +844,14 @@ impl Step {
             Step::OneDriveRestore { server, id, name } => {
                 crate::onedrive::restore_id(server, id).map_err(|e| tr!("undo.name_error", name, error = e))?;
                 Step::OneDriveTrash { server: server.clone(), id: id.clone(), name: name.clone() }
+            }
+            Step::BoxTrash { server, id, is_dir, name } => {
+                crate::box_cloud::trash_id(server, id, *is_dir).map_err(|e| tr!("undo.name_error", name, error = e))?;
+                Step::BoxRestore { server: server.clone(), id: id.clone(), is_dir: *is_dir, name: name.clone() }
+            }
+            Step::BoxRestore { server, id, is_dir, name } => {
+                crate::box_cloud::restore_id(server, id, *is_dir).map_err(|e| tr!("undo.name_error", name, error = e))?;
+                Step::BoxTrash { server: server.clone(), id: id.clone(), is_dir: *is_dir, name: name.clone() }
             }
         })
     }

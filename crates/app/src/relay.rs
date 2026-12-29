@@ -1630,6 +1630,30 @@ mod tests {
     }
 
     #[test]
+    fn box_server_to_server_stream_relay() {
+        use openexplorer_box::fake::Fake as BoxFake;
+        let fake_a = BoxFake::start();
+        let fake_b = BoxFake::start();
+        let email_a = format!("relay-box-a-{}@box.test", std::process::id());
+        let email_b = format!("relay-box-b-{}@box.test", std::process::id());
+        fake_a.put_file("Docs/report.txt", b"streamed between box accounts");
+        fake_b.make_dir("Incoming");
+        openexplorer_box::account::adopt(&email_a, std::sync::Arc::new(fake_a.account()));
+        openexplorer_box::account::adopt(&email_b, std::sync::Arc::new(fake_b.account()));
+
+        let sv_a = Server::box_cloud(&email_a);
+        let sv_b = Server::box_cloud(&email_b);
+        let mut ca = openexplorer_remote::connect(&sv_a, None).unwrap();
+        let mut cb = openexplorer_remote::connect(&sv_b, None).unwrap();
+        let p = Progress::new(None);
+        stream(&mut *ca, "/All Files/Docs/report.txt", &mut *cb, "/All Files/Incoming/report.txt", 29, &p).unwrap();
+        assert!(fake_b.has("Incoming/report.txt"));
+        let mut got = Vec::new();
+        cb.download("/All Files/Incoming/report.txt", &mut got, &mut |_| true).unwrap();
+        assert_eq!(got, b"streamed between box accounts");
+    }
+
+    #[test]
     #[ignore = "benchmark"]
     fn relay_pipe_cost() {
         const TOTAL: usize = 64 << 20;

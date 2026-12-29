@@ -63,6 +63,7 @@ pub(super) fn server_remote_name(sv: &Server) -> String {
     match sv.protocol {
         Protocol::OneDrive => format!("onedrive-{}", sv.name),
         Protocol::Dropbox => format!("dropbox-{}", sv.user),
+        Protocol::Box => format!("box-{}", sv.user),
         Protocol::Mega => format!("mega-{}", sv.user),
         Protocol::B2 => format!("b2-{}", sv.name),
         Protocol::Telegram => format!("telegram-{}", sv.name),
