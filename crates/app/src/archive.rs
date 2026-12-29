@@ -35,7 +35,9 @@ const SINGLE_SUFFIXES: &[&str] = &[
 
 static ZSTD_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-const ZSTD_MAX_PLAIN_WINDOW_LOG: u32 = 25;
+// Match standard Zstandard's default 128 MiB window cap (2^27) so `zstd --ultra -21/-22` and
+// `zstd --long` files extract cleanly.
+const ZSTD_MAX_PLAIN_WINDOW_LOG: u32 = rune_zstd::DEFAULT_MAX_WINDOW_LOG;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ZstdExtractLimits {
@@ -1220,18 +1222,18 @@ pub(crate) fn extract_builtin_zstd_with_limits(
     }
 }
 
-fn ensure_non_symlink_dir(dir: &Path) -> Result<bool, String> {
-    match fs::symlink_metadata(dir) {
+fn ensure_real_dir(dir: &Path) -> Result<bool, String> {
+    match fs::metadata(dir) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(tr!("archive.symlink_refused", path = dir.display()));
-            }
             if !meta.is_dir() {
                 return Err(tr!("archive.would_overwrite", name = dir.display()));
             }
             Ok(false)
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if fs::symlink_metadata(dir).is_ok() {
+                return Err(tr!("archive.symlink_refused", path = dir.display()));
+            }
             fs::create_dir_all(dir).map_err(|err| {
                 tr!(
                     "common.couldnt_create_dir_error",
@@ -1349,11 +1351,6 @@ pub(crate) fn extract_tar_zst_with_limits(
     to_folder: bool,
     limits: ZstdExtractLimits,
 ) -> Result<(), String> {
-    if let Ok(meta) = fs::symlink_metadata(dest_dir)
-        && meta.file_type().is_symlink()
-    {
-        return Err(tr!("archive.symlink_refused", path = dest_dir.display()));
-    }
     if to_folder && fs::symlink_metadata(dest_dir).is_ok() {
         let name = dest_dir
             .file_name()
@@ -1367,10 +1364,10 @@ pub(crate) fn extract_tar_zst_with_limits(
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        ensure_non_symlink_dir(parent)?;
+        ensure_real_dir(parent)?;
         (parent.to_path_buf(), false)
     } else {
-        let created = ensure_non_symlink_dir(dest_dir)?;
+        let created = ensure_real_dir(dest_dir)?;
         (dest_dir.to_path_buf(), created)
     };
     let mut dest_guard = CreatedDirGuard {
@@ -1436,7 +1433,7 @@ pub(crate) fn extract_plain_zst_with_limits(
 ) -> Result<(), String> {
     let out_name = plain_zst_output_name(archive)?;
     let mut dest_guard = CreatedDirGuard {
-        created: ensure_non_symlink_dir(dest_dir)?,
+        created: ensure_real_dir(dest_dir)?,
         dir: dest_dir.to_path_buf(),
     };
     let final_path = dest_dir.join(&out_name);
@@ -2125,5 +2122,48 @@ mod tests {
         let bomb_dir = dir.0.join("bomb-out");
         assert!(extract_plain_zst_with_limits(&zst_path, &bomb_dir, tiny_limits).is_err());
         assert!(!bomb_dir.exists());
+
+        // Plain `.zst` accepts standard Zstandard's 128 MiB windowLog=27 (e.g. `zstd --long` / `-22`).
+        let win27_frame = rune_zstd::compress_with_options(
+            b"window27-ok",
+            rune_zstd::EncodeOptions::new(3).with_window_log(27),
+        );
+        let win27_path = dir.0.join("win27.txt.zst");
+        fs::write(&win27_path, &win27_frame).unwrap();
+        let win27_out = dir.0.join("win27-out");
+        extract_plain_zst_with_limits(&win27_path, &win27_out, ZstdExtractLimits::default()).unwrap();
+        assert_eq!(fs::read(win27_out.join("win27.txt")).unwrap(), b"window27-ok");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_zst_allows_symlinked_destination_and_parent_folders() {
+        let dir = TempDirGuard(std::env::temp_dir().join(format!(
+            "oe-zst-symlink-dest-{}-{}",
+            std::process::id(),
+            ZSTD_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        )));
+        let real_dest = dir.0.join("real");
+        let link_dest = dir.0.join("link");
+        fs::create_dir_all(&real_dest).unwrap();
+        std::os::unix::fs::symlink(&real_dest, &link_dest).unwrap();
+
+        let tz = dir.0.join("pack.tar.zst");
+        build_test_tar_zst(&tz, &[("a.txt", "", b'0', b"alpha")]);
+        extract_tar_zst_with_limits(&tz, &link_dest, false, ZstdExtractLimits::default()).unwrap();
+        assert_eq!(fs::read(real_dest.join("a.txt")).unwrap(), b"alpha");
+
+        extract_tar_zst_with_limits(&tz, &link_dest.join("sub"), true, ZstdExtractLimits::default()).unwrap();
+        assert_eq!(fs::read(real_dest.join("sub/a.txt")).unwrap(), b"alpha");
+
+        let plain = dir.0.join("note.txt.zst");
+        fs::write(&plain, rune_zstd::compress(b"plain", 3)).unwrap();
+        extract_plain_zst_with_limits(&plain, &link_dest, ZstdExtractLimits::default()).unwrap();
+        assert_eq!(fs::read(real_dest.join("note.txt")).unwrap(), b"plain");
+
+        // `to_folder == true` still refuses an existing symlink target.
+        let taken = link_dest.join("taken");
+        std::os::unix::fs::symlink(&real_dest, &taken).unwrap();
+        assert!(extract_tar_zst_with_limits(&tz, &taken, true, ZstdExtractLimits::default()).is_err());
     }
 }
