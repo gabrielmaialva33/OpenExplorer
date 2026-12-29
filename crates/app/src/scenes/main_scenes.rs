@@ -806,8 +806,15 @@ pub(crate) const MAIN: &[Scene] = &[
     ("pdf-preview-password", |s| text_preview_scene(s, "Contrato assinado.pdf")),
     // A 2-second video in the preview, playing (`setup` opens it): the counter says 4.
     ("video-preview", |s| media_preview_scene(s, "visita à obra.mp4")),
-    // A 2-second tone in the preview, playing.
+    // The same video with the timeline hover/scrub thumbnail popover active.
+    ("video-preview-scrub", |s| {
+        media_preview_scene(s, "visita à obra.mp4");
+        preview::set_scene_scrub(s, 0.5);
+    }),
+    // A 2-second modulated audio clip in the preview with waveform.
     ("audio-preview", |s| media_preview_scene(s, "gravação da reunião.wav")),
+    // Properties › Details for a local video showing probed media metadata.
+    ("properties-media", properties_media_scene),
     // A video in a cloud too large to read into memory: no preview, and why.
     ("video-preview-cloud-too-large", |s| {
         let e = |name: &str, size: u64| Entry { size: Some(size), modified: Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_762_000_000)), ..preview_entry(name) };

@@ -132,6 +132,7 @@ pub(crate) fn main_memory_warning(s: &mut State, _: &mut Tx) -> bool {
     s.icons.trim_memory(keep);
     let keep_thumbs = s.thumbs.active_keys();
     s.thumbs.trim(&keep_thumbs);
+    s.previews.trim_scrub_memory();
     if !s.batch_rename_shown && s.batch_rename.is_none() {
         s.posters.clear();
     }
@@ -465,6 +466,8 @@ pub(crate) fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed
         Msg::PreviewDoc { seq, result } => preview::arrived_doc(s, seq, result),
         Msg::PreviewPdf { seq, got } => preview::arrived_pdf(s, seq, got),
         Msg::PreviewMedia { seq, result } => preview::arrived_media(s, seq, result),
+        Msg::PreviewMediaInfo { seq, info } => preview::arrived_media_info(s, seq, info),
+        Msg::PreviewWaveform { seq, result } => preview::arrived_waveform(s, seq, result),
         Msg::PreviewStream { seq, result } => preview::arrived_stream(s, seq, result),
         Msg::PreviewOffice { seq, result } => preview::arrived_office(s, seq, result),
         Msg::CompareLoaded { seq, result } => compare::arrived(s, seq, result),
