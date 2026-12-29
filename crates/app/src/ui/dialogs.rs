@@ -281,6 +281,7 @@ pub(crate) fn dialog(s: &State, k: &Kit, window: Option<[f32; 2]>, backdrop: boo
         Dialog::Properties(p) => props_dialog(s, k, p, layer),
         Dialog::Options(opt) => options_dialog(s, k, opt, window, backdrop, backdrop_supported, layer),
         Dialog::Conflict(prompt) => conflict_dialog(k, prompt, layer),
+        Dialog::Edited(e) => edited_dialog(k, e, layer),
         Dialog::PluginMove(prompt) => plugin_move_dialog(k, prompt, layer),
         Dialog::Share(sh) => crate::sharing::share_dialog(s, k, sh, layer),
         Dialog::MakePublic(m) => crate::sharing::public_dialog(k, m, layer),
@@ -447,6 +448,77 @@ pub(super) fn fingerprint_lines(fp: &str) -> String {
 }
 
 
+/// An option of a dialog that asks what to do: its icon in a tile, what it does over the file it
+/// keeps, an arrow.
+fn choice_row(k: &Kit, key: &'static str, glyph: &'static Icon, title: &str, detail: El, pick: impl Fn(&mut State) + 'static) -> El {
+    k.interactive(
+        row()
+            .key(key)
+            .role("button")
+            .label(title.to_string())
+            .focusable(true)
+            .focus_ring(2.0, 1.0, k.c.border_focus)
+            .w_full()
+            .px(14.0)
+            .py(11.0)
+            .gap(12.0)
+            .center_y()
+            .hover(k.alpha(k.c.text_base, if k.dark { 0.05 } else { 0.035 }))
+            .cursor(Cursor::Pointer),
+    )
+    .on_press(pick)
+    .child(row().size(30.0, 30.0).center().radius(8.0).fill(opt_page_color(k)).child(icon(glyph, 15.0).color(k.c.icon_muted)))
+    .child(col().grow(1.0).w(0.0).min_w(0.0).gap(2.0).child(text(title.to_string()).font(k.ty.text_small_medium).color(k.c.text_base).wrap().w_full().min_w(0.0)).child(detail))
+    .child(icon(&icons::CHEVRON, 14.0).color(k.c.icon_faint))
+}
+
+fn choice_detail(k: &Kit, words: String) -> El {
+    text(words).font(k.ty.text_xsmall).color(k.c.text_muted).truncate().min_w(0.0)
+}
+
+/// Abrir on a file whose copy on this computer was edited.
+fn edited_dialog(k: &Kit, e: &crate::opened::Edited, layer: &mut Vec<El>) {
+    use crate::opened::{self, Choice};
+    let title = t!("opened.open_file");
+    let name = shown(&e.item.name);
+    let file = row()
+        .key("lead")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(icon(kind_icon(conflict::kind_of(&e.item.name, false, e.item.mime.as_deref())), 16.0))
+        .child(text(name.clone()).font(k.ty.text_small_medium).color(k.c.text_base).truncate().grow(1.0).w(0.0).min_w(0.0).help_when_truncated(name));
+    let facts = |size: Option<u64>, modified: Option<std::time::SystemTime>| {
+        let facts: Vec<String> = size.map(format_size_exact).into_iter().chain(modified.map(format_time_secs)).collect();
+        choice_detail(k, facts.join(" · ")).w_full()
+    };
+    let place = tr!("opened.replaces_the_file_in_place", place = opened::folder_text(&e.loc, &e.item));
+    let replaces = col()
+        .w_full()
+        .gap(1.0)
+        .child(choice_detail(k, place.clone()).w_full().help_when_truncated(place))
+        .child(facts(e.item.size, e.item.modified));
+    let options = opt_card(k, "options")
+        .child(choice_row(k, "edited-open", &icons::EXTERNAL_LINK, t!("opened.open_the_edited_copy"), facts(e.here.size, e.here.modified), |s| opened::answer(s, Choice::Open)))
+        .child(opt_divider(k))
+        .child(choice_row(k, "edited-upload", &icons::UPLOAD, t!("opened.upload_the_edited_copy"), replaces, |s| opened::answer(s, Choice::Upload)))
+        .child(opt_divider(k))
+        .child(choice_row(k, "edited-download", &icons::DOWNLOAD, t!("opened.download_again"), choice_detail(k, t!("opened.the_edit_will_be_lost").into()).w_full(), |s| opened::answer(s, Choice::Download)));
+    let content = col()
+        .w_full()
+        .px(20.0)
+        .pt(6.0)
+        .pb(18.0)
+        .gap(10.0)
+        .child(file)
+        .child(text(t!("opened.this_copy_was_edited")).font(k.ty.text_small).color(k.c.text_muted).wrap().w_full().min_w(0.0))
+        .children(e.original_changed.then(|| warn_strip(k, "original-changed", t!("opened.the_original_changed_too"))))
+        .child(options);
+    let cancel = Button::new(t!("common.cancel")).variant(ButtonVariant::Neutral).on_press(close).build(k).cursor(Cursor::Pointer).key("cancel");
+    let foot = dialog_foot(el(), vec![cancel], k);
+    page_dialog(k, "edited", title, 540.0, dialog_head(k, title, close), content, foot, close, layer);
+}
+
 /// Unified Air Explorer-style destination conflict prompt, styled in OpenExplorer's Rune Kit
 /// card aesthetic. Clicking any option card resolves the item (or batch); Cancel aborts the batch.
 fn conflict_dialog(k: &Kit, prompt: &conflict::Prompt, layer: &mut Vec<El>) {
@@ -484,29 +556,8 @@ fn conflict_dialog(k: &Kit, prompt: &conflict::Prompt, layer: &mut Vec<El>) {
         .child(text(name.clone()).font(k.ty.text_small_medium).color(k.c.text_base).truncate().grow(1.0).w(0.0).min_w(0.0).help_when_truncated(name));
 
     let cancel = |s: &mut State| actions::answer_conflict(s, None);
-    // An option: its icon in a tile, what it does over the file it keeps, an arrow.
-    let option = |key: &'static str, glyph: &'static rune::Icon, title: &str, choice: Choice, detail: El| {
-        k.interactive(
-            row()
-                .key(key)
-                .role("button")
-                .label(title.to_string())
-                .focusable(true)
-                .focus_ring(2.0, 1.0, k.c.border_focus)
-                .w_full()
-                .px(14.0)
-                .py(11.0)
-                .gap(12.0)
-                .center_y()
-                .hover(k.alpha(k.c.text_base, if k.dark { 0.05 } else { 0.035 }))
-                .cursor(Cursor::Pointer),
-        )
-        .on_press(move |s: &mut State| actions::answer_conflict(s, Some(choice)))
-        .child(row().size(30.0, 30.0).center().radius(8.0).fill(opt_page_color(k)).child(icon(glyph, 15.0).color(k.c.icon_muted)))
-        .child(col().grow(1.0).w(0.0).min_w(0.0).gap(2.0).child(text(title.to_string()).font(k.ty.text_small_medium).color(k.c.text_base).wrap().w_full().min_w(0.0)).child(detail))
-        .child(icon(&icons::CHEVRON, 14.0).color(k.c.icon_faint))
-    };
-    let small = |words: String| text(words).font(k.ty.text_xsmall).color(k.c.text_muted).truncate().min_w(0.0);
+    let option = |key, glyph, title: &str, choice: Choice, detail: El| choice_row(k, key, glyph, title, detail, move |s: &mut State| actions::answer_conflict(s, Some(choice)));
+    let small = |words: String| choice_detail(k, words);
     // Where the file is, its size and date, and whether it is the newer one.
     let about = |info: &conflict::FileInfo, newer: bool| {
         let mut facts: Vec<String> = Vec::new();
@@ -853,6 +904,45 @@ fn place_of(p: &actions::Props) -> String {
     }
 }
 
+/// Renders the media metadata card inside Properties › Details for a single local media file.
+fn push_media_props(k: &Kit, cards: &mut PropCards, p: &actions::Props) {
+    if p.media_loading {
+        cards.split(k);
+        cards.push(prop_row(k, t!("ui.media"), text(t!("common.loading").to_string()).font(k.ty.text_small).color(k.c.text_muted)));
+        return;
+    }
+    let Some(m) = &p.media else { return };
+    let mut rows: Vec<(&'static str, String)> = Vec::with_capacity(7);
+    if let Some(dur) = m.format_duration() {
+        rows.push((t!("ui.media_duration"), dur));
+    }
+    if let Some(res) = m.format_resolution() {
+        rows.push((t!("ui.media_resolution"), res));
+    }
+    if let Some(fps) = m.format_fps() {
+        rows.push((t!("ui.media_frame_rate"), fps));
+    }
+    if let Some(vc) = &m.video_codec {
+        rows.push((t!("ui.media_video_codec"), vc.clone()));
+    }
+    if let Some(ac) = &m.audio_codec {
+        rows.push((t!("ui.media_audio_codec"), ac.clone()));
+    }
+    if let Some(af) = m.format_audio_format() {
+        rows.push((t!("ui.media_audio_format"), af));
+    }
+    if m.gamut == Some(rune::ColorGamut::DisplayP3) {
+        rows.push((t!("ui.media_color_gamut"), "Display P3".into()));
+    }
+    if rows.is_empty() {
+        return;
+    }
+    cards.split(k);
+    for (label, value) in rows {
+        cards.push(prop_text(k, label, value));
+    }
+}
+
 fn props_dialog(s: &State, k: &Kit, p: &actions::Props, layer: &mut Vec<El>) {
     use actions::PropTab;
     let loc = &p.loc;
@@ -923,6 +1013,13 @@ fn props_dialog(s: &State, k: &Kit, p: &actions::Props, layer: &mut Vec<El>) {
             body = body.child(header);
             // What it is and where it lives.
             cards.push(prop_text(k, t!("ui.type"), p.kind.clone()));
+            if p.local.is_some() && p.single().is_some_and(|e| matches!(e.kind(), crate::model::Kind::Video | crate::model::Kind::Audio)) {
+                if p.media_loading {
+                    cards.push(prop_row(k, t!("ui.media"), muted(t!("common.loading"))));
+                } else if let Some(summary) = p.media.as_ref().and_then(crate::media_probe::MediaMetadata::properties_summary) {
+                    cards.push(prop_text(k, t!("ui.media"), summary));
+                }
+            }
             if let Some(desc) = details.and_then(|d| d.description.clone()) {
                 cards.push(prop_text(k, t!("ui.description"), desc));
             }
@@ -997,6 +1094,7 @@ fn props_dialog(s: &State, k: &Kit, p: &actions::Props, layer: &mut Vec<El>) {
                     let ext = e.name.rsplit_once('.').filter(|(stem, _)| !stem.is_empty() && !e.is_dir).map(|(_, x)| format!(".{x}")).unwrap_or_else(|| "—".into());
                     cards.push(prop_text(k, t!("common.extension"), ext));
                     cards.push(prop_text(k, t!("ui.full_path"), l.path.display().to_string()));
+                    push_media_props(k, &mut cards, p);
                 }
                 (Some(e), None, true) => {
                     cards.push(prop_text(k, "ID", e.id.clone()));

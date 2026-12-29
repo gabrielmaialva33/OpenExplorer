@@ -548,6 +548,10 @@ pub trait Conn: Send {
     }
     /// The item at `path`, or `None` when there's nothing there.
     fn stat(&mut self, path: &str) -> Result<Option<Item>>;
+    /// [`Conn::stat`] asked of the service now, where the account would answer from what it keeps.
+    fn stat_now(&mut self, path: &str) -> Result<Option<Item>> {
+        self.stat(path)
+    }
     fn mkdir(&mut self, path: &str) -> Result<()>;
     /// Renames or moves, within the server. Fails if `to` exists.
     fn rename(&mut self, from: &str, to: &str) -> Result<()>;

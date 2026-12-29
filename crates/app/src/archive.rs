@@ -1,14 +1,18 @@
-//! External and OS-native archive extraction (local files) and OS-native `.zip` creation.
+//! External and OS-native archive extraction (local files), built-in pure-Rust `.zst` /
+//! `.tar.zst` / `.tzst` extraction via `rune-zstd` and `rune-update::tar_zst`, and OS-native
+//! `.zip` creation.
 //!
-//! No built-in decompression crates are bundled: extraction delegates to user-installed tools
-//! (HatchZip, 7-Zip, NanaZip, WinRAR, PeaZip, Bandizip), a configured custom executable, or the
-//! operating system's built-in `tar` / `unzip`.
+//! Other formats delegate to user-installed tools (HatchZip, 7-Zip, NanaZip, WinRAR, PeaZip,
+//! Bandizip), a configured custom executable, or the operating system's built-in `tar` / `unzip`.
 
 #![allow(dead_code)]
 
 use std::ffi::OsString;
+use std::fs::{self, File};
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use openexplorer_i18n::{t, tr};
 
@@ -28,6 +32,66 @@ const SINGLE_SUFFIXES: &[&str] = &[
     ".zip", ".7z", ".rar", ".tar", ".tgz", ".tbz", ".tbz2", ".txz", ".tzst", ".gz", ".bz2",
     ".xz", ".zst", ".iso", ".cab", ".lzma", ".001", ".z01",
 ];
+
+static ZSTD_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+// Match standard Zstandard's default 128 MiB window cap (2^27) so `zstd --ultra -21/-22` and
+// `zstd --long` files extract cleanly.
+const ZSTD_MAX_PLAIN_WINDOW_LOG: u32 = rune_zstd::DEFAULT_MAX_WINDOW_LOG;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ZstdExtractLimits {
+    pub(crate) max_entries: usize,
+    pub(crate) max_entry_bytes: u64,
+    pub(crate) max_total_bytes: u64,
+    pub(crate) max_window_log: u32,
+}
+
+impl Default for ZstdExtractLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: rune_update::tar_zst::DEFAULT_MAX_ENTRIES,
+            max_entry_bytes: rune_update::tar_zst::DEFAULT_MAX_ENTRY_BYTES,
+            max_total_bytes: rune_update::tar_zst::DEFAULT_MAX_TOTAL_BYTES,
+            max_window_log: ZSTD_MAX_PLAIN_WINDOW_LOG,
+        }
+    }
+}
+
+struct CreatedDirGuard {
+    created: bool,
+    dir: PathBuf,
+}
+
+impl CreatedDirGuard {
+    fn disarm(&mut self) {
+        self.created = false;
+    }
+}
+
+impl Drop for CreatedDirGuard {
+    fn drop(&mut self) {
+        cleanup_empty_dir(self.created, &self.dir);
+    }
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct TempFileGuard(Option<PathBuf>);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
 
 /// Detected external or OS-native archive extractor available on the machine.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,6 +163,39 @@ pub fn is_archive(name: &str) -> bool {
 pub fn is_zip(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.len() > 4 && lower.ends_with(".zip")
+}
+
+/// Returns `true` when `name` ends with `.tar.zst` or `.tzst` (case-insensitive) and has a stem.
+pub fn is_tar_zst(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    (lower.len() > 8 && lower.ends_with(".tar.zst"))
+        || (lower.len() > 5 && lower.ends_with(".tzst"))
+}
+
+/// Returns `true` when `name` is a single-file `.zst` stream (not `.tar.zst` or `.tzst`).
+pub fn is_plain_zst(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.len() > 4
+        && lower.ends_with(".zst")
+        && !lower.ends_with(".tar.zst")
+        && !lower.ends_with(".tzst")
+}
+
+/// Returns `true` when `name` can be extracted in pure Rust via `rune-zstd` / `rune-update`.
+pub fn is_builtin_zstd(name: &str) -> bool {
+    is_tar_zst(name) || is_plain_zst(name)
+}
+
+/// Returns `true` when `settings` should route `archive` through the built-in pure-Rust Zstandard
+/// extractor instead of spawning an external executable.
+pub fn should_use_builtin_zstd(settings: &Settings, archive: &Path) -> bool {
+    matches!(
+        settings.archive_extractor,
+        ArchiveExtractor::Auto | ArchiveExtractor::System
+    ) && archive
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(is_builtin_zstd)
 }
 
 /// Folder name stem derived from an archive filename (e.g. `foo.tar.gz` -> `foo`, `game.7z.001` -> `game`).
@@ -1091,6 +1188,359 @@ pub fn validate_archive_entry_path(entry: &str) -> Result<PathBuf, String> {
     Ok(rel)
 }
 
+/// Extracts a local `.tar.zst`, `.tzst`, or `.zst` archive in pure Rust for GUI actions.
+/// Returns `Ok(Some(msg))` when a `.tar.zst` uses a valid feature unsupported by the built-in
+/// unpacker (window > 8 MiB, hardlink, or non-UTF-8 path) so the caller can fall back to an
+/// external/system extractor, keeping `msg` if none is available.
+pub fn extract_builtin_zstd_gui(
+    archive: &Path,
+    parent_dir: &Path,
+    to_folder: bool,
+) -> Result<Option<String>, String> {
+    let archive_name = archive
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("archive");
+    let dest_dir = if to_folder {
+        crate::ops::unique_in(parent_dir, &folder_stem(archive_name))
+    } else {
+        parent_dir.to_path_buf()
+    };
+    if is_tar_zst(archive_name) {
+        return match extract_tar_zst_inner(archive, &dest_dir, to_folder, ZstdExtractLimits::default())? {
+            TarZstResult::Extracted => Ok(None),
+            TarZstResult::Unsupported(raw) => Ok(Some(map_tar_zst_err(&raw))),
+        };
+    }
+    if is_plain_zst(archive_name) {
+        extract_plain_zst_with_limits(archive, &dest_dir, ZstdExtractLimits::default())?;
+        return Ok(None);
+    }
+    Err(t!("archive.not_an_archive").into())
+}
+
+enum TarZstResult {
+    Extracted,
+    Unsupported(String),
+}
+
+fn is_tar_zst_unsupported_by_builtin(err: &str) -> bool {
+    if matches!(
+        err,
+        "archive contains unsupported tar entry type '1'"
+            | "non-UTF-8 PAX record"
+            | "archive contains non-UTF-8 path"
+            | "archive contains non-UTF-8 GNU long path"
+            | "archive contains non-UTF-8 GNU long link"
+    ) {
+        return true;
+    }
+    if let Some(rest) = err.strip_prefix("could not decompress archive: Zstandard window size ")
+        && let Some((w, max)) = rest.split_once(" exceeds limit ")
+    {
+        return !w.is_empty()
+            && !max.is_empty()
+            && w.bytes().all(|b| b.is_ascii_digit())
+            && max.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+fn ensure_real_dir(dir: &Path) -> Result<bool, String> {
+    match fs::metadata(dir) {
+        Ok(meta) => {
+            if !meta.is_dir() {
+                return Err(tr!("archive.would_overwrite", name = dir.display()));
+            }
+            Ok(false)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if fs::symlink_metadata(dir).is_ok() {
+                return Err(tr!("archive.symlink_refused", path = dir.display()));
+            }
+            fs::create_dir_all(dir).map_err(|err| {
+                tr!(
+                    "common.couldnt_create_dir_error",
+                    dir = dir.display(),
+                    error = err
+                )
+            })?;
+            Ok(true)
+        }
+        Err(e) => Err(tr!("archive.tool_failed_detail", tool = "zstd", error = e)),
+    }
+}
+
+fn map_tar_zst_err(err: &str) -> String {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("symlink") {
+        tr!("archive.symlink_refused", path = err)
+    } else if lower.contains("unsafe path")
+        || lower.contains("drive-relative")
+        || lower.contains("escapes")
+        || lower.contains("reserved")
+    {
+        tr!("archive.invalid_entry_path", path = err)
+    } else {
+        tr!("archive.tool_failed_detail", tool = "zstd", error = err)
+    }
+}
+
+fn check_stage_collisions(stage_dir: &Path, rel: &Path, dest_dir: &Path) -> Result<(), String> {
+    let cur = if rel.as_os_str().is_empty() {
+        stage_dir.to_path_buf()
+    } else {
+        stage_dir.join(rel)
+    };
+    for entry in fs::read_dir(&cur)
+        .map_err(|e| tr!("archive.tool_failed_detail", tool = "zstd", error = e))?
+    {
+        let entry =
+            entry.map_err(|e| tr!("archive.tool_failed_detail", tool = "zstd", error = e))?;
+        let child_rel = rel.join(entry.file_name());
+        if rel.as_os_str().is_empty()
+            && let (Some(entry_name), Some(stage_name)) = (
+                entry.file_name().to_str(),
+                stage_dir.file_name().and_then(|n| n.to_str()),
+            )
+            && (if crate::ops::IGNORES_CASE {
+                entry_name.eq_ignore_ascii_case(stage_name)
+            } else {
+                entry_name == stage_name
+            })
+        {
+            return Err(tr!("archive.would_overwrite", name = entry_name));
+        }
+        let src_meta = fs::symlink_metadata(entry.path())
+            .map_err(|e| tr!("archive.tool_failed_detail", tool = "zstd", error = e))?;
+        let dst = dest_dir.join(&child_rel);
+        if let Ok(dst_meta) = fs::symlink_metadata(&dst) {
+            if dst_meta.file_type().is_symlink() {
+                return Err(tr!("archive.symlink_refused", path = child_rel.display()));
+            }
+            if src_meta.is_dir() && dst_meta.is_dir() {
+                check_stage_collisions(stage_dir, &child_rel, dest_dir)?;
+            } else {
+                let shown = child_rel
+                    .components()
+                    .next()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .unwrap_or_else(|| child_rel.display().to_string());
+                return Err(tr!("archive.would_overwrite", name = shown));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn move_stage_into(stage_dir: &Path, rel: &Path, dest_dir: &Path) -> Result<(), String> {
+    let cur = if rel.as_os_str().is_empty() {
+        stage_dir.to_path_buf()
+    } else {
+        stage_dir.join(rel)
+    };
+    for entry in fs::read_dir(&cur)
+        .map_err(|e| tr!("archive.tool_failed_detail", tool = "zstd", error = e))?
+    {
+        let entry =
+            entry.map_err(|e| tr!("archive.tool_failed_detail", tool = "zstd", error = e))?;
+        let src = entry.path();
+        let child_rel = rel.join(entry.file_name());
+        let dst = dest_dir.join(&child_rel);
+        match fs::symlink_metadata(&dst) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::rename(&src, &dst)
+                    .map_err(|e| tr!("archive.tool_failed_detail", tool = "zstd", error = e))?;
+            }
+            Ok(dst_meta) => {
+                let src_meta = fs::symlink_metadata(&src)
+                    .map_err(|e| tr!("archive.tool_failed_detail", tool = "zstd", error = e))?;
+                if src_meta.is_dir() && dst_meta.is_dir() && !dst_meta.file_type().is_symlink() {
+                    move_stage_into(stage_dir, &child_rel, dest_dir)?;
+                } else {
+                    return Err(tr!("archive.would_overwrite", name = child_rel.display()));
+                }
+            }
+            Err(e) => {
+                return Err(tr!("archive.tool_failed_detail", tool = "zstd", error = e));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn extract_tar_zst_with_limits(
+    archive: &Path,
+    dest_dir: &Path,
+    to_folder: bool,
+    limits: ZstdExtractLimits,
+) -> Result<(), String> {
+    match extract_tar_zst_inner(archive, dest_dir, to_folder, limits)? {
+        TarZstResult::Extracted => Ok(()),
+        TarZstResult::Unsupported(raw) => Err(map_tar_zst_err(&raw)),
+    }
+}
+
+fn extract_tar_zst_inner(
+    archive: &Path,
+    dest_dir: &Path,
+    to_folder: bool,
+    limits: ZstdExtractLimits,
+) -> Result<TarZstResult, String> {
+    if to_folder && fs::symlink_metadata(dest_dir).is_ok() {
+        let name = dest_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("extracted");
+        return Err(tr!("archive.would_overwrite", name = name));
+    }
+
+    let (stage_parent, created_dest) = if to_folder {
+        let parent = dest_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        ensure_real_dir(parent)?;
+        (parent.to_path_buf(), false)
+    } else {
+        let created = ensure_real_dir(dest_dir)?;
+        (dest_dir.to_path_buf(), created)
+    };
+    let mut dest_guard = CreatedDirGuard {
+        created: created_dest,
+        dir: dest_dir.to_path_buf(),
+    };
+
+    let seq = ZSTD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stage_dir = stage_parent.join(format!(".oe-zst-extract-{}-{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&stage_dir);
+    fs::create_dir(&stage_dir)
+        .map_err(|e| tr!("archive.tool_failed_detail", tool = "zstd", error = e))?;
+    let _stage_guard = TempDirGuard(stage_dir.clone());
+
+    let policy = rune_update::tar_zst::Policy {
+        symlinks: cfg!(unix),
+        allow_extended_headers: true,
+        portable_names: true,
+        required_root: None,
+        max_entries: limits.max_entries,
+        max_entry_bytes: limits.max_entry_bytes,
+        max_total_bytes: limits.max_total_bytes,
+        io_buf_bytes: 256 * 1024,
+    };
+    if let Err(err) = rune_update::tar_zst::unpack_file(archive, &stage_dir, policy) {
+        if is_tar_zst_unsupported_by_builtin(&err) {
+            return Ok(TarZstResult::Unsupported(err));
+        }
+        return Err(map_tar_zst_err(&err));
+    }
+
+    let res = if to_folder {
+        fs::rename(&stage_dir, dest_dir)
+            .map_err(|e| tr!("archive.tool_failed_detail", tool = "zstd", error = e))
+    } else {
+        check_stage_collisions(&stage_dir, Path::new(""), dest_dir)
+            .and_then(|()| move_stage_into(&stage_dir, Path::new(""), dest_dir))
+    };
+    if res.is_ok() {
+        dest_guard.disarm();
+    }
+    res.map(|()| TarZstResult::Extracted)
+}
+
+pub(crate) fn plain_zst_output_name(archive: &Path) -> Result<String, String> {
+    let raw = archive
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| t!("archive.not_an_archive").to_string())?;
+    let lower = raw.to_ascii_lowercase();
+    if !lower.ends_with(".zst") || raw.len() <= 4 {
+        return Err(t!("archive.not_an_archive").to_string());
+    }
+    let out = &raw[..raw.len() - 4];
+    validate_archive_entry_path(out)?;
+    if !rune_update::tar_zst::is_portable_component(out) {
+        return Err(tr!("archive.invalid_entry_path", path = out));
+    }
+    Ok(out.to_string())
+}
+
+pub(crate) fn extract_plain_zst_with_limits(
+    archive: &Path,
+    dest_dir: &Path,
+    limits: ZstdExtractLimits,
+) -> Result<(), String> {
+    let out_name = plain_zst_output_name(archive)?;
+    let mut dest_guard = CreatedDirGuard {
+        created: ensure_real_dir(dest_dir)?,
+        dir: dest_dir.to_path_buf(),
+    };
+    let final_path = dest_dir.join(&out_name);
+    if fs::symlink_metadata(&final_path).is_ok() {
+        return Err(tr!("archive.would_overwrite", name = &out_name));
+    }
+
+    let file = File::open(archive)
+        .map_err(|e| tr!("archive.tool_failed_detail", tool = "zstd", error = e))?;
+    let max_bytes_usize = usize::try_from(limits.max_total_bytes).unwrap_or(usize::MAX);
+    let decode_limits = rune_zstd::DecodeLimits::new(max_bytes_usize)
+        .with_window_log_max(limits.max_window_log)
+        .map_err(|e| tr!("archive.tool_failed_detail", tool = "zstd", error = e))?;
+    let mut decoder = rune_zstd::Decoder::with_limits(BufReader::with_capacity(64 * 1024, file), decode_limits);
+
+    let seq = ZSTD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dest_dir.join(format!(".oe-zst-file-{}-{seq}.tmp", std::process::id()));
+    // Declare before `out` so drop order is always: close `out` -> unlink `tmp_path` -> remove
+    // empty `dest_dir`. Armed only after `create_new(true)` succeeds so we never unlink a file
+    // we did not create.
+    let mut tmp_guard = TempFileGuard(None);
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| tr!("archive.tool_failed_detail", tool = "zstd", error = e))?;
+    tmp_guard.0 = Some(tmp_path.clone());
+
+    let mut buf = [0u8; 64 * 1024];
+    let mut written = 0u64;
+    let stream_res = loop {
+        match decoder.read(&mut buf) {
+            Ok(0) => break Ok(()),
+            Ok(n) => {
+                written = written.saturating_add(n as u64);
+                if written > limits.max_total_bytes {
+                    break Err(tr!(
+                        "archive.tool_failed_detail",
+                        tool = "zstd",
+                        error = "decompressed file exceeds size limit"
+                    ));
+                }
+                if let Err(e) = out.write_all(&buf[..n]) {
+                    break Err(tr!("archive.tool_failed_detail", tool = "zstd", error = e));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                break Err(tr!("archive.tool_failed_detail", tool = "zstd", error = e));
+            }
+        }
+    };
+    stream_res.and_then(|()| {
+        out.flush()
+            .map_err(|e| tr!("archive.tool_failed_detail", tool = "zstd", error = e))
+    })?;
+    drop(out);
+
+    if fs::symlink_metadata(&final_path).is_ok() {
+        return Err(tr!("archive.would_overwrite", name = &out_name));
+    }
+    fs::rename(&tmp_path, &final_path)
+        .map_err(|e| tr!("archive.tool_failed_detail", tool = "zstd", error = e))?;
+    tmp_guard.0 = None;
+    dest_guard.disarm();
+    Ok(())
+}
+
 /// Non-interactive CLI extraction (`openexplorer extract`). Never launches a GUI window.
 pub fn extract_cli(
     archive: &Path,
@@ -1103,6 +1553,30 @@ pub fn extract_cli(
         Some(stem) => crate::ops::unique_in(dest_dir, stem),
         None => dest_dir.to_path_buf(),
     };
+
+    let mut builtin_fallback_err = None;
+    if should_use_builtin_zstd(settings, archive) {
+        let name = archive.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if is_tar_zst(name) {
+            match extract_tar_zst_inner(
+                archive,
+                &target_dir,
+                to_folder.is_some(),
+                ZstdExtractLimits::default(),
+            )? {
+                TarZstResult::Extracted => return Ok(()),
+                TarZstResult::Unsupported(raw) => {
+                    builtin_fallback_err = Some(map_tar_zst_err(&raw));
+                }
+            }
+        } else {
+            return extract_plain_zst_with_limits(
+                archive,
+                &target_dir,
+                ZstdExtractLimits::default(),
+            );
+        }
+    }
 
     if settings.archive_extractor == ArchiveExtractor::Custom {
         let tc = build_gui_extract_command(settings, &[], archive, dest_dir, to_folder.is_some())
@@ -1134,7 +1608,11 @@ pub fn extract_cli(
             .into_iter()
             .find_map(|k| detected.iter().find(|d| d.kind == k && d.cli_path.is_some()))
         })
-        .ok_or_else(|| ExtractConfigError::NoExtractorFound.to_message())?;
+        .ok_or_else(|| {
+            builtin_fallback_err
+                .clone()
+                .unwrap_or_else(|| ExtractConfigError::NoExtractorFound.to_message())
+        })?;
     let selected_cli = if settings.archive_extractor == ArchiveExtractor::Auto {
         let kind = tar_before_7zip(selected_cli.kind, &detected, archive);
         detected.iter().find(|d| d.kind == kind).unwrap_or(selected_cli)
@@ -1318,6 +1796,46 @@ fn compress_with_unix_tools(sources: &[PathBuf], dest_zip: &Path) -> Result<(), 
         return Ok(());
     }
     Err(t!("archive.no_zip_tool_found").into())
+}
+
+#[cfg(test)]
+pub(crate) fn build_test_tar_zst(path: &Path, entries: &[(&str, &str, u8, &[u8])]) {
+    let mut tar = Vec::new();
+    for &(name, link, typeflag, data) in entries {
+        let mut h = [0u8; 512];
+        let nb = name.as_bytes();
+        h[..nb.len().min(100)].copy_from_slice(&nb[..nb.len().min(100)]);
+        let write_oct = |dst: &mut [u8], val: u64| {
+            let w = dst.len() - 1;
+            let s = format!("{val:0w$o}");
+            dst[..w].copy_from_slice(&s.as_bytes()[..w]);
+            dst[w] = 0;
+        };
+        let size = if matches!(typeflag, b'5' | b'2') { 0 } else { data.len() as u64 };
+        write_oct(&mut h[100..108], if typeflag == b'5' { 0o755 } else { 0o644 });
+        write_oct(&mut h[108..116], 0);
+        write_oct(&mut h[116..124], 0);
+        write_oct(&mut h[124..136], size);
+        write_oct(&mut h[136..148], 0);
+        h[148..156].fill(b' ');
+        h[156] = typeflag;
+        let lb = link.as_bytes();
+        h[157..157 + lb.len().min(100)].copy_from_slice(&lb[..lb.len().min(100)]);
+        h[257..263].copy_from_slice(b"ustar\0");
+        h[263..265].copy_from_slice(b"00");
+        let sum: u64 = h.iter().map(|&b| u64::from(b)).sum();
+        let sum_str = format!("{sum:06o}\0 ");
+        h[148..156].copy_from_slice(sum_str.as_bytes());
+        tar.extend_from_slice(&h);
+        if size > 0 {
+            tar.extend_from_slice(data);
+            let pad = (512 - (data.len() % 512)) % 512;
+            tar.resize(tar.len() + pad, 0);
+        }
+    }
+    tar.resize(tar.len() + 1024, 0);
+    let compressed = rune_zstd::compress(&tar, 3);
+    fs::write(path, compressed).unwrap();
 }
 
 #[cfg(test)]
@@ -1507,5 +2025,304 @@ mod tests {
         assert!(validate_archive_entry_path(r"sub\..\..\escape.txt").is_err());
         assert!(validate_archive_entry_path("/etc/passwd").is_err());
         assert!(validate_archive_entry_path(r"C:\Windows\win.ini").is_err());
+    }
+
+    #[test]
+    fn zst_classification_and_builtin_routing() {
+        assert!(is_tar_zst("bundle.tar.zst"));
+        assert!(is_tar_zst("BUNDLE.TAR.ZST"));
+        assert!(is_tar_zst("bundle.tzst"));
+        assert!(!is_tar_zst("notes.txt.zst"));
+        assert!(!is_tar_zst(".tar.zst"));
+        assert!(!is_tar_zst(".tzst"));
+
+        assert!(is_plain_zst("notes.txt.zst"));
+        assert!(is_plain_zst("DATA.ZST"));
+        assert!(!is_plain_zst("bundle.tar.zst"));
+        assert!(!is_plain_zst("bundle.tzst"));
+        assert!(!is_plain_zst(".zst"));
+
+        let s_auto = Settings::default();
+        let s_sys = Settings { archive_extractor: ArchiveExtractor::System, ..Settings::default() };
+        let s_7z = Settings { archive_extractor: ArchiveExtractor::SevenZip, ..Settings::default() };
+        let s_custom = Settings { archive_extractor: ArchiveExtractor::Custom, ..Settings::default() };
+
+        assert!(should_use_builtin_zstd(&s_auto, Path::new("a.tar.zst")));
+        assert!(should_use_builtin_zstd(&s_sys, Path::new("a.zst")));
+        assert!(should_use_builtin_zstd(&s_auto, Path::new("a.tzst")));
+        assert!(!should_use_builtin_zstd(&s_7z, Path::new("a.tar.zst")));
+        assert!(!should_use_builtin_zstd(&s_custom, Path::new("a.zst")));
+        assert!(!should_use_builtin_zstd(&s_auto, Path::new("a.zip")));
+    }
+
+    #[test]
+    fn extract_tar_zst_valid_roundtrip_to_folder_and_here_and_collision_atomic() {
+        let dir = TempDirGuard(std::env::temp_dir().join(format!(
+            "oe-tar-zst-ok-{}-{}",
+            std::process::id(),
+            ZSTD_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        )));
+        fs::create_dir_all(&dir.0).unwrap();
+
+        let archive = dir.0.join("pack.tar.zst");
+        build_test_tar_zst(
+            &archive,
+            &[
+                ("sub/", "", b'5', &[]),
+                ("a.txt", "", b'0', b"alpha"),
+                ("sub/b.txt", "", b'0', b"beta"),
+            ],
+        );
+
+        // Extract to a new folder.
+        let folder_out = dir.0.join("pack");
+        extract_tar_zst_with_limits(&archive, &folder_out, true, ZstdExtractLimits::default()).unwrap();
+        assert_eq!(fs::read(folder_out.join("a.txt")).unwrap(), b"alpha");
+        assert_eq!(fs::read(folder_out.join("sub/b.txt")).unwrap(), b"beta");
+
+        // Extract here into a clean directory.
+        let here_clean = dir.0.join("here_clean");
+        fs::create_dir_all(&here_clean).unwrap();
+        extract_tar_zst_with_limits(&archive, &here_clean, false, ZstdExtractLimits::default()).unwrap();
+        assert_eq!(fs::read(here_clean.join("a.txt")).unwrap(), b"alpha");
+        assert_eq!(fs::read(here_clean.join("sub/b.txt")).unwrap(), b"beta");
+
+        // Extract here with a non-first collision leaves zero partial files.
+        let here_conflict = dir.0.join("here_conflict");
+        fs::create_dir_all(here_conflict.join("sub")).unwrap();
+        fs::write(here_conflict.join("sub/b.txt"), b"keep-me").unwrap();
+        assert!(extract_tar_zst_with_limits(&archive, &here_conflict, false, ZstdExtractLimits::default()).is_err());
+        assert!(!here_conflict.join("a.txt").exists(), "collision must leave zero partial files");
+        assert_eq!(fs::read(here_conflict.join("sub/b.txt")).unwrap(), b"keep-me");
+    }
+
+    #[test]
+    fn extract_tar_zst_rejects_traversal_absolute_drive_symlink_escape_and_zip_bomb() {
+        let dir = TempDirGuard(std::env::temp_dir().join(format!(
+            "oe-tar-zst-sec-{}-{}",
+            std::process::id(),
+            ZSTD_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        )));
+        fs::create_dir_all(&dir.0).unwrap();
+
+        type TarEntry<'a> = (&'a str, &'a str, u8, &'a [u8]);
+        let bad_entries: &[(&str, &[TarEntry<'_>])] = &[
+            ("dotdot.tar.zst", &[("../escape.txt", "", b'0', b"pwn")]),
+            ("nested-dotdot.tar.zst", &[("sub/../../escape.txt", "", b'0', b"pwn")]),
+            ("abs.tar.zst", &[("/etc/passwd", "", b'0', b"pwn")]),
+            ("drive.tar.zst", &[("C:/Windows/win.ini", "", b'0', b"pwn")]),
+            ("sym-escape.tar.zst", &[("evil", "../outside", b'2', &[])]),
+            ("sym-abs.tar.zst", &[("evil", "/etc/passwd", b'2', &[])]),
+        ];
+
+        for (file_name, entries) in bad_entries {
+            let archive = dir.0.join(file_name);
+            build_test_tar_zst(&archive, entries);
+            let out = dir.0.join(format!("out-{file_name}"));
+            let res = extract_tar_zst_with_limits(&archive, &out, true, ZstdExtractLimits::default());
+            assert!(res.is_err(), "{file_name} must be rejected");
+            assert!(!out.exists(), "{file_name} must not create destination folder");
+            assert!(!dir.0.join("escape.txt").exists(), "{file_name} escaped parent");
+        }
+
+        // Zip-bomb / total unpacked size limit enforcement.
+        let bomb = dir.0.join("bomb.tar.zst");
+        let big = vec![b'A'; 16 * 1024];
+        build_test_tar_zst(&bomb, &[("big.bin", "", b'0', &big)]);
+        let bomb_out = dir.0.join("bomb-out");
+        let tiny_limits = ZstdExtractLimits {
+            max_entry_bytes: 1024,
+            max_total_bytes: 2048,
+            ..ZstdExtractLimits::default()
+        };
+        assert!(extract_tar_zst_with_limits(&bomb, &bomb_out, true, tiny_limits).is_err());
+        assert!(!bomb_out.exists());
+    }
+
+    #[test]
+    fn extract_plain_zst_valid_overwrite_guard_unsafe_name_corrupt_and_zip_bomb() {
+        let dir = TempDirGuard(std::env::temp_dir().join(format!(
+            "oe-plain-zst-{}-{}",
+            std::process::id(),
+            ZSTD_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        )));
+        fs::create_dir_all(&dir.0).unwrap();
+
+        let payload = b"hello from pure-rust zstd\n".repeat(64);
+        let zst_path = dir.0.join("notes.txt.zst");
+        fs::write(&zst_path, rune_zstd::compress(&payload, 3)).unwrap();
+
+        let out_dir = dir.0.join("out");
+        extract_plain_zst_with_limits(&zst_path, &out_dir, ZstdExtractLimits::default()).unwrap();
+        assert_eq!(fs::read(out_dir.join("notes.txt")).unwrap(), payload);
+
+        // Overwrite guard refuses clobbering existing file.
+        fs::write(out_dir.join("notes.txt"), b"keep").unwrap();
+        assert!(extract_plain_zst_with_limits(&zst_path, &out_dir, ZstdExtractLimits::default()).is_err());
+        assert_eq!(fs::read(out_dir.join("notes.txt")).unwrap(), b"keep");
+
+        // Unsafe output names derived from filename are rejected.
+        for bad in ["..zst", "...zst", "CON.zst", "NUL.zst"] {
+            assert!(plain_zst_output_name(Path::new(bad)).is_err(), "{bad} must be rejected");
+        }
+
+        // Corrupt non-zstd bytes fail cleanly without creating target file.
+        let bad_zst = dir.0.join("corrupt.bin.zst");
+        fs::write(&bad_zst, b"not a zstd frame").unwrap();
+        assert!(extract_plain_zst_with_limits(&bad_zst, &out_dir, ZstdExtractLimits::default()).is_err());
+        assert!(!out_dir.join("corrupt.bin").exists());
+
+        // Size limit (zip-bomb protection) rejects oversized stream cleanly.
+        let tiny_limits = ZstdExtractLimits {
+            max_total_bytes: 128,
+            ..ZstdExtractLimits::default()
+        };
+        let bomb_dir = dir.0.join("bomb-out");
+        assert!(extract_plain_zst_with_limits(&zst_path, &bomb_dir, tiny_limits).is_err());
+        assert!(!bomb_dir.exists());
+
+        // Plain `.zst` accepts standard Zstandard's 128 MiB windowLog=27 (e.g. `zstd --long` / `-22`).
+        let win27_frame = raw_zstd_frame_with_window_log(b"window27-ok", 27);
+        assert_eq!(
+            rune_zstd::parse_frame_header(&win27_frame).unwrap().0.window_size,
+            1u64 << 27
+        );
+        let win27_path = dir.0.join("win27.txt.zst");
+        fs::write(&win27_path, &win27_frame).unwrap();
+        let win27_out = dir.0.join("win27-out");
+        extract_plain_zst_with_limits(&win27_path, &win27_out, ZstdExtractLimits::default()).unwrap();
+        assert_eq!(fs::read(win27_out.join("win27.txt")).unwrap(), b"window27-ok");
+    }
+
+    fn raw_zstd_frame_with_window_log(payload: &[u8], window_log: u32) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(9 + payload.len());
+        frame.extend_from_slice(&rune_zstd::ZSTD_MAGIC_BYTES);
+        frame.push(0x00); // FHD: Window_Descriptor present, no Single_Segment / FCS / checksum.
+        frame.push(((window_log - 10) << 3) as u8);
+        let bh = ((payload.len() as u32) << 3) | 1; // last_block=1, block_type=0 (Raw).
+        frame.extend_from_slice(&bh.to_le_bytes()[..3]);
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_zst_allows_symlinked_destination_and_parent_folders() {
+        let dir = TempDirGuard(std::env::temp_dir().join(format!(
+            "oe-zst-symlink-dest-{}-{}",
+            std::process::id(),
+            ZSTD_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        )));
+        let real_dest = dir.0.join("real");
+        let link_dest = dir.0.join("link");
+        fs::create_dir_all(&real_dest).unwrap();
+        std::os::unix::fs::symlink(&real_dest, &link_dest).unwrap();
+
+        let tz = dir.0.join("pack.tar.zst");
+        build_test_tar_zst(&tz, &[("a.txt", "", b'0', b"alpha")]);
+        extract_tar_zst_with_limits(&tz, &link_dest, false, ZstdExtractLimits::default()).unwrap();
+        assert_eq!(fs::read(real_dest.join("a.txt")).unwrap(), b"alpha");
+
+        extract_tar_zst_with_limits(&tz, &link_dest.join("sub"), true, ZstdExtractLimits::default()).unwrap();
+        assert_eq!(fs::read(real_dest.join("sub/a.txt")).unwrap(), b"alpha");
+
+        let plain = dir.0.join("note.txt.zst");
+        fs::write(&plain, rune_zstd::compress(b"plain", 3)).unwrap();
+        extract_plain_zst_with_limits(&plain, &link_dest, ZstdExtractLimits::default()).unwrap();
+        assert_eq!(fs::read(real_dest.join("note.txt")).unwrap(), b"plain");
+
+        // `to_folder == true` still refuses an existing symlink target.
+        let taken = link_dest.join("taken");
+        std::os::unix::fs::symlink(&real_dest, &taken).unwrap();
+        assert!(extract_tar_zst_with_limits(&tz, &taken, true, ZstdExtractLimits::default()).is_err());
+    }
+
+    #[test]
+    fn tar_zst_fallback_only_allows_unsupported_builtin_limits_or_entries() {
+        assert!(is_tar_zst_unsupported_by_builtin(
+            "could not decompress archive: Zstandard window size 134217728 exceeds limit 8388608"
+        ));
+        assert!(is_tar_zst_unsupported_by_builtin(
+            "archive contains unsupported tar entry type '1'"
+        ));
+        assert!(is_tar_zst_unsupported_by_builtin("non-UTF-8 PAX record"));
+        assert!(is_tar_zst_unsupported_by_builtin("archive contains non-UTF-8 path"));
+        assert!(is_tar_zst_unsupported_by_builtin("archive contains non-UTF-8 GNU long path"));
+        assert!(is_tar_zst_unsupported_by_builtin("archive contains non-UTF-8 GNU long link"));
+
+        // Security and size-limit errors (including attacker-controlled names) must never fall back.
+        assert!(!is_tar_zst_unsupported_by_builtin("archive contains unsafe path: \"../escape\""));
+        assert!(!is_tar_zst_unsupported_by_builtin("archive contains unsafe path: \"../non-utf-8.txt\""));
+        assert!(!is_tar_zst_unsupported_by_builtin("archive symlink escapes root: a -> ../b"));
+        assert!(!is_tar_zst_unsupported_by_builtin("archive symlink escapes root: evil -> ../non-utf-8"));
+        assert!(!is_tar_zst_unsupported_by_builtin(
+            "archive contains unsafe path: \"Zstandard window size 1 exceeds limit 2\""
+        ));
+        assert!(!is_tar_zst_unsupported_by_builtin(
+            "could not decompress archive: Zstandard window size 12x exceeds limit 8"
+        ));
+        assert!(!is_tar_zst_unsupported_by_builtin("archive exceeds total unpacked size limit"));
+        assert!(!is_tar_zst_unsupported_by_builtin(
+            "archive contains unsupported tar entry type '3'"
+        ));
+
+        // Real `.tar.zst` with windowLog=27 and hardlink both signal Unsupported instead of failing permanently.
+        let dir = TempDirGuard(std::env::temp_dir().join(format!(
+            "oe-tar-zst-fallback-{}-{}",
+            std::process::id(),
+            ZSTD_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        )));
+        fs::create_dir_all(&dir.0).unwrap();
+
+        let spoofed = dir.0.join("spoofed.tar.zst");
+        build_test_tar_zst(&spoofed, &[("../non-utf-8.txt", "", b'0', b"pwn")]);
+        assert!(
+            extract_tar_zst_inner(&spoofed, &dir.0.join("out-spoof"), true, ZstdExtractLimits::default()).is_err(),
+            "attacker-controlled entry name containing 'non-utf-8' must never trigger fallback"
+        );
+
+        let mut tar = Vec::new();
+        let mut h = [0u8; 512];
+        h[..5].copy_from_slice(b"a.txt");
+        h[100..108].copy_from_slice(b"0000644\0");
+        h[108..116].copy_from_slice(b"0000000\0");
+        h[116..124].copy_from_slice(b"0000000\0");
+        h[124..136].copy_from_slice(b"00000000000\0");
+        h[136..148].copy_from_slice(b"00000000000\0");
+        h[148..156].fill(b' ');
+        h[156] = b'1'; // hardlink
+        h[157..162].copy_from_slice(b"b.txt");
+        h[257..263].copy_from_slice(b"ustar\0");
+        h[263..265].copy_from_slice(b"00");
+        let sum: u64 = h.iter().map(|&b| u64::from(b)).sum();
+        let sum_str = format!("{sum:06o}\0 ");
+        h[148..156].copy_from_slice(sum_str.as_bytes());
+        tar.extend_from_slice(&h);
+        tar.resize(tar.len() + 1024, 0);
+
+        let hardlink_tz = dir.0.join("hardlink.tar.zst");
+        fs::write(&hardlink_tz, rune_zstd::compress(&tar, 3)).unwrap();
+        assert!(matches!(
+            extract_tar_zst_inner(&hardlink_tz, &dir.0.join("out-hl"), true, ZstdExtractLimits::default()),
+            Ok(TarZstResult::Unsupported(_))
+        ));
+
+        let mut simple_tar = tar.clone();
+        simple_tar[156] = b'0';
+        simple_tar[148..156].fill(b' ');
+        let sum2: u64 = simple_tar[..512].iter().map(|&b| u64::from(b)).sum();
+        let sum2_str = format!("{sum2:06o}\0 ");
+        simple_tar[148..156].copy_from_slice(sum2_str.as_bytes());
+        let win27_tar_frame = raw_zstd_frame_with_window_log(&simple_tar, 27);
+        assert_eq!(
+            rune_zstd::parse_frame_header(&win27_tar_frame).unwrap().0.window_size,
+            1u64 << 27
+        );
+        let win27_tz = dir.0.join("win27.tar.zst");
+        fs::write(&win27_tz, &win27_tar_frame).unwrap();
+        assert!(matches!(
+            extract_tar_zst_inner(&win27_tz, &dir.0.join("out-w27"), true, ZstdExtractLimits::default()),
+            Ok(TarZstResult::Unsupported(_))
+        ));
     }
 }

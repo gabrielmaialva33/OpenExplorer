@@ -104,6 +104,7 @@ fn parity(a: Act) -> Parity {
         Act::AddStar | Act::RemoveStar => GuiOnly("Drive's stars have no command"),
         Act::CopyLink => GuiOnly("puts a sharing or public link on the clipboard; no command makes links"),
         Act::Share => GuiOnly("Drive's sharing dialog"),
+        Act::ShareFile => GuiOnly("opens the OS native share sheet for local files"),
         Act::RemoveLink => GuiOnly("no command makes or removes links"),
         Act::DeleteEveryVersion => GuiOnly("B2's older versions have no command"),
         Act::UnfinishedUploads => GuiOnly("a dialog of a B2 bucket's unfinished uploads"),
@@ -3837,4 +3838,62 @@ fn extract_here_non_first_conflict_leaves_no_partial_files_and_rejects_remote_ar
     let (code, _, err) = run_on(&mut s, &["extract", &root_path]);
     assert_eq!(code, EXIT_ERR);
     assert_eq!(err.trim(), tr!("cli.invalid_archive_source", path = &root_path));
+}
+
+#[test]
+fn extract_cli_handles_tar_zst_and_zst_and_refuses_traversal() {
+    let tmp = TempDir::new("cli-zst");
+    let mut s = clean_state();
+
+    // Valid .tar.zst: default folder, explicit dest, --here overwrite guard.
+    let tz = tmp.path().join("pkg.tar.zst");
+    crate::archive::build_test_tar_zst(
+        &tz,
+        &[("hello.txt", "", b'0', b"world"), ("dir/inner.txt", "", b'0', b"inside")],
+    );
+
+    let (code, _, err) = run_on(&mut s, &["extract", &tz.display().to_string()]);
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert_eq!(std::fs::read(tmp.path().join("pkg/hello.txt")).unwrap(), b"world");
+    assert_eq!(std::fs::read(tmp.path().join("pkg/dir/inner.txt")).unwrap(), b"inside");
+
+    let explicit = tmp.path().join("explicit");
+    let (code, _, err) = run_on(&mut s, &["extract", &tz.display().to_string(), &explicit.display().to_string()]);
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert_eq!(std::fs::read(explicit.join("hello.txt")).unwrap(), b"world");
+
+    std::fs::write(tmp.path().join("hello.txt"), b"existing").unwrap();
+    let (code, _, _) = run_on(&mut s, &["extract", &tz.display().to_string(), "--here"]);
+    assert_eq!(code, EXIT_ERR);
+    assert_eq!(std::fs::read(tmp.path().join("hello.txt")).unwrap(), b"existing");
+
+    // Traversal in .tar.zst is refused without writing outside.
+    let evil_tz = tmp.path().join("evil.tar.zst");
+    crate::archive::build_test_tar_zst(&evil_tz, &[("../escaped.txt", "", b'0', b"nope")]);
+    let safe = tmp.path().join("safe");
+    let (code, _, _) = run_on(&mut s, &["extract", &evil_tz.display().to_string(), &safe.display().to_string()]);
+    assert_eq!(code, EXIT_ERR);
+    assert!(!tmp.path().join("escaped.txt").exists());
+
+    // Valid plain .zst: default folder, --here, overwrite guard.
+    let zst_dir = tmp.path().join("single");
+    std::fs::create_dir_all(&zst_dir).unwrap();
+    let zst = zst_dir.join("note.txt.zst");
+    std::fs::write(&zst, rune_zstd::compress(b"plain zstd body", 3)).unwrap();
+
+    let (code, _, err) = run_on(&mut s, &["extract", &zst.display().to_string()]);
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert_eq!(std::fs::read(zst_dir.join("note.txt/note.txt")).unwrap(), b"plain zstd body");
+
+    let here_zst_dir = tmp.path().join("single-here");
+    std::fs::create_dir_all(&here_zst_dir).unwrap();
+    let here_zst = here_zst_dir.join("note.txt.zst");
+    std::fs::copy(&zst, &here_zst).unwrap();
+    let (code, _, err) = run_on(&mut s, &["extract", &here_zst.display().to_string(), "--here"]);
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert_eq!(std::fs::read(here_zst_dir.join("note.txt")).unwrap(), b"plain zstd body");
+
+    // Overwrite refused when target exists.
+    let (code, _, _) = run_on(&mut s, &["extract", &here_zst.display().to_string(), "--here"]);
+    assert_eq!(code, EXIT_ERR);
 }

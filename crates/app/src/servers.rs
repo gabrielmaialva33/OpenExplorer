@@ -28,7 +28,7 @@ pub(crate) mod tests;
 /// The panes' work on a real server: `rclone serve webdav` on a temporary folder. Needs rclone
 /// on the PATH: `cargo test -p openexplorer -- --ignored on_a_real_server`.
 #[cfg(test)]
-mod real;
+pub(crate) mod real;
 
 pub use address::{Address, address_text, parse_address, reach, without_password};
 pub use form::{
@@ -227,7 +227,7 @@ pub(crate) fn pin_all(c: &mut dyn Conn, paths: &[String]) -> Vec<String> {
 }
 
 /// A cancelled transfer says so in the app's words.
-fn cancelled(e: String) -> String {
+pub(crate) fn cancelled(e: String) -> String {
     if e == remote::CANCELLED { CANCELLED.into() } else { e }
 }
 

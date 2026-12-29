@@ -237,9 +237,15 @@ impl ExpandState {
         !self.expanded.is_empty()
     }
 
-    /// Whether any expanded folder is a tracked local disk folder (for 1 Hz `local_changed`).
-    pub fn has_tracked_local(&self) -> bool {
-        self.nodes.values().any(|st| matches!(st, ChildState::Ready { folder_time: Some(_), .. }))
+    /// Whether any expanded local disk folder is not currently covered by `watch`.
+    pub(crate) fn has_uncovered_local(&self, watch: &crate::local_watch::LocalWatch) -> bool {
+        self.expanded.iter().any(|key| {
+            matches!(
+                self.nodes.get(key),
+                Some(ChildState::Ready { loc: Location::Local(dir), folder_time: Some(_), .. })
+                    if !watch.covers_dir(dir)
+            )
+        })
     }
 
     /// Looks up `loc` in the per-pane LRU cache, promoting it to most-recently-used.
@@ -1597,9 +1603,9 @@ pub(crate) fn next_timer_at(s: &State) -> Option<f64> {
     next
 }
 
-/// Re-reads any expanded local folders in pane `p` whose directory mtime changed on disk,
-/// refreshing them in place without collapsing the tree.
-pub(crate) fn refresh_local_if_changed(s: &mut State, p: usize) -> bool {
+/// Re-reads any expanded local folders in pane `p` whose directory mtime changed on disk
+/// (optionally skipping those covered by `local_watch`), refreshing them in place without collapsing.
+pub(crate) fn refresh_local_if_changed(s: &mut State, p: usize, skip_covered: bool) -> bool {
     if p >= s.panes.len() || s.panes[p].expand.expanded.is_empty() {
         return false;
     }
@@ -1609,22 +1615,205 @@ pub(crate) fn refresh_local_if_changed(s: &mut State, p: usize) -> bool {
         .iter()
         .filter_map(|key| match s.panes[p].expand.nodes.get(key) {
             Some(ChildState::Ready { loc: Location::Local(dir), folder_time: Some(prev_ft), .. })
-                if model::folder_time(dir) != Some(*prev_ft) =>
+                if (!skip_covered || !s.local_watch.covers_dir(dir)) && model::folder_time(dir) != Some(*prev_ft) =>
             {
                 Some((key.clone(), dir.clone()))
             }
             _ => None,
         })
         .collect();
+    refresh_local_keys(s, p, to_reload, None)
+}
 
+/// Refreshes any expanded local folder in pane `p` matching `dir` (called by `local_watch`).
+pub(crate) fn refresh_local_dir(s: &mut State, p: usize, dir: &std::path::Path, tx: &mut Tx) -> bool {
+    refresh_local_dir_if_stale(s, p, dir, None, tx)
+}
+
+/// Refreshes any expanded local folder in pane `p` matching `dir` whose recorded `folder_time`
+/// differs from `only_if_time_ne` (or unconditionally when `None`).
+pub(crate) fn refresh_local_dir_if_stale(
+    s: &mut State,
+    p: usize,
+    dir: &std::path::Path,
+    only_if_time_ne: Option<Option<std::time::SystemTime>>,
+    tx: &mut Tx,
+) -> bool {
+    if p >= s.panes.len() || s.panes[p].expand.expanded.is_empty() {
+        return false;
+    }
+    let to_reload: Vec<(String, PathBuf)> = s.panes[p]
+        .expand
+        .expanded
+        .iter()
+        .filter_map(|key| match s.panes[p].expand.nodes.get(key) {
+            Some(ChildState::Ready { loc: Location::Local(node_dir), folder_time, .. })
+                if crate::local_watch::same_dir(node_dir, dir)
+                    && only_if_time_ne.is_none_or(|cur| *folder_time != cur) =>
+            {
+                Some((key.clone(), node_dir.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    refresh_local_keys(s, p, to_reload, Some(tx))
+}
+
+/// Updates already-known root entries inside `pane.expand.rows` in place after metadata changes
+/// that preserved sort order, avoiding a full tree rebuild.
+pub(crate) fn patch_root_rows(pane: &mut Pane, updates: &[(&str, Option<u64>, Option<std::time::SystemTime>)]) {
+    if pane.expand.rows.is_empty() || updates.is_empty() {
+        return;
+    }
+    for row in &mut pane.expand.rows {
+        if let VisibleRow::Item { depth: 0, entry, .. } = row
+            && let Some(&(_, size, modified)) = updates.iter().find(|(id, _, _)| *id == entry.id.as_str())
+        {
+            entry.size = size;
+            entry.modified = modified;
+        }
+    }
+}
+
+/// Updates modified metadata for known entries inside any expanded local folder matching `dir`.
+/// Returns `None` when a full folder reload is needed (e.g. `folder_time` changed or an unknown
+/// or removed entry was reported), `Some(true)` if entries changed, `Some(false)` if unchanged.
+pub(crate) fn update_local_modified_files(
+    s: &mut State,
+    p: usize,
+    dir: &std::path::Path,
+    files: &std::collections::HashSet<PathBuf>,
+    tx: &mut Tx,
+) -> Option<bool> {
+    if p >= s.panes.len() || s.panes[p].expand.expanded.is_empty() {
+        return Some(false);
+    }
+    let targets: Vec<(String, PathBuf, Option<std::time::SystemTime>)> = s.panes[p]
+        .expand
+        .expanded
+        .iter()
+        .filter_map(|key| match s.panes[p].expand.nodes.get(key) {
+            Some(ChildState::Ready { loc: Location::Local(node_dir), folder_time, .. })
+                if crate::local_watch::same_dir(node_dir, dir) =>
+            {
+                Some((key.clone(), node_dir.clone(), *folder_time))
+            }
+            _ => None,
+        })
+        .collect();
+    if targets.is_empty() {
+        return Some(false);
+    }
+    let show_hidden = s.settings.show_hidden;
+    let sort = s.panes[p].sort;
+    let mut changed = false;
+    let mut needs_rebuild = false;
+    for (key, node_dir, recorded_ft) in targets {
+        if model::folder_time(&node_dir) != recorded_ft {
+            return None;
+        }
+        let ChildState::Ready { entries, .. } = s.panes[p].expand.nodes.get_mut(&key)? else {
+            return None;
+        };
+        if matches!(sort.0, model::SortCol::Size | model::SortCol::Modified)
+            && entries.windows(2).any(|w| !model::sorted_pair(sort, &w[0], &w[1]))
+        {
+            model::sort_entries(&Location::Local(node_dir.clone()), sort, entries);
+        }
+        let (node_changed, reordered) =
+            crate::local_watch::apply_modified_in_place(entries, sort, show_hidden, files)?;
+        if !node_changed {
+            continue;
+        }
+        changed = true;
+        if reordered {
+            needs_rebuild = true;
+            model::sort_entries(&Location::Local(node_dir.clone()), sort, entries);
+        }
+        let updated = entries.clone();
+        if !needs_rebuild && !s.panes[p].expand.rows.is_empty() {
+            let by_id: HashMap<&str, &Entry> =
+                updated.iter().map(|e| (e.id.as_str(), e)).collect();
+            let prefix = format!("{key}{KEY_SEP}");
+            for row in &mut s.panes[p].expand.rows {
+                if let VisibleRow::Item { key: rkey, entry, .. } = row
+                    && let Some(child_id) = rkey.strip_prefix(&prefix)
+                    && !child_id.contains(KEY_SEP)
+                    && let Some(src) = by_id.get(child_id)
+                {
+                    entry.size = src.size;
+                    entry.modified = src.modified;
+                }
+            }
+        }
+        s.panes[p]
+            .expand
+            .cache_put(Location::Local(node_dir), updated, recorded_ft);
+    }
+    if needs_rebuild {
+        crate::scroll_anchor::capture_for_refresh(s, p, tx);
+        rebuild_pane(s, p);
+    }
+    if changed {
+        s.panes[p].version += 1;
+    }
+    Some(changed)
+}
+
+fn refresh_local_keys(
+    s: &mut State,
+    p: usize,
+    to_reload: Vec<(String, PathBuf)>,
+    tx: Option<&mut Tx>,
+) -> bool {
     if to_reload.is_empty() {
         return false;
     }
     let show_hidden = s.settings.show_hidden;
+    let sort = s.panes[p].sort;
+    let mut updates = Vec::new();
     for (key, dir) in to_reload {
         let loc = Location::Local(dir.clone());
         let ft = model::folder_time(&dir);
         match model::read_local(&dir, show_hidden) {
+            Ok(mut entries) => {
+                let unchanged = match s.panes[p].expand.nodes.get(&key) {
+                    Some(ChildState::Ready { entries: prev, .. }) if prev.len() == entries.len() => {
+                        let mut prev_sorted = prev.clone();
+                        model::sort_entries(&loc, sort, &mut prev_sorted);
+                        model::sort_entries(&loc, sort, &mut entries);
+                        prev_sorted == entries
+                    }
+                    _ => false,
+                };
+                if unchanged {
+                    if let Some(ChildState::Ready { folder_time, .. }) = s.panes[p].expand.nodes.get_mut(&key) {
+                        *folder_time = ft;
+                    }
+                    continue;
+                }
+                updates.push((key, loc, ft, Ok(entries)));
+            }
+            Err(e) => {
+                let message = format!("{}: {e}", dir.display());
+                if matches!(
+                    s.panes[p].expand.nodes.get(&key),
+                    Some(ChildState::Failed { message: prev, .. }) if prev == &message
+                ) {
+                    continue;
+                }
+                updates.push((key, loc, ft, Err(message)));
+            }
+        }
+    }
+    if updates.is_empty() {
+        return false;
+    }
+    if let Some(tx) = tx {
+        crate::scroll_anchor::capture_for_refresh(s, p, tx);
+    }
+    for (key, loc, ft, res) in updates {
+        match res {
             Ok(entries) => {
                 s.panes[p].expand.cache_put(loc.clone(), entries.clone(), ft);
                 s.panes[p]
@@ -1632,12 +1821,12 @@ pub(crate) fn refresh_local_if_changed(s: &mut State, p: usize) -> bool {
                     .nodes
                     .insert(key, ChildState::Ready { loc, entries, folder_time: ft });
             }
-            Err(e) => {
+            Err(message) => {
                 s.panes[p].expand.cache_invalidate(&loc);
                 s.panes[p]
                     .expand
                     .nodes
-                    .insert(key, ChildState::Failed { loc, message: format!("{}: {e}", dir.display()) });
+                    .insert(key, ChildState::Failed { loc, message });
             }
         }
     }
@@ -2569,5 +2758,198 @@ mod tests {
         s.panes[0].expand.clear();
         crate::drop_stale_rename(&mut s, 0);
         assert!(s.renaming.is_none(), "stale nested rename must not fall back to root entry with same id");
+    }
+
+    #[test]
+    fn update_local_modified_files_updates_expanded_row_and_bumps_version() {
+        let base = std::env::temp_dir().join(format!("oe-expand-mod-{}", std::process::id()));
+        let sub = base.join("sub");
+        let note = sub.join("note.txt");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(&note, b"hi").unwrap();
+
+        let mut s = State::placeholder();
+        s.panes[0].loc = Location::Local(base.clone());
+        let sub_entry = crate::model::read_local(&base, false).unwrap().into_iter().next().unwrap();
+        s.panes[0].entries = vec![sub_entry];
+        let sub_entries = crate::model::read_local(&sub, false).unwrap();
+        let initial_ft = model::folder_time(&sub);
+        s.panes[0].expand.expanded.insert("sub".into());
+        s.panes[0].expand.nodes.insert(
+            "sub".into(),
+            ChildState::Ready {
+                loc: Location::Local(sub.clone()),
+                entries: sub_entries,
+                folder_time: initial_ft,
+            },
+        );
+        rebuild_pane(&mut s, 0);
+        let child_rkey = child_key("sub", "note.txt");
+        assert!(
+            s.panes[0].expand.rows.iter().any(|r| matches!(r, VisibleRow::Item { key, entry, .. } if key == &child_rkey && entry.size == Some(2))),
+            "expected expanded note.txt row with initial size 2"
+        );
+
+        std::fs::write(&note, b"hello world").unwrap();
+        // Match recorded folder_time to simulate in-place file write that didn't update dir mtime.
+        if let Some(ChildState::Ready { folder_time, .. }) = s.panes[0].expand.nodes.get_mut("sub") {
+            *folder_time = model::folder_time(&sub);
+        }
+        let ver_before = s.panes[0].version;
+        let files = std::collections::HashSet::from([note.clone()]);
+        let mut tx = Tx::default();
+        let res = update_local_modified_files(&mut s, 0, &sub, &files, &mut tx);
+        assert_eq!(res, Some(true), "expected expanded child note.txt to update in place");
+        assert_eq!(s.panes[0].version, ver_before + 1, "expected pane version bump for virtual rows");
+        let updated_size = s.panes[0].expand.rows.iter().find_map(|r| match r {
+            VisibleRow::Item { key, entry, .. } if key == &child_rkey => entry.size,
+            _ => None,
+        });
+        assert_eq!(updated_size, Some(11), "expected expanded row size updated to 11");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn update_local_modified_files_bumps_version_when_reordered() {
+        let base = std::env::temp_dir().join(format!("oe-expand-mod-reorder-{}", std::process::id()));
+        let sub = base.join("sub");
+        let a = sub.join("a.txt");
+        let b = sub.join("b.txt");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(&a, [b'a'; 10]).unwrap();
+        std::fs::write(&b, [b'b'; 20]).unwrap();
+
+        let mut s = State::placeholder();
+        s.panes[0].loc = Location::Local(base.clone());
+        s.panes[0].sort = (model::SortCol::Size, true);
+        let sub_entry = crate::model::read_local(&base, false).unwrap().into_iter().next().unwrap();
+        s.panes[0].entries = vec![sub_entry];
+        let mut sub_entries = crate::model::read_local(&sub, false).unwrap();
+        model::sort_entries(&Location::Local(sub.clone()), s.panes[0].sort, &mut sub_entries);
+        let initial_ft = model::folder_time(&sub);
+        s.panes[0].expand.expanded.insert("sub".into());
+        s.panes[0].expand.nodes.insert(
+            "sub".into(),
+            ChildState::Ready {
+                loc: Location::Local(sub.clone()),
+                entries: sub_entries,
+                folder_time: initial_ft,
+            },
+        );
+        rebuild_pane(&mut s, 0);
+        let key_a = child_key("sub", "a.txt");
+        let key_b = child_key("sub", "b.txt");
+        let row_order = |rows: &[VisibleRow]| -> Vec<String> {
+            rows.iter()
+                .filter_map(|r| match r {
+                    VisibleRow::Item { key, .. } if key == &key_a || key == &key_b => Some(key.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(row_order(&s.panes[0].expand.rows), vec![key_a.clone(), key_b.clone()]);
+
+        std::fs::write(&a, [b'a'; 30]).unwrap();
+        // Match recorded folder_time to simulate in-place write that didn't update dir mtime.
+        if let Some(ChildState::Ready { folder_time, .. }) = s.panes[0].expand.nodes.get_mut("sub") {
+            *folder_time = model::folder_time(&sub);
+        }
+        let ver_before = s.panes[0].version;
+        let files = std::collections::HashSet::from([a]);
+        let mut tx = Tx::default();
+        let res = update_local_modified_files(&mut s, 0, &sub, &files, &mut tx);
+        assert_eq!(res, Some(true), "expected reordered expanded child to update in place");
+        assert_eq!(s.panes[0].version, ver_before + 1, "expected pane version bump after reorder rebuild");
+        assert_eq!(row_order(&s.panes[0].expand.rows), vec![key_b, key_a.clone()]);
+        let updated_size = s.panes[0].expand.rows.iter().find_map(|r| match r {
+            VisibleRow::Item { key, entry, .. } if key == &key_a => entry.size,
+            _ => None,
+        });
+        assert_eq!(updated_size, Some(30), "expected reordered row size updated to 30");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn update_local_modified_files_reorders_unsorted_ready_entries() {
+        let base = std::env::temp_dir().join(format!("oe-expand-mod-unsorted-{}", std::process::id()));
+        let sub = base.join("sub");
+        let a = sub.join("a.txt");
+        let b = sub.join("b.txt");
+        let c = sub.join("c.txt");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(&a, [b'a'; 10]).unwrap();
+        std::fs::write(&b, [b'b'; 20]).unwrap();
+        std::fs::write(&c, [b'c'; 30]).unwrap();
+
+        let mut s = State::placeholder();
+        s.panes[0].loc = Location::Local(base.clone());
+        s.panes[0].sort = (model::SortCol::Size, true);
+        let sub_entry = crate::model::read_local(&base, false).unwrap().into_iter().next().unwrap();
+        s.panes[0].entries = vec![sub_entry];
+        let mut sub_entries = crate::model::read_local(&sub, false).unwrap();
+        // Keep raw Ready.entries intentionally unsorted by Size ascending: [b (20), a (10), c (30)].
+        sub_entries.sort_by_key(|e| match e.name.as_str() {
+            "b.txt" => 0,
+            "a.txt" => 1,
+            _ => 2,
+        });
+        assert_eq!(
+            sub_entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            vec!["b.txt", "a.txt", "c.txt"]
+        );
+        let initial_ft = model::folder_time(&sub);
+        s.panes[0].expand.expanded.insert("sub".into());
+        s.panes[0].expand.nodes.insert(
+            "sub".into(),
+            ChildState::Ready {
+                loc: Location::Local(sub.clone()),
+                entries: sub_entries,
+                folder_time: initial_ft,
+            },
+        );
+        rebuild_pane(&mut s, 0);
+        let key_a = child_key("sub", "a.txt");
+        let key_b = child_key("sub", "b.txt");
+        let key_c = child_key("sub", "c.txt");
+        let row_order = |rows: &[VisibleRow]| -> Vec<String> {
+            rows.iter()
+                .filter_map(|r| match r {
+                    VisibleRow::Item { key, .. } if key == &key_a || key == &key_b || key == &key_c => {
+                        Some(key.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            row_order(&s.panes[0].expand.rows),
+            vec![key_a.clone(), key_b.clone(), key_c.clone()]
+        );
+
+        // Grow a.txt from 10 to 25: raw [b (20), a (25), c (30)] still looks locally sorted to
+        // immediate-neighbor checks, so unsorted Ready.entries would skip rebuild_pane.
+        std::fs::write(&a, [b'a'; 25]).unwrap();
+        if let Some(ChildState::Ready { folder_time, .. }) = s.panes[0].expand.nodes.get_mut("sub") {
+            *folder_time = model::folder_time(&sub);
+        }
+        let ver_before = s.panes[0].version;
+        let files = std::collections::HashSet::from([a]);
+        let mut tx = Tx::default();
+        let res = update_local_modified_files(&mut s, 0, &sub, &files, &mut tx);
+        assert_eq!(res, Some(true), "expected reordered expanded child to update in place");
+        assert_eq!(s.panes[0].version, ver_before + 1, "expected pane version bump after reorder rebuild");
+        assert_eq!(
+            row_order(&s.panes[0].expand.rows),
+            vec![key_b, key_a.clone(), key_c]
+        );
+        let updated_size = s.panes[0].expand.rows.iter().find_map(|r| match r {
+            VisibleRow::Item { key, entry, .. } if key == &key_a => entry.size,
+            _ => None,
+        });
+        assert_eq!(updated_size, Some(25), "expected reordered row size updated to 25");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

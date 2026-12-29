@@ -92,6 +92,8 @@ acts! {
         /// item; each place keeps its own function behind the one item.
         CopyLink,
         Share,
+        /// Compartilhar…: OS native share sheet for local files.
+        ShareFile,
         RemoveLink,
         /// A B2 item's every version, for good.
         DeleteEveryVersion,
@@ -160,6 +162,7 @@ impl Act {
             Act::RemoveStar => t!("common.remove_star"),
             Act::CopyLink => t!("common.copy_link"),
             Act::Share => t!("ui.share"),
+            Act::ShareFile => t!("actions.share_ellipsis"),
             Act::RemoveLink => t!("ui.remove_link"),
             Act::DeleteEveryVersion => t!("ui.delete_every_version"),
             Act::UnfinishedUploads => t!("ui.unfinished_uploads"),
@@ -243,6 +246,8 @@ pub enum Dialog {
     Options(Box<crate::settings::OptionsView>),
     /// File/folder destination conflict prompt during any transfer.
     Conflict(Box<Prompt>),
+    /// Abrir on a server's or Drive's file whose copy on this computer was edited.
+    Edited(Box<crate::opened::Edited>),
     /// Confirmation prompt before a community plugin moves files between local folders.
     PluginMove(Box<crate::plugins::MovePrompt>),
     /// Compartilhar: who has access to a Drive item.
@@ -372,9 +377,11 @@ pub fn download_update(s: &mut State) {
     if matches!(s.updater.download, crate::updater::DownloadState::Downloading { .. } | crate::updater::DownloadState::Installing) {
         return;
     }
-    s.updater.download = crate::updater::DownloadState::Downloading { received: 0, total: release.size };
+    let initial_total = crate::updater::initial_download_size(&release, s.updater.newest_run.as_deref());
+    let newest_run = s.updater.newest_run.clone();
+    s.updater.download = crate::updater::DownloadState::Downloading { received: 0, total: initial_total };
     background(s, move |emit| {
-        let result = crate::updater::download_release(&release, &kind, |received, total| {
+        let result = crate::updater::download_release_for(&release, &kind, newest_run.as_deref(), |received, total| {
             emit(Msg::Update(crate::updater::Answer::Progress { received, total }));
         });
         emit(Msg::Update(crate::updater::Answer::Downloaded(result)));
@@ -684,7 +691,11 @@ fn drive_job(s: &State, email: &str, reload: Vec<Location>, work: impl FnOnce(&D
 }
 
 fn local_job(s: &State, reload: Vec<Location>, work: impl FnOnce() -> Result<String, String> + Send + 'static) {
-    background(s, move |emit| emit(Msg::Done { reload, result: crate::catch_panic(t!("common.work_on_the_disk"), work) }));
+    let watch_guard = s.local_watch.suppress_locations(&reload);
+    background(s, move |emit| {
+        let _watch_guard = watch_guard;
+        emit(Msg::Done { reload, result: crate::catch_panic(t!("common.work_on_the_disk"), work) });
+    });
 }
 
 /// How many items, in words: "1 item", "3 itens".

@@ -8,6 +8,9 @@ license.workspace = true
 # Enables Rune's `--snap` / `--scene` / `--settle` headless tooling in debug builds (`tools/snap.ps1`).
 # Kept off by default so release builds omit `rune-preview` and `devtools`.
 snap-tooling = ["rune/devtools"]
+# Enables `rune-update/diff` for the release-time `make_delta` patch generator example without
+# compiling diff generation into the shipped `openexplorer` binary.
+delta-gen = ["rune-update/diff"]
 
 [dependencies]
 # `jxl` and `exr` are pure Rust; `avif` and `heif` use OS-native / runtime codecs (`ImageIO`
@@ -16,16 +19,19 @@ snap-tooling = ["rune/devtools"]
 # `metal-wgsl-compiler`, `wgsl-compiler`, and `embedded-mono`, while keeping `aat`, `animated`,
 # `autohint`, `desktop-shell`, `dx12-backend`, `kde-blur`, `layer-effects`, `tt-hinting`,
 # `uber-shaders`, `virtual-list`, `text-edit`, `retained-paint`, `partial-damage`, `svg-text`,
-# and `native-file-dialog`.
-rune = { workspace = true, default-features = false, features = ["aat", "accessibility", "animated", "autohint", "avif", "bmp", "cpu-boot", "dbus", "desktop-shell", "dx12-backend", "embedded-sans", "exr", "gif", "heif", "icc", "ico", "jpeg", "json", "jxl", "kde-blur", "layer-effects", "macos-media", "macos-standard-menus", "media", "metal-backend", "native-file-dialog", "partial-damage", "pdf-preview", "png", "retained-paint", "svg", "svg-raster", "svg-text", "text-edit", "tt-hinting", "uber-shaders", "virtual-list", "webp", "windows-media", "x11"] }
-# `syntax`, `markdown`, `mermaid`, `code-editor` and `menu` without unused `studio` widgets:
-# the release notes in the update window, syntax highlighting, Markdown files (with Mermaid
-# diagrams) in the preview, menus, and the Batch Rename PascalScript editor.
-rune-kit = { workspace = true, default-features = false, features = ["syntax", "markdown", "mermaid", "code-editor", "menu"] }
+# `native-file-dialog`, `audio-decode`, and `ogg-audio`.
+rune = { workspace = true, default-features = false, features = ["aat", "accessibility", "animated", "audio-decode", "autohint", "avif", "bmp", "cpu-boot", "dbus", "desktop-shell", "dx12-backend", "embedded-sans", "exr", "gif", "heif", "icc", "ico", "jpeg", "json", "jxl", "kde-blur", "layer-effects", "macos-media", "macos-standard-menus", "media", "metal-backend", "native-file-dialog", "ogg-audio", "partial-damage", "pdf-preview", "png", "retained-paint", "svg", "svg-raster", "svg-text", "text-edit", "tt-hinting", "uber-shaders", "virtual-list", "webp", "windows-media", "x11"] }
+# `syntax`, `markdown`, `mermaid`, `math`, `code-editor`, `menu` and `extra-widgets` (for
+# `FindBar`) without unused `studio` widgets: the release notes in the update window, syntax
+# highlighting, Markdown files (with Mermaid diagrams and sandboxed WebAssembly LaTeX math) and
+# in-preview search, menus, and the Batch Rename PascalScript editor.
+rune-kit = { workspace = true, default-features = false, features = ["syntax", "markdown", "mermaid", "math", "code-editor", "menu", "extra-widgets"] }
 # Plugins: sandboxed JavaScript/TypeScript scripts (`plugins.rs`).
 rune-psychoscript = { workspace = true }
 # Desktop notifications (`notify_badge.rs`).
 rune-notify = { workspace = true }
+# Real-time local folder watching (`local_watch.rs`).
+rune-fs-watch = { workspace = true }
 # The preview reads text files in UTF-16 and Windows-1252 too.
 encoding_rs = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
@@ -57,6 +63,10 @@ sha2 = "0.11"
 semver = "1"
 hex = "0.4"
 ring = "0.17"
+# Delta binary patching (`rune-patch` + `rune-zstd`) and pure-Rust `.tar.zst` extraction.
+rune-update = { workspace = true, default-features = false, features = ["delta", "tar-zst"] }
+# Pure-Rust RFC 8878 Zstandard decompression for `.zst` files (`archive.rs`).
+rune-zstd = { workspace = true }
 # Decodes TIFF images (`preview.rs`, `thumbnails.rs`, `compare.rs`); `webp` enables direct
 # WebP decoding for preview round-trip validation (`preview_webp.rs`).
 image = { version = "0.25", default-features = false, features = ["tiff", "webp"] }
@@ -89,6 +99,8 @@ openexplorer-dropbox = { path = "../dropbox", features = ["fake"] }
 openexplorer-telegram = { path = "../telegram", features = ["fake"] }
 # The Seafile crate's local fake server, for the tests of the panes' and CLI's work on Seafile.
 openexplorer-seafile = { path = "../seafile", features = ["fake"] }
+# Pure-Rust delta patch generation (`rune_update::delta::create_patch`) for offline updater tests.
+rune-update = { workspace = true, default-features = false, features = ["diff"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -109,6 +121,11 @@ windows-core = "0.62"
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_DirectComposition", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
 # Native per-user Windows installer (`win-install`).
 rune-update = { workspace = true, default-features = false, features = ["win-install"] }
+
+[[example]]
+name = "make_delta"
+path = "examples/make_delta.rs"
+required-features = ["delta-gen"]
 
 [package.metadata.rune.bundle]
 name = "Open Explorer"

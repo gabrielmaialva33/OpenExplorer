@@ -58,6 +58,10 @@ struct Row {
     kept: AtomicBool,
     /// Whether this row created its top-level destination item (false when merged or replaced).
     created: AtomicBool,
+    /// Whether this row's top-level item is a folder (single files write to `.openexplorer-part`).
+    is_dir: bool,
+    /// Whether this row actually created `made` as a folder on disk.
+    dir_created: AtomicBool,
     error: Mutex<Option<String>>,
     /// Bytes of the files found so far, the row's size.
     total: AtomicU64,
@@ -104,6 +108,10 @@ impl Names {
         }
         taken.insert(path.to_path_buf());
         true
+    }
+
+    fn release(&self, path: &Path) {
+        self.0.lock().unwrap().remove(path);
     }
 
     fn claim_numbered(&self, dir: &Path, raw_name: &str, is_dir: bool) -> PathBuf {
@@ -259,6 +267,8 @@ pub fn run(
                 row_skipped: AtomicBool::new(skip_row),
                 kept: AtomicBool::new(false),
                 created: AtomicBool::new(created),
+                is_dir: true,
+                dir_created: AtomicBool::new(false),
                 error: Mutex::new(None),
                 total: AtomicU64::new(total),
                 made: Mutex::new(made.clone()),
@@ -284,6 +294,8 @@ pub fn run(
                 row_skipped: AtomicBool::new(false),
                 kept: AtomicBool::new(false),
                 created: AtomicBool::new(true),
+                is_dir: false,
+                dir_created: AtomicBool::new(false),
                 error: Mutex::new(None),
                 total: AtomicU64::new(total),
                 made: Mutex::new(desired),
@@ -337,21 +349,80 @@ pub fn run(
                                     }
                                     dispatch_done();
                                 }
-                                Claimed::Write { path: to, created } => {
+                                Claimed::Write { path: mut to, mut created } => {
                                     if is_top {
                                         st.created.store(created, Ordering::Relaxed);
                                         if let Ok(mut m) = st.made.lock() {
                                             *m = to.clone();
                                         }
                                     }
-                                    let _slot = ticket.acquire_unless(|| skip(row));
-                                    dispatch_done();
-                                    if skip(row) {
-                                        st.skipped.store(true, Ordering::Relaxed);
-                                    } else {
+                                    let mut dispatched = false;
+                                    let mut mark_dispatched = || {
+                                        if !dispatched {
+                                            dispatched = true;
+                                            dispatch_done();
+                                        }
+                                    };
+                                    let mut retrying = false;
+                                    loop {
+                                        if retrying {
+                                            let waited = {
+                                                let _yield = ticket.pause_yield();
+                                                p.wait_if_paused()
+                                            };
+                                            if !waited || skip(row) {
+                                                st.skipped.store(true, Ordering::Relaxed);
+                                                mark_dispatched();
+                                                break;
+                                            }
+                                        }
+                                        let slot = ticket.acquire_or_wait(p, || skip(row));
+                                        mark_dispatched();
+                                        if slot.is_none() || skip(row) {
+                                            st.skipped.store(true, Ordering::Relaxed);
+                                            break;
+                                        }
+                                        // A file may have appeared at `to` while this row waited or was paused.
+                                        // Release the slot and re-check so we never overwrite it without asking.
+                                        if created && to.exists() {
+                                            drop(slot);
+                                            names.release(&to);
+                                            let check_name = to
+                                                .file_name()
+                                                .map(|n| n.to_string_lossy().into_owned())
+                                                .unwrap_or_else(|| raw_name.clone());
+                                            match names.resolve_file(email, &dir, &check_name, &file, &src_place, resolver, || skip(row)) {
+                                                Claimed::Cancel => {
+                                                    st.skipped.store(true, Ordering::Relaxed);
+                                                    break;
+                                                }
+                                                Claimed::Skip => {
+                                                    if is_top {
+                                                        st.row_skipped.store(true, Ordering::Relaxed);
+                                                    } else {
+                                                        st.kept.store(true, Ordering::Relaxed);
+                                                        p.unsize(known_size(&file));
+                                                    }
+                                                    break;
+                                                }
+                                                Claimed::Write { path: next_to, created: next_created } => {
+                                                    to = next_to;
+                                                    created = next_created;
+                                                    if is_top {
+                                                        st.created.store(created, Ordering::Relaxed);
+                                                        if let Ok(mut m) = st.made.lock() {
+                                                            *m = to.clone();
+                                                        }
+                                                    }
+                                                    retrying = false;
+                                                    continue;
+                                                }
+                                            }
+                                        }
                                         if p.stage() == Stage::Waiting {
                                             p.begin();
                                         }
+                                        let epoch = p.pause_epoch();
                                         let result = fetch(d, &file, &to, segmented, p).map(|n| {
                                             // An export's size is known only now.
                                             if known_size(&file) == 0 && n > 0 {
@@ -360,6 +431,12 @@ pub fn run(
                                         });
                                         match result {
                                             Ok(()) => {}
+                                            Err(_) if p.cancelled() => st.skipped.store(true, Ordering::Relaxed),
+                                            Err(_) if p.is_paused() || p.pause_epoch() != epoch => {
+                                                drop(slot);
+                                                retrying = true;
+                                                continue;
+                                            }
                                             Err(e) if e == CANCELLED => st.skipped.store(true, Ordering::Relaxed),
                                             Err(e) => {
                                                 if let Ok(mut first) = st.error.lock() {
@@ -367,6 +444,7 @@ pub fn run(
                                                 }
                                             }
                                         }
+                                        break;
                                     }
                                 }
                             }
@@ -378,10 +456,11 @@ pub fn run(
                         continue;
                     }
 
-                    let _slot = ticket.acquire_unless(|| skip(work.row()));
+                    let folder_row = work.row();
+                    let slot = ticket.acquire_or_wait(&rows[folder_row], || skip(folder_row));
                     // Other folders waiting are read with this one, in one listing.
                     let mut group = vec![work];
-                    if _slot.is_some() && matches!(group[0], Work::Folder { .. }) {
+                    if slot.is_some() && matches!(group[0], Work::Folder { .. }) {
                         group.extend(queue.take(MANY - 1, |w| matches!(w, Work::Folder { .. })));
                     }
                     let mut to_read = Vec::new();
@@ -393,9 +472,25 @@ pub fn run(
                             to_read.push((k, *row, id.as_str(), dir.as_path(), src_place.as_str()));
                         }
                     }
+                    let mut read_epochs = vec![0u64; group.len()];
+                    for &(k, row, ..) in &to_read {
+                        read_epochs[k] = rows[row].pause_epoch();
+                    }
                     let mut read: Vec<Option<Result<Vec<Work>, String>>> = (0..group.len()).map(|_| None).collect();
                     for ((k, ..), r) in to_read.iter().zip(read_folders(d, &to_read, &names, resolver, &state, &|r| skip(r))) {
                         read[*k] = Some(r);
+                    }
+                    // Release slot before waiting/retrying any folder that failed across a pause.
+                    drop(slot);
+                    for (k, row, id, dir, src_place) in to_read {
+                        let paused_during = rows[row].is_paused() || rows[row].pause_epoch() != read_epochs[k];
+                        if matches!(&read[k], Some(Err(e)) if e != CANCELLED) && paused_during && !skip(row) {
+                            let res = {
+                                let _yield = ticket.pause_yield();
+                                rows[row].run_offline_resilient(|| read_folder(d, row, id, dir, src_place, &names, resolver, &state[row], &|| skip(row)))
+                            };
+                            read[k] = Some(res);
+                        }
                     }
                     for (work, listed) in group.into_iter().zip(read) {
                         let row = work.row();
@@ -458,9 +553,10 @@ fn finish_row(p: &Progress, st: &Row, row: usize, finish: &Finish<'_>) {
     p.end(match error {
         Some(e) => Err(e),
         None if st.skipped.load(Ordering::Relaxed) => {
-            // A cancelled row takes away what it created, never an existing merged folder/file.
-            if created {
-                let _ = if made.is_dir() { std::fs::remove_dir_all(&made) } else { std::fs::remove_file(&made) };
+            // A cancelled folder row takes away what it created (never an existing merged folder).
+            // Single files write to `.openexplorer-part` and rename atomically, so never unlink `made`.
+            if created && st.is_dir && st.dir_created.load(Ordering::Relaxed) {
+                let _ = std::fs::remove_dir_all(&made);
             }
             Err(CANCELLED.into())
         }
@@ -537,7 +633,20 @@ fn works_in(
     st: &Row,
     stop: &dyn Fn() -> bool,
 ) -> Result<Vec<Work>, String> {
-    std::fs::create_dir_all(dir).map_err(|e| openexplorer_i18n::tr!("downloads.couldnt_create_the_folder_dir", dir = dir.display(), error = e))?;
+    if let Some(parent) = dir.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| openexplorer_i18n::tr!("downloads.couldnt_create_the_folder_dir", dir = dir.display(), error = e))?;
+    }
+    let created_now = match std::fs::create_dir(dir) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => false,
+        Err(e) => return Err(openexplorer_i18n::tr!("downloads.couldnt_create_the_folder_dir", dir = dir.display(), error = e)),
+    };
+    if created_now && st.is_dir && st.made.lock().ok().is_some_and(|m| *m == dir) {
+        st.dir_created.store(true, Ordering::Relaxed);
+    }
     let mut work = Vec::new();
     for f in children {
         if !f.is_dir && google(&f) && export_format(&f.mime).is_none() {
@@ -605,7 +714,7 @@ fn fetch(d: &Drive, file: &DriveFile, to: &Path, segmented: bool, p: &Progress) 
             p.sub_bytes(reported - done);
         }
         reported = done;
-        !p.cancelled()
+        !p.cancelled() && !p.is_paused()
     })
     .inspect_err(|_| p.sub_bytes(reported))
 }
@@ -613,6 +722,7 @@ fn fetch(d: &Drive, file: &DriveFile, to: &Path, segmented: bool, p: &Progress) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     fn item(name: &str, mime: &str, is_dir: bool) -> DriveFile {
         DriveFile { id: "x".into(), name: name.into(), is_dir, size: Some(1024), modified: None, mime: mime.into(), target: None, md5: None, starred: false, drive_id: None, owned_by_me: None }
@@ -700,5 +810,218 @@ mod tests {
 
     fn walk(dir: &Path) -> Vec<PathBuf> {
         std::fs::read_dir(dir).unwrap().flatten().flat_map(|e| if e.path().is_dir() { walk(&e.path()) } else { vec![e.path()] }).collect()
+    }
+
+    fn fake_drive_server(payload: &'static [u8]) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(payload);
+            }
+        });
+        (base, handle)
+    }
+
+    fn unique_tmp(tag: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "openexplorer-dl-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn cancelling_paused_single_file_download_keeps_unrelated_file() {
+        let dst = unique_tmp("cancel-paused");
+        let (base, _srv) = fake_drive_server(b"from-drive");
+        let d = Drive::for_test_server(base);
+        let file = DriveFile {
+            id: "f1".into(),
+            name: "report.txt".into(),
+            is_dir: false,
+            size: Some(10),
+            modified: None,
+            mime: "text/plain".into(),
+            target: None,
+            md5: None,
+            starred: false,
+            drive_id: None,
+            owned_by_me: None,
+        };
+        let mut rows = Vec::new();
+        let end = crate::transfers::End::local(&dst);
+        let batch = crate::transfers::queue(&mut rows, None, crate::transfers::Op::Download, [(end.clone(), end)]);
+        let p = Arc::clone(&rows[0].progress);
+        assert!(p.pause_manual());
+        let slots = Arc::new(crate::work::Slots::new(1));
+        let ticket = slots.register();
+
+        let p_ctl = Arc::clone(&p);
+        let dst_ctl = dst.clone();
+        let ctl = std::thread::spawn(move || {
+            // Wait until the row is parked on pause, then create an unrelated report.txt and cancel.
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            std::fs::write(dst_ctl.join("report.txt"), b"browser copy").unwrap();
+            p_ctl.cancel();
+        });
+        let _ = run(&d, "", &batch, &[file], &dst, "", 1, false, &ticket, None, &|_, _, _, _| Ok(()));
+        ctl.join().unwrap();
+        assert_eq!(std::fs::read(dst.join("report.txt")).unwrap(), b"browser copy");
+        let _ = std::fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn resuming_paused_single_file_download_rechecks_free_destination_name() {
+        let dst = unique_tmp("resume-paused");
+        let (base, srv) = fake_drive_server(b"from-drive");
+        let d = Drive::for_test_server(base);
+        let file = DriveFile {
+            id: "f2".into(),
+            name: "report.txt".into(),
+            is_dir: false,
+            size: Some(10),
+            modified: None,
+            mime: "text/plain".into(),
+            target: None,
+            md5: None,
+            starred: false,
+            drive_id: None,
+            owned_by_me: None,
+        };
+        let mut rows = Vec::new();
+        let end = crate::transfers::End::local(&dst);
+        let batch = crate::transfers::queue(&mut rows, None, crate::transfers::Op::Download, [(end.clone(), end)]);
+        let p = Arc::clone(&rows[0].progress);
+        assert!(p.pause_manual());
+        let slots = Arc::new(crate::work::Slots::new(1));
+        let ticket = slots.register();
+
+        let p_ctl = Arc::clone(&p);
+        let dst_ctl = dst.clone();
+        let ctl = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            std::fs::write(dst_ctl.join("report.txt"), b"browser copy").unwrap();
+            p_ctl.resume_manual();
+        });
+        let res = run(&d, "", &batch, &[file], &dst, "", 1, false, &ticket, None, &|_, _, _, _| Ok(()));
+        ctl.join().unwrap();
+        let _ = srv.join();
+        assert!(res.is_ok(), "expected clean download, got {res:?}");
+        assert_eq!(std::fs::read(dst.join("report.txt")).unwrap(), b"browser copy");
+        let copy_files: Vec<PathBuf> = walk(&dst)
+            .into_iter()
+            .filter(|path| path.file_name().is_some_and(|n| n != "report.txt"))
+            .collect();
+        assert_eq!(copy_files.len(), 1, "expected downloaded copy beside report.txt: {copy_files:?}");
+        assert_eq!(std::fs::read(&copy_files[0]).unwrap(), b"from-drive");
+        let _ = std::fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn resuming_paused_single_file_download_prompts_resolver_when_name_taken() {
+        let dst = unique_tmp("resume-resolver");
+        let (base, srv) = fake_drive_server(b"from-drive");
+        let d = Drive::for_test_server(base);
+        let file = DriveFile {
+            id: "f3".into(),
+            name: "report.txt".into(),
+            is_dir: false,
+            size: Some(10),
+            modified: None,
+            mime: "text/plain".into(),
+            target: None,
+            md5: None,
+            starred: false,
+            drive_id: None,
+            owned_by_me: None,
+        };
+        let mut rows = Vec::new();
+        let end = crate::transfers::End::local(&dst);
+        let batch = crate::transfers::queue(&mut rows, None, crate::transfers::Op::Download, [(end.clone(), end)]);
+        let p = Arc::clone(&rows[0].progress);
+        assert!(p.pause_manual());
+        let slots = Arc::new(crate::work::Slots::new(1));
+        let ticket = slots.register();
+
+        let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let asked_cb = Arc::clone(&asked);
+        let resolver = Resolver::new(
+            crate::transfers::Op::Copy,
+            false,
+            Arc::new(move |prompt: conflict::Prompt| {
+                asked_cb.store(true, Ordering::SeqCst);
+                if let Some(reply) = prompt.reply {
+                    let _ = reply.send(conflict::Reply::Choose { choice: conflict::Choice::KeepBoth, apply_all: false });
+                }
+            }),
+            None,
+        );
+
+        let p_ctl = Arc::clone(&p);
+        let dst_ctl = dst.clone();
+        let ctl = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            std::fs::write(dst_ctl.join("report.txt"), b"browser copy").unwrap();
+            p_ctl.resume_manual();
+        });
+        let res = run(&d, "", &batch, &[file], &dst, "", 1, false, &ticket, Some(&resolver), &|_, _, _, _| Ok(()));
+        ctl.join().unwrap();
+        let _ = srv.join();
+        assert!(res.is_ok(), "expected clean download, got {res:?}");
+        assert!(asked.load(Ordering::SeqCst), "resolver must be prompted on resume when report.txt appeared");
+        assert_eq!(std::fs::read(dst.join("report.txt")).unwrap(), b"browser copy");
+        let copy_files: Vec<PathBuf> = walk(&dst)
+            .into_iter()
+            .filter(|path| path.file_name().is_some_and(|n| n != "report.txt"))
+            .collect();
+        assert_eq!(copy_files.len(), 1, "expected renamed download beside report.txt: {copy_files:?}");
+        assert_eq!(std::fs::read(&copy_files[0]).unwrap(), b"from-drive");
+        let _ = std::fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn cancelling_folder_download_keeps_preexisting_dir_created_during_race() {
+        let base = unique_tmp("folder-race");
+        let dir = base.join("Photos");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("keep.txt"), b"unrelated").unwrap();
+        let names = Names::default();
+        let st = Row {
+            left: AtomicUsize::new(0),
+            skipped: AtomicBool::new(false),
+            row_skipped: AtomicBool::new(false),
+            kept: AtomicBool::new(false),
+            is_dir: true,
+            dir_created: AtomicBool::new(false),
+            created: AtomicBool::new(true),
+            error: Mutex::new(None),
+            total: AtomicU64::new(0),
+            made: Mutex::new(dir.clone()),
+        };
+        let res = works_in(0, &dir, "Drive", Vec::new(), &names, None, &st, &|| false);
+        assert!(res.is_ok(), "works_in failed");
+        assert!(!st.dir_created.load(Ordering::Relaxed), "pre-existing dir must not be marked dir_created");
+        let mut rows = Vec::new();
+        let end = crate::transfers::End::local(&base);
+        let _batch = crate::transfers::queue(&mut rows, None, crate::transfers::Op::Download, [(end.clone(), end)]);
+        let p = Arc::clone(&rows[0].progress);
+        p.cancel();
+        finish_row(&p, &st, 0, &|_, _, _, _| Ok(()));
+        assert!(dir.is_dir(), "pre-existing folder must not be deleted on cancel");
+        assert_eq!(std::fs::read(dir.join("keep.txt")).unwrap(), b"unrelated");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

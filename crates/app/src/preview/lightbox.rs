@@ -94,6 +94,74 @@ pub(super) fn transform_controls(k: &Kit, lb: &Lightbox, zoom: &ImageZoom, windo
     ui::popup_surface(k, pill)
 }
 
+fn office_overlay_open(s: &State) -> bool {
+    s.dialog.is_some()
+        || s.compare.is_some()
+        || s.licenses.is_some()
+        || s.quit_asked
+        || s.menu.is_some()
+        || s.tree_menu.is_some()
+        || s.sidebar_customize.is_some()
+        || s.sidebar_section_menu.is_some()
+        || s.popup.is_some()
+        || s.view_menu_open
+        || s.more_menu_open
+        || s.view_mode_menu.is_some()
+        || s.search_scope_menu.is_some()
+        || s.tab_menu.is_some()
+        || s.address_menu.is_some()
+        || s.address_field_menu.is_some()
+        || s.transfer_menu.is_some()
+}
+
+pub(super) fn header_icon_btn(
+    k: &Kit,
+    key: &'static str,
+    glyph: &'static rune::Icon,
+    label: &'static str,
+    active: bool,
+    press: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    icon_toggle_btn(k, key, glyph, label, 7.0, 15.0, active, false, press)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn icon_toggle_btn(
+    k: &Kit,
+    key: &'static str,
+    glyph: &'static rune::Icon,
+    label: &'static str,
+    radius: f32,
+    icon_size: f32,
+    active: bool,
+    keeps_selection: bool,
+    press: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    let mut btn = row()
+        .key(key)
+        .role("button")
+        .label(label.to_string())
+        .help(label.to_string())
+        .size(24.0, 24.0)
+        .center()
+        .radius(radius)
+        .instant_changes()
+        .transition_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, k.c.border_focus)
+        .cursor(Cursor::Pointer)
+        .hover_fill(k.alpha(k.c.text_base, 0.08))
+        .on_press(press)
+        .child(icon(glyph, icon_size).color(if active { k.c.text_accent } else { k.c.icon_muted }));
+    if keeps_selection {
+        btn = btn.keeps_text_selection();
+    }
+    if active {
+        btn = btn.fill(k.alpha(k.c.text_accent, if k.dark { 0.24 } else { 0.14 }));
+    }
+    btn
+}
+
 /// The preview over everything else in the main window, on the dialogs' scrim, in a window of
 /// `window` points drawn at `scale` pixels a point.
 pub fn layer(s: &State, k: &Kit, window: [f32; 2], scale: f32, layer: &mut Vec<El>) {
@@ -129,9 +197,12 @@ pub fn layer(s: &State, k: &Kit, window: [f32; 2], scale: f32, layer: &mut Vec<E
     } else if matches!(lb.shown, Shown::Doc(_)) {
         let level = format!("{}%", preview_text::LEVELS[lb.level.min(preview_text::LEVELS.len() - 1)]);
         let mut root = waiting_root(Some(preview_text::scroll_key(lb.seq)))
-            .child(preview_text::sheet(s, k, doc, lb.seq, lb.level, wide(lb), window))
+            .child(preview_text::sheet_with_find(s, k, doc, lb.seq, lb.level, wide(lb), window, Some(&lb.find)))
             .child(header(s, k, lb, e))
             .child(preview_text::zoom_bar(k, level, zoom_text, close));
+        if lb.find.open {
+            root = root.child(find::bar(k, lb, window));
+        }
         if many {
             root = root.child(counter(k, lb, window, None, ZOOM_BAR_W));
         }
@@ -144,39 +215,35 @@ pub fn layer(s: &State, k: &Kit, window: [f32; 2], scale: f32, layer: &mut Vec<E
         let level = format!("{}%", doc.percent(lb.pdf_zoom).round());
         let page = (doc.pages() >= 2).then(|| preview_pdf::page_chip(k, doc));
         let mut root = waiting_root(Some(preview_pdf::scroll_key(lb.seq)))
-            .child(preview_pdf::pages(k, doc, lb.pdf_zoom, window, scale, s.waker.clone()))
+            .child(preview_pdf::pages(k, doc, lb.pdf_zoom, window, scale, s.waker.clone(), lb.find.version))
             .child(header(s, k, lb, e))
             .child(preview_text::zoom_bar(k, level, zoom_pdf, close));
+        if lb.find.open {
+            root = root.child(find::bar(k, lb, window));
+        }
         if many || page.is_some() {
             root = root.child(counter(k, lb, window, page, ZOOM_BAR_W));
         }
         root
     } else if let Shown::Media(player) = &lb.shown {
         // A video draws even while it opens: it only opens once a frame draws it.
-        let shown = if player.is_audio() { audio_card(k, e, player) } else { video(player) };
+        let is_audio = player.is_audio();
+        let shown = if is_audio { audio_card(k, lb, e, player) } else { video(player) };
         let mut root = waiting_root(None).child(shown).child(header(s, k, lb, e)).child(media_bar(k, lb, player));
         if many {
             root = root.child(counter(k, lb, window, None, MEDIA_BAR_W));
         }
+        if let Some(info_chip) = media_info_chip(k, lb, window, is_audio) {
+            root = root.child(info_chip);
+        }
+        if !is_audio
+            && let Some(tip) = super::scrubber::popover(k, &lb.scrubber, window)
+        {
+            root = root.child(tip);
+        }
         root
     } else if let Shown::Office(office) = &lb.shown {
-        let overlay_open = s.dialog.is_some()
-            || s.compare.is_some()
-            || s.licenses.is_some()
-            || s.quit_asked
-            || s.menu.is_some()
-            || s.tree_menu.is_some()
-            || s.sidebar_customize.is_some()
-            || s.sidebar_section_menu.is_some()
-            || s.popup.is_some()
-            || s.view_menu_open
-            || s.more_menu_open
-            || s.view_mode_menu.is_some()
-            || s.search_scope_menu.is_some()
-            || s.tab_menu.is_some()
-            || s.address_menu.is_some()
-            || s.address_field_menu.is_some()
-            || s.transfer_menu.is_some();
+        let overlay_open = office_overlay_open(s);
         match office.attach_once() {
             Ok(()) => {
                 office.set_visible(!overlay_open);
@@ -247,7 +314,7 @@ pub(super) fn waiting_root(scroll: Option<String>) -> El {
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
-        .modal_tx(false, close)
+        .modal_tx(false, escape_or_close)
         // A press on the backdrop closes it; the cards keep theirs.
         .on_background_press(close)
         .focusable(true)
@@ -296,30 +363,48 @@ pub(super) fn header(s: &State, k: &Kit, lb: &Lightbox, e: &Entry) -> El {
             copy_as_webp,
         )
         .size(24.0, 24.0);
-        let save_btn = row()
-            .key("image-preview-save-webp")
-            .role("button")
-            .label(t!("preview.save_as_webp").to_string())
-            .help(t!("preview.save_as_webp").to_string())
-            .size(24.0, 24.0)
-            .center()
-            .radius(7.0)
-            .instant_changes()
-            .transition_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
-            .focusable(true)
-            .focus_ring(2.0, 1.0, k.c.border_focus)
-            .cursor(Cursor::Pointer)
-            .hover_fill(k.alpha(k.c.text_base, 0.08))
-            .on_press(save_as_webp)
-            .child(icon(&icons::DOWNLOAD, 15.0).color(k.c.icon_muted));
+        let save_btn = header_icon_btn(
+            k,
+            "image-preview-save-webp",
+            &icons::DOWNLOAD,
+            t!("preview.save_as_webp"),
+            false,
+            save_as_webp,
+        );
         bar.child(copy_btn).child(save_btn)
     } else {
         bar
     };
     let bar = if preview_text::form(e).is_some() || preview_pdf::is_pdf(e) {
+        let find_btn = header_icon_btn(
+            k,
+            "image-preview-find",
+            &icons::SEARCH,
+            t!("preview.find_in_file"),
+            lb.find.open,
+            toggle_find,
+        );
         let wide = if preview_pdf::is_pdf(e) { lb.pdf_zoom == Zoom::Width } else { wide(lb) };
         let (glyph, label) = if wide { (&icons::FOLD_HORIZONTAL, t!("preview.reading_width")) } else { (&icons::UNFOLD_HORIZONTAL, t!("preview.full_width")) };
-        bar.child(crate::rules_ui::icon_btn(k, "image-preview-width".into(), glyph, label, true, false, toggle_width).size(24.0, 24.0))
+        bar.child(find_btn)
+            .child(crate::rules_ui::icon_btn(k, "image-preview-width".into(), glyph, label, true, false, toggle_width).size(24.0, 24.0))
+    } else {
+        bar
+    };
+    let bar = if can_print(lb) {
+        let print_keys: &[&str] = if cfg!(target_os = "macos") { &["⌘", "P"] } else { &["Ctrl", "P"] };
+        let print_btn = crate::rules_ui::icon_btn(
+            k,
+            "image-preview-print".into(),
+            &icons::PRINTER,
+            t!("preview.print"),
+            true,
+            false,
+            print_current,
+        )
+        .size(24.0, 24.0)
+        .help_keys(print_keys.iter().copied());
+        bar.child(print_btn)
     } else {
         bar
     };
@@ -419,6 +504,7 @@ pub(super) fn media_bar(k: &Kit, lb: &Lightbox, player: &Player) -> El {
     let elapsed = text(elapsed_txt.clone()).font(tnum).color(k.c.text_muted).px(4.0);
     let total = text(total_txt).font(tnum).color(k.c.text_muted).px(4.0);
 
+    let is_video = !player.is_audio();
     let scrub = Slider::new("preview-media-seek", pos as f32)
         .range(0.0..=dur.unwrap_or(1.0) as f32)
         .control_size(ControlSize::Small)
@@ -428,9 +514,19 @@ pub(super) fn media_bar(k: &Kit, lb: &Lightbox, player: &Player) -> El {
         .value_text(elapsed_txt)
         .keyboard_step(5.0)
         .disabled(dur.is_none())
-        .on_change(|s: &mut State, v, done| seek(s, f64::from(v), done))
+        .on_change(move |s: &mut State, v, done| {
+            seek(s, f64::from(v), done);
+            if is_video {
+                super::scrubber::on_drag(s, f64::from(v), done);
+            }
+        })
         .build(k);
-    let scrub_wrap = row().grow(1.0).min_w(80.0).center_y().child(scrub);
+    let mut scrub_wrap = row().key("preview-media-seek-wrap").grow(1.0).min_w(80.0).h_full().center_y().child(scrub);
+    if is_video {
+        scrub_wrap = scrub_wrap
+            .on_pointer_move_local(|s: &mut State, ev, _| super::scrubber::on_hover_move(s, ev))
+            .on_hover_change(|s: &mut State, h, _| super::scrubber::on_hover_change(s, h));
+    }
 
     let has_sound = player.has_sound().unwrap_or(true);
     let effective_vol = if !has_sound || lb.muted { 0.0 } else { lb.volume };
@@ -488,9 +584,30 @@ pub(super) fn media_bar(k: &Kit, lb: &Lightbox, player: &Player) -> El {
     row().pin(Some(0.0), None, Some(0.0), Some(EDGE)).justify_center().child(k.elevate(bar, &k.elevation.floating))
 }
 
-/// Clean card for an audio file, paired with the shared bottom [`media_bar`]. A press on the card
-/// plays or pauses.
-pub(super) fn audio_card(k: &Kit, e: &Entry, player: &Player) -> El {
+/// Compact metadata pill flanking the right side of the media control bar (symmetric to `counter`).
+pub(super) fn media_info_chip(k: &Kit, lb: &Lightbox, window: [f32; 2], is_audio: bool) -> Option<El> {
+    let summary = lb.media_info.as_ref()?.preview_summary(is_audio)?;
+    let left = window[0] / 2.0 + MEDIA_BAR_W / 2.0 + 8.0;
+    let max_w = (window[0] - left - EDGE).max(0.0);
+    if max_w < 80.0 {
+        return None;
+    }
+    let chip = row()
+        .key("preview-media-info")
+        .h(28.0)
+        .px(10.0)
+        .max_w(max_w)
+        .min_w(0.0)
+        .center_y()
+        .help(summary.clone())
+        .on_background_press(|_: &mut State| {})
+        .child(text(summary).font(k.ty.text_xsmall.features("'tnum' 1")).color(k.c.text_muted).truncate().shrink().min_w(0.0));
+    Some(row().key("preview-media-info-row").pin(Some(left), None, Some(EDGE), Some(EDGE)).justify_start().child(ui::popup_surface(k, chip)))
+}
+
+/// Clean card for an audio file with interactive waveform, paired with the shared bottom
+/// [`media_bar`]. A press on the card header toggles play or pause.
+pub(super) fn audio_card(k: &Kit, lb: &Lightbox, e: &Entry, player: &Player) -> El {
     let (_, badge_fill, badge_ink) = crate::ui::tone(k, crate::ui::Tone::Orange);
     let playing = player.is_playing();
     let status = if playing { t!("preview.playing") } else { t!("preview.paused") };
@@ -507,25 +624,40 @@ pub(super) fn audio_card(k: &Kit, e: &Entry, player: &Player) -> El {
         .radius(11.0)
         .fill(if playing { badge_fill } else { k.c.layer_02 })
         .child(text(pill_text).font(k.ty.text_xsmall.features("'tnum' 1")).color(if playing { badge_ink } else { k.c.text_muted }));
-    let badge = row().size(56.0, 56.0).center().radius(28.0).fill(badge_fill).child(icon(&icons::MUSIC, 26.0).color(badge_ink));
+    let badge = row().size(44.0, 44.0).center().radius(22.0).fill(badge_fill).child(icon(&icons::MUSIC, 22.0).color(badge_ink));
     let meta = facts(e, false);
-    let mut card = col()
+    let mut title_col = col()
+        .grow(1.0)
+        .w(0.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(text(shown(&e.name)).font(k.ty.text_small_medium).color(k.c.text_base).truncate().w_full().min_w(0.0));
+    if !meta.is_empty() {
+        title_col = title_col.child(text(meta).font(k.ty.text_xsmall).color(k.c.text_muted).truncate().w_full().min_w(0.0));
+    }
+    let head = row()
         .key("preview-media-audio")
-        .w(320.0)
-        .px(24.0)
-        .py(24.0)
-        .gap(10.0)
-        .items_center()
+        .w_full()
+        .gap(12.0)
+        .center_y()
         .role("button")
         .label(play_label(player))
         .cursor(Cursor::Pointer)
         .on_press(toggle_play)
         .child(badge)
-        .child(text(shown(&e.name)).font(k.ty.text_small_medium).color(k.c.text_base).align(Align::Center).truncate().w_full().min_w(0.0));
-    if !meta.is_empty() {
-        card = card.child(text(meta).font(k.ty.text_xsmall).color(k.c.text_muted).align(Align::Center).truncate().w_full().min_w(0.0));
+        .child(title_col)
+        .child(pill);
+    let mut card = col()
+        .key("preview-media-audio-card")
+        .w(520.0)
+        .px(24.0)
+        .py(20.0)
+        .gap(14.0)
+        .on_background_press(|_: &mut State| {})
+        .child(head);
+    if let Some(wf) = super::waveform::view(k, &lb.waveform, player) {
+        card = card.child(wf);
     }
-    card = card.child(pill);
     col().key("preview-media-audio-area").pin(Some(EDGE), Some(56.0), Some(EDGE), Some(56.0)).center().child(ui::popup_surface(k, card))
 }
 

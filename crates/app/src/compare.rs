@@ -1735,6 +1735,8 @@ mod tests {
         let right = CompareSide::new("r.png".into(), String::new(), Some(ONE_BY_ONE_PNG.len() as u64), CompareRef::Mock { bytes: Arc::from(ONE_BY_ONE_PNG) });
         let mut modal = CompareModal::new(3, ComparePair { kind: CompareKind::Image, left, right });
         modal.apply_images(&cache, Arc::from(ONE_BY_ONE_PNG), Arc::from(ONE_BY_ONE_PNG));
+        // Images this small may be ready already, leaving nothing for the next tick to change.
+        let pending = modal.loading || modal.left.dimensions.is_none() || modal.right.dimensions.is_none();
 
         let start = std::time::Instant::now();
         while !modal.left.image.as_ref().unwrap().is_ready() || !modal.right.image.as_ref().unwrap().is_ready() {
@@ -1743,7 +1745,7 @@ mod tests {
             assert!(start.elapsed() < std::time::Duration::from_secs(5), "image decode timed out");
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        assert!(modal.tick());
+        assert_eq!(modal.tick(), pending);
         assert!(modal.settled());
         assert_eq!(modal.left.dimensions, Some([1, 1]));
         assert_eq!(modal.right.dimensions, Some([1, 1]));

@@ -55,6 +55,15 @@ pub fn is_remote(dir: &Path) -> bool {
     unc(dir).is_some() || crate::model::drive_kind(dir) == crate::model::DriveKind::Network
 }
 
+/// Whether `path` crosses the network (a UNC share other than WSL, or a mapped network drive).
+/// Purely local disks and WSL (`\\wsl.localhost\…`, `\\wsl$\…`) return `false`.
+pub fn is_network_path(path: &Path) -> bool {
+    if let Some((server, _)) = unc(path) {
+        return !is_wsl(&server) && !server.eq_ignore_ascii_case("wsl$");
+    }
+    crate::model::drive_kind(path) == crate::model::DriveKind::Network
+}
+
 /// The folder above `dir`. A shared folder's is its computer, which [`Path::parent`] doesn't
 /// know (`\\servidor\pasta` has no parent to it).
 pub fn parent(dir: &Path) -> Option<PathBuf> {
@@ -362,6 +371,17 @@ mod tests {
         assert!(!root.join("c.txt").exists());
         assert!(err.contains("não existe") && err.contains("já excluídos para sempre: 1"), "{err}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn network_path_distinguishes_shares_from_local_and_wsl() {
+        assert!(!is_network_path(&crate::test_path("Fotos/a.jpg")));
+        #[cfg(windows)]
+        {
+            assert!(!is_network_path(Path::new(r"\\wsl.localhost\Ubuntu\home")));
+            assert!(!is_network_path(Path::new(r"\\wsl$\Ubuntu\home")));
+            assert!(is_network_path(Path::new(r"\\nas\Fotos\a.jpg")));
+        }
     }
 
     /// Only reads: this computer's own shared folders and the distributions, where there are any.

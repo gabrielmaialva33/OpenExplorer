@@ -1384,3 +1384,48 @@ fn a_slow_file_manager_doesnt_hold_the_caller() {
     assert!(answered.exists(), "never asked");
     let _ = std::fs::remove_dir_all(d);
 }
+
+#[test]
+fn copy_with_offline_retry_rewinds_bytes_removes_part_and_retries_across_pause() {
+    let dir = scratch("copy-retry-pause");
+    let part = dir.join("dest.bin.openexplorer-part");
+    let prog = Progress::new(None);
+    prog.begin();
+    prog.add_bytes(100);
+    let mut attempts = 0usize;
+    let res = copy::copy_with_offline_retry(&prog, None, &part, |added| {
+        attempts += 1;
+        if attempts == 1 {
+            std::fs::write(&part, b"partial").unwrap();
+            prog.add_bytes(50);
+            *added += 50;
+            // Simulate a sibling thread in a multi-file copy adding bytes concurrently.
+            prog.add_bytes(777);
+            assert!(prog.pause_offline());
+            assert!(prog.resume_offline());
+            Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "network dropped"))
+        } else {
+            assert!(!part.exists(), "stale part file must be removed after reconnect before retry");
+            assert_eq!(prog.bytes.load(std::sync::atomic::Ordering::Relaxed), 877, "only this attempt's 50 bytes must rewind, preserving sibling's 777");
+            prog.add_bytes(200);
+            *added += 200;
+            Ok(())
+        }
+    });
+    assert!(res.is_ok());
+    assert_eq!(attempts, 2);
+    assert_eq!(prog.bytes.load(std::sync::atomic::Ordering::Relaxed), 1077);
+
+    // AlreadyExists must NOT retry even across a pause transition.
+    let mut ae_attempts = 0usize;
+    let ae = copy::copy_with_offline_retry(&prog, None, &part, |_| {
+        ae_attempts += 1;
+        assert!(prog.pause_offline());
+        assert!(prog.resume_offline());
+        Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
+    });
+    assert_eq!(ae.unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(ae_attempts, 1);
+
+    let _ = std::fs::remove_dir_all(dir);
+}

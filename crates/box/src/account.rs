@@ -389,6 +389,16 @@ impl Account {
 
     /// Returns metadata for `path`, or `Ok(None)` if not found.
     pub fn stat(&self, path: &str) -> Result<Option<Entry>> {
+        self.stat_inner(path, false)
+    }
+
+    /// Like [`Account::stat`], but always asks Box for the latest folder listing
+    /// instead of reading the cached folder tree.
+    pub fn stat_now(&self, path: &str) -> Result<Option<Entry>> {
+        self.stat_inner(path, true)
+    }
+
+    fn stat_inner(&self, path: &str, fresh: bool) -> Result<Option<Entry>> {
         let Some(segs) = split_path(path) else {
             return Ok(None);
         };
@@ -427,7 +437,12 @@ impl Account {
         let mut parent_id = "0".to_string();
         for (idx, seg) in segs[1..].iter().enumerate() {
             let is_last = idx + 1 == segs.len() - 1;
-            let Some(child) = self.find_child(&parent_id, seg)? else {
+            let child = if fresh {
+                self.find_child_fresh(&parent_id, seg)?
+            } else {
+                self.find_child(&parent_id, seg)?
+            };
+            let Some(child) = child else {
                 return Ok(None);
             };
             if is_last {
