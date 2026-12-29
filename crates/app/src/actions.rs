@@ -373,9 +373,11 @@ pub fn download_update(s: &mut State) {
     if matches!(s.updater.download, crate::updater::DownloadState::Downloading { .. } | crate::updater::DownloadState::Installing) {
         return;
     }
-    s.updater.download = crate::updater::DownloadState::Downloading { received: 0, total: release.size };
+    let initial_total = crate::updater::initial_download_size(&release, s.updater.newest_run.as_deref());
+    let newest_run = s.updater.newest_run.clone();
+    s.updater.download = crate::updater::DownloadState::Downloading { received: 0, total: initial_total };
     background(s, move |emit| {
-        let result = crate::updater::download_release(&release, &kind, |received, total| {
+        let result = crate::updater::download_release_for(&release, &kind, newest_run.as_deref(), |received, total| {
             emit(Msg::Update(crate::updater::Answer::Progress { received, total }));
         });
         emit(Msg::Update(crate::updater::Answer::Downloaded(result)));
