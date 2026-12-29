@@ -56,6 +56,8 @@ struct State {
     dirty: bool,
     /// Counts the times the change log or a whole reading changed the tree.
     version: u64,
+    /// [`Account::catch_up`] took in changes [`Account::refresh`] hasn't told yet.
+    untold: bool,
 }
 
 pub struct Account {
@@ -316,9 +318,13 @@ impl Account {
         st.dirty = true;
     }
 
-    /// Takes in the change log now, whatever the time since last.
+    /// Takes in the change log now, whatever the time since last. The next [`Account::refresh`]
+    /// still tells what it brought.
     pub fn catch_up(&self) -> Result<()> {
-        self.current(true).map(|_| ())
+        let before = self.lock().version;
+        let mut st = self.current(true)?;
+        st.untold |= st.version != before;
+        Ok(())
     }
 
     /// Asks the change log now, whatever the time since last: whether it brought anything (made
@@ -327,7 +333,10 @@ impl Account {
     /// Telegram (`Chats::more`).
     pub fn refresh(&self) -> Result<bool> {
         let before = self.lock().version;
-        let changed = self.current(true)?.version != before;
+        let changed = {
+            let mut st = self.current(true)?;
+            std::mem::take(&mut st.untold) || st.version != before
+        };
         let more = self.more_chats(Duration::from_secs(3));
         Ok(changed || more)
     }
@@ -898,6 +907,8 @@ mod tests {
         assert!(a.stat("/x.txt").unwrap().is_some());
         a.catch_up().unwrap();
         assert!(a.stat("/x.txt").unwrap().is_none());
+        assert!(a.refresh().unwrap(), "the panes are still told");
+        assert!(!a.refresh().unwrap());
     }
 
     #[test]

@@ -840,12 +840,18 @@ impl Account {
     /// [`Account::stat`] of an item in Meus arquivos, always asked of Graph.
     pub fn stat_now(&self, path: &str) -> Result<Option<Item>> {
         let segs = parts(path);
-        match self.locate(path)? {
-            Place::Found(l) if l.own && segs.len() > 1 => {}
-            Place::Missing if segs.len() > 1 => {}
-            _ => return self.stat(path),
+        if segs.len() < 2 || self.area(&segs[0]) != Some(Area::Files) {
+            return self.stat(path);
         }
-        Ok(self.live(&self.by_path(&segs[1..]))?.map(|l| l.item))
+        let rest = &segs[1..];
+        let found = self.locate(path)?;
+        // In a shortcut's folder, on another drive: that was asked of Graph just now.
+        let elsewhere = matches!(self.st().tree.walk(rest), Walk::Remote(_, depth) if depth < rest.len());
+        Ok(match found {
+            Place::Found(l) if elsewhere => Some(l.item),
+            _ if elsewhere => None,
+            _ => self.live(&self.by_path(rest))?.map(|l| l.item),
+        })
     }
 
     /// The id of the folder a pane shows at `path`, from what's kept (no request): the delta
