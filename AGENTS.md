@@ -110,6 +110,11 @@ PR, named follow-up, or screen-only with reason). Guide: [.agents/skills/command
 
 - Commit titles/bodies and PR text are English (using English UI labels: "Accounts", `C:\Photos`),
   plain user-facing summary, and **no attribution lines** (`Co-Authored-By`, etc.).
+- **Never pass Markdown inline via PowerShell (`gh pr create/edit/comment --body "..."`):**
+  PowerShell treats backticks (`` ` ``) inside `"..."` as escape characters (`` `a ``, `` `r ``,
+  `` `e `` turn into control characters and strip Markdown code/bold spans). Always write
+  UTF-8 Markdown to a file (or pipe via stdin) and pass `--body-file <path>` (same for
+  `git commit -F` when messages include backticks), then verify with `gh pr view <N> --json body`.
 - PR merges use `Merge <what it brings> (#N)` (`gh pr merge --subject`).
 - Never push, force-push, merge, tag (`v*` publishes a release), or open a PR without explicit
   maintainer approval for that action.

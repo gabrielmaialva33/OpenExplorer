@@ -65,7 +65,9 @@ GOAL · CONTEXT · FOLDER (the worktree) · TOUCH / DON'T TOUCH · DONE WHEN (co
 
 - You commit (`git add <paths>`) and open the pull request: title and body in English, no
   attribution lines. A performance change carries its before/after numbers in the commit body.
-  The other agents don't run git.
+  Write PR bodies to a UTF-8 file and pass `--body-file <path>` (never inline `--body "..."`
+  in PowerShell, where backticks are escape characters), then verify with
+  `gh pr view <N> --json body`. The other agents don't run git.
 - Merging (`Merge … (#N)`), tagging or releasing (`.agents/skills/release/SKILL.md`): only when
   the maintainer asks, one request for each.
 - To the maintainer, in their language and plain words: what changed for people who use the app,
