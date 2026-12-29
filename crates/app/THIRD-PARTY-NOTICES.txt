@@ -1,7 +1,7 @@
 Open Explorer uses the following open-source software. Their licenses follow.
 
 ==============================================================================
-Packages (616)
+Packages (618)
 ==============================================================================
 
 ab_glyph_rasterizer 0.1.10  (Apache-2.0)
@@ -818,6 +818,8 @@ rune-objc 0.1.0  (MIT)
     https://github.com/anomalyco/rune
 rune-paint 0.0.1  (MIT)
     https://github.com/anomalyco/rune
+rune-patch 0.1.0  (MIT)
+    https://github.com/anomalyco/rune
 rune-present 0.0.1  (MIT)
     https://github.com/anomalyco/rune
 rune-psychoscript 0.0.1  (MIT)
@@ -879,6 +881,8 @@ rune-window 0.0.1  (MIT)
 rune-x11 0.0.1  (MIT)
     https://github.com/anomalyco/rune
 rune-xkb 0.1.0  (MIT)
+    https://github.com/anomalyco/rune
+rune-zstd 0.1.0  (MIT)
     https://github.com/anomalyco/rune
 russh 0.65.2  (Apache-2.0)
     https://github.com/warp-tech/russh
@@ -1818,21 +1822,23 @@ procwatch 0.1.0 (repository root), psychoscript 0.9.0, rune 0.0.1 (repository
   (repository root), rune-media-surface 0.0.1 (repository root), rune-mermaid
   0.0.1 (repository root), rune-motion 0.1.0 (repository root), rune-notify
   0.0.1 (repository root), rune-objc 0.1.0 (repository root), rune-paint 0.0.1
-  (repository root), rune-present 0.0.1 (repository root), rune-psychoscript
-  0.0.1 (repository root), rune-rand 0.1.0 (repository root), rune-render-core
-  0.0.1 (repository root), rune-render-fx 0.0.1 (repository root), rune-runtime
-  0.0.1 (repository root), rune-runtime-a11y 0.0.1 (repository root),
-  rune-runtime-paint 0.0.1 (repository root), rune-sha 0.1.0 (repository root),
-  rune-shape 0.0.1 (repository root), rune-shell 0.0.1 (repository root),
-  rune-staging 0.0.1 (repository root), rune-text 0.0.1 (repository root),
-  rune-text-fonts 0.0.1 (repository root), rune-text-raster 0.0.1 (repository
-  root), rune-text-types 0.0.1 (repository root), rune-time 0.1.0 (repository
-  root), rune-transfer 0.0.1 (repository root), rune-unicode 0.1.0 (repository
-  root), rune-unix 0.1.0 (repository root), rune-update 0.0.1 (repository root),
-  rune-vector 0.0.1 (repository root), rune-vk-ffi 0.0.1 (repository root),
-  rune-wayland 0.0.1 (repository root), rune-webp 0.1.0 (repository root),
-  rune-win-com 0.0.1 (repository root), rune-window 0.0.1 (repository root),
-  rune-x11 0.0.1 (repository root), rune-xkb 0.1.0 (repository root):
+  (repository root), rune-patch 0.1.0 (repository root), rune-present 0.0.1
+  (repository root), rune-psychoscript 0.0.1 (repository root), rune-rand 0.1.0
+  (repository root), rune-render-core 0.0.1 (repository root), rune-render-fx
+  0.0.1 (repository root), rune-runtime 0.0.1 (repository root),
+  rune-runtime-a11y 0.0.1 (repository root), rune-runtime-paint 0.0.1
+  (repository root), rune-sha 0.1.0 (repository root), rune-shape 0.0.1
+  (repository root), rune-shell 0.0.1 (repository root), rune-staging 0.0.1
+  (repository root), rune-text 0.0.1 (repository root), rune-text-fonts 0.0.1
+  (repository root), rune-text-raster 0.0.1 (repository root), rune-text-types
+  0.0.1 (repository root), rune-time 0.1.0 (repository root), rune-transfer
+  0.0.1 (repository root), rune-unicode 0.1.0 (repository root), rune-unix 0.1.0
+  (repository root), rune-update 0.0.1 (repository root), rune-vector 0.0.1
+  (repository root), rune-vk-ffi 0.0.1 (repository root), rune-wayland 0.0.1
+  (repository root), rune-webp 0.1.0 (repository root), rune-win-com 0.0.1
+  (repository root), rune-window 0.0.1 (repository root), rune-x11 0.0.1
+  (repository root), rune-xkb 0.1.0 (repository root), rune-zstd 0.1.0
+  (repository root):
 MIT License
 Copyright (c) 2026 Anomaly
 

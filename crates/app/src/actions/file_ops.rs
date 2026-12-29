@@ -15,6 +15,7 @@ pub fn open_context_menu(s: &mut State, p: usize, at: rune::PointerPress) {
         && !sel[0].is_dir
         && matches!(&loc, Location::Local(dir) if !crate::network::is_server(dir))
         && crate::archive::is_archive(&sel[0].name)
+        && !crate::archive::should_use_builtin_zstd(&s.settings, std::path::Path::new(&sel[0].name))
     {
         let detected = crate::archive::detect_extractors();
         if let Err(err) = crate::archive::check_extract_available(&s.settings, &detected) {
@@ -154,8 +155,12 @@ pub(super) fn extract_selected(s: &mut State, p: usize, to_folder: bool) {
 
     s.status = tr!("archive.extracting_name", name = &shown_name);
     crate::background(s, move |emit| {
-        let detected = crate::archive::detect_extractors();
         let res = (|| -> Result<String, String> {
+            if crate::archive::should_use_builtin_zstd(&settings, &archive_path) {
+                crate::archive::extract_builtin_zstd_gui(&archive_path, &dir_clone, to_folder)?;
+                return Ok(tr!("archive.extracted_name", name = &shown_name));
+            }
+            let detected = crate::archive::detect_extractors();
             let cmd = crate::archive::build_gui_extract_command(
                 &settings,
                 &detected,
