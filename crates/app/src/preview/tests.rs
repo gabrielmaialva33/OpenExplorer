@@ -3229,10 +3229,13 @@ fn stepping_prefetches_adjacent_local_images_and_bounds_cache() {
     let idxs_after: Vec<usize> = s.preview.as_ref().unwrap().prefetch.iter().map(|p| p.idx).collect();
     assert_eq!(idxs_after, vec![2, 0]);
 
-    // Replacing a prefetched file on disk invalidates the stale prefetch handle and reloads it.
+    // Replacing a prefetched file on disk and refreshing the pane invalidates the stale prefetch
+    // handle and reloads it without calling `std::fs::metadata` on the UI thread.
     let replaced_rgba = [200u8, 50, 80, 255].repeat(24 * 12);
     let replaced_png = rune::encode_png_rgba8(24, 12, &replaced_rgba).unwrap();
     std::fs::write(dir.join("c.png"), &replaced_png).unwrap();
+    let refreshed = crate::model::read_local(&dir, true).unwrap();
+    s.panes[0].set_entries(Ok(refreshed));
     step(&mut s, 1);
     pump(&mut s);
     let reloaded = match &s.preview.as_ref().unwrap().shown {
@@ -3245,6 +3248,8 @@ fn stepping_prefetches_adjacent_local_images_and_bounds_cache() {
     assert_eq!(&got_px.2[..4], &[200, 50, 80, 255]);
 
     // Oversized neighbors (> CAP) are not prefetched.
+    let big_id = s.preview.as_ref().unwrap().items[3].id.clone();
+    s.panes[0].entries.iter_mut().find(|e| e.id == big_id).unwrap().size = Some(CAP + 1);
     s.preview.as_mut().unwrap().items[3].size = Some(CAP + 1);
     s.preview.as_mut().unwrap().prefetch.clear();
     prefetch_neighbors(&mut s);

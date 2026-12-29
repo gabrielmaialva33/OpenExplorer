@@ -2287,11 +2287,11 @@ fn resolve_local_known_size_handles_regular_none_and_symlink() {
     std::fs::write(&target, vec![0x42u8; 4096]).unwrap();
 
     let regular = SideMeta { id: "target.bin".into(), size: Some(4096), modified: None, md5: None, drive_file: None };
-    assert_eq!(execute::resolve_local_known_size(&target, Some(&regular)), Some(4096));
     assert_eq!(execute::resolve_local_known_size(&target, None), None);
 
     #[cfg(windows)]
     {
+        assert_eq!(execute::resolve_local_known_size(&target, Some(&regular)), Some(4096));
         let link = root.join("link.bin");
         match std::os::windows::fs::symlink_file(&target, &link) {
             Ok(()) => {
@@ -2301,6 +2301,15 @@ fn resolve_local_known_size_handles_regular_none_and_symlink() {
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
             Err(e) => panic!("unexpected symlink_file error: {e}"),
         }
+    }
+
+    #[cfg(unix)]
+    {
+        assert_eq!(execute::resolve_local_known_size(&target, Some(&regular)), None);
+        let link = root.join("link.bin");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let link_meta = SideMeta { id: "link.bin".into(), size: Some(target.to_string_lossy().len() as u64), modified: None, md5: None, drive_file: None };
+        assert_eq!(execute::resolve_local_known_size(&link, Some(&link_meta)), None);
     }
 
     let _ = std::fs::remove_dir_all(&root);

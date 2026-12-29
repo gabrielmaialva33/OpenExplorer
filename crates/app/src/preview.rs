@@ -165,14 +165,10 @@ pub struct Lightbox {
 struct Prefetched {
     idx: usize,
     path: PathBuf,
-    stamp: Option<(u64, Option<SystemTime>)>,
+    pane_version: u64,
+    entry_stamp: (Option<u64>, Option<SystemTime>),
     font: crate::settings::TextFont,
     image: Image,
-}
-
-fn file_stamp(path: &Path) -> Option<(u64, Option<SystemTime>)> {
-    let m = std::fs::metadata(path).ok()?;
-    Some((m.len(), m.modified().ok()))
 }
 
 enum Shown {
@@ -508,14 +504,9 @@ fn load_local_image(
     e: &Entry,
     path: PathBuf,
     text_font: crate::settings::TextFont,
-    live_stamp: Option<(u64, Option<SystemTime>)>,
 ) -> Image {
-    let size = live_stamp.map(|(sz, _)| sz).or(e.size).unwrap_or(0);
-    let modified_secs = live_stamp
-        .and_then(|(_, m)| m)
-        .or(e.modified)
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs());
+    let size = e.size.unwrap_or(0);
+    let modified_secs = entry_modified_secs(e);
     if is_tiff_path(&path) {
         load_tiff_file(
             images,
@@ -557,12 +548,21 @@ fn prefetch_neighbors(s: &mut State) {
     let prev_idx = (lb.at + n - 1) % n;
     let targets = [next_idx, prev_idx];
     let count = if next_idx == prev_idx { 1 } else { 2 };
+    let pane = &s.panes[lb.pane];
+    let pane_version = pane.version;
+    let same_loc = pane.loc == lb.loc;
     let text_font = s.settings.font;
     let heif_unavailable = s.previews.heif_unavailable;
     let avif_unavailable = s.previews.avif_unavailable;
     let old = std::mem::take(&mut lb.prefetch);
     let mut kept = Vec::with_capacity(count);
     for &idx in &targets[..count] {
+        if same_loc
+            && let Some(live) = pane.entry(&lb.items[idx].id)
+        {
+            lb.items[idx].size = live.size;
+            lb.items[idx].modified = live.modified;
+        }
         let e = &lb.items[idx];
         if e.kind() != Kind::Image
             || !decodes(e)
@@ -573,14 +573,20 @@ fn prefetch_neighbors(s: &mut State) {
             continue;
         }
         let Some(path) = lb.loc.local_path(e) else { continue };
-        let stamp = file_stamp(&path);
+        let entry_stamp = (e.size, e.modified);
         if let Some(pos) = old.iter().position(|p| p.idx == idx) {
             let prev = &old[pos];
-            if prev.path == path && prev.font == text_font && stamp.is_some() && prev.stamp == stamp {
+            if prev.path == path
+                && prev.font == text_font
+                && prev.pane_version == pane_version
+                && prev.entry_stamp == entry_stamp
+                && prev.image.error().is_none()
+            {
                 kept.push(Prefetched {
                     idx,
                     path,
-                    stamp,
+                    pane_version,
+                    entry_stamp,
                     font: text_font,
                     image: prev.image.clone(),
                 });
@@ -588,8 +594,8 @@ fn prefetch_neighbors(s: &mut State) {
             }
             images.evict(prev.image.id());
         }
-        let image = load_local_image(images, e, path.clone(), text_font, stamp);
-        kept.push(Prefetched { idx, path, stamp, font: text_font, image });
+        let image = load_local_image(images, e, path.clone(), text_font);
+        kept.push(Prefetched { idx, path, pane_version, entry_stamp, font: text_font, image });
     }
     lb.prefetch = kept;
 }
@@ -616,8 +622,17 @@ pub fn start(s: &mut State) {
     lb.transform.reset();
     lb.rotated_cache = (seq, [None, None, None]);
     lb.open_after_save = false;
-    let e = lb.items[lb.at].clone();
+    let mut e = lb.items[lb.at].clone();
     let loc = lb.loc.clone();
+    if matches!(loc, Location::Local(_) | Location::Found(_))
+        && s.panes[lb.pane].loc == loc
+        && let Some(live) = s.panes[lb.pane].entry(&e.id)
+    {
+        e.size = live.size;
+        e.modified = live.modified;
+        lb.items[lb.at].size = live.size;
+        lb.items[lb.at].modified = live.modified;
+    }
     if let Some(form) = preview_text::form(&e) {
         return start_text(s, e, form, loc, seq);
     }
@@ -662,16 +677,23 @@ pub fn start(s: &mut State) {
                     }
                     from_shell(s, path, seq);
                 } else {
-                    let live_stamp = file_stamp(&path);
-                    let cached = lb.prefetch.iter().find(|p| p.idx == lb.at).and_then(|p| {
-                        if p.path == path && p.font == s.settings.font && live_stamp.is_some() && p.stamp == live_stamp {
-                            Some(p.image.clone())
+                    let pane_version = s.panes[lb.pane].version;
+                    let entry_stamp = (e.size, e.modified);
+                    let cached = lb.prefetch.iter().position(|p| p.idx == lb.at).and_then(|pos| {
+                        let p = lb.prefetch.swap_remove(pos);
+                        if p.path == path
+                            && p.font == s.settings.font
+                            && p.pane_version == pane_version
+                            && p.entry_stamp == entry_stamp
+                            && p.image.error().is_none()
+                        {
+                            Some(p.image)
                         } else {
                             images.evict(p.image.id());
                             None
                         }
                     });
-                    lb.shown = Shown::Image(cached.unwrap_or_else(|| load_local_image(images, &e, path, s.settings.font, live_stamp)));
+                    lb.shown = Shown::Image(cached.unwrap_or_else(|| load_local_image(images, &e, path, s.settings.font)));
                 }
             }
         }
@@ -1680,6 +1702,7 @@ pub(crate) fn retry_image(s: &mut State) {
     if let Shown::Image(image) = &lb.shown {
         images.evict(image.id());
     }
+    lb.prefetch.retain(|p| p.idx != lb.at);
     s.preview_zoom.reset();
     start(s);
 }

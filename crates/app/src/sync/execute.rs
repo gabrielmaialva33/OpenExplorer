@@ -951,16 +951,27 @@ fn ensure_remote_parents(conn: &mut dyn openexplorer_remote::Conn, server: &Serv
     }
 }
 
-pub(super) fn resolve_local_known_size(#[cfg_attr(not(windows), allow(unused_variables))] from: &Path, src_meta: Option<&SideMeta>) -> Option<u64> {
-    let size = src_meta.and_then(|m| m.size);
+pub(super) fn resolve_local_known_size(from: &Path, src_meta: Option<&SideMeta>) -> Option<u64> {
     // On Windows, a file symlink's directory-entry size is 0 (not its target's size);
     // resolve the target's real size so large symlink targets still use `.openexplorer-part`
     // and keep CopyFile2's cancellation callback enabled.
     #[cfg(windows)]
-    if size == Some(0) && std::fs::symlink_metadata(from).is_ok_and(|m| m.file_type().is_symlink()) {
-        return std::fs::metadata(from).ok().map(|m| m.len());
+    {
+        let size = src_meta.and_then(|m| m.size);
+        if size == Some(0) && std::fs::symlink_metadata(from).is_ok_and(|m| m.file_type().is_symlink()) {
+            return std::fs::metadata(from).ok().map(|m| m.len());
+        }
+        size
     }
-    size
+    // On Unix, `DirEntry::metadata()` does not follow symlinks so `src_meta.size` for a file
+    // symlink is its target-path byte length, not its target's size. Returning `None` lets
+    // `copy_file_to_inner` fall back to `std::fs::metadata` (following symlinks) without an
+    // extra `lstat` per small file, and Unix `copy_bytes` ignores `known_size` anyway.
+    #[cfg(not(windows))]
+    {
+        let _ = (from, src_meta);
+        None
+    }
 }
 
 fn remote_join_rel(server: &Server, base_path: &[String], rel_path: &str) -> String {
