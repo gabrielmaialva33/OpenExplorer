@@ -971,6 +971,20 @@ pub fn copy_file_to(src: &Path, to: &Path, overwrite: bool, prog: &Progress) -> 
     copy_file_to_inner(src, to, overwrite, None, prog, None)
 }
 
+/// Like [`copy_file_to`], passing an already-known source size (skipping an extra `metadata`
+/// syscall) and an external `stop` cancellation flag directly to [`copy_file_to_inner`] so
+/// callers such as Sync don't have to spawn a polling thread.
+pub(crate) fn copy_file_to_stoppable(
+    src: &Path,
+    to: &Path,
+    overwrite: bool,
+    known_size: Option<u64>,
+    prog: &Progress,
+    stop: Option<&AtomicBool>,
+) -> std::io::Result<()> {
+    copy_file_to_inner(src, to, overwrite, known_size, prog, stop)
+}
+
 fn copy_file_to_inner(src: &Path, to: &Path, overwrite: bool, known_size: Option<u64>, prog: &Progress, stop: Option<&AtomicBool>) -> std::io::Result<()> {
     let small = match known_size {
         Some(len) => len < PART_FROM,

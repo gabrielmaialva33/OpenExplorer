@@ -318,18 +318,16 @@ pub(crate) fn parse_multistatus(text: &str) -> Found {
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
-                let name = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
-                match name.as_str() {
-                    "response" => {
-                        href = None;
-                        item = None;
-                    }
-                    "propstat" => {
-                        props = (false, None, None);
-                        good = true;
-                    }
-                    "collection" => props.0 = true,
-                    _ => {}
+                let name = e.local_name();
+                let b = name.as_ref();
+                if b.eq_ignore_ascii_case(b"response") {
+                    href = None;
+                    item = None;
+                } else if b.eq_ignore_ascii_case(b"propstat") {
+                    props = (false, None, None);
+                    good = true;
+                } else if b.eq_ignore_ascii_case(b"collection") {
+                    props.0 = true;
                 }
                 text.clear();
             }
@@ -348,31 +346,36 @@ pub(crate) fn parse_multistatus(text: &str) -> Found {
                 }
             }
             Ok(Event::End(e)) => {
-                let name = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
-                let text = std::mem::take(&mut text);
-                match name.as_str() {
-                    "href" => href = Some(text),
-                    "getcontentlength" => props.1 = text.trim().parse().ok(),
-                    "getlastmodified" => props.2 = chrono::DateTime::parse_from_rfc2822(text.trim()).ok().map(SystemTime::from),
-                    "status" => good = text.contains(" 200"),
-                    "propstat" if good => item = Some(props),
-                    "response" => {
-                        // A member the server only gives a status for (403, 404) isn't listed.
-                        if let (Some(h), Some((is_dir, size, modified))) = (href.take(), item.take()) {
-                            // The href may be a whole address: keep its path.
-                            let path = match h.find("://") {
-                                Some(i) => h[i + 3..].find('/').map(|j| h[i + 3 + j..].to_string()).unwrap_or_else(|| "/".into()),
-                                None => h,
-                            };
-                            let path = percent_decode_str(&path).decode_utf8_lossy().into_owned();
-                            let trimmed = path.trim_end_matches('/');
-                            let name = trimmed.rsplit('/').next().unwrap_or("").to_string();
-                            let is_dir = is_dir || path.ends_with('/') && size.is_none();
-                            out.push((trimmed.to_string(), Item { name, is_dir, size: if is_dir { None } else { size.or(Some(0)) }, modified, link: false }));
-                        }
+                let name = e.local_name();
+                let b = name.as_ref();
+                if b.eq_ignore_ascii_case(b"href") {
+                    href = Some(text.clone());
+                } else if b.eq_ignore_ascii_case(b"getcontentlength") {
+                    props.1 = text.trim().parse().ok();
+                } else if b.eq_ignore_ascii_case(b"getlastmodified") {
+                    props.2 = chrono::DateTime::parse_from_rfc2822(text.trim()).ok().map(SystemTime::from);
+                } else if b.eq_ignore_ascii_case(b"status") {
+                    good = text.contains(" 200");
+                } else if b.eq_ignore_ascii_case(b"propstat") {
+                    if good {
+                        item = Some(props);
                     }
-                    _ => {}
+                } else if b.eq_ignore_ascii_case(b"response") {
+                    // A member the server only gives a status for (403, 404) isn't listed.
+                    if let (Some(h), Some((is_dir, size, modified))) = (href.take(), item.take()) {
+                        // The href may be a whole address: keep its path.
+                        let path = match h.find("://") {
+                            Some(i) => h[i + 3..].find('/').map(|j| h[i + 3 + j..].to_string()).unwrap_or_else(|| "/".into()),
+                            None => h,
+                        };
+                        let path = percent_decode_str(&path).decode_utf8_lossy().into_owned();
+                        let trimmed = path.trim_end_matches('/');
+                        let name = trimmed.rsplit('/').next().unwrap_or("").to_string();
+                        let is_dir = is_dir || path.ends_with('/') && size.is_none();
+                        out.push((trimmed.to_string(), Item { name, is_dir, size: if is_dir { None } else { size.or(Some(0)) }, modified, link: false }));
+                    }
                 }
+                text.clear();
             }
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
@@ -1611,5 +1614,36 @@ mod tests {
         drop(file);
         let _ = std::fs::remove_file(&tmp_path);
         handle.join().unwrap();
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn parse_multistatus_cost() {
+        let mut xml = String::with_capacity(3_000_000);
+        xml.push_str(r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:">"#);
+        for i in 0..10_000u32 {
+            if i % 20 == 0 {
+                xml.push_str(&format!(
+                    r#"<d:response><d:href>/files/folder_{i:05}/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype><d:getlastmodified>Mon, 28 Dec 2026 12:00:00 GMT</d:getlastmodified></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"#
+                ));
+            } else {
+                xml.push_str(&format!(
+                    r#"<d:response><d:href>/files/item_{i:05}.bin</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>{}</d:getcontentlength><d:getlastmodified>Mon, 28 Dec 2026 12:00:00 GMT</d:getlastmodified></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"#,
+                    i * 1024 + 512
+                ));
+            }
+        }
+        xml.push_str("</d:multistatus>");
+        let warmup = parse_multistatus(&xml);
+        assert_eq!(warmup.len(), 10_000);
+        let mut samples = Vec::with_capacity(9);
+        for _ in 0..9 {
+            let t = Instant::now();
+            let got = parse_multistatus(&xml);
+            samples.push(t.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(got.len(), 10_000);
+        }
+        samples.sort_by(f64::total_cmp);
+        println!("parse_multistatus_cost: 10,000 entries ({} KB), {:.2} ms median, {:.2} ms best", xml.len() >> 10, samples[4], samples[0]);
     }
 }

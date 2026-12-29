@@ -376,7 +376,7 @@ pub(crate) fn listed_name(s: &State, e: &crate::model::Entry) -> String {
     let name = shown(&e.name);
     // Google's own documents have no extension: "Notes v1.2" is all name.
     let google = e.mime.as_deref().is_some_and(|m| m.starts_with("application/vnd.google-apps"));
-    if s.settings.show_extensions || e.is_dir || google || e.ext().is_none() {
+    if s.settings.show_extensions || e.is_dir || google || e.ext_raw().is_none() {
         return name;
     }
     match name.rsplit_once('.') {

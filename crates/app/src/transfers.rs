@@ -398,15 +398,32 @@ impl Default for Totals {
     }
 }
 
-/// What changes in the queue's build: rows coming and going, and each row's [`Look`].
-pub fn looks(list: &[Transfer]) -> Vec<Look> {
-    list.iter().map(Transfer::look).collect()
+/// Compares `list` against `seen` without allocating on steady ticks; updates `seen` and returns
+/// `true` if the row count, row identities, or any row's [`Look`] changed.
+pub fn sync_looks(list: &[Transfer], seen: &mut Vec<(usize, Look)>) -> bool {
+    let same = seen.len() == list.len()
+        && seen
+            .iter()
+            .zip(list)
+            .all(|(&(ptr, look), t)| ptr == Arc::as_ptr(&t.progress) as usize && look == t.look());
+    if same {
+        return false;
+    }
+    seen.clear();
+    seen.reserve(list.len());
+    for t in list {
+        seen.push((Arc::as_ptr(&t.progress) as usize, t.look()));
+    }
+    true
 }
 
 /// Sets the queue's live values: each row still running, or whose look, bar width or size
 /// changed since it was last set (to show where it ended, or fill a column made wider), and
 /// the foot.
 pub fn refresh(list: &[Transfer], totals: &Totals, bar_w: f32) {
+    if list.is_empty() {
+        return;
+    }
     let (mut done, mut total, mut speed) = (0u64, 0u64, 0.0);
     let bar_bits = bar_w.to_bits();
     for t in list {
@@ -615,7 +632,9 @@ mod tests {
     fn live_values_follow_a_running_row() {
         let mut list = Vec::new();
         let batch = queue(&mut list, None, Op::Download, [(End::local(Path::new("a")), End::local(Path::new("b")))]);
-        let before = looks(&list);
+        let mut seen = Vec::new();
+        assert!(sync_looks(&list, &mut seen));
+        assert!(!sync_looks(&list, &mut seen));
         let p = list[0].progress.clone();
         p.size(1000);
         p.begin();
@@ -628,7 +647,8 @@ mod tests {
         assert_eq!(&*s.percent.get(), "25%");
         assert_eq!(s.fill.get(), [1.0, 1.0, 25.0, BAR_H - 2.0]);
         assert_eq!(&*totals.text.get(), "250 / 1000 B");
-        assert_ne!(looks(&list), before);
+        assert!(sync_looks(&list, &mut seen));
+        assert!(!sync_looks(&list, &mut seen));
         // Over, it is set once more, and again only when its bar changes width.
         p.end(Ok(()));
         refresh(&list, &totals, 102.0);

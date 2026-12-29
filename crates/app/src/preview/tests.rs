@@ -3040,3 +3040,344 @@ fn cloud_image_failure_uses_fetch_keyed_and_retry_evicts_failed_handle() {
         assert_eq!(new_img.id(), first_id);
     });
 }
+
+#[test]
+#[ignore = "benchmark"]
+fn tiff_decode_cost() {
+    let picture = image::RgbImage::from_fn(2048, 1536, |x, y| {
+        image::Rgb([(x & 255) as u8, (y & 255) as u8, ((x ^ y) & 255) as u8])
+    });
+    let mut tiff_bytes = Vec::new();
+    picture.write_to(&mut std::io::Cursor::new(&mut tiff_bytes), image::ImageFormat::Tiff).unwrap();
+    let bytes: Arc<[u8]> = Arc::from(tiff_bytes);
+    let limits = ImageLimits::new().with_max_encoded_bytes(CAP);
+    let run_once = || {
+        let cache = ImageCache::new(Arc::new(|| {}));
+        let t = std::time::Instant::now();
+        let img = load_tiff_bytes(&cache, bytes.clone(), MAX_SIDE as u32, (MAX_SIDE * MAX_SIDE) as u64, None, limits);
+        while !img.is_ready() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let rgba = img.to_rgba().expect("tiff decoded");
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!((rgba.0, rgba.1), (2048, 1536));
+        ms
+    };
+    let _ = run_once();
+    let mut samples: Vec<f64> = (0..9).map(|_| run_once()).collect();
+    samples.sort_by(f64::total_cmp);
+    println!("tiff_decode_cost: 2048x1536 ({} KB), {:.2} ms best, {:.2} ms median of 9", bytes.len() >> 10, samples[0], samples[4]);
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn svg_preview_cost() {
+    let mut svg = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="800" viewBox="0 0 1280 800">"#);
+    for i in 0..100 {
+        let x = (i % 10) * 120 + 20;
+        let y = (i / 10) * 75 + 15;
+        let hue = (i * 37) % 255;
+        svg.push_str(&format!(r##"<rect x="{x}" y="{y}" width="100" height="55" rx="6" fill="rgb({hue},120,200)" stroke="#333" stroke-width="1"/>"##));
+    }
+    for i in 0..20 {
+        let x = (i % 5) * 240 + 40;
+        let y = (i / 5) * 180 + 60;
+        svg.push_str(&format!(r##"<text x="{x}" y="{y}" font-size="16" fill="#111">Label {i} Exemplo</text>"##));
+    }
+    svg.push_str("</svg>");
+    let bytes = svg.into_bytes();
+    let limits = ImageLimits::new().with_max_encoded_bytes(CAP);
+    let _ = crate::preview_svg::rasterize_svg_png(&bytes, 1600, crate::settings::TextFont::System, limits).unwrap();
+    let run_once = || {
+        let cache = ImageCache::new(Arc::new(|| {}));
+        let t = std::time::Instant::now();
+        let png = crate::preview_svg::rasterize_svg_png(&bytes, 1600, crate::settings::TextFont::System, limits).unwrap();
+        let img = cache.load(png);
+        while !img.is_ready() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let rgba = img.to_rgba().expect("svg decoded");
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        assert!(rgba.0 > 0 && rgba.1 > 0);
+        ms
+    };
+    let _ = run_once();
+    let mut samples: Vec<f64> = (0..9).map(|_| run_once()).collect();
+    samples.sort_by(f64::total_cmp);
+    println!("svg_preview_cost: 100 rects + 20 text, {:.2} ms best, {:.2} ms median of 9", samples[0], samples[4]);
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn preview_step_cost() {
+    let dir = std::env::temp_dir().join(format!("oe-bench-preview-step-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (w, h) = (1600u32, 1200u32);
+    let mut buf = vec![0u8; (w * h * 4) as usize];
+    for i in 0..12u32 {
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                buf[idx] = ((x + i * 23) & 255) as u8;
+                buf[idx + 1] = ((y + i * 17) & 255) as u8;
+                buf[idx + 2] = (((x ^ y) + i * 41) & 255) as u8;
+                buf[idx + 3] = 255;
+            }
+        }
+        let png = rune::encode_png_rgba8(w, h, &buf).unwrap();
+        std::fs::write(dir.join(format!("img_{i:02}.png")), png).unwrap();
+    }
+    for dwell_ms in [0u64, 150u64] {
+        let mut s = opened_here(dir.clone(), "img_00.png");
+        pump(&mut s);
+        let mut steps = Vec::with_capacity(10);
+        let total_start = std::time::Instant::now();
+        for _ in 0..10 {
+            if dwell_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(dwell_ms));
+            }
+            let t = std::time::Instant::now();
+            step(&mut s, 1);
+            pump(&mut s);
+            steps.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
+        steps.sort_by(f64::total_cmp);
+        println!("preview_step_cost (dwell {dwell_ms}ms): 10 steps, total {total_ms:.1} ms, step median {:.2} ms, best {:.2} ms", steps[4], steps[0]);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn remote_media_stream_cost() {
+    use std::sync::atomic::AtomicUsize;
+    let total_len: usize = 16 << 20;
+    let backing: Arc<Vec<u8>> = Arc::new((0..total_len).map(|i| (i.wrapping_mul(31) ^ (i >> 7)) as u8).collect());
+    let mut probe_ms = Vec::with_capacity(5);
+    let mut seq_ms = Vec::with_capacity(5);
+    let (mut probe_rpcs, mut seq_rpcs) = (0usize, 0usize);
+    for _ in 0..5 {
+        let rpcs = Arc::new(AtomicUsize::new(0));
+        let (data, counter) = (backing.clone(), rpcs.clone());
+        let latest = Arc::new(AtomicU64::new(1));
+        let reader: super::media::RangeReader = Arc::new(move |start, end, keep_going| {
+            if !keep_going() {
+                return Err(openexplorer_gdrive::CANCELLED.into());
+            }
+            counter.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            Ok(data[start as usize..end as usize].to_vec())
+        });
+        let stream = RemoteMediaStream::new(MediaRangeSource::Custom(reader), total_len as u64, "mp4".into(), latest, 1, super::media::STREAM_BLOCK, super::media::STREAM_CACHE_BLOCKS);
+
+        // (a) Startup probe: offset 0 (64 KiB), near EOF moov (128 KiB), offset 64 KiB (64 KiB).
+        let mut buf64 = vec![0u8; 64 << 10];
+        let mut buf128 = vec![0u8; 128 << 10];
+        let t0 = std::time::Instant::now();
+        assert_eq!(stream.read_at(0, &mut buf64).unwrap(), buf64.len());
+        assert_eq!(stream.read_at((total_len - (128 << 10)) as u64, &mut buf128).unwrap(), buf128.len());
+        assert_eq!(stream.read_at(64 << 10, &mut buf64).unwrap(), buf64.len());
+        probe_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        probe_rpcs = rpcs.swap(0, Ordering::Relaxed);
+
+        // (b) Sequential playback: 64 x 64 KiB (4 MiB) with 5 ms simulated frame decode per read.
+        let t1 = std::time::Instant::now();
+        for i in 0..64u64 {
+            let off = (1 << 20) + i * (64 << 10);
+            assert_eq!(stream.read_at(off, &mut buf64).unwrap(), buf64.len());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        seq_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+        seq_rpcs = rpcs.load(Ordering::Relaxed);
+    }
+    probe_ms.sort_by(f64::total_cmp);
+    seq_ms.sort_by(f64::total_cmp);
+    println!("remote_media_stream_cost: probe {:.1} ms ({probe_rpcs} RPCs), seq_4MiB {:.1} ms ({seq_rpcs} RPCs) [median of 5, RTT=15ms, decode=5ms]", probe_ms[2], seq_ms[2]);
+}
+
+#[test]
+fn stepping_prefetches_adjacent_local_images_and_bounds_cache() {
+    let dir = std::env::temp_dir().join(format!("oe-prefetch-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let rgba = [10u8, 20, 30, 255].repeat(16 * 16);
+    let png = rune::encode_png_rgba8(16, 16, &rgba).unwrap();
+    for name in ["a.png", "b.png", "c.png", "d.png"] {
+        std::fs::write(dir.join(name), &png).unwrap();
+    }
+
+    let mut s = opened_here(dir.clone(), "a.png");
+    pump(&mut s);
+    let (prefetched_ids, next_id) = {
+        let lb = s.preview.as_ref().unwrap();
+        assert_eq!(lb.prefetch.len(), 2);
+        let idxs: Vec<usize> = lb.prefetch.iter().map(|p| p.idx).collect();
+        let next = lb.prefetch.iter().find(|p| p.idx == 1).unwrap().image.id();
+        (idxs, next)
+    };
+    assert_eq!(prefetched_ids, vec![1, 3]);
+
+    step(&mut s, 1);
+    let current_id = match &s.preview.as_ref().unwrap().shown {
+        Shown::Image(im) => im.id(),
+        other => panic!("expected image, got {}", matches!(other, Shown::Failed(_))),
+    };
+    assert_eq!(current_id, next_id, "step reuses prefetched image handle");
+    pump(&mut s);
+    let idxs_after: Vec<usize> = s.preview.as_ref().unwrap().prefetch.iter().map(|p| p.idx).collect();
+    assert_eq!(idxs_after, vec![2, 0]);
+
+    // Replacing a prefetched file on disk and refreshing the pane invalidates the stale prefetch
+    // handle and reloads it without calling `std::fs::metadata` on the UI thread.
+    let replaced_rgba = [200u8, 50, 80, 255].repeat(24 * 12);
+    let replaced_png = rune::encode_png_rgba8(24, 12, &replaced_rgba).unwrap();
+    std::fs::write(dir.join("c.png"), &replaced_png).unwrap();
+    let refreshed = crate::model::read_local(&dir, true).unwrap();
+    s.panes[0].set_entries(Ok(refreshed));
+    step(&mut s, 1);
+    pump(&mut s);
+    let reloaded = match &s.preview.as_ref().unwrap().shown {
+        Shown::Image(im) => im.clone(),
+        other => panic!("expected image after replace, got {}", matches!(other, Shown::Failed(_))),
+    };
+    assert_eq!(reloaded.intrinsic_size(), Some([24.0, 12.0]), "replaced file must reload new dimensions instead of stale prefetch");
+    let got_px = reloaded.pixels().to_rgba().unwrap();
+    assert_eq!((got_px.0, got_px.1), (24, 12));
+    assert_eq!(&got_px.2[..4], &[200, 50, 80, 255]);
+
+    // Oversized neighbors (> CAP) are not prefetched.
+    let big_id = s.preview.as_ref().unwrap().items[3].id.clone();
+    s.panes[0].entries.iter_mut().find(|e| e.id == big_id).unwrap().size = Some(CAP + 1);
+    s.preview.as_mut().unwrap().items[3].size = Some(CAP + 1);
+    s.preview.as_mut().unwrap().prefetch.clear();
+    prefetch_neighbors(&mut s);
+    let idxs_capped: Vec<usize> = s.preview.as_ref().unwrap().prefetch.iter().map(|p| p.idx).collect();
+    assert_eq!(idxs_capped, vec![1]);
+
+    // Non-local locations never prefetch.
+    let mut mock_s = state_on(0, &["a.png", "b.png", "c.png"], "a.png");
+    mock_s.previews.start(ImageCache::new(Arc::new(|| {})));
+    assert!(open(&mut mock_s, 0));
+    prefetch_neighbors(&mut mock_s);
+    assert!(mock_s.preview.as_ref().unwrap().prefetch.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn encode_rgba_for_cache_preserves_straight_alpha_and_falls_back_to_png() {
+    let pixels: [[u8; 4]; 6] = [
+        [10, 20, 30, 0],
+        [200, 100, 50, 128],
+        [12, 34, 56, 255],
+        [0, 0, 0, 0],
+        [255, 0, 128, 255],
+        [64, 192, 32, 200],
+    ];
+    let raw: Vec<u8> = pixels.iter().flatten().copied().collect();
+
+    let bmp = encode_rgba_for_cache(3, 2, &raw, 122 + raw.len()).unwrap();
+    assert!(bmp.starts_with(b"BM"), "expected BMP header");
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let img = cache.load(bmp);
+    let _ = img.wait().expect("BMP V4 decodes through ImageCache");
+    let (w, h, got) = img.to_rgba().expect("decoded RGBA");
+    assert_eq!((w, h), (3, 2));
+    for (i, &want) in pixels.iter().enumerate() {
+        let px = &got[i * 4..i * 4 + 4];
+        assert_eq!(px[3], want[3], "pixel {i} alpha must match exactly (no zero-alpha promotion)");
+        if want[3] == 255 {
+            assert_eq!(px, &want, "opaque pixel {i} must match verbatim");
+        } else if want[3] > 0 {
+            for c in 0..3 {
+                assert!((px[c] as i32 - want[c] as i32).abs() <= 2, "pixel {i} ch {c}: got {} want {}", px[c], want[c]);
+            }
+        }
+    }
+
+    let png = encode_rgba_for_cache(3, 2, &raw, 122 + raw.len() - 1).unwrap();
+    assert!(png.starts_with(b"\x89PNG"), "expected PNG fallback when raw BMP exceeds cap");
+}
+
+#[test]
+fn remote_media_stream_prefetches_tail_and_reads_ahead_sequentially() {
+    use std::collections::HashMap;
+    use std::sync::Condvar;
+    let block_size = 4096usize;
+    let total_blocks = 16usize;
+    let tail_block = (total_blocks - 1) as u64;
+    let data: Arc<Vec<u8>> = Arc::new((0..(total_blocks * block_size)).map(|i| (i.wrapping_mul(37) ^ (i >> 5)) as u8).collect());
+    let fetches: Arc<Mutex<HashMap<u64, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let rendezvous = Arc::new((Mutex::new(0u8), Condvar::new()));
+    let overlapped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let latest = Arc::new(AtomicU64::new(1));
+    let (data_srv, fetches_srv, rv_srv, ov_srv) = (data.clone(), fetches.clone(), rendezvous.clone(), overlapped.clone());
+    let stream = RemoteMediaStream::new(
+        MediaRangeSource::Custom(Arc::new(move |start, end, keep_going| {
+            if !keep_going() {
+                return Err(openexplorer_remote::CANCELLED.into());
+            }
+            let block = start / block_size as u64;
+            *fetches_srv.lock().unwrap().entry(block).or_default() += 1;
+            if block == 0 || block == tail_block {
+                let (lock, cv) = &*rv_srv;
+                let mut arrived = lock.lock().unwrap();
+                *arrived += 1;
+                cv.notify_all();
+                let (arrived, _) = cv
+                    .wait_timeout_while(arrived, std::time::Duration::from_secs(2), |n| *n < 2)
+                    .unwrap();
+                if *arrived >= 2 {
+                    ov_srv.store(true, Ordering::Release);
+                }
+            }
+            Ok(data_srv[start as usize..end as usize].to_vec())
+        })),
+        data.len() as u64,
+        "mp4".into(),
+        latest.clone(),
+        1,
+        block_size as u64,
+        16,
+    );
+
+    // 1. Reading block 0 overlaps prefetch of tail block (15) in parallel (deterministic rendezvous).
+    let mut buf = vec![0u8; 512];
+    assert_eq!(stream.read_at(0, &mut buf).unwrap(), 512);
+    assert_eq!(&buf[..], &data[0..512]);
+    let tail_off = tail_block * block_size as u64;
+    assert_eq!(stream.read_at(tail_off, &mut buf).unwrap(), 512);
+    assert_eq!(&buf[..], &data[tail_off as usize..tail_off as usize + 512]);
+    assert!(overlapped.load(Ordering::Acquire), "head (block 0) and tail (block 15) must fetch concurrently");
+
+    // 2. Sequential reads across blocks 2..6 return exact bytes with zero duplicate RPCs.
+    for i in 0..8usize {
+        let off = 2 * block_size + i * (block_size / 2);
+        let mut sbuf = vec![0u8; block_size / 2];
+        assert_eq!(stream.read_at(off as u64, &mut sbuf).unwrap(), sbuf.len());
+        assert_eq!(&sbuf[..], &data[off..off + sbuf.len()]);
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if fetches.lock().unwrap().contains_key(&6) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "read-ahead must prefetch block 6 ahead of block 5");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    {
+        let map = fetches.lock().unwrap();
+        assert_eq!(map.get(&0).copied(), Some(1), "block 0 fetched once");
+        assert_eq!(map.get(&15).copied(), Some(1), "tail block 15 fetched once");
+        for (&blk, &cnt) in map.iter() {
+            assert_eq!(cnt, 1, "block {blk} fetched {cnt} times");
+        }
+    }
+
+    // 3. Changing `latest` cancels subsequent reads cleanly.
+    latest.store(2, Ordering::Relaxed);
+    let err = stream.read_at(10 * block_size as u64, &mut buf).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+}

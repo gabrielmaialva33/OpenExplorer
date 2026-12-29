@@ -117,16 +117,17 @@ pub fn classify(e: &Entry, missing: MissingCodecs) -> Option<ThumbKind> {
     if e.is_dir {
         return None;
     }
-    let ext = e.ext()?;
-    if is_image_ext(&ext) {
-        if (missing.heif && is_heif_ext(&ext)) || (missing.avif && is_avif_ext(&ext)) {
+    let mut buf = [0u8; 8];
+    let ext = e.ext_ascii_lower(&mut buf)?;
+    if is_image_ext(ext) {
+        if (missing.heif && is_heif_ext(ext)) || (missing.avif && is_avif_ext(ext)) {
             return None;
         }
         if e.size.is_some_and(|n| n > MAX_THUMB_IMAGE_BYTES) {
             return None;
         }
         Some(ThumbKind::Image)
-    } else if is_video_ext(&ext) {
+    } else if is_video_ext(ext) {
         Some(ThumbKind::Video)
     } else {
         None
@@ -1940,5 +1941,46 @@ mod tests {
         }
         store.clear_remote();
         assert!(matches!(store.lookup_remote(&rkey), ThumbLookup::Unavailable));
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn thumbnails_batch_cost() {
+        let dir = TempDir::new("bench-batch-32");
+        let (w, h) = (1600u32, 1200u32);
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        let mut paths = Vec::with_capacity(32);
+        for i in 0..32u32 {
+            for y in 0..h {
+                for x in 0..w {
+                    let idx = ((y * w + x) * 4) as usize;
+                    buf[idx] = ((x + i * 19) & 255) as u8;
+                    buf[idx + 1] = ((y + i * 29) & 255) as u8;
+                    buf[idx + 2] = (((x ^ y) + i * 13) & 255) as u8;
+                    buf[idx + 3] = 255;
+                }
+            }
+            let p = dir.path().join(format!("photo_{i:02}.png"));
+            std::fs::write(&p, rune::encode_png_rgba8(w, h, &buf).unwrap()).unwrap();
+            paths.push(p);
+        }
+        let run_once = || {
+            let cache = ImageCache::new(Arc::new(|| {}));
+            let t = Instant::now();
+            let imgs: Vec<Image> = paths.iter().map(|p| cache.file_scaled_with_limits(p, 160.0, 1.0, image_limits())).collect();
+            loop {
+                if imgs.iter().all(Image::is_ready) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            assert!(imgs.iter().all(|im| im.error().is_none()));
+            ms
+        };
+        let _ = run_once();
+        let mut samples: Vec<f64> = (0..5).map(|_| run_once()).collect();
+        samples.sort_by(f64::total_cmp);
+        println!("thumbnails_batch_cost: 32 x 1600x1200 PNG -> 160px, {:.1} ms best, {:.1} ms median of 5", samples[0], samples[2]);
     }
 }

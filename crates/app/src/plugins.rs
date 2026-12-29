@@ -1707,16 +1707,33 @@ impl Plugins {
 
     /// Updates the allowed filesystem roots to `roots` for custom views, clearing any plugin's
     /// temporary action roots whose folders are no longer open in a local Explore pane.
-    pub fn sync_roots(&self, roots: Vec<PathBuf>, open_local_roots: &[PathBuf]) {
-        for plugin in &self.plugins {
-            let mut ars = plugin.action_roots.lock().unwrap_or_else(|e| e.into_inner());
-            ars.retain(|dir| open_local_roots.iter().any(|open| open == dir));
-        }
-        let mut cur = self.allowed_roots.lock().unwrap_or_else(|e| e.into_inner());
-        if *cur == roots {
+    pub fn has_plugins(&self) -> bool {
+        !self.plugins.is_empty()
+    }
+
+    pub fn sync_roots(&self, roots: &[&Path], open_local_roots: &[&Path]) {
+        if self.plugins.is_empty() {
+            let mut cur = self.allowed_roots.lock().unwrap_or_else(|e| e.into_inner());
+            if cur.is_empty() {
+                return;
+            }
+            cur.clear();
+            drop(cur);
+            self.roots_gen.fetch_add(1, Ordering::Release);
+            self.verified_images.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.pending_images.borrow_mut().clear();
             return;
         }
-        *cur = roots;
+        for plugin in &self.plugins {
+            let mut ars = plugin.action_roots.lock().unwrap_or_else(|e| e.into_inner());
+            ars.retain(|dir| open_local_roots.contains(&dir.as_path()));
+        }
+        let mut cur = self.allowed_roots.lock().unwrap_or_else(|e| e.into_inner());
+        if cur.len() == roots.len() && cur.iter().zip(roots).all(|(a, b)| a.as_path() == *b) {
+            return;
+        }
+        cur.clear();
+        cur.extend(roots.iter().map(|p| p.to_path_buf()));
         drop(cur);
         self.roots_gen.fetch_add(1, Ordering::Release);
         self.verified_images.lock().unwrap_or_else(|e| e.into_inner()).clear();

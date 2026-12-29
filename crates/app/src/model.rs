@@ -69,10 +69,28 @@ pub enum Kind {
 }
 
 impl Entry {
+    /// The raw extension slice, if the name has a plausible one.
+    pub fn ext_raw(&self) -> Option<&str> {
+        let (stem, ext) = self.name.rsplit_once('.')?;
+        (!stem.is_empty() && !ext.is_empty() && ext.len() <= 8 && !ext.contains(' ')).then_some(ext)
+    }
+
+    /// Writes the ASCII-lowercased extension into `buf` without allocating.
+    /// Returns `None` if there is no plausible extension or if it contains non-ASCII bytes.
+    pub(crate) fn ext_ascii_lower<'a>(&self, buf: &'a mut [u8; 8]) -> Option<&'a str> {
+        let bytes = self.ext_raw()?.as_bytes();
+        if !bytes.is_ascii() {
+            return None;
+        }
+        for (dst, &b) in buf.iter_mut().zip(bytes) {
+            *dst = b.to_ascii_lowercase();
+        }
+        std::str::from_utf8(&buf[..bytes.len()]).ok()
+    }
+
     /// The lowercased extension, if the name has a plausible one.
     pub fn ext(&self) -> Option<String> {
-        let (stem, ext) = self.name.rsplit_once('.')?;
-        (!stem.is_empty() && !ext.is_empty() && ext.len() <= 8 && !ext.contains(' ')).then(|| ext.to_ascii_lowercase())
+        self.ext_raw().map(str::to_ascii_lowercase)
     }
 
     pub fn kind(&self) -> Kind {
@@ -85,7 +103,8 @@ impl Entry {
             Some("application/vnd.google-apps.presentation") => return Kind::Slides,
             _ => {}
         }
-        match self.ext().as_deref() {
+        let mut buf = [0u8; 8];
+        match self.ext_ascii_lower(&mut buf) {
             Some("jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "heic" | "heif" | "svg" | "tif" | "tiff" | "raw" | "ico" | "avif" | "jxl" | "exr" | "cr2" | "cr3" | "nef" | "arw" | "dng" | "raf" | "orf" | "rw2") => Kind::Image,
             Some("mp4" | "mkv" | "avi" | "mov" | "wmv" | "webm" | "m4v" | "flv" | "mpg" | "mpeg" | "m2ts") => Kind::Video,
             Some("mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" | "opus" | "wma") => Kind::Audio,
@@ -120,10 +139,19 @@ impl Entry {
         if let Some(g) = google {
             return g.into();
         }
-        match self.ext() {
+        match self.ext_raw() {
+            Some(ext) if ext.is_ascii() => {
+                let mut buf = [0u8; 8];
+                let bytes = ext.as_bytes();
+                for (dst, &b) in buf.iter_mut().zip(bytes) {
+                    *dst = b.to_ascii_uppercase();
+                }
+                let upper = std::str::from_utf8(&buf[..bytes.len()]).unwrap_or(ext);
+                tr!("model.ext_file", ext = upper)
+            }
             Some(ext) => {
-                let ext = ext.to_ascii_uppercase();
-                tr!("model.ext_file", ext)
+                let upper = ext.to_ascii_uppercase();
+                tr!("model.ext_file", ext = upper)
             }
             None => t!("common.file").into(),
         }
@@ -493,6 +521,10 @@ fn by_column(col: SortCol, a: &Entry, b: &Entry) -> Ordering {
 /// Sorts `entries` for `loc` by `sort` (folders first, then column, ties by natural name).
 pub fn sort_entries(loc: &Location, sort: (SortCol, bool), entries: &mut Vec<Entry>) {
     let (col, asc) = sort;
+    #[cfg(windows)]
+    if entries.len() >= 128 && sort_entries_win(loc, col, asc, entries) {
+        return;
+    }
     if col == SortCol::Name && *loc == Location::Computer {
         // The disks by letter, as Explorer has them: "AltMount (\\server) (X:)" after
         // "Disco Local (W:)".
@@ -506,6 +538,233 @@ pub fn sort_entries(loc: &Location, sort: (SortCol, bool), entries: &mut Vec<Ent
     } else {
         entries.sort_by(|a, b| order(asc, a, b, by_column(col, a, b)));
     }
+}
+
+/// Applies permutation `perm` (where `entries[perm[i]]` moves to position `i`) in place.
+#[cfg(windows)]
+fn apply_permutation<T>(entries: &mut [T], perm: &[usize]) {
+    debug_assert_eq!(entries.len(), perm.len());
+    let mut visited = vec![false; perm.len()];
+    for start in 0..perm.len() {
+        if visited[start] || perm[start] == start {
+            visited[start] = true;
+            continue;
+        }
+        let mut cur = start;
+        while !visited[cur] {
+            visited[cur] = true;
+            let next = perm[cur];
+            if !visited[next] {
+                entries.swap(cur, next);
+            }
+            cur = next;
+        }
+    }
+}
+
+#[cfg(windows)]
+type KeyChunk = (Vec<u8>, Vec<(u32, u32)>);
+#[cfg(windows)]
+type WinSortKeyArena = (Vec<Vec<u8>>, Vec<(usize, u32, u32)>);
+
+/// Computes Win32 `LCMapStringEx` natural sort keys matching `rune::text::compare_names`
+/// (`LINGUISTIC_IGNORECASE | NORM_LINGUISTIC_CASING | SORT_DIGITSASNUMBERS`, null/OS-default
+/// locale because the app never calls `rune::text::set_language`).
+/// Returns `None` on any OS error so callers fall back to `rune_kit::natural_cmp`.
+#[cfg(windows)]
+fn build_win_sort_keys(names: &[&str]) -> Option<WinSortKeyArena> {
+    use windows_sys::Win32::Globalization::{
+        LCMAP_SORTKEY, LCMapStringEx, LINGUISTIC_IGNORECASE, NORM_LINGUISTIC_CASING,
+        SORT_DIGITSASNUMBERS,
+    };
+
+    const FLAGS: u32 = LCMAP_SORTKEY | LINGUISTIC_IGNORECASE | NORM_LINGUISTIC_CASING | SORT_DIGITSASNUMBERS;
+
+    let encode_chunk = |chunk: &[&str]| -> Option<KeyChunk> {
+        let mut arena = Vec::with_capacity(chunk.len().saturating_mul(24));
+        let mut spans = Vec::with_capacity(chunk.len());
+        let mut utf16 = Vec::with_capacity(128);
+        let mut key_buf = [0u8; 512];
+        let mut key_heap = Vec::new();
+        for &s in chunk {
+            utf16.clear();
+            utf16.extend(s.encode_utf16());
+            // Empty strings produce a fixed minimal sort key; still let LCMapStringEx handle non-empty.
+            let src_ptr = if utf16.is_empty() { std::ptr::null() } else { utf16.as_ptr() };
+            let src_len = i32::try_from(utf16.len()).ok()?;
+            // SAFETY: null locale selects the user's default locale (matching Rune); `src_ptr`/`src_len`
+            // cover `utf16`; `key_buf` is valid writable memory of 512 bytes.
+            let mut written = unsafe {
+                LCMapStringEx(
+                    std::ptr::null(),
+                    FLAGS,
+                    src_ptr,
+                    src_len,
+                    key_buf.as_mut_ptr().cast(),
+                    key_buf.len() as i32,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                )
+            };
+            let key_bytes: &[u8] = if written > 0 {
+                &key_buf[..written as usize]
+            } else {
+                // Retry with exact required size for long strings.
+                let need = unsafe {
+                    LCMapStringEx(
+                        std::ptr::null(),
+                        FLAGS,
+                        src_ptr,
+                        src_len,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        0,
+                    )
+                };
+                if need <= 0 {
+                    return None;
+                }
+                key_heap.resize(need as usize, 0);
+                written = unsafe {
+                    LCMapStringEx(
+                        std::ptr::null(),
+                        FLAGS,
+                        src_ptr,
+                        src_len,
+                        key_heap.as_mut_ptr().cast(),
+                        need,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        0,
+                    )
+                };
+                if written <= 0 {
+                    return None;
+                }
+                &key_heap[..written as usize]
+            };
+            let start = u32::try_from(arena.len()).ok()?;
+            let len = u32::try_from(key_bytes.len()).ok()?;
+            arena.extend_from_slice(key_bytes);
+            spans.push((start, len));
+        }
+        Some((arena, spans))
+    };
+
+    let n = names.len();
+    let workers = if n >= 4096 {
+        std::thread::available_parallelism().map_or(1, |p| p.get().clamp(1, 8))
+    } else {
+        1
+    };
+    if workers <= 1 {
+        let (arena, spans) = encode_chunk(names)?;
+        let refs = spans.into_iter().map(|(st, ln)| (0usize, st, ln)).collect();
+        return Some((vec![arena], refs));
+    }
+    let chunk_size = n.div_ceil(workers);
+    let results: Vec<Option<KeyChunk>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = names
+            .chunks(chunk_size)
+            .map(|c| scope.spawn(move || encode_chunk(c)))
+            .collect();
+        handles.into_iter().map(|h| h.join().ok().flatten()).collect()
+    });
+    let mut arenas = Vec::with_capacity(results.len());
+    let mut refs = Vec::with_capacity(n);
+    for (ci, res) in results.into_iter().enumerate() {
+        let (arena, spans) = res?;
+        arenas.push(arena);
+        for (st, ln) in spans {
+            refs.push((ci, st, ln));
+        }
+    }
+    Some((arenas, refs))
+}
+
+#[cfg(windows)]
+fn sort_entries_win(loc: &Location, col: SortCol, asc: bool, entries: &mut [Entry]) -> bool {
+    let n = entries.len();
+    fn key_slice<'a>(arenas: &'a [Vec<u8>], refs: &[(usize, u32, u32)], i: usize) -> &'a [u8] {
+        let (ci, st, ln) = refs[i];
+        &arenas[ci][st as usize..(st + ln) as usize]
+    }
+
+    let mut perm: Vec<usize> = (0..n).collect();
+    match col {
+        SortCol::Name => {
+            let by_id = *loc == Location::Computer;
+            let names: Vec<&str> = if by_id {
+                entries.iter().map(|e| e.id.as_str()).collect()
+            } else {
+                entries.iter().map(|e| e.name.as_str()).collect()
+            };
+            let Some((arenas, refs)) = build_win_sort_keys(&names) else {
+                return false;
+            };
+            perm.sort_unstable_by(|&ia, &ib| {
+                let (a, b) = (&entries[ia], &entries[ib]);
+                b.is_dir
+                    .cmp(&a.is_dir)
+                    .then_with(|| {
+                        let ka = key_slice(&arenas, &refs, ia);
+                        let kb = key_slice(&arenas, &refs, ib);
+                        let o = ka.cmp(kb).then_with(|| names[ia].cmp(names[ib]));
+                        if asc { o } else { o.reverse() }
+                    })
+                    .then_with(|| ia.cmp(&ib))
+            });
+        }
+        SortCol::Kind => {
+            let found = loc.finds();
+            let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+            let Some((arenas, refs)) = build_win_sort_keys(&names) else {
+                return false;
+            };
+            let kinds: Vec<String> = entries.iter().map(|e| kind_key(found, e)).collect();
+            perm.sort_unstable_by(|&ia, &ib| {
+                let (a, b) = (&entries[ia], &entries[ib]);
+                b.is_dir
+                    .cmp(&a.is_dir)
+                    .then_with(|| {
+                        let o = kinds[ia]
+                            .cmp(&kinds[ib])
+                            .then_with(|| key_slice(&arenas, &refs, ia).cmp(key_slice(&arenas, &refs, ib)))
+                            .then_with(|| a.name.cmp(&b.name));
+                        if asc { o } else { o.reverse() }
+                    })
+                    .then_with(|| ia.cmp(&ib))
+            });
+        }
+        SortCol::Size | SortCol::Modified => {
+            let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+            let Some((arenas, refs)) = build_win_sort_keys(&names) else {
+                return false;
+            };
+            perm.sort_unstable_by(|&ia, &ib| {
+                let (a, b) = (&entries[ia], &entries[ib]);
+                b.is_dir
+                    .cmp(&a.is_dir)
+                    .then_with(|| {
+                        let primary = match col {
+                            SortCol::Size => a.size.cmp(&b.size),
+                            SortCol::Modified => a.modified.cmp(&b.modified),
+                            _ => unreachable!(),
+                        };
+                        let o = primary
+                            .then_with(|| key_slice(&arenas, &refs, ia).cmp(key_slice(&arenas, &refs, ib)))
+                            .then_with(|| a.name.cmp(&b.name));
+                        if asc { o } else { o.reverse() }
+                    })
+                    .then_with(|| ia.cmp(&ib))
+            });
+        }
+    }
+    apply_permutation(entries, &perm);
+    true
 }
 
 impl Pane {
@@ -785,6 +1044,14 @@ pub fn read_local_each(dir: &Path, show_hidden: bool, mut each: impl FnMut(Entry
         crate::network::shares(&server)?.into_iter().map(folder).for_each(|entry| each(entry, false));
         return Ok(());
     }
+    #[cfg(windows)]
+    if let Some(res) = read_local_each_win(dir, show_hidden, &mut each) {
+        return res;
+    }
+    read_local_each_std(dir, show_hidden, &mut each)
+}
+
+fn read_local_each_std(dir: &Path, show_hidden: bool, each: &mut impl FnMut(Entry, bool)) -> std::io::Result<()> {
     for item in std::fs::read_dir(dir)? {
         let Ok(item) = item else { continue };
         let name = item.file_name().to_string_lossy().into_owned();
@@ -810,6 +1077,131 @@ pub fn read_local_each(dir: &Path, show_hidden: bool, mut each: impl FnMut(Entry
         each(entry, folder_link);
     }
     Ok(())
+}
+
+/// Fast Windows directory listing using `FindFirstFileExW` with `FindExInfoBasic` (skips 8.3
+/// short names) and `FIND_FIRST_EX_LARGE_FETCH` (larger kernel buffer per syscall).
+/// Returns `None` to fall back to [`read_local_each_std`] for long non-extended paths.
+#[cfg(windows)]
+fn read_local_each_win(dir: &Path, show_hidden: bool, each: &mut impl FnMut(Entry, bool)) -> Option<std::io::Result<()>> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::time::UNIX_EPOCH;
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
+        FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic, FindExSearchNameMatch,
+        FindFirstFileExW, FindNextFileW, WIN32_FIND_DATAW,
+    };
+
+    const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
+
+    let mut pattern: Vec<u16> = dir.as_os_str().encode_wide().collect();
+    if pattern.is_empty() || (pattern.len() == 2 && pattern[1] == b':' as u16) {
+        return None;
+    }
+    let has_verbatim = pattern.len() >= 4
+        && pattern[0] == b'\\' as u16
+        && pattern[1] == b'\\' as u16
+        && pattern[2] == b'?' as u16
+        && pattern[3] == b'\\' as u16;
+    let last = *pattern.last().unwrap_or(&0);
+    if last != b'\\' as u16 && last != b'/' as u16 {
+        pattern.push(b'\\' as u16);
+    }
+    pattern.push(b'*' as u16);
+    // Keep non-extended paths safely under MAX_PATH; fall back to std::fs::read_dir otherwise.
+    if !has_verbatim && pattern.len() >= 248 {
+        return None;
+    }
+    pattern.push(0);
+
+    struct FindGuard(HANDLE);
+    impl Drop for FindGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a valid non-invalid search handle from `FindFirstFileExW`.
+            unsafe {
+                FindClose(self.0);
+            }
+        }
+    }
+
+    // SAFETY: `pattern` is NUL-terminated UTF-16 and `data` is initialized with the right size.
+    let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    let handle = unsafe {
+        FindFirstFileExW(
+            pattern.as_ptr(),
+            FindExInfoBasic,
+            (&raw mut data).cast(),
+            FindExSearchNameMatch,
+            std::ptr::null(),
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
+            return Some(Ok(()));
+        }
+        return Some(Err(err));
+    }
+    let _guard = FindGuard(handle);
+
+    loop {
+        let len = data.cFileName.iter().position(|&c| c == 0).unwrap_or(data.cFileName.len());
+        let wide = &data.cFileName[..len];
+        let is_dot = wide == [b'.' as u16] || wide == [b'.' as u16, b'.' as u16];
+        if !is_dot && !wide.is_empty() {
+            let attrs = data.dwFileAttributes;
+            let hidden = wide[0] == b'.' as u16 || (attrs & FILE_ATTRIBUTE_HIDDEN) != 0;
+            if show_hidden || !hidden {
+                let name = String::from_utf16_lossy(wide);
+                let is_symlink = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                    && matches!(data.dwReserved0, IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT);
+                let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 && !is_symlink;
+                let folder_link = is_symlink && std::fs::metadata(dir.join(&name)).is_ok_and(|m| m.is_dir());
+                let size = if is_dir {
+                    None
+                } else {
+                    Some((u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow))
+                };
+                let ticks = (u64::from(data.ftLastWriteTime.dwHighDateTime) << 32)
+                    | u64::from(data.ftLastWriteTime.dwLowDateTime);
+                let modified = if ticks == 0 {
+                    None
+                } else if ticks >= EPOCH_DIFF_100NS {
+                    let delta = ticks - EPOCH_DIFF_100NS;
+                    UNIX_EPOCH.checked_add(Duration::new(delta / 10_000_000, ((delta % 10_000_000) * 100) as u32))
+                } else {
+                    let delta = EPOCH_DIFF_100NS - ticks;
+                    UNIX_EPOCH.checked_sub(Duration::new(delta / 10_000_000, ((delta % 10_000_000) * 100) as u32))
+                };
+                let entry = Entry {
+                    id: name.clone(),
+                    name,
+                    is_dir,
+                    size,
+                    modified,
+                    target: None,
+                    mime: None,
+                    md5: None,
+                    starred: false,
+                    drive_origin: None,
+                };
+                each(entry, folder_link);
+            }
+        }
+        // SAFETY: `handle` is open and guarded; `data` is valid for writing.
+        if unsafe { FindNextFileW(handle, &raw mut data) } == 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(ERROR_NO_MORE_FILES as i32) {
+                return Some(Err(err));
+            }
+            break;
+        }
+    }
+    Some(Ok(()))
 }
 
 /// A Google Drive stand-in held in memory, to try the panes without an account.
@@ -1476,5 +1868,260 @@ mod tests {
         p.append_entries(vec![with_origin("f3", "Meio", false)]);
         let ids: Vec<&str> = p.entries.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, ["d1", "f2", "f3", "f1"]);
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn read_local_cost() {
+        let dir = std::env::temp_dir().join(format!("oe-bench-read-local-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for d in 0..200 {
+            std::fs::create_dir(dir.join(format!("dir_{d:03}"))).unwrap();
+        }
+        for i in 0..5_000 {
+            std::fs::write(dir.join(format!("file_{i:04}.txt")), b"x").unwrap();
+        }
+        // Warm up OS directory cache once.
+        let _ = read_local(&dir, true).unwrap();
+        let mut samples = Vec::with_capacity(9);
+        let mut count = 0;
+        for _ in 0..9 {
+            let t = std::time::Instant::now();
+            count = read_local(&dir, true).unwrap().len();
+            samples.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        samples.sort_by(f64::total_cmp);
+        println!("read_local_cost: {count} entries, {:.2} ms best, {:.2} ms median of 9", samples[0], samples[4]);
+        assert_eq!(count, 5_200);
+    }
+
+    fn bench_entries_50k() -> Vec<Entry> {
+        let exts = ["jpg", "mp4", "pdf", "rs", "zip", "png", "txt", "mkv", "docx", "xlsx"];
+        let bases = ["Foto_Férias", "relatório", "IMG", "Arquivo", "Vídeo", "planilha", "nota", "Backup", "Cópia", "módulo"];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let now = SystemTime::now();
+        (0..50_000usize)
+            .map(|i| {
+                let r = next();
+                let is_dir = i % 10 == 0;
+                let base = bases[(r as usize) % bases.len()];
+                let name = if is_dir {
+                    format!("{base} {}", r % 10_000)
+                } else {
+                    let ext = exts[((r >> 8) as usize) % exts.len()];
+                    format!("{base}_{}.{ext}", r % 50_000)
+                };
+                Entry {
+                    id: name.clone(),
+                    name,
+                    is_dir,
+                    size: if is_dir { None } else { Some(r % 50_000_000) },
+                    modified: Some(now - Duration::from_secs(r % 10_000_000)),
+                    target: None,
+                    mime: None,
+                    md5: None,
+                    starred: false,
+                    drive_origin: None,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn sort_entries_cost() {
+        let template = bench_entries_50k();
+        let loc = Location::Local(PathBuf::from("C:\\bench"));
+        for col in [SortCol::Name, SortCol::Size, SortCol::Modified, SortCol::Kind] {
+            // Warm up once.
+            let mut warm = template.clone();
+            sort_entries(&loc, (col, true), &mut warm);
+            let mut samples = Vec::with_capacity(9);
+            for round in 0..9u64 {
+                let mut data = template.clone();
+                // Deterministic Fisher-Yates shuffle so we never sort already-sorted data.
+                let mut s = 0x1234_5678_9abc_def0u64.wrapping_add(round.wrapping_mul(0x9e37_79b9));
+                for i in (1..data.len()).rev() {
+                    s ^= s << 13;
+                    s ^= s >> 7;
+                    s ^= s << 17;
+                    let j = (s as usize) % (i + 1);
+                    data.swap(i, j);
+                }
+                let t = std::time::Instant::now();
+                sort_entries(&loc, (col, true), &mut data);
+                samples.push(t.elapsed().as_secs_f64() * 1000.0);
+                std::hint::black_box(&data);
+            }
+            samples.sort_by(f64::total_cmp);
+            println!("sort_entries_cost ({col:?}): 50000 items, {:.2} ms best, {:.2} ms median of 9", samples[0], samples[4]);
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn entry_ext_kind_cost() {
+        let data = bench_entries_50k();
+        // Warm up once.
+        let mut acc = 0usize;
+        for e in &data {
+            acc += e.kind() as usize + e.kind_label().len();
+        }
+        let mut samples = Vec::with_capacity(9);
+        for _ in 0..9 {
+            let t = std::time::Instant::now();
+            let mut s = 0usize;
+            for e in &data {
+                s += e.kind() as usize + e.kind_label().len();
+            }
+            samples.push(t.elapsed().as_secs_f64() * 1000.0);
+            acc = acc.wrapping_add(s);
+        }
+        samples.sort_by(f64::total_cmp);
+        println!("entry_ext_kind_cost: 50000 items, {:.2} ms best, {:.2} ms median of 9 (acc={})", samples[0], samples[4], std::hint::black_box(acc));
+    }
+
+    #[test]
+    fn read_local_each_matches_std_read_dir() {
+        let dir = std::env::temp_dir().join(format!("oe-read-local-parity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::create_dir_all(dir.join(".dotdir")).unwrap();
+        std::fs::write(dir.join("hello.txt"), b"hello world").unwrap();
+        std::fs::write(dir.join("empty.bin"), b"").unwrap();
+        std::fs::write(dir.join(".dotfile"), b"secret").unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, SetFileAttributesW};
+            let hidden = dir.join("win_hidden.txt");
+            std::fs::write(&hidden, b"hidden").unwrap();
+            let wide: Vec<u16> = hidden.as_os_str().encode_wide().chain([0]).collect();
+            unsafe {
+                SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_HIDDEN);
+            }
+        }
+        let collect = |show_hidden: bool, via_std: bool| {
+            let mut out = Vec::new();
+            let res = if via_std {
+                read_local_each_std(&dir, show_hidden, &mut |e, link| out.push((e, link)))
+            } else {
+                read_local_each(&dir, show_hidden, |e, link| out.push((e, link)))
+            };
+            res.unwrap();
+            out.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+            out
+        };
+        for show_hidden in [false, true] {
+            let a = collect(show_hidden, false);
+            let b = collect(show_hidden, true);
+            assert_eq!(a, b, "mismatch for show_hidden={show_hidden}");
+        }
+        let empty = dir.join("sub");
+        assert!(read_local(&empty, true).unwrap().is_empty());
+        assert!(read_local(&dir.join("does_not_exist"), true).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn natural_sort_keys_match_rune_natural_cmp() {
+        let base_names = [
+            "file1.txt", "file2.txt", "file10.txt", "file02.txt", "file002.txt", "file00010.txt",
+            "FILE2.TXT", "File10.txt", "a.pdf", "á.pdf", "à.pdf", "â.pdf", "ã.pdf", "A.pdf", "Á.pdf",
+            "c.doc", "ç.doc", "Ç.doc", "e.rs", "é.rs", "ê.rs", "i.jpg", "í.jpg", "o.png", "ó.png",
+            "ô.png", "õ.png", "u.zip", "ú.zip", "ä.txt", "ö.txt", "ü.txt", "ß.txt", "ss.txt",
+            "a_b.txt", "a-b.txt", "a b.txt", "a.b.txt", "a(1).txt", "a(2).txt", "a(10).txt",
+            "9999999999999999999999999.bin", "9999999999999999999999998.bin", "10000000000000000000000000.bin",
+            "日本語.txt", "中文.txt", "한국어.txt", "😀.txt", "🎉.txt", "item", "item.txt", "item 2",
+        ];
+        let now = SystemTime::now();
+        let entries_tpl: Vec<Entry> = (0..520usize)
+            .map(|i| {
+                let name = if i < base_names.len() {
+                    base_names[i].to_string()
+                } else {
+                    format!("{}_{}", base_names[i % base_names.len()], i)
+                };
+                let is_dir = i % 7 == 0;
+                Entry {
+                    id: format!("id-{i}"),
+                    name,
+                    is_dir,
+                    size: if is_dir { None } else { Some((i as u64 % 5) * 1024) },
+                    modified: Some(now - Duration::from_secs((i as u64 % 6) * 3600)),
+                    target: None,
+                    mime: None,
+                    md5: None,
+                    starred: false,
+                    drive_origin: None,
+                }
+            })
+            .collect();
+        let loc = Location::Local(PathBuf::from("C:\\sort-parity"));
+        for col in [SortCol::Name, SortCol::Kind, SortCol::Size, SortCol::Modified] {
+            for asc in [true, false] {
+                let mut fast = entries_tpl.clone();
+                assert!(sort_entries_win(&loc, col, asc, &mut fast));
+
+                let mut reference = entries_tpl.clone();
+                if col == SortCol::Kind {
+                    let found = loc.finds();
+                    let mut keyed: Vec<(String, Entry)> = std::mem::take(&mut reference)
+                        .into_iter()
+                        .map(|e| (kind_key(found, &e), e))
+                        .collect();
+                    keyed.sort_by(|(ka, a), (kb, b)| order(asc, a, b, ka.cmp(kb)));
+                    reference = keyed.into_iter().map(|(_, e)| e).collect();
+                } else {
+                    reference.sort_by(|a, b| order(asc, a, b, by_column(col, a, b)));
+                }
+                let fast_ids: Vec<(&str, &str)> = fast.iter().map(|e| (e.id.as_str(), e.name.as_str())).collect();
+                let ref_ids: Vec<(&str, &str)> = reference.iter().map(|e| (e.id.as_str(), e.name.as_str())).collect();
+                assert_eq!(fast_ids, ref_ids, "mismatch for col={col:?} asc={asc}");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "benchmark"]
+    fn read_local_windows_cost() {
+        for path in [r"C:\Windows\System32", r"C:\Windows\WinSxS"] {
+            let dir = Path::new(path);
+            let mut warm = 0usize;
+            read_local_each(dir, true, |_, _| warm += 1).unwrap();
+            read_local_each_std(dir, true, &mut |_, _| warm += 1).unwrap();
+            let mut win_ms = Vec::with_capacity(9);
+            let mut std_ms = Vec::with_capacity(9);
+            let (mut win_n, mut std_n) = (0usize, 0usize);
+            for r in 0..9 {
+                let first_win = r % 2 == 0;
+                for is_win in [first_win, !first_win] {
+                    let mut n = 0usize;
+                    let t = std::time::Instant::now();
+                    if is_win {
+                        read_local_each(dir, true, |_, _| n += 1).unwrap();
+                        win_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                        win_n = n;
+                    } else {
+                        read_local_each_std(dir, true, &mut |_, _| n += 1).unwrap();
+                        std_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                        std_n = n;
+                    }
+                }
+            }
+            win_ms.sort_by(f64::total_cmp);
+            std_ms.sort_by(f64::total_cmp);
+            println!("read_local_windows_cost {path}: win {win_n} entries {:.2} ms (best {:.2}) vs std {std_n} entries {:.2} ms (best {:.2}) [warm={warm}]", win_ms[4], win_ms[0], std_ms[4], std_ms[0]);
+        }
     }
 }

@@ -34,7 +34,8 @@ pub fn is_office_entry(e: &Entry) -> bool {
     if e.is_dir || e.mime.as_deref().is_some_and(|m| m.starts_with("application/vnd.google-apps.")) {
         return false;
     }
-    matches!(e.ext().as_deref(), Some("docx" | "xlsx" | "pages"))
+    let mut buf = [0u8; 8];
+    matches!(e.ext_ascii_lower(&mut buf), Some("docx" | "xlsx" | "pages"))
 }
 
 /// RAII temporary file for a remote (Drive or server) Office document up to [`CAP`].

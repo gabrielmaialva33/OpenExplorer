@@ -174,7 +174,7 @@ fn games_sample_plugin_loads_and_renders() {
     let gi = s.plugins.index_of("games").expect("games plugin");
     s.panes[0].go(Location::Local(games_dir.clone()));
     s.panes[0].plugin_view = Some((gi, 0, s.panes[0].moves));
-    s.plugins.sync_roots(vec![games_dir.clone()], &[games_dir]);
+    s.plugins.sync_roots(&[games_dir.as_path()], &[games_dir.as_path()]);
 
     fn render_test_pane(s: &State, cx: &mut rune::Cx<State>) -> El {
         let Some((pi, ci, _)) = s.panes[0].plugin_view else {
@@ -628,9 +628,9 @@ fn move_validation_rejects_symlinks_traversal_and_outside_roots() {
     plugins.run_command(0, 0, &root, &[], None).expect("run dummy 1");
     plugins.run_command(0, 0, &root2, &[], None).expect("run dummy 2");
     assert_eq!(plugins.plugins[0].action_roots.lock().unwrap().len(), 2);
-    plugins.sync_roots(vec![], std::slice::from_ref(&root));
+    plugins.sync_roots(&[], &[root.as_path()]);
     assert_eq!(*plugins.plugins[0].action_roots.lock().unwrap(), vec![root]);
-    plugins.sync_roots(vec![], &[]);
+    plugins.sync_roots(&[], &[]);
     assert!(plugins.plugins[0].action_roots.lock().unwrap().is_empty());
 
     let mut tx = Tx::default();
@@ -1459,7 +1459,7 @@ setTarget(u, w, h) {{ curUrl = u; curW = w; curH = h; }}
     s.plugins.start(&plugins_dir, dummy_cache(), Arc::new(|| {}), None);
     s.panes[0].go(Location::Local(root.clone()));
     s.panes[0].plugin_view = Some((0, 0, s.panes[0].moves));
-    s.plugins.sync_roots(vec![root.clone()], std::slice::from_ref(&root));
+    s.plugins.sync_roots(&[root.as_path()], &[root.as_path()]);
 
     fn render_net(s: &State, cx: &mut rune::Cx<State>) -> El {
         let Some((pi, ci, _)) = s.panes[0].plugin_view else {
@@ -1637,7 +1637,7 @@ commands: [{{
     );
     s.panes[0].go(Location::Local(root.clone()));
     s.panes[0].plugin_view = Some((0, 0, s.panes[0].moves));
-    s.plugins.sync_roots(vec![root.clone()], std::slice::from_ref(&root));
+    s.plugins.sync_roots(&[root.as_path()], &[root.as_path()]);
 
     fn render_cool(s: &State, cx: &mut rune::Cx<State>) -> El {
         let Some((pi, ci, _)) = s.panes[0].plugin_view else { return rune::el() };

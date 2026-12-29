@@ -558,22 +558,26 @@ fn filter_entries_for_display(loc: &Location, entries: &[Entry], show_hidden: bo
 }
 
 /// Whether `entry` inside `parent` can be expanded inline in Details view.
-pub(crate) fn is_expandable(parent: &Location, entry: &Entry) -> bool {
-    if !entry.is_dir {
-        return false;
-    }
+pub(crate) fn loc_can_expand(parent: &Location) -> bool {
     match parent {
         Location::Computer | Location::Found(_) | Location::DriveSearch(_) => false,
         Location::Server { find: Some(_), .. } => false,
         Location::Drive { space: Space::Search(_), path, .. } if path.is_empty() => false,
+        Location::Server { find: None, .. } => !onedrive::in_bin(parent),
+        Location::Local(_) | Location::Mock(_) | Location::Drive { .. } => true,
+    }
+}
+
+pub(crate) fn is_expandable(parent: &Location, entry: &Entry) -> bool {
+    if !entry.is_dir || !loc_can_expand(parent) {
+        return false;
+    }
+    match parent {
         Location::Server { server, find: None, .. } => {
-            if onedrive::in_bin(parent) {
-                return false;
-            }
             let segs = servers::segs_of(parent, entry);
             !onedrive::bin_node(server, &segs)
         }
-        Location::Local(_) | Location::Mock(_) | Location::Drive { .. } => true,
+        _ => true,
     }
 }
 

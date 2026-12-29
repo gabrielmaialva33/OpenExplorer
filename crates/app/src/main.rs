@@ -656,9 +656,11 @@ struct State {
     transfer_menu: Option<(Option<Arc<ops::Progress>>, rune::PointerPress)>,
     /// How many rows were still waiting or running at the last frame.
     transfers_live: usize,
-    /// The looks the transfer queue was last built with: while they stay, its live values
-    /// are enough (see [`transfers::refresh`]).
-    queue_looks: Vec<transfers::Look>,
+    /// The looks and row identities the transfer queue was last built with: while they stay, its
+    /// live values are enough (see [`transfers::refresh`]).
+    queue_looks: Vec<(usize, transfers::Look)>,
+    /// Bumped whenever `queue_looks` changes so virtualized queue rows rebuild.
+    queue_version: u64,
     /// The queue's foot, as live values.
     queue_totals: transfers::Totals,
     /// Windows' own icons, as Explorer shows them.

@@ -2214,3 +2214,103 @@ fn server_downloads_pass_segmented_and_read_write_file() {
     assert!(std::fs::read_dir(&root).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".openexplorer-part")));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn same_bytes_handles_short_exact_chunk_and_tail_differences() {
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("oe-sync-same-bytes-{stamp}"));
+    let _ = std::fs::remove_dir_all(&root);
+    let (left, right) = (root.join("left"), root.join("right"));
+    std::fs::create_dir_all(&left).unwrap();
+    std::fs::create_dir_all(&right).unwrap();
+    let (left_loc, right_loc) = (SyncLocation::Local(left.clone()), SyncLocation::Local(right.clone()));
+    let meta = SideMeta { id: String::new(), size: None, modified: None, md5: None, drive_file: None };
+    let cancel = AtomicBool::new(false);
+    let chunk = 256 << 10;
+    let mut bufs = (vec![0u8; chunk], vec![0u8; chunk]);
+
+    let mut check = |name: &str, a: &[u8], b: &[u8], want: bool| {
+        std::fs::write(left.join(name), a).unwrap();
+        std::fs::write(right.join(name), b).unwrap();
+        assert_eq!(same_content(&left_loc, &right_loc, name, &meta, &meta, &mut bufs, &cancel), want, "{name}");
+    };
+
+    check("empty.bin", b"", b"", true);
+    let one_k: Vec<u8> = (0..1024).map(|i| (i * 13) as u8).collect();
+    let mut one_k_diff = one_k.clone();
+    *one_k_diff.last_mut().unwrap() ^= 1;
+    check("one_k_same.bin", &one_k, &one_k, true);
+    check("one_k_diff.bin", &one_k, &one_k_diff, false);
+
+    let exact: Vec<u8> = (0..chunk).map(|i| (i * 7) as u8).collect();
+    let mut plus_one_a = exact.clone();
+    plus_one_a.push(1);
+    let mut plus_one_b = exact.clone();
+    plus_one_b.push(2);
+    check("exact_same.bin", &exact, &exact, true);
+    check("exact_plus_one_diff.bin", &plus_one_a, &plus_one_b, false);
+    check("exact_vs_plus_one.bin", &exact, &plus_one_a, false);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn local_copy_item_cancels_immediately_without_polling() {
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("oe-sync-cancel-copy-{stamp}"));
+    let _ = std::fs::remove_dir_all(&root);
+    let (left, right) = (root.join("left"), root.join("right"));
+    std::fs::create_dir_all(&left).unwrap();
+    std::fs::create_dir_all(&right).unwrap();
+    std::fs::write(left.join("f.bin"), b"new-content").unwrap();
+    std::fs::write(right.join("f.bin"), b"old-content").unwrap();
+
+    let (pool, drives, cancel, known) = (Pool::default(), HashMap::new(), AtomicBool::new(true), Known::default());
+    let run = local_run(&pool, &drives, &cancel, &known);
+    let (left_loc, right_loc) = (SyncLocation::Local(left), SyncLocation::Local(right.clone()));
+    let existing = SideMeta { id: "f.bin".into(), size: Some(11), modified: None, md5: None, drive_file: None };
+    let res = run.copy_item(&left_loc, &right_loc, "f.bin", false, Some(&existing), Some(&existing));
+    assert!(res.is_err(), "cancelled overwrite must fail immediately");
+    assert_eq!(std::fs::read(right.join("f.bin")).unwrap(), b"old-content", "existing destination must stay intact");
+    assert!(std::fs::read_dir(&right).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".openexplorer-part")));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn resolve_local_known_size_handles_regular_none_and_symlink() {
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("oe-sync-symlink-size-{stamp}"));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let target = root.join("target.bin");
+    std::fs::write(&target, vec![0x42u8; 4096]).unwrap();
+
+    let regular = SideMeta { id: "target.bin".into(), size: Some(4096), modified: None, md5: None, drive_file: None };
+    assert_eq!(execute::resolve_local_known_size(&target, None), None);
+
+    #[cfg(windows)]
+    {
+        assert_eq!(execute::resolve_local_known_size(&target, Some(&regular)), Some(4096));
+        let link = root.join("link.bin");
+        match std::os::windows::fs::symlink_file(&target, &link) {
+            Ok(()) => {
+                let link_meta = SideMeta { id: "link.bin".into(), size: Some(0), modified: None, md5: None, drive_file: None };
+                assert_eq!(execute::resolve_local_known_size(&link, Some(&link_meta)), Some(4096));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
+            Err(e) => panic!("unexpected symlink_file error: {e}"),
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        assert_eq!(execute::resolve_local_known_size(&target, Some(&regular)), None);
+        let link = root.join("link.bin");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let link_meta = SideMeta { id: "link.bin".into(), size: Some(target.to_string_lossy().len() as u64), modified: None, md5: None, drive_file: None };
+        assert_eq!(execute::resolve_local_known_size(&link, Some(&link_meta)), None);
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}

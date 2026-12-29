@@ -388,14 +388,9 @@ impl Tree {
         None
     }
 
-    /// Whether `record` sits somewhere under the folder `dir`, and reaches the root; with
-    /// `skip_hidden`, also that neither it nor a folder between it and `dir` is hidden.
-    fn is_under(&self, record: u32, dir: u32, skip_hidden: bool) -> bool {
-        let Some(n) = self.nodes.get(record as usize) else { return false };
-        if skip_hidden && self.hidden(n) {
-            return false;
-        }
-        let mut r = n.parent;
+    /// Whether `r` sits at or under `dir`, walking parents up to `MAX_DEPTH`; with
+    /// `skip_hidden`, neither `r` nor any folder between it and `dir` may be hidden.
+    fn is_under_dir(&self, mut r: u32, dir: u32, skip_hidden: bool) -> bool {
         for _ in 0..MAX_DEPTH {
             if r == dir {
                 return true;
@@ -409,6 +404,17 @@ impl Tree {
             }
         }
         false
+    }
+
+    /// Whether `record` sits somewhere under the folder `dir`, and reaches the root; with
+    /// `skip_hidden`, also that neither it nor a folder between it and `dir` is hidden.
+    #[cfg(test)]
+    fn is_under(&self, record: u32, dir: u32, skip_hidden: bool) -> bool {
+        let Some(n) = self.nodes.get(record as usize) else { return false };
+        if skip_hidden && self.hidden(n) {
+            return false;
+        }
+        self.is_under_dir(n.parent, dir, skip_hidden)
     }
 
     /// Hidden by its attribute, or a dotfile.
@@ -450,7 +456,13 @@ impl Tree {
     /// out, as a listing without hidden files would.
     pub fn search(&self, q: &Query, within: Option<u32>, skip_hidden: bool, limit: usize, threads: usize, out: &mut Vec<u32>) -> usize {
         let n = self.slots.len();
-        let threads = threads.clamp(1, 64).min(n / 20_000 + 1);
+        let threads = threads.clamp(1, 64).min(n / 250_000 + 1);
+        if threads <= 1 {
+            let (total, hits) = self.search_slots(q, within, skip_hidden, limit, 0, n);
+            let room = limit.saturating_sub(out.len());
+            out.extend(hits.into_iter().take(room));
+            return total;
+        }
         let parts: Vec<(usize, Vec<u32>)> = std::thread::scope(|scope| {
             let jobs: Vec<_> = (0..threads).map(|t| (n * t / threads, n * (t + 1) / threads)).map(|(a, b)| scope.spawn(move || self.search_slots(q, within, skip_hidden, limit, a, b))).collect();
             jobs.into_iter().map(|j| j.join().unwrap_or_default()).collect()
@@ -479,19 +491,43 @@ impl Tree {
         // Past the name of the last hit: a name counts once, however many times it holds a word.
         let mut skip = 0;
         let mut at = a;
+        let target = within.unwrap_or(ROOT);
+        let mut parent_cache = [(NONE, false); 64];
         for pos in finder.find_iter(&self.folded[lo..hi]) {
             let p = lo + pos;
             if p < skip {
                 continue;
             }
-            at += self.slots[at..b].partition_point(|s| s.folded as usize <= p) - 1;
+            at = find_slot(&self.slots, at, b, p);
             let s = self.slots[at];
             skip = s.folded as usize + s.folded_len as usize;
             if s.record == NONE {
                 continue;
             }
             let name = &self.folded[s.folded as usize..skip];
-            if !others.iter().all(|f| f.find(name).is_some()) || !self.is_under(s.record, within.unwrap_or(ROOT), skip_hidden) {
+            if !others.iter().all(|f| f.find(name).is_some()) {
+                continue;
+            }
+            let Some(n) = self.nodes.get(s.record as usize) else {
+                continue;
+            };
+            if skip_hidden && self.hidden(n) {
+                continue;
+            }
+            let parent = n.parent;
+            let ok = if parent == target {
+                true
+            } else {
+                let slot = &mut parent_cache[(parent as usize) & 63];
+                if slot.0 == parent {
+                    slot.1
+                } else {
+                    let ok = self.is_under_dir(parent, target, skip_hidden);
+                    *slot = (parent, ok);
+                    ok
+                }
+            };
+            if !ok {
                 continue;
             }
             count += 1;
@@ -501,6 +537,19 @@ impl Tree {
         }
         (count, hits)
     }
+}
+
+/// Finds the last slot index in `slots[at..b]` whose `folded` offset is `<= p`, using exponential
+/// (galloping) advance followed by a narrow binary search.
+fn find_slot(slots: &[Slot], at: usize, b: usize, p: usize) -> usize {
+    let mut lo = at;
+    let mut step = 1usize;
+    while b - lo > step && slots[lo + step].folded as usize <= p {
+        lo += step;
+        step = step.saturating_mul(2);
+    }
+    let hi = lo + step.min(b - lo);
+    lo + slots[lo..hi].partition_point(|s| s.folded as usize <= p) - 1
 }
 
 /// What a saved tree starts with, and its layout's version.
@@ -559,43 +608,65 @@ impl Tree {
         let read = |r: &mut dyn Read, len: usize| -> std::io::Result<Vec<u8>> {
             let mut v = Vec::new();
             r.take(len as u64).read_to_end(&mut v)?;
-            if v.len() == len { Ok(v) } else { Err(bad("cortado")) }
+            if v.len() != len {
+                return Err(bad("cortado"));
+            }
+            Ok(v)
         };
         let root = String::from_utf8(read(r, root_len)?).map_err(|_| bad("raiz"))?;
         let mut t = Tree::new(&root);
-        let raw = read(r, nodes * 21)?;
-        t.nodes = raw
-            .as_chunks::<21>().0.iter()
-            .map(|c| Node {
+        let mut chunk_buf = vec![0u8; 4096 * 16];
+        const NODE_CHUNK: usize = 3072; // 3072 * 21 = 64512 <= 65536
+        t.nodes = Vec::new();
+        let mut rem_nodes = nodes;
+        while rem_nodes > 0 {
+            let batch = rem_nodes.min(NODE_CHUNK);
+            let buf = &mut chunk_buf[..batch * 21];
+            r.read_exact(buf).map_err(|_| bad("cortado"))?;
+            t.nodes.try_reserve(batch).map_err(|_| bad("tamanhos"))?;
+            t.nodes.extend(buf.as_chunks::<21>().0.iter().map(|c| Node {
                 parent: u32::from_le_bytes(c[0..4].try_into().unwrap()),
                 slot: u32::from_le_bytes(c[4..8].try_into().unwrap()),
                 size: u64::from_le_bytes(c[8..16].try_into().unwrap()),
                 modified: u32::from_le_bytes(c[16..20].try_into().unwrap()),
                 flags: c[20],
-            })
-            .collect();
-        let raw = read(r, slots * 16)?;
-        t.slots = raw
-            .as_chunks::<16>().0.iter()
-            .map(|c| Slot {
+            }));
+            rem_nodes -= batch;
+        }
+        const SLOT_CHUNK: usize = 4096; // 4096 * 16 = 65536
+        t.slots = Vec::new();
+        let mut rem_slots = slots;
+        while rem_slots > 0 {
+            let batch = rem_slots.min(SLOT_CHUNK);
+            let buf = &mut chunk_buf[..batch * 16];
+            r.read_exact(buf).map_err(|_| bad("cortado"))?;
+            t.slots.try_reserve(batch).map_err(|_| bad("tamanhos"))?;
+            t.slots.extend(buf.as_chunks::<16>().0.iter().map(|c| Slot {
                 record: u32::from_le_bytes(c[0..4].try_into().unwrap()),
                 name: u32::from_le_bytes(c[4..8].try_into().unwrap()),
                 folded: u32::from_le_bytes(c[8..12].try_into().unwrap()),
                 name_len: u16::from_le_bytes(c[12..14].try_into().unwrap()),
                 folded_len: u16::from_le_bytes(c[14..16].try_into().unwrap()),
-            })
-            .collect();
+            }));
+            rem_slots -= batch;
+        }
         t.names = read(r, names)?;
         t.folded = read(r, folded)?;
         (t.dead, t.live) = (dead, live);
         // Every live slot within the arenas and owned by its node, every node's slot real: what
         // the searches index by without checking.
+        let names_str = std::str::from_utf8(&t.names).ok();
         let ok = t.folded.first() == Some(&0)
-            && t.slots.iter().enumerate().all(|(i, s)| {
-                s.name as usize + s.name_len as usize <= t.names.len()
-                    && s.folded as usize + (s.folded_len as usize) < t.folded.len()
-                    && std::str::from_utf8(&t.names[s.name as usize..][..s.name_len as usize]).is_ok()
-                    && (s.record == NONE || t.nodes.get(s.record as usize).is_some_and(|n| n.slot == i as u32))
+            && names_str.is_some_and(|ns| {
+                t.slots.iter().enumerate().all(|(i, s)| {
+                    let start = s.name as usize;
+                    let end = start + s.name_len as usize;
+                    end <= t.names.len()
+                        && s.folded as usize + (s.folded_len as usize) < t.folded.len()
+                        && ns.is_char_boundary(start)
+                        && ns.is_char_boundary(end)
+                        && (s.record == NONE || t.nodes.get(s.record as usize).is_some_and(|n| n.slot == i as u32))
+                })
             })
             && t.slots.windows(2).all(|w| w[0].folded < w[1].folded)
             && t.nodes.iter().enumerate().all(|(i, n)| n.slot == NONE || t.slots.get(n.slot as usize).is_some_and(|s| s.record == i as u32))
@@ -738,6 +809,17 @@ mod tests {
         broken[8 + 56 + 3 + 4] ^= 0x7f; // the first node's slot
         assert!(Tree::load(&mut broken.as_slice()).is_err());
         assert!(Tree::load(&mut &b"OEINDEX0"[..]).is_err());
+        // Crafted truncated headers claiming huge counts must fail cleanly instead of OOM-aborting.
+        for field in 1..=4 {
+            let mut crafted = Vec::with_capacity(64);
+            crafted.extend_from_slice(MAGIC);
+            let mut vals = [0u64; 7];
+            vals[field] = u32::MAX as u64;
+            for v in vals {
+                crafted.extend_from_slice(&v.to_le_bytes());
+            }
+            assert!(Tree::load(&mut crafted.as_slice()).is_err(), "field {field}");
+        }
     }
 
     #[test]
@@ -753,5 +835,136 @@ mod tests {
         let sevens = (0..100_000u32).filter(|i| i.to_string().contains("777")).count();
         assert_eq!(t.search(&Query::new("arquivo 777").unwrap(), None, false, usize::MAX, 8, &mut out), sevens);
         assert_eq!(out.len(), sevens);
+    }
+
+    #[test]
+    fn search_parent_cache_and_gallop_edge_cases() {
+        let mut t = Tree::new("C:\\");
+        t.set(10, ROOT, "visible", DIR, 0, 0);
+        t.set(11, 10, "hit_first_hit.txt", 0, 1, 1); // first slot + repeated word
+        t.set(12, 10, ".hidden_hit", 0, 1, 1); // hidden leaf inside visible dir
+        t.set(13, 10, "dead_hit.txt", 0, 1, 1); // will be removed
+        t.set(14, 10, "visible_hit.txt", 0, 1, 1); // visible sibling after hidden leaf
+        t.set(20, ROOT, "hidden_dir", DIR | HIDDEN, 0, 0);
+        t.set(21, 20, "inside_hidden_hit_a.txt", 0, 1, 1);
+        t.set(22, 20, "inside_hidden_hit_b.txt", 0, 1, 1);
+        t.set(30, 999, "orphan_hit.txt", 0, 1, 1); // missing parent
+        // Parent cycle: 40 <-> 41, with child 42.
+        t.set(40, 41, "cycle_a", DIR, 0, 0);
+        t.set(41, 40, "cycle_b", DIR, 0, 0);
+        t.set(42, 40, "cycle_hit.txt", 0, 1, 1);
+        t.set(50, 10, "last_slot_hit.txt", 0, 1, 1);
+        t.remove(13);
+
+        // Ensure leaf hiddenness is checked before ancestor cache.
+        let mut out = Vec::new();
+        let total = t.search(&Query::new("hit").unwrap(), None, true, usize::MAX, 1, &mut out);
+        assert_eq!(total, 3);
+        let mut names: Vec<&str> = out.iter().map(|&r| t.name(r).unwrap()).collect();
+        names.sort();
+        assert_eq!(names, ["hit_first_hit.txt", "last_slot_hit.txt", "visible_hit.txt"]);
+
+        // Searching directly under a hidden folder keeps its non-hidden children.
+        out.clear();
+        assert_eq!(t.search(&Query::new("hit").unwrap(), Some(20), true, usize::MAX, 1, &mut out), 2);
+
+        // Orphan and cycle records return false without hanging.
+        assert!(!t.is_under(30, ROOT, false));
+        assert!(!t.is_under(42, ROOT, false));
+
+        // Direct unit check on find_slot for first, middle, and last slots.
+        let n = t.slots.len();
+        assert_eq!(find_slot(&t.slots, 0, n, t.slots[0].folded as usize), 0);
+        assert_eq!(find_slot(&t.slots, 0, n, t.slots[n - 1].folded as usize), n - 1);
+        assert_eq!(find_slot(&t.slots, 0, n, t.slots[n - 1].folded as usize + 1), n - 1);
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn index_tree_bench() {
+        let names = [
+            "IMG_0001.jpg", "relatorio_2026_01.pdf", "windows_system32_helper.dll",
+            "notes_042.txt", "backup_007.zip", "clip_012.mp4", "data_005.csv",
+            "module_009.rs", "sheet_003.xlsx", "archive_011.tar.gz",
+        ];
+        let build = || {
+            let mut t = Tree::new("C:\\");
+            t.reserve(202_500, 202_500 * 24);
+            let mut rec = 100u32;
+            let mut target_sub = ROOT;
+            for l1 in 0..20u32 {
+                let d1 = rec;
+                rec += 1;
+                t.set(d1, ROOT, &format!("top_{l1:02}"), DIR, 0, 1);
+                for l2 in 0..10u32 {
+                    let d2 = rec;
+                    rec += 1;
+                    t.set(d2, d1, &format!("mid_{l2:02}"), DIR, 0, 1);
+                    for l3 in 0..10u32 {
+                        let d3 = rec;
+                        rec += 1;
+                        t.set(d3, d2, &format!("leaf_{l3:02}"), DIR, 0, 1);
+                        if l1 == 3 && l2 == 4 && l3 == 5 {
+                            target_sub = d3;
+                        }
+                        for f in 0..100usize {
+                            let r = rec;
+                            rec += 1;
+                            t.set(r, d3, names[f % names.len()], 0, (f * 1024) as u64, 1_700_000_000);
+                        }
+                    }
+                }
+            }
+            (t, target_sub)
+        };
+        let mut build_ms = Vec::with_capacity(5);
+        let (mut tree, mut sub) = (Tree::new("C:\\"), ROOT);
+        for _ in 0..5 {
+            let t0 = std::time::Instant::now();
+            let built = build();
+            build_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            tree = built.0;
+            sub = built.1;
+        }
+        build_ms.sort_by(f64::total_cmp);
+        println!("index_tree_bench build: {} items, {} MB, {:.2} ms median of 5", tree.len(), tree.memory() >> 20, build_ms[2]);
+
+        let queries = ["a", "pdf", "relatorio", "windows system32", ".dll", "xyzzy"];
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        for (scope_name, within) in [("all", None), ("within", Some(sub))] {
+            for threads in [1, cores] {
+                let mut total_ms = Vec::with_capacity(5);
+                for _ in 0..5 {
+                    let t0 = std::time::Instant::now();
+                    let mut hits = 0usize;
+                    for q in queries {
+                        let query = Query::new(q).unwrap();
+                        let mut out = Vec::new();
+                        hits += tree.search(&query, within, false, 1000, threads, &mut out);
+                    }
+                    total_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                    std::hint::black_box(hits);
+                }
+                total_ms.sort_by(f64::total_cmp);
+                println!("index_tree_bench search ({scope_name}, {threads}t, 6 queries): {:.2} ms median of 5", total_ms[2]);
+            }
+        }
+
+        let mut save_ms = Vec::with_capacity(5);
+        let mut load_ms = Vec::with_capacity(5);
+        let mut blob = Vec::new();
+        for _ in 0..5 {
+            blob.clear();
+            let t0 = std::time::Instant::now();
+            tree.save(&mut blob).unwrap();
+            save_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            let t1 = std::time::Instant::now();
+            let loaded = Tree::load(&mut blob.as_slice()).unwrap();
+            load_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(loaded.len(), tree.len());
+        }
+        save_ms.sort_by(f64::total_cmp);
+        load_ms.sort_by(f64::total_cmp);
+        println!("index_tree_bench save: {:.2} ms ({} MB), load: {:.2} ms [median of 5]", save_ms[2], blob.len() >> 20, load_ms[2]);
     }
 }

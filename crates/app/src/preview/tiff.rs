@@ -170,12 +170,55 @@ pub(super) fn preflight_tiff(bytes: &[u8], max_source_side: u32, max_source_pixe
     Ok(())
 }
 
-pub(super) fn decode_tiff_to_png(
+/// Encodes straight-alpha RGBA8 pixels for Rune's `ImageCache` without PNG DEFLATE overhead.
+/// Uses an uncompressed 122-byte `BITMAPV4HEADER` top-down 32-bit `BI_BITFIELDS` BMP whose channel
+/// masks match `[R, G, B, A]` verbatim (preserving `alpha == 0` under `BI_BITFIELDS`), falling back
+/// to PNG when the raw BMP would exceed `max_encoded_bytes` or `u32` BMP limits.
+pub(crate) fn encode_rgba_for_cache(w: u32, h: u32, raw: &[u8], max_encoded_bytes: usize) -> Result<Arc<[u8]>, rune::ImageError> {
+    let expected = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4));
+    if w > 0
+        && h > 0
+        && w <= i32::MAX as u32
+        && h <= i32::MAX as u32
+        && expected == Some(raw.len())
+        && let Some(total) = 122usize
+            .checked_add(raw.len())
+            .filter(|&n| n <= max_encoded_bytes && n <= u32::MAX as usize)
+    {
+        let mut out = Vec::with_capacity(total);
+        // BITMAPFILEHEADER (14 bytes)
+        out.extend_from_slice(b"BM");
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&122u32.to_le_bytes());
+        // BITMAPV4HEADER (108 bytes)
+        let mut dib = [0u8; 108];
+        dib[0..4].copy_from_slice(&108u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&(w as i32).to_le_bytes());
+        dib[8..12].copy_from_slice(&(-(h as i32)).to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib[16..20].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS (keeps zero alpha)
+        dib[20..24].copy_from_slice(&(raw.len() as u32).to_le_bytes());
+        dib[40..44].copy_from_slice(&0x0000_00FFu32.to_le_bytes()); // R
+        dib[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes()); // G
+        dib[48..52].copy_from_slice(&0x00FF_0000u32.to_le_bytes()); // B
+        dib[52..56].copy_from_slice(&0xFF00_0000u32.to_le_bytes()); // A
+        dib[56..60].copy_from_slice(&0x7352_4742u32.to_le_bytes()); // LCS_sRGB
+        out.extend_from_slice(&dib);
+        out.extend_from_slice(raw);
+        return Ok(Arc::from(out));
+    }
+    let png = rune::encode_png_rgba8(w, h, raw)?;
+    Ok(Arc::from(png))
+}
+
+fn decode_tiff_rgba(
     bytes: &[u8],
     max_source_side: u32,
     max_source_pixels: u64,
     target_max_side: Option<u32>,
-) -> Result<Arc<[u8]>, rune::ImageError> {
+) -> Result<(u32, u32, Vec<u8>), rune::ImageError> {
     preflight_tiff(bytes, max_source_side, max_source_pixels)?;
     use image::ImageDecoder as _;
     let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Tiff);
@@ -216,8 +259,30 @@ pub(super) fn decode_tiff_to_png(
         w = nw;
         h = nh;
     }
+    Ok((w, h, raw))
+}
+
+#[cfg(test)]
+pub(super) fn decode_tiff_to_png(
+    bytes: &[u8],
+    max_source_side: u32,
+    max_source_pixels: u64,
+    target_max_side: Option<u32>,
+) -> Result<Arc<[u8]>, rune::ImageError> {
+    let (w, h, raw) = decode_tiff_rgba(bytes, max_source_side, max_source_pixels, target_max_side)?;
     let png = rune::encode_png_rgba8(w, h, &raw)?;
     Ok(Arc::from(png))
+}
+
+pub(super) fn decode_tiff_for_cache(
+    bytes: &[u8],
+    max_source_side: u32,
+    max_source_pixels: u64,
+    target_max_side: Option<u32>,
+    max_encoded_bytes: usize,
+) -> Result<Arc<[u8]>, rune::ImageError> {
+    let (w, h, raw) = decode_tiff_rgba(bytes, max_source_side, max_source_pixels, target_max_side)?;
+    encode_rgba_for_cache(w, h, &raw, max_encoded_bytes)
 }
 
 /// Decodes in-memory TIFF bytes via `image` on Rune's fetch pool because `rune-image` dropped
@@ -236,7 +301,9 @@ pub(crate) fn load_tiff_bytes(
     hasher.update(target_max_side.unwrap_or(0).to_le_bytes());
     hasher.update(&bytes);
     let key: [u8; 32] = hasher.finalize().into();
-    images.fetch_keyed_with_limits(key, limits, move |_| decode_tiff_to_png(&bytes, max_source_side, max_source_pixels, target_max_side))
+    images.fetch_keyed_with_limits(key, limits, move |max_bytes| {
+        decode_tiff_for_cache(&bytes, max_source_side, max_source_pixels, target_max_side, max_bytes)
+    })
 }
 
 /// Decodes a local TIFF file via `image` on Rune's fetch pool using caller-provided size and mtime
@@ -274,6 +341,6 @@ pub(crate) fn load_tiff_file(
         if bytes.len() > max_bytes {
             return Err(rune::ImageError("TIFF image exceeds pixel budget".into()));
         }
-        decode_tiff_to_png(&bytes, max_source_side, max_source_pixels, target_max_side)
+        decode_tiff_for_cache(&bytes, max_source_side, max_source_pixels, target_max_side, max_bytes)
     })
 }

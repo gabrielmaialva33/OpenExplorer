@@ -541,18 +541,63 @@ fn has_custom_folder_icon(path: &Path) -> bool {
 /// carry an icon of its own (Documentos, Downloads, Imagens, OneDrive…). Nothing here touches
 /// the disk: it runs on the UI thread, and the path thread checks the folders.
 pub fn keys_of(entries: &[Entry], loc: &Location) -> Vec<IconKey> {
-    let mut seen = std::collections::HashSet::new();
-    let mut keys = Vec::new();
-    for e in entries {
-        if e.is_dir
-            && let Some(path) = loc.local_path(e)
-        {
-            keys.push(IconKey::Dir(path));
+    if *loc == Location::Computer {
+        let mut seen_ids = HashSet::with_capacity(entries.len());
+        let mut keys = Vec::with_capacity(entries.len());
+        for e in entries {
+            if seen_ids.insert(e.id.as_str()) {
+                keys.push(IconKey::Path(PathBuf::from(&e.id)));
+            }
         }
-        if let Some(k) = key_for(e, loc)
-            && seen.insert(k.clone())
-        {
-            keys.push(k);
+        return keys;
+    }
+    let local_dir = match loc {
+        Location::Local(dir) => Some(dir.as_path()),
+        _ => None,
+    };
+    let mut seen_folder = false;
+    let mut seen_small_ext: HashSet<([u8; 8], u8)> = HashSet::new();
+    let mut seen_long_ext: HashSet<String> = HashSet::new();
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    let mut keys = Vec::new();
+    let mut buf = [0u8; 8];
+    for e in entries {
+        if e.is_dir {
+            if let Some(dir) = local_dir {
+                keys.push(IconKey::Dir(dir.join(&e.name)));
+            } else if let Some(path) = loc.local_path(e) {
+                keys.push(IconKey::Dir(path));
+            }
+            if !seen_folder {
+                seen_folder = true;
+                keys.push(IconKey::Folder);
+            }
+            continue;
+        }
+        if e.mime.as_deref().is_some_and(|m| m.starts_with("application/vnd.google-apps.")) {
+            continue;
+        }
+        if let Some(ext) = e.ext_ascii_lower(&mut buf) {
+            if OWN_ICON.contains(&ext)
+                && let Some(path) = local_dir.map(|dir| dir.join(&e.name)).or_else(|| loc.local_path(e))
+            {
+                if seen_paths.insert(path.clone()) {
+                    keys.push(IconKey::Path(path));
+                }
+            } else {
+                let mut key = [0u8; 8];
+                key[..ext.len()].copy_from_slice(ext.as_bytes());
+                if seen_small_ext.insert((key, ext.len() as u8)) {
+                    keys.push(IconKey::Ext(ext.to_string()));
+                }
+            }
+        } else if let Some(raw) = e.ext_raw() {
+            let ext = raw.to_ascii_lowercase();
+            if seen_long_ext.insert(ext.clone()) {
+                keys.push(IconKey::Ext(ext));
+            }
+        } else if seen_small_ext.insert(([0u8; 8], 0)) {
+            keys.push(IconKey::Ext(String::new()));
         }
     }
     keys
@@ -612,6 +657,67 @@ mod tests {
         assert_eq!(key_for(&file("setup.exe"), &drive), Some(IconKey::Ext("exe".into())));
         let keys = keys_of(&[file("a.mp4"), file("b.MP4"), file("c.mkv")], &drive);
         assert_eq!(keys, vec![IconKey::Ext("mp4".into()), IconKey::Ext("mkv".into())]);
+    }
+
+    #[test]
+    fn keys_of_matches_key_for_reference() {
+        let reference = |entries: &[Entry], loc: &Location| -> Vec<IconKey> {
+            let mut seen = HashSet::new();
+            let mut keys = Vec::new();
+            for e in entries {
+                if e.is_dir
+                    && let Some(path) = loc.local_path(e)
+                {
+                    keys.push(IconKey::Dir(path));
+                }
+                if let Some(k) = key_for(e, loc)
+                    && seen.insert(k.clone())
+                {
+                    keys.push(k);
+                }
+            }
+            keys
+        };
+        let dir_entry = |name: &str| Entry { is_dir: true, ..file(name) };
+        let gdoc = Entry { mime: Some("application/vnd.google-apps.document".into()), ..file("Doc") };
+        let mut found_exe = file("tool.EXE");
+        found_exe.id = if cfg!(windows) { r"C:\Apps\tool.EXE".into() } else { "/opt/apps/tool.EXE".into() };
+        let mut found_dir = dir_entry("Sub");
+        found_dir.id = if cfg!(windows) { r"C:\Apps\Sub".into() } else { "/opt/apps/Sub".into() };
+        let items = vec![
+            dir_entry("Folder1"),
+            dir_entry("Folder2"),
+            file("a.mp4"),
+            file("b.MP4"),
+            file("c.mkv"),
+            file("README"),
+            file(".bashrc"),
+            file("setup.exe"),
+            file("SETUP.EXE"),
+            file("setup.exe"),
+            file("file.verylongext"),
+            file("FILE.VERYLONGEXT"),
+            file("doc.áçé"),
+            file("doc.ÁÇÉ"),
+            gdoc,
+            found_exe,
+            found_dir,
+        ];
+        let local_root = if cfg!(windows) { PathBuf::from(r"C:\Apps") } else { PathBuf::from("/opt/apps") };
+        let locs = vec![
+            Location::Local(local_root.clone()),
+            Location::Found(Box::new(crate::model::Found { text: "t".into(), place: "C:\\".into(), within: Some(local_root) })),
+            Location::Mock(vec![]),
+        ];
+        for loc in &locs {
+            assert_eq!(keys_of(&items, loc), reference(&items, loc), "mismatch for {loc:?}");
+        }
+        let disks = vec![
+            Entry { id: "C:\\".into(), name: "C:".into(), is_dir: true, ..file("") },
+            Entry { id: "C:\\".into(), name: "C: dup".into(), is_dir: true, ..file("") },
+            Entry { id: "D:\\".into(), name: "D:".into(), is_dir: true, ..file("") },
+        ];
+        assert_eq!(keys_of(&disks, &Location::Computer), reference(&disks, &Location::Computer));
     }
 
     /// Benchmark: building a listing's icon keys, which `poll` does on the UI thread each time a

@@ -739,6 +739,9 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let big = s.panes[..s.settings.pane_layout.count()].iter().chain(picker).any(|p| sysicons::wants_jumbo(p.shown_mode().tile_metrics().2, ui::text_zoom()));
     s.icons.set_big(big);
     let icons_came = s.icons.settle();
+    if icons_came && !s.transfers.is_empty() {
+        s.queue_version = s.queue_version.wrapping_add(1);
+    }
     let mut changed = std::mem::take(&mut s.main_dirty) | icons_came;
     sync_plugin_roots(s);
     changed |= s.plugins.poll(now, tx);
@@ -846,10 +849,12 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // Rows moving on change only their live values; the queue is built again when a row comes,
     // goes or changes stage.
     let live = s.transfers.iter().filter(|t| !t.progress.over()).count();
-    let looks = transfers::looks(&s.transfers);
+    let looks_changed = transfers::sync_looks(&s.transfers, &mut s.queue_looks);
+    if looks_changed {
+        s.queue_version += 1;
+    }
     transfers::refresh(&s.transfers, &s.queue_totals, transfers::bar_width(s.layout.queue_cols[5]));
-    changed |= looks != s.queue_looks || live != s.transfers_live || s.transfers.len() != rows;
-    s.queue_looks = looks;
+    changed |= looks_changed || live != s.transfers_live || s.transfers.len() != rows;
     s.transfers_live = live;
     changed |= actions::quit_question_done(s);
     while let Ok(msg) = s.inbox.try_recv() {

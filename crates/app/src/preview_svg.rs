@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use fontique::{Collection, CollectionOptions, FontInfo, FontStyle, Script};
-use rune::{Image, ImageCache, ImageError, ImageLimits, SvgRasterOptions, encode_png_rgba8, svg_rgba_with_options};
+use rune::{Image, ImageCache, ImageError, ImageLimits, SvgRasterOptions, svg_rgba_with_options};
 use sha2::{Digest, Sha256};
 
 use crate::model::Entry;
@@ -68,7 +68,8 @@ pub fn is_svg_entry(e: &Entry) -> bool {
     if e.is_dir || e.mime.as_deref().is_some_and(|m| m.starts_with("application/vnd.google-apps.")) {
         return false;
     }
-    matches!(e.ext().as_deref(), Some("svg" | "svgz"))
+    let mut buf = [0u8; 8];
+    matches!(e.ext_ascii_lower(&mut buf), Some("svg" | "svgz"))
         || e.mime.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("image/svg+xml"))
 }
 
@@ -333,16 +334,18 @@ pub fn raster_options(max_side: u32, text_font: TextFont, limits: ImageLimits) -
 
 /// Rasterizes an SVG/SVGZ byte slice into PNG bytes using explicit `opts`, suitable for
 /// [`ImageCache::fetch_keyed_with_limits`].
+#[cfg(test)]
 pub fn rasterize_svg_png_with_options(
     bytes: &[u8],
     opts: &SvgRasterOptions,
 ) -> Result<Arc<[u8]>, ImageError> {
     let (w, h, rgba) = svg_rgba_with_options(bytes, opts)?;
-    let png = encode_png_rgba8(w, h, &rgba)?;
+    let png = rune::encode_png_rgba8(w, h, &rgba)?;
     Ok(Arc::from(png))
 }
 
 /// Rasterizes an SVG/SVGZ byte slice into PNG bytes with the app's font bundle for `text_font`.
+#[cfg(test)]
 pub fn rasterize_svg_png(
     bytes: &[u8],
     max_side: u32,
@@ -351,6 +354,20 @@ pub fn rasterize_svg_png(
 ) -> Result<Arc<[u8]>, ImageError> {
     let opts = raster_options(max_side, text_font, limits);
     rasterize_svg_png_with_options(bytes, &opts)
+}
+
+/// Rasterizes an SVG/SVGZ byte slice into Rune's cache without PNG DEFLATE round-trip when it fits
+/// inside `max_encoded_bytes`, falling back to PNG for oversized rasters.
+pub fn rasterize_svg_for_cache(
+    bytes: &[u8],
+    max_side: u32,
+    text_font: TextFont,
+    limits: ImageLimits,
+    max_encoded_bytes: usize,
+) -> Result<Arc<[u8]>, ImageError> {
+    let opts = raster_options(max_side, text_font, limits);
+    let (w, h, rgba) = svg_rgba_with_options(bytes, &opts)?;
+    crate::preview::encode_rgba_for_cache(w, h, &rgba, max_encoded_bytes)
 }
 
 /// Loads in-memory SVG/SVGZ bytes via [`ImageCache::fetch_keyed_with_limits`] using isolated app
@@ -371,8 +388,8 @@ pub fn load_svg_bytes(
     }]);
     hasher.update(&bytes);
     let key: [u8; 32] = hasher.finalize().into();
-    images.fetch_keyed_with_limits(key, limits, move |_| {
-        rasterize_svg_png(&bytes, max_side, text_font, limits)
+    images.fetch_keyed_with_limits(key, limits, move |max_bytes| {
+        rasterize_svg_for_cache(&bytes, max_side, text_font, limits, max_bytes)
     })
 }
 
@@ -412,7 +429,7 @@ pub fn load_svg_file(
         if bytes.len() > max_bytes {
             return Err(ImageError("SVG exceeds decoded pixel budget".into()));
         }
-        rasterize_svg_png(&bytes, max_side, text_font, limits)
+        rasterize_svg_for_cache(&bytes, max_side, text_font, limits, max_bytes)
     })
 }
 

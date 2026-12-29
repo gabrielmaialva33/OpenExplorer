@@ -314,6 +314,7 @@ impl State {
             transfer_menu: None,
             transfers_live: 0,
             queue_looks: Vec::new(),
+            queue_version: 0,
             queue_totals: Default::default(),
             icons: Default::default(),
             posters: Default::default(),

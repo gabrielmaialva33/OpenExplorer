@@ -26,7 +26,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use openexplorer_i18n::{t, tr};
 use rune::{Align, ByteStream, Cursor, El, Image, ImageCache, ImageLimits, Key, KeyEvent, MediaStream, Mods, Player, PlayerState, SurfaceFit, Tx, Waker, col, el, icon, row, text};
@@ -47,8 +47,10 @@ mod tiff;
 pub use lightbox::layer;
 use media::start_media;
 pub use media::{arrived_media, arrived_stream};
+use tiff::decode_tiff_for_cache;
+#[cfg(test)]
 use tiff::decode_tiff_to_png;
-pub(crate) use tiff::{is_tiff_bytes, is_tiff_path, load_tiff_bytes, load_tiff_file};
+pub(crate) use tiff::{encode_rgba_for_cache, is_tiff_bytes, is_tiff_path, load_tiff_bytes, load_tiff_file};
 
 /// The most bytes read of an image in a cloud or on a server (or a file here this big), or of a
 /// PDF anywhere: past it, the preview says it's too large instead. A text file's is
@@ -156,6 +158,17 @@ pub struct Lightbox {
     rotated_cache: (u64, [Option<Image>; 3]),
     /// Whether the Save WebP dialog checked "Open after saving".
     open_after_save: bool,
+    /// Bounded (`<= 2`) adjacent local images prefetched after the active image lands.
+    prefetch: Vec<Prefetched>,
+}
+
+struct Prefetched {
+    idx: usize,
+    path: PathBuf,
+    pane_version: u64,
+    entry_stamp: (Option<u64>, Option<SystemTime>),
+    font: crate::settings::TextFont,
+    image: Image,
 }
 
 enum Shown {
@@ -190,7 +203,8 @@ fn previewable(e: &Entry) -> bool {
 fn win_supports_entry(e: &Entry) -> bool {
     #[cfg(windows)]
     {
-        e.ext().as_deref().is_some_and(crate::win_preview::WinPreviewHost::supports_extension)
+        let mut buf = [0u8; 8];
+        e.ext_ascii_lower(&mut buf).is_some_and(crate::win_preview::WinPreviewHost::supports_extension)
     }
     #[cfg(not(windows))]
     {
@@ -241,7 +255,8 @@ fn is_media(e: &Entry) -> bool {
 /// Windows' thumbnail. RAW files stay away from the decoder even when shaped like a TIFF (NEF, ARW,
 /// DNG): it would show the small picture inside, or the sensor's data, as if it were the photo.
 fn decodes(e: &Entry) -> bool {
-    matches!(e.ext().as_deref(), Some("jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "heic" | "heif" | "ico" | "svg" | "svgz" | "tif" | "tiff" | "avif" | "jxl" | "exr"))
+    let mut buf = [0u8; 8];
+    matches!(e.ext_ascii_lower(&mut buf), Some("jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "heic" | "heif" | "ico" | "svg" | "svgz" | "tif" | "tiff" | "avif" | "jxl" | "exr"))
 }
 
 fn entry_modified_secs(e: &Entry) -> Option<u64> {
@@ -249,11 +264,13 @@ fn entry_modified_secs(e: &Entry) -> Option<u64> {
 }
 
 fn is_heif(e: &Entry) -> bool {
-    matches!(e.ext().as_deref(), Some("heic" | "heif"))
+    let mut buf = [0u8; 8];
+    matches!(e.ext_ascii_lower(&mut buf), Some("heic" | "heif"))
 }
 
 fn is_avif(e: &Entry) -> bool {
-    matches!(e.ext().as_deref(), Some("avif"))
+    let mut buf = [0u8; 8];
+    matches!(e.ext_ascii_lower(&mut buf), Some("avif"))
 }
 
 /// Why a file over `cap` bytes has no preview.
@@ -366,6 +383,7 @@ pub fn open(s: &mut State, p: usize) -> bool {
         transform: crate::preview_svg::PreviewTransform::new(),
         rotated_cache: (0, [None, None, None]),
         open_after_save: false,
+        prefetch: Vec::new(),
     };
     let current_loc = lightbox.loc.clone();
     let current_entry = lightbox.items[lightbox.at].clone();
@@ -426,16 +444,17 @@ fn prepare_remote_image_bytes(
     is_svg_item: bool,
     limits: ImageLimits,
 ) -> Result<Arc<[u8]>, rune::ImageError> {
+    let max_encoded = usize::try_from(limits.max_encoded_bytes()).unwrap_or(usize::MAX);
     if is_tiff_bytes(&bytes) {
         let wide = too_wide(&imagesize::blob_size(&bytes));
         return if wide {
-            decode_tiff_to_png(&bytes, 1 << 20, 1 << 30, Some(MAX_SIDE as u32))
+            decode_tiff_for_cache(&bytes, 1 << 20, 1 << 30, Some(MAX_SIDE as u32), max_encoded)
         } else {
-            decode_tiff_to_png(&bytes, MAX_SIDE as u32, (MAX_SIDE * MAX_SIDE) as u64, None)
+            decode_tiff_for_cache(&bytes, MAX_SIDE as u32, (MAX_SIDE * MAX_SIDE) as u64, None, max_encoded)
         };
     }
     if (is_svg_item && crate::preview_svg::is_svg_bytes(&bytes)) || crate::preview_svg::is_svg_xml_bytes(&bytes) {
-        return crate::preview_svg::rasterize_svg_png(&bytes, max_side, text_font, limits);
+        return crate::preview_svg::rasterize_svg_for_cache(&bytes, max_side, text_font, limits, max_encoded);
     }
     Ok(Arc::from(bytes))
 }
@@ -480,6 +499,107 @@ fn start_cloud_image(s: &mut State, e: Entry, loc: Location, seq: u64) {
     }
 }
 
+fn load_local_image(
+    images: &ImageCache,
+    e: &Entry,
+    path: PathBuf,
+    text_font: crate::settings::TextFont,
+) -> Image {
+    let size = e.size.unwrap_or(0);
+    let modified_secs = entry_modified_secs(e);
+    if is_tiff_path(&path) {
+        load_tiff_file(
+            images,
+            path,
+            size,
+            modified_secs,
+            MAX_SIDE as u32,
+            (MAX_SIDE * MAX_SIDE) as u64,
+            None,
+            ImageLimits::new(),
+        )
+    } else if crate::preview_svg::is_svg_path(&path) || crate::preview_svg::is_svg_entry(e) {
+        let (side, scale) = VIEWPORT.with(Cell::get);
+        let max_side = (side * scale).round().clamp(1.0, 4096.0) as u32;
+        crate::preview_svg::load_svg_file(
+            images,
+            path,
+            size,
+            modified_secs,
+            max_side,
+            text_font,
+            ImageLimits::new(),
+        )
+    } else {
+        let (side, scale) = VIEWPORT.with(Cell::get);
+        images.file(path, side, scale)
+    }
+}
+
+fn prefetch_neighbors(s: &mut State) {
+    let Some(images) = s.previews.images.as_ref() else { return };
+    let Some(lb) = &mut s.preview else { return };
+    let n = lb.items.len();
+    if n < 2 || !matches!(lb.loc, Location::Local(_) | Location::Found(_)) {
+        lb.prefetch.clear();
+        return;
+    }
+    let next_idx = (lb.at + 1) % n;
+    let prev_idx = (lb.at + n - 1) % n;
+    let targets = [next_idx, prev_idx];
+    let count = if next_idx == prev_idx { 1 } else { 2 };
+    let pane = &s.panes[lb.pane];
+    let pane_version = pane.version;
+    let same_loc = pane.loc == lb.loc;
+    let text_font = s.settings.font;
+    let heif_unavailable = s.previews.heif_unavailable;
+    let avif_unavailable = s.previews.avif_unavailable;
+    let old = std::mem::take(&mut lb.prefetch);
+    let mut kept = Vec::with_capacity(count);
+    for &idx in &targets[..count] {
+        if same_loc
+            && let Some(live) = pane.entry(&lb.items[idx].id)
+        {
+            lb.items[idx].size = live.size;
+            lb.items[idx].modified = live.modified;
+        }
+        let e = &lb.items[idx];
+        if e.kind() != Kind::Image
+            || !decodes(e)
+            || (heif_unavailable && is_heif(e))
+            || (avif_unavailable && is_avif(e))
+            || e.size.is_some_and(|sz| sz > CAP)
+        {
+            continue;
+        }
+        let Some(path) = lb.loc.local_path(e) else { continue };
+        let entry_stamp = (e.size, e.modified);
+        if let Some(pos) = old.iter().position(|p| p.idx == idx) {
+            let prev = &old[pos];
+            if prev.path == path
+                && prev.font == text_font
+                && prev.pane_version == pane_version
+                && prev.entry_stamp == entry_stamp
+                && prev.image.error().is_none()
+            {
+                kept.push(Prefetched {
+                    idx,
+                    path,
+                    pane_version,
+                    entry_stamp,
+                    font: text_font,
+                    image: prev.image.clone(),
+                });
+                continue;
+            }
+            images.evict(prev.image.id());
+        }
+        let image = load_local_image(images, e, path.clone(), text_font);
+        kept.push(Prefetched { idx, path, pane_version, entry_stamp, font: text_font, image });
+    }
+    lb.prefetch = kept;
+}
+
 /// Asks for the file the preview is on: an image from its path on this computer, read from its
 /// cloud or server via `ImageCache::fetch_keyed_with_limits`; a text file or a PDF read wherever
 /// it is; a video or an audio file played. Before `setup` there's no decoder yet, nor a waker for
@@ -502,8 +622,17 @@ pub fn start(s: &mut State) {
     lb.transform.reset();
     lb.rotated_cache = (seq, [None, None, None]);
     lb.open_after_save = false;
-    let e = lb.items[lb.at].clone();
+    let mut e = lb.items[lb.at].clone();
     let loc = lb.loc.clone();
+    if matches!(loc, Location::Local(_) | Location::Found(_))
+        && s.panes[lb.pane].loc == loc
+        && let Some(live) = s.panes[lb.pane].entry(&e.id)
+    {
+        e.size = live.size;
+        e.modified = live.modified;
+        lb.items[lb.at].size = live.size;
+        lb.items[lb.at].modified = live.modified;
+    }
     if let Some(form) = preview_text::form(&e) {
         return start_text(s, e, form, loc, seq);
     }
@@ -547,32 +676,24 @@ pub fn start(s: &mut State) {
                         return;
                     }
                     from_shell(s, path, seq);
-                } else if is_tiff_path(&path) {
-                    lb.shown = Shown::Image(load_tiff_file(
-                        images,
-                        path,
-                        e.size.unwrap_or(0),
-                        entry_modified_secs(&e),
-                        MAX_SIDE as u32,
-                        (MAX_SIDE * MAX_SIDE) as u64,
-                        None,
-                        ImageLimits::new(),
-                    ));
-                } else if crate::preview_svg::is_svg_path(&path) || crate::preview_svg::is_svg_entry(&e) {
-                    let (side, scale) = VIEWPORT.with(Cell::get);
-                    let max_side = (side * scale).round().clamp(1.0, 4096.0) as u32;
-                    lb.shown = Shown::Image(crate::preview_svg::load_svg_file(
-                        images,
-                        path,
-                        e.size.unwrap_or(0),
-                        entry_modified_secs(&e),
-                        max_side,
-                        s.settings.font,
-                        ImageLimits::new(),
-                    ));
                 } else {
-                    let (side, scale) = VIEWPORT.with(Cell::get);
-                    lb.shown = Shown::Image(images.file(path, side, scale));
+                    let pane_version = s.panes[lb.pane].version;
+                    let entry_stamp = (e.size, e.modified);
+                    let cached = lb.prefetch.iter().position(|p| p.idx == lb.at).and_then(|pos| {
+                        let p = lb.prefetch.swap_remove(pos);
+                        if p.path == path
+                            && p.font == s.settings.font
+                            && p.pane_version == pane_version
+                            && p.entry_stamp == entry_stamp
+                            && p.image.error().is_none()
+                        {
+                            Some(p.image)
+                        } else {
+                            images.evict(p.image.id());
+                            None
+                        }
+                    });
+                    lb.shown = Shown::Image(cached.unwrap_or_else(|| load_local_image(images, &e, path, s.settings.font)));
                 }
             }
         }
@@ -1353,18 +1474,27 @@ pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         return true;
     }
     let mut changed = false;
+    let mut landed_ok = false;
     let image_error = if let Shown::Image(image) = &lb.shown
         && !lb.landed
         && image.is_ready()
     {
         lb.landed = true;
         changed = true;
-        image.error().map(|e| (is_heif_unavailable(&e.0), is_avif_unavailable(&e.0), is_over_budget(&e.0)))
+        match image.error() {
+            Some(e) => Some((is_heif_unavailable(&e.0), is_avif_unavailable(&e.0), is_over_budget(&e.0))),
+            None => {
+                landed_ok = true;
+                None
+            }
+        }
     } else {
         None
     };
     if let Some((no_heif, no_avif, over_budget)) = image_error {
         handle_image_error(s, no_heif, no_avif, over_budget);
+    } else if landed_ok {
+        prefetch_neighbors(s);
     }
     // A PDF asks for what its pages lack at the zoom shown (it changed, or the window did),
     // and keeps its place through a zoom.
@@ -1572,6 +1702,7 @@ pub(crate) fn retry_image(s: &mut State) {
     if let Shown::Image(image) = &lb.shown {
         images.evict(image.id());
     }
+    lb.prefetch.retain(|p| p.idx != lb.at);
     s.preview_zoom.reset();
     start(s);
 }

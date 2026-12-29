@@ -2,6 +2,10 @@
 //! or read into memory), the stream that reads a cloud's or a server's file in blocks, and the
 //! media bar's play, seek and sound controls.
 
+use std::collections::HashMap;
+use std::sync::Condvar;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+
 use super::*;
 
 /// Block size fetched on demand and cached for remote media streaming (`512 KiB`).
@@ -18,8 +22,8 @@ pub(super) fn plays(e: &Entry) -> bool {
     if !is_media(e) {
         return false;
     }
-    let ext = e.ext();
-    let ext = ext.as_deref();
+    let mut buf = [0u8; 8];
+    let ext = e.ext_ascii_lower(&mut buf);
     if cfg!(target_os = "macos") {
         matches!(ext, Some("mp4" | "m4v" | "mov" | "mp3" | "m4a" | "aac" | "wav" | "flac"))
     } else if cfg!(windows) {
@@ -107,6 +111,10 @@ impl BlockCache {
         Self { entries: Vec::with_capacity(max_blocks), max_blocks }
     }
 
+    fn contains(&self, block: u64) -> bool {
+        self.entries.iter().any(|(idx, _)| *idx == block)
+    }
+
     fn get(&mut self, block: u64) -> Option<Arc<[u8]>> {
         let pos = self.entries.iter().position(|(idx, _)| *idx == block)?;
         let item = self.entries.remove(pos);
@@ -128,28 +136,331 @@ impl BlockCache {
     }
 }
 
-/// On-demand range-backed [`ByteStream`] for cloud and server media files over [`CAP`], with a
-/// bounded block LRU cache and immediate cancellation when `latest != seq`.
-pub(super) struct RemoteMediaStream {
+fn has_tail_metadata(ext: &str) -> bool {
+    matches!(ext, "mp4" | "m4v" | "mov" | "m4a" | "mkv" | "webm" | "avi")
+}
+
+fn prefetch_concurrency(source: &MediaRangeSource, len: u64, block_size: u64, max_blocks: usize) -> usize {
+    if max_blocks < 8 || len <= block_size.saturating_mul(2) {
+        return 0;
+    }
+    match source {
+        MediaRangeSource::Server { server, .. } => server.limit().saturating_sub(1).min(2),
+        MediaRangeSource::Drive { .. } => 2,
+        #[cfg(test)]
+        MediaRangeSource::Custom(_) => 2,
+    }
+}
+
+struct InFlight {
+    done: Mutex<Option<Result<Arc<[u8]>, String>>>,
+    cv: Condvar,
+}
+
+impl InFlight {
+    fn new() -> Self {
+        Self { done: Mutex::new(None), cv: Condvar::new() }
+    }
+
+    fn finish(&self, res: Result<Arc<[u8]>, String>) {
+        let mut g = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_none() {
+            *g = Some(res);
+            self.cv.notify_all();
+        }
+    }
+}
+
+#[derive(Default)]
+struct SeqState {
+    last_read_end: u64,
+    last_block: Option<u64>,
+    sequential_hits: u32,
+}
+
+struct StreamInner {
     source: MediaRangeSource,
     len: u64,
-    mime: String,
     ext: String,
     latest: Arc<AtomicU64>,
     seq: u64,
     block_size: u64,
-    pub(super) cache: Mutex<BlockCache>,
+    max_prefetch: usize,
+    open: AtomicBool,
+    cache: Arc<Mutex<BlockCache>>,
+    inflight: Mutex<HashMap<u64, Arc<InFlight>>>,
+    active_prefetch: AtomicUsize,
+    seq_state: Mutex<SeqState>,
+}
+
+struct FetchGuard<'a> {
+    inner: &'a StreamInner,
+    block_idx: u64,
+    flight: Arc<InFlight>,
+    finished: bool,
+    is_prefetch: bool,
+}
+
+impl FetchGuard<'_> {
+    fn complete(mut self, res: Result<Arc<[u8]>, String>) {
+        self.finished = true;
+        self.inner.inflight.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.block_idx);
+        self.flight.finish(res);
+        if self.is_prefetch {
+            self.inner.active_prefetch.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for FetchGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.inner.inflight.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.block_idx);
+            self.flight.finish(Err(openexplorer_remote::CANCELLED.into()));
+            if self.is_prefetch {
+                self.inner.active_prefetch.fetch_sub(1, Ordering::Release);
+            }
+        }
+    }
+}
+
+impl StreamInner {
+    fn alive(&self) -> bool {
+        self.open.load(Ordering::Acquire) && self.latest.load(Ordering::Relaxed) == self.seq
+    }
+
+    fn cache_get(&self, block: u64) -> Option<Arc<[u8]>> {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(block)
+    }
+
+    fn cache_contains(&self, block: u64) -> bool {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).contains(block)
+    }
+
+    fn cache_put(&self, block: u64, bytes: Arc<[u8]>) {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).put(block, bytes);
+    }
+
+    fn fetch_block_raw(&self, start: u64, end: u64) -> Result<Vec<u8>, String> {
+        if !self.alive() {
+            return Err(openexplorer_remote::CANCELLED.into());
+        }
+        let keep_going = || self.alive();
+        match &self.source {
+            MediaRangeSource::Drive { drive, file } => drive.read_range(file, start, end, &keep_going),
+            MediaRangeSource::Server { pool, server, path } => {
+                let mut conn = pool
+                    .take(server, || openexplorer_remote::store::secret(&server.id))
+                    .map_err(|e| if !self.alive() { openexplorer_remote::CANCELLED.into() } else { e })?;
+                if !self.alive() {
+                    conn.done();
+                    return Err(openexplorer_remote::CANCELLED.into());
+                }
+                let out = conn.read_range(path, self.seq, start, end, &keep_going);
+                conn.done();
+                out
+            }
+            #[cfg(test)]
+            MediaRangeSource::Custom(f) => f(start, end, &keep_going),
+        }
+    }
+
+    fn to_io_err(&self, e: String) -> io::Error {
+        if !self.alive() || e == openexplorer_remote::CANCELLED || e == openexplorer_gdrive::CANCELLED {
+            interrupted()
+        } else {
+            io::Error::other(e)
+        }
+    }
+
+    fn spawn_prefetch(self: &Arc<Self>, block_idx: u64) {
+        if self.max_prefetch == 0 || !self.alive() {
+            return;
+        }
+        let block_start = block_idx.saturating_mul(self.block_size);
+        if block_start >= self.len {
+            return;
+        }
+        if self.cache_contains(block_idx) {
+            return;
+        }
+        let flight = {
+            let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            if self.cache_contains(block_idx) || inflight.contains_key(&block_idx) {
+                return;
+            }
+            let mut cur = self.active_prefetch.load(Ordering::Acquire);
+            loop {
+                if cur >= self.max_prefetch {
+                    return;
+                }
+                match self.active_prefetch.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
+            let f = Arc::new(InFlight::new());
+            inflight.insert(block_idx, f.clone());
+            f
+        };
+        let inner = self.clone();
+        let block_end = block_start.saturating_add(self.block_size).min(self.len);
+        let worker_flight = flight.clone();
+        let spawned = std::thread::Builder::new()
+            .name("oe-media-prefetch".into())
+            .spawn(move || {
+                let guard = FetchGuard { inner: &inner, block_idx, flight: worker_flight, finished: false, is_prefetch: true };
+                let res = inner.fetch_block_raw(block_start, block_end).map(|bytes| {
+                    let arc: Arc<[u8]> = Arc::from(bytes);
+                    if inner.alive() {
+                        inner.cache_put(block_idx, arc.clone());
+                    }
+                    arc
+                });
+                guard.complete(res);
+            });
+        if spawned.is_err() {
+            let guard = FetchGuard { inner: self, block_idx, flight, finished: false, is_prefetch: true };
+            guard.complete(Err(openexplorer_remote::CANCELLED.into()));
+        }
+    }
+
+    fn get_or_fetch_block(self: &Arc<Self>, block_idx: u64) -> io::Result<Arc<[u8]>> {
+        if !self.alive() {
+            return Err(interrupted());
+        }
+        if let Some(b) = self.cache_get(block_idx) {
+            return Ok(b);
+        }
+        let (waiter, owned_flight) = {
+            let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(b) = self.cache_get(block_idx) {
+                return Ok(b);
+            }
+            if let Some(existing) = inflight.get(&block_idx) {
+                (Some(existing.clone()), None)
+            } else {
+                let f = Arc::new(InFlight::new());
+                inflight.insert(block_idx, f.clone());
+                (None, Some(f))
+            }
+        };
+        if let Some(flight) = waiter {
+            let mut g = flight.done.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if !self.alive() {
+                    return Err(interrupted());
+                }
+                if let Some(res) = g.as_ref() {
+                    return match res {
+                        Ok(arc) => Ok(arc.clone()),
+                        Err(e) => Err(self.to_io_err(e.clone())),
+                    };
+                }
+                let (ng, _) = flight.cv.wait_timeout(g, Duration::from_millis(10)).unwrap_or_else(|e| e.into_inner());
+                g = ng;
+            }
+        }
+        let flight = owned_flight.unwrap();
+        let guard = FetchGuard { inner: self, block_idx, flight, finished: false, is_prefetch: false };
+        // Overlap head (block 0) and tail (`moov`/cues) fetches on the very first RTT.
+        if block_idx == 0 && self.max_prefetch > 0 && has_tail_metadata(&self.ext) {
+            let last_block = (self.len - 1) / self.block_size;
+            if last_block > 0 {
+                self.spawn_prefetch(last_block);
+            }
+        }
+        let block_start = block_idx.saturating_mul(self.block_size);
+        let block_end = block_start.saturating_add(self.block_size).min(self.len);
+        let res = self.fetch_block_raw(block_start, block_end);
+        match res {
+            Ok(bytes) => {
+                if !self.alive() {
+                    guard.complete(Err(openexplorer_remote::CANCELLED.into()));
+                    return Err(interrupted());
+                }
+                let arc: Arc<[u8]> = Arc::from(bytes);
+                self.cache_put(block_idx, arc.clone());
+                guard.complete(Ok(arc.clone()));
+                Ok(arc)
+            }
+            Err(e) => {
+                let err = self.to_io_err(e.clone());
+                guard.complete(Err(e));
+                Err(err)
+            }
+        }
+    }
+
+    fn maybe_read_ahead(self: &Arc<Self>, cursor: u64, block_idx: u64, take: usize) {
+        if self.max_prefetch == 0 || !self.alive() {
+            return;
+        }
+        let ahead = {
+            let mut st = self.seq_state.lock().unwrap_or_else(|e| e.into_inner());
+            let is_seq = cursor == st.last_read_end
+                && (st.last_block == Some(block_idx)
+                    || (block_idx > 0 && st.last_block == Some(block_idx - 1)));
+            if is_seq {
+                st.sequential_hits = st.sequential_hits.saturating_add(1);
+            } else {
+                st.sequential_hits = 0;
+            }
+            st.last_block = Some(block_idx);
+            st.last_read_end = cursor.saturating_add(take as u64);
+            if st.sequential_hits >= 2 {
+                2u64
+            } else if st.sequential_hits >= 1 {
+                1u64
+            } else {
+                0u64
+            }
+        };
+        if ahead > 0 {
+            let total_blocks = self.len.div_ceil(self.block_size);
+            let end = (block_idx + 1 + ahead).min(total_blocks);
+            for b in (block_idx + 1)..end {
+                self.spawn_prefetch(b);
+            }
+        }
+    }
+}
+
+/// On-demand range-backed [`ByteStream`] for cloud and server media files over [`CAP`], with a
+/// bounded block LRU cache, parallel head+tail metadata prefetch, bounded sequential read-ahead,
+/// and immediate cancellation when dropped or when `latest != seq`.
+pub(super) struct RemoteMediaStream {
+    inner: Arc<StreamInner>,
+    mime: String,
+    pub(super) cache: Arc<Mutex<BlockCache>>,
+}
+
+impl Drop for RemoteMediaStream {
+    fn drop(&mut self) {
+        self.inner.open.store(false, Ordering::Release);
+        let pending: Vec<Arc<InFlight>> = self
+            .inner
+            .inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for f in pending {
+            f.cv.notify_all();
+        }
+    }
 }
 
 impl std::fmt::Debug for RemoteMediaStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let cached = self.cache.lock().map(|c| c.entries.len()).unwrap_or(0);
         f.debug_struct("RemoteMediaStream")
-            .field("len", &self.len)
+            .field("len", &self.inner.len)
             .field("mime", &self.mime)
-            .field("ext", &self.ext)
-            .field("seq", &self.seq)
-            .field("block_size", &self.block_size)
+            .field("ext", &self.inner.ext)
+            .field("seq", &self.inner.seq)
+            .field("block_size", &self.inner.block_size)
             .field("cached_blocks", &cached)
             .finish()
     }
@@ -162,7 +473,24 @@ pub(super) fn interrupted() -> io::Error {
 impl RemoteMediaStream {
     pub(super) fn new(source: MediaRangeSource, len: u64, ext: String, latest: Arc<AtomicU64>, seq: u64, block_size: u64, max_blocks: usize) -> Self {
         let mime = media_mime(&ext).to_string();
-        Self { source, len, mime, ext, latest, seq, block_size: block_size.max(1), cache: Mutex::new(BlockCache::new(max_blocks)) }
+        let block_size = block_size.max(1);
+        let max_prefetch = prefetch_concurrency(&source, len, block_size, max_blocks);
+        let cache = Arc::new(Mutex::new(BlockCache::new(max_blocks)));
+        let inner = Arc::new(StreamInner {
+            source,
+            len,
+            ext,
+            latest,
+            seq,
+            block_size,
+            max_prefetch,
+            open: AtomicBool::new(true),
+            cache: cache.clone(),
+            inflight: Mutex::new(HashMap::new()),
+            active_prefetch: AtomicUsize::new(0),
+            seq_state: Mutex::new(SeqState::default()),
+        });
+        Self { inner, mime, cache }
     }
 
     fn for_drive(drive: Arc<openexplorer_gdrive::Drive>, file: openexplorer_gdrive::DriveFile, len: u64, ext: String, latest: Arc<AtomicU64>, seq: u64) -> Self {
@@ -172,54 +500,11 @@ impl RemoteMediaStream {
     fn for_server(pool: Arc<openexplorer_remote::Pool>, server: openexplorer_remote::Server, path: String, len: u64, ext: String, latest: Arc<AtomicU64>, seq: u64) -> Self {
         Self::new(MediaRangeSource::Server { pool, server, path }, len, ext, latest, seq, STREAM_BLOCK, STREAM_CACHE_BLOCKS)
     }
-
-    fn alive(&self) -> bool {
-        self.latest.load(Ordering::Relaxed) == self.seq
-    }
-
-    fn cache_get(&self, block: u64) -> Option<Arc<[u8]>> {
-        self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(block)
-    }
-
-    fn cache_put(&self, block: u64, bytes: Arc<[u8]>) {
-        self.cache.lock().unwrap_or_else(|e| e.into_inner()).put(block, bytes);
-    }
-
-    fn fetch_block(&self, start: u64, end: u64) -> io::Result<Vec<u8>> {
-        if !self.alive() {
-            return Err(interrupted());
-        }
-        let keep_going = || self.latest.load(Ordering::Relaxed) == self.seq;
-        let res = match &self.source {
-            MediaRangeSource::Drive { drive, file } => drive.read_range(file, start, end, &keep_going),
-            MediaRangeSource::Server { pool, server, path } => {
-                let mut conn = pool
-                    .take(server, || openexplorer_remote::store::secret(&server.id))
-                    .map_err(|e| if !self.alive() { interrupted() } else { io::Error::other(e) })?;
-                if !self.alive() {
-                    conn.done();
-                    return Err(interrupted());
-                }
-                let out = conn.read_range(path, self.seq, start, end, &keep_going);
-                conn.done();
-                out
-            }
-            #[cfg(test)]
-            MediaRangeSource::Custom(f) => f(start, end, &keep_going),
-        };
-        res.map_err(|e| {
-            if !self.alive() || e == openexplorer_remote::CANCELLED || e == openexplorer_gdrive::CANCELLED {
-                interrupted()
-            } else {
-                io::Error::other(e)
-            }
-        })
-    }
 }
 
 impl ByteStream for RemoteMediaStream {
     fn len(&self) -> u64 {
-        self.len
+        self.inner.len
     }
 
     fn mime(&self) -> &str {
@@ -227,45 +512,34 @@ impl ByteStream for RemoteMediaStream {
     }
 
     fn ext(&self) -> &str {
-        &self.ext
+        &self.inner.ext
     }
 
     fn read_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<usize> {
-        if !self.alive() {
+        if !self.inner.alive() {
             return Err(interrupted());
         }
-        if dst.is_empty() || offset >= self.len {
+        if dst.is_empty() || offset >= self.inner.len {
             return Ok(0);
         }
-        let target_end = offset.saturating_add(dst.len() as u64).min(self.len);
+        let target_end = offset.saturating_add(dst.len() as u64).min(self.inner.len);
         let target_len = (target_end - offset) as usize;
         let mut cursor = offset;
         let mut written = 0usize;
         while cursor < target_end {
-            if !self.alive() {
+            if !self.inner.alive() {
                 return Err(interrupted());
             }
-            let block_idx = cursor / self.block_size;
-            let block_start = block_idx * self.block_size;
+            let block_idx = cursor / self.inner.block_size;
+            let block_start = block_idx * self.inner.block_size;
             let in_block = (cursor - block_start) as usize;
-            let block = match self.cache_get(block_idx) {
-                Some(b) => b,
-                None => {
-                    let block_end = (block_start + self.block_size).min(self.len);
-                    let bytes = self.fetch_block(block_start, block_end)?;
-                    if !self.alive() {
-                        return Err(interrupted());
-                    }
-                    let arc: Arc<[u8]> = Arc::from(bytes);
-                    self.cache_put(block_idx, arc.clone());
-                    arc
-                }
-            };
+            let block = self.inner.get_or_fetch_block(block_idx)?;
             if in_block >= block.len() {
                 break;
             }
             let take = (block.len() - in_block).min(target_len - written);
             dst[written..written + take].copy_from_slice(&block[in_block..in_block + take]);
+            self.inner.maybe_read_ahead(cursor, block_idx, take);
             written += take;
             cursor += take as u64;
         }
