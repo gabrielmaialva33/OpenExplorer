@@ -1520,9 +1520,11 @@ fn new_folder_and_rename_auto_select_and_scroll_in_details_grid_and_list() {
     assert!(inside_rect(created_row, vp, ui::HEADER_H), "new folder row {created_row:?} outside viewport {vp:?}");
 
     // Commit inline rename to `zzz_created`: sorts to the very bottom below the fold.
-    rt.update(|s, _| {
+    rt.update(|s, tx| {
         s.name_edit = rune::TextEdit::new("zzz_created");
         actions::commit_rename(s);
+        // As Enter in the name field does.
+        tx.focus(crate::pane_key(0), false);
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while std::time::Instant::now() < deadline {
