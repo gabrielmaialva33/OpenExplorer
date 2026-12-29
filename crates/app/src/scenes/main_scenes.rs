@@ -535,6 +535,42 @@ pub(crate) const MAIN: &[Scene] = &[
             p(4).item_done();
         }
     }),
+    // The transfer queue showing offline-paused and manually paused rows alongside active ones.
+    ("queue-paused", |s| {
+        use transfers::{End, Op};
+        let from = |name: &str| End::local(&PathBuf::from(r"D:\Desenhos").join(name));
+        let drive = Location::drive("voce@gmail.com", Space::MyDrive);
+        let rows = [
+            (Op::Copy, from("Episódio 05.mkv"), End::local(&PathBuf::from(r"C:\Users\voce\Vídeos"))),
+            (Op::Copy, from("Episódio 06.mkv"), End::local(&PathBuf::from(r"C:\Users\voce\Vídeos"))),
+            (Op::Download, End::drive(&drive, Some("Backup 2026.zip")), End::local(&PathBuf::from(r"C:\Users\voce\Downloads"))),
+            (Op::Upload, from("Relatório final.pdf"), End::drive(&drive, None)),
+            (Op::Copy, from("Episódio 07.mkv"), End::local(&PathBuf::from(r"E:\"))),
+            (Op::Download, End::drive(&drive, Some("Contrato.pdf")), End::local(&PathBuf::from(r"C:\Users\voce\Downloads"))),
+        ];
+        for (op, a, b) in rows {
+            std::mem::forget(transfers::queue(&mut s.transfers, None, op, [(a, b)]));
+        }
+        let p = |i: usize| s.transfers[i].progress.clone();
+        p(0).size(2_858_000_000);
+        p(0).begin();
+        p(0).add_bytes(540_000_000);
+        p(1).size(1_240_000_000);
+        p(2).size(1_900_000_000);
+        p(2).begin();
+        p(2).add_bytes(620_000_000);
+        p(2).pause_offline();
+        p(3).size(120_000_000);
+        p(3).begin();
+        p(3).add_bytes(45_000_000);
+        p(3).pause_manual();
+        p(4).size(900_000_000);
+        p(4).begin();
+        p(4).end(Err("Copiar \"Episódio 07.mkv\": Não há espaço suficiente no disco.".into()));
+        p(5).size(14_000_000);
+        p(5).begin();
+        p(5).end(Ok(()));
+    }),
     // The right-click menu on an item of a Drive folder, without a network.
     ("menu-item", |s| {
         s.accounts.push(default_account());

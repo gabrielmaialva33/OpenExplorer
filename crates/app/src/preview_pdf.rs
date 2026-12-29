@@ -128,6 +128,10 @@ pub struct PdfGlyph {
 pub struct PdfTextIndex {
     pub pages: Vec<PdfPageText>,
     pub total_bytes: usize,
+    /// Number of leading pages extracted before stopping (equals `pages.len()` when complete).
+    pub indexed_pages: usize,
+    /// Whether extraction stopped early due to the memory cap (mid-page or before the last page).
+    pub truncated: bool,
 }
 
 /// One highlight rectangle to paint over a PDF page in PDF render points.
@@ -252,16 +256,16 @@ fn serve(bytes: Arc<Vec<u8>>, seq: u64, asks: Receiver<Ask>, emit: &dyn Fn(Msg))
     let mut cache = RenderCache::new();
     let mut next_view: Option<(f32, Vec<usize>)> = None;
     let mut exports: VecDeque<(usize, Sender<Result<ExportRgba, String>>)> = VecDeque::new();
-    let mut extract_state: Option<(usize, Vec<PdfPageText>, usize, InterpreterCache<'_>)> = None;
+    let mut extract_state: Option<(usize, Vec<PdfPageText>, usize, bool, InterpreterCache<'_>)> = None;
     let push_ask = |ask: Ask,
                     view_slot: &mut Option<(f32, Vec<usize>)>,
                     exports: &mut VecDeque<_>,
-                    extract: &mut Option<(usize, Vec<PdfPageText>, usize, InterpreterCache<'_>)>| match ask {
+                    extract: &mut Option<(usize, Vec<PdfPageText>, usize, bool, InterpreterCache<'_>)>| match ask {
         Ask::View { scale, pages } => *view_slot = Some((scale, pages)),
         Ask::Export { page, reply } => exports.push_back((page, reply)),
         Ask::ExtractText => {
             if extract.is_none() {
-                *extract = Some((0, Vec::with_capacity(pages.len()), 0, InterpreterCache::new()));
+                *extract = Some((0, Vec::with_capacity(pages.len()), 0, false, InterpreterCache::new()));
             }
         }
     };
@@ -325,25 +329,30 @@ fn serve(bytes: Arc<Vec<u8>>, seq: u64, asks: Receiver<Ask>, emit: &dyn Fn(Msg))
             continue;
         }
         // Extract one page per iteration so view/export asks always stay responsive.
-        if let Some((next_idx, mut extracted, mut total_bytes, mut text_cache)) = extract_state.take() {
-            if next_idx < pages.len() && total_bytes < MAX_TEXT_BYTES {
-                let page_text = match crate::catch_panic(doing, || Ok(extract_page_text(&pages[next_idx], &text_cache, &settings, MAX_TEXT_BYTES - total_bytes))) {
-                    Ok(pt) => pt,
+        if let Some((next_idx, mut extracted, mut total_bytes, mut truncated, mut text_cache)) = extract_state.take() {
+            if next_idx < pages.len() && total_bytes < MAX_TEXT_BYTES && !truncated {
+                let (page_text, page_truncated) = match crate::catch_panic(doing, || {
+                    Ok(extract_page_text(&pages[next_idx], &text_cache, &settings, MAX_TEXT_BYTES - total_bytes))
+                }) {
+                    Ok(res) => res,
                     Err(_) => {
                         // A panic may have poisoned the interpreter cache mutex.
                         text_cache = InterpreterCache::new();
-                        PdfPageText { text: String::new(), glyphs: Vec::new() }
+                        (PdfPageText { text: String::new(), glyphs: Vec::new() }, false)
                     }
                 };
                 total_bytes = total_bytes.saturating_add(page_text.mem_bytes());
+                truncated |= page_truncated;
                 extracted.push(page_text);
-                extract_state = Some((next_idx + 1, extracted, total_bytes, text_cache));
+                extract_state = Some((next_idx + 1, extracted, total_bytes, truncated, text_cache));
             } else {
                 drop(text_cache);
+                let truncated = truncated || next_idx < pages.len();
+                let indexed_pages = extracted.len();
                 while extracted.len() < pages.len() {
                     extracted.push(PdfPageText { text: String::new(), glyphs: Vec::new() });
                 }
-                send(Got::TextIndex(Arc::new(PdfTextIndex { pages: extracted, total_bytes })));
+                send(Got::TextIndex(Arc::new(PdfTextIndex { pages: extracted, total_bytes, indexed_pages, truncated })));
             }
         }
     }
@@ -355,6 +364,7 @@ struct TextCollector {
     page_w: f32,
     page_h: f32,
     max_bytes: usize,
+    truncated: bool,
     prev: Option<(Point, Point, f64, f64, f64)>,
 }
 
@@ -368,10 +378,12 @@ impl Device<'_> for TextCollector {
 
     fn draw_glyph_run(&mut self, glyph_run: &GlyphRun<'_, '_>, props: DrawProps<'_>, _: &DrawMode) {
         if self.out.mem_bytes() >= self.max_bytes {
+            self.truncated = true;
             return;
         }
         for glyph in glyph_run.glyphs() {
             if self.out.mem_bytes() >= self.max_bytes {
+                self.truncated = true;
                 break;
             }
             let Some(uni) = glyph.as_unicode() else { continue };
@@ -452,6 +464,7 @@ impl Device<'_> for TextCollector {
                 .saturating_add(std::mem::size_of::<PdfGlyph>())
                 > self.max_bytes
             {
+                self.truncated = true;
                 break;
             }
             let start = self.out.text.len();
@@ -471,12 +484,13 @@ impl Device<'_> for TextCollector {
 }
 
 /// Extracts Unicode text and per-glyph PDF-point rectangles from `page`.
+/// Returns `(page_text, truncated)` where `truncated` is `true` if `max_bytes` cut glyphs short.
 fn extract_page_text<'a>(
     page: &'a hayro::hayro_syntax::page::Page<'a>,
     cache: &InterpreterCache<'a>,
     settings: &InterpreterSettings,
     max_bytes: usize,
-) -> PdfPageText {
+) -> (PdfPageText, bool) {
     let (w, h) = page.render_dimensions();
     let transform = page.initial_transform(true).to_kurbo();
     let target = Rect::new(0.0, 0.0, w as f64, h as f64);
@@ -486,12 +500,37 @@ fn extract_page_text<'a>(
         page_w: w,
         page_h: h,
         max_bytes,
+        truncated: false,
         prev: None,
     };
     interpret_page(page, &mut ctx, &mut collector);
     collector.out.text.shrink_to_fit();
     collector.out.glyphs.shrink_to_fit();
-    collector.out
+    (collector.out, collector.truncated)
+}
+
+#[cfg(test)]
+fn extract_pages_capped(pdf: &Pdf, max_bytes: usize) -> PdfTextIndex {
+    let pages = pdf.pages();
+    let cache = InterpreterCache::new();
+    let settings = settings();
+    let mut extracted = Vec::with_capacity(pages.len());
+    let mut total_bytes = 0usize;
+    let mut truncated = false;
+    let mut next_idx = 0usize;
+    while next_idx < pages.len() && total_bytes < max_bytes && !truncated {
+        let (pt, page_truncated) = extract_page_text(&pages[next_idx], &cache, &settings, max_bytes - total_bytes);
+        total_bytes = total_bytes.saturating_add(pt.mem_bytes());
+        truncated |= page_truncated;
+        extracted.push(pt);
+        next_idx += 1;
+    }
+    let truncated = truncated || next_idx < pages.len();
+    let indexed_pages = extracted.len();
+    while extracted.len() < pages.len() {
+        extracted.push(PdfPageText { text: String::new(), glyphs: Vec::new() });
+    }
+    PdfTextIndex { pages: extracted, total_bytes, indexed_pages, truncated }
 }
 
 /// Converts a UTF-8 byte `range` inside `page.text` into merged same-line highlight rectangles
@@ -1350,7 +1389,8 @@ mod tests {
         let cache = InterpreterCache::new();
         let settings = settings();
         let pages = pdf.pages();
-        let p0 = extract_page_text(&pages[0], &cache, &settings, MAX_TEXT_BYTES);
+        let (p0, p0_trunc) = extract_page_text(&pages[0], &cache, &settings, MAX_TEXT_BYTES);
+        assert!(!p0_trunc);
         assert!(p0.text.contains("Orçamento de obra"), "page 0 text: {:?}", p0.text);
         let pos = p0.text.find("Orçamento").expect("found Orçamento");
         let size: [f32; 2] = pages[0].render_dimensions().into();
@@ -1360,15 +1400,29 @@ mod tests {
         assert!(r[0] >= 0.0 && r[1] >= 0.0 && r[0] + r[2] <= size[0] && r[1] + r[3] <= size[1], "{r:?} in {size:?}");
         assert!(r[2] > 20.0 && r[3] > 5.0, "{r:?}");
 
-        let p1 = extract_page_text(&pages[1], &cache, &settings, MAX_TEXT_BYTES);
+        let (p1, p1_trunc) = extract_page_text(&pages[1], &cache, &settings, MAX_TEXT_BYTES);
+        assert!(!p1_trunc);
         assert!(p1.text.contains("Instalação"), "page 1 text: {:?}", p1.text);
 
         // Budget includes PdfGlyph entries, preventing memory amplification.
         let tiny_cap = 200;
-        let capped = extract_page_text(&pages[0], &cache, &settings, tiny_cap);
+        let (capped, capped_trunc) = extract_page_text(&pages[0], &cache, &settings, tiny_cap);
+        assert!(capped_trunc, "tiny cap must mark page extraction truncated");
         assert!(capped.mem_bytes() <= tiny_cap, "mem_bytes {} > {tiny_cap}", capped.mem_bytes());
         assert!(!capped.glyphs.is_empty());
         assert!(capped.text.len() < p0.text.len());
+
+        // Document-level index records truncation and number of indexed pages.
+        let full_idx = extract_pages_capped(&pdf, MAX_TEXT_BYTES);
+        assert!(!full_idx.truncated);
+        assert_eq!(full_idx.indexed_pages, full_idx.pages.len());
+
+        let trunc_idx = extract_pages_capped(&pdf, 250);
+        assert!(trunc_idx.truncated);
+        assert!(trunc_idx.indexed_pages >= 1);
+        assert!(trunc_idx.indexed_pages < trunc_idx.pages.len());
+        assert_eq!(trunc_idx.pages.len(), pages.len());
+        assert!(trunc_idx.pages[trunc_idx.indexed_pages..].iter().all(|p| p.text.is_empty()));
     }
 
     #[test]

@@ -230,7 +230,7 @@ impl Drive {
             // 600 Mbit/s line, one PUT ran at 33-37 MB/s, 256 MB chunks at 33, 64 MB at 28;
             // HTTP/3 (QUIC, as Chrome uploads) gave 35-37, the same, and was taken out.
             let mut body = Counted { file: file.try_clone().map_err(|e| format!("{what}: {e}"))?.take(size - offset), done: offset, sent: &mut *sent };
-            let resp = self
+            let mut resp = self
                 .uploads
                 .put(&session)
                 .header("Authorization", &format!("Bearer {}", self.token()?))
@@ -238,6 +238,15 @@ impl Drive {
                 .header("Content-Range", &format!("bytes {offset}-{}/{size}", size - 1))
                 .send(ureq::SendBody::from_reader(&mut body));
             let done = body.done.min(size);
+            // If Drive already committed the file (200/201), accept it even if a pause or cancel
+            // arrived after the final bytes went out so retrying cannot create a duplicate.
+            if let Ok(r) = &mut resp
+                && matches!(r.status().as_u16(), 200 | 201)
+            {
+                let text = r.body_mut().read_to_string().unwrap_or_default();
+                sent(size);
+                return parse(&text, what);
+            }
             if !sent(done) {
                 // Tell Google to drop what it kept of this file.
                 let _ = self.uploads.delete(&session).call();
@@ -249,10 +258,6 @@ impl Drive {
                     let range = r.headers().get("range").and_then(|v| v.to_str().ok()).map(str::to_string);
                     let text = r.body_mut().read_to_string().unwrap_or_default();
                     match status {
-                        200 | 201 => {
-                            sent(size);
-                            return parse(&text, what);
-                        }
                         // Not all of it arrived: go on from where Drive's copy ends.
                         308 => {
                             offset = kept(range.as_deref());
@@ -505,6 +510,64 @@ mod tests {
         assert_eq!(seen.last(), Some(&6_291_456));
         let _ = std::fs::remove_file(file);
     }
+    #[test]
+    fn a_pause_after_final_put_accepts_the_committed_file() {
+        let file = std::env::temp_dir().join(format!("openexplorer-pause-commit-{}.bin", std::process::id()));
+        let size = 6 * 1024 * 1024;
+        std::fs::write(&file, vec![3u8; size]).unwrap();
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.local_addr().unwrap());
+        let session = format!("{base}/session");
+        let paused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let paused_s = paused.clone();
+        let deleted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let deleted_s = deleted.clone();
+        let fake = std::thread::spawn(move || {
+            let next = || BufReader::new(server.accept().unwrap().0);
+            let mut s = next();
+            let (first, _, _) = request(&mut s, usize::MAX);
+            assert!(first.starts_with("POST "));
+            answer(&mut s, "200 OK", &format!("Location: {session}\r\n"), "");
+            let mut s = next();
+            let (put, _, body) = request(&mut s, usize::MAX);
+            assert!(put.starts_with("PUT "));
+            assert_eq!(body.len(), size);
+            // Pause arrives after the final bytes finish sending, right as Drive commits.
+            paused_s.store(true, std::sync::atomic::Ordering::SeqCst);
+            answer(&mut s, "200 OK", "", r#"{"id":"committed","name":"doc.bin","mimeType":"application/octet-stream","size":"6291456"}"#);
+            // If the client wrongly sends DELETE after 200 OK, record it.
+            let _ = server.set_nonblocking(true);
+            let deadline = Instant::now() + Duration::from_millis(150);
+            while Instant::now() < deadline {
+                if let Ok((sock, _)) = server.accept() {
+                    let _ = sock.set_nonblocking(false);
+                    let mut s = BufReader::new(sock);
+                    let (req, _, _) = request(&mut s, 0);
+                    if req.starts_with("DELETE ") {
+                        deleted_s.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let d = Drive::for_tests(format!("{base}/"));
+        let mut saw_false = false;
+        let made = d.upload(&file, "parent", "doc.bin", &mut |_| {
+            let keep_going = !paused.load(std::sync::atomic::Ordering::SeqCst);
+            if !keep_going {
+                saw_false = true;
+            }
+            keep_going
+        });
+        fake.join().unwrap();
+        let _ = std::fs::remove_file(file);
+        assert!(paused.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(saw_false, "expected progress callback to observe pause after 200 OK");
+        assert!(!deleted.load(std::sync::atomic::Ordering::SeqCst), "must not DELETE an already-committed upload");
+        assert_eq!(made.unwrap().id, "committed");
+    }
+
     #[test]
     fn a_resumed_upload_goes_on_after_what_drive_kept() {
         assert_eq!(kept(Some("bytes=0-262143")), 262_144);

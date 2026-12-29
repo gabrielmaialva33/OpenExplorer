@@ -129,6 +129,8 @@ impl Ends<'_> {
 }
 
 /// Downloads on `a` while uploading on `b`, through a pipe of a few chunks.
+/// Only the upload side waits on pause: the bounded pipe backpressures `a.download` naturally,
+/// and if the upload cancels or errors, `drop(out)` ends `reading` cleanly without hanging.
 fn stream(a: &mut dyn Conn, from: &str, b: &mut dyn Conn, to: &str, len: u64, p: &Progress) -> Result<(), String> {
     let (mut pipe, mut out) = pipe(8);
     std::thread::scope(|scope| {
@@ -142,7 +144,7 @@ fn stream(a: &mut dyn Conn, from: &str, b: &mut dyn Conn, to: &str, len: u64, p:
         let mut last = 0;
         let sent = b.upload(to, &mut out, len, &mut |n| {
             p.reached(&mut last, n);
-            !p.cancelled()
+            p.wait_if_paused()
         });
         // The upload stopping closes the pipe, which stops the download.
         drop(out);
@@ -164,7 +166,7 @@ fn relay(c: &mut dyn Conn, from: &str, to: &str, len: u64, p: &Progress) -> Resu
     let mut last = 0;
     c.download(from, &mut file, &mut |n| {
         p.reached(&mut last, n);
-        !p.cancelled()
+        p.wait_if_paused()
     })
     .map_err(|e| if p.cancelled() { CANCELLED.into() } else { e })?;
     drop(file);
@@ -172,7 +174,7 @@ fn relay(c: &mut dyn Conn, from: &str, to: &str, len: u64, p: &Progress) -> Resu
     let mut last = 0;
     c.upload(to, &mut file, len, &mut |n| {
         p.reached(&mut last, n);
-        !p.cancelled()
+        p.wait_if_paused()
     })
     .map_err(|e| if p.cancelled() { CANCELLED.into() } else { e })
 }
@@ -180,6 +182,75 @@ fn relay(c: &mut dyn Conn, from: &str, to: &str, len: u64, p: &Progress) -> Resu
 fn child_place(place: &str, name: &str) -> String {
     let s = shown(name);
     if place.is_empty() { s } else { format!("{place}{}{s}", crate::model::SHOWN_SEP) }
+}
+
+fn wait_all_paused(batch: &transfers::Batch, ticket: &crate::work::SlotTicket) {
+    if !batch.all_stopped() && batch.rows().iter().all(|p| p.over() || p.cancelled() || p.is_paused()) {
+        let _yield = ticket.pause_yield();
+        while !batch.all_stopped() && batch.rows().iter().all(|p| p.over() || p.cancelled() || p.is_paused()) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+}
+
+/// Retries a single-file relay step across pauses when `idempotent`, releasing `ticket`'s slot
+/// while paused and rewinding any bytes added during the aborted attempt using the same
+/// `pause_epoch` snapshot so progress never double-counts.
+fn retry_file(p: &Progress, ticket: &crate::work::SlotTicket, idempotent: bool, mut f: impl FnMut() -> Result<(), String>) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    let before = p.bytes.load(Ordering::Relaxed);
+    loop {
+        let Some(_slot) = ticket.acquire_or_wait(p, || p.cancelled()) else {
+            return Err(CANCELLED.into());
+        };
+        let epoch = p.pause_epoch();
+        let res = f();
+        drop(_slot);
+        match res {
+            Ok(()) => return Ok(()),
+            Err(_) if p.cancelled() => return Err(CANCELLED.into()),
+            Err(_) if idempotent && (p.is_paused() || p.pause_epoch() != epoch) => {
+                let now = p.bytes.load(Ordering::Relaxed);
+                p.sub_bytes(now.saturating_sub(before));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Downloads a single Drive item to `tmp`, aborting cleanly on pause so the relay slot is
+/// released and retrying once resumed.
+fn drive_download_phase(d: &Drive, f: &DriveFile, tmp: &std::path::Path, p: &Progress, ticket: &crate::work::SlotTicket) -> Result<u64, String> {
+    let mut len = 0u64;
+    retry_file(p, ticket, true, || {
+        let mut last = 0;
+        len = d
+            .download(f, tmp, false, &mut |n| {
+                p.reached(&mut last, n);
+                !p.cancelled() && !p.is_paused()
+            })
+            .map_err(|e| if p.cancelled() { CANCELLED.into() } else { e })?;
+        Ok(())
+    })?;
+    Ok(len)
+}
+
+/// Uploads `tmp` to Drive with no server connection leased; non-idempotent new files block in
+/// `wait_if_paused()` instead of aborting so a lost response can never create a duplicate.
+fn drive_upload_phase(d: &Drive, tmp: &std::path::Path, parent: &str, name: &str, replace: Option<&str>, p: &Progress, ticket: &crate::work::SlotTicket) -> Result<(), String> {
+    let idempotent = replace.is_some();
+    retry_file(p, ticket, idempotent, || {
+        let mut last = 0;
+        let mut sent = |n: u64| {
+            p.reached(&mut last, n);
+            if idempotent { !p.cancelled() && !p.is_paused() } else { p.wait_if_paused() }
+        };
+        let uploaded = match replace {
+            Some(id) => d.upload_version(id, tmp, &mut sent),
+            None => d.upload(tmp, parent, name, &mut sent),
+        };
+        uploaded.map(|_| ()).map_err(|e| if p.cancelled() { CANCELLED.into() } else { e })
+    })
 }
 
 /// A file or a folder and all it holds, from `from` to `to`, `depth` folders down.
@@ -204,7 +275,7 @@ fn copy_tree(
     p: &Progress,
     depth: usize,
 ) -> Result<(), String> {
-    if p.cancelled() {
+    if !p.wait_if_paused() {
         return Err(CANCELLED.into());
     }
     if !is_dir {
@@ -226,6 +297,9 @@ fn copy_tree(
     let listed = ends.src().list(from);
     let filled = listed.and_then(|items| {
         for it in items {
+            if !p.wait_if_paused() {
+                return Err(CANCELLED.into());
+            }
             let key = it.name.to_lowercase();
             let (dst_name, child_merge) = match existing.get(&key) {
                 None => {
@@ -334,7 +408,8 @@ pub fn between_servers(s: &mut State, from: &Location, items: Vec<Entry>, to: &L
     background(s, move |emit| {
         let result = catch_panic(t!("relay.copy_between_servers"), || {
             let _finish_guard = finish_guard;
-            let Some(_slot) = ticket.acquire_unless(|| batch.all_stopped()) else {
+            wait_all_paused(&batch, &ticket);
+            let Some(setup_slot) = ticket.acquire_unless(|| batch.all_stopped()) else {
                 return batch.summary();
             };
             let same = a.id == b.id;
@@ -352,6 +427,7 @@ pub fn between_servers(s: &mut State, from: &Location, items: Vec<Entry>, to: &L
             })?;
             let most = if same && !cut && !one { most.max(1) } else { 1 };
             let existing: HashMap<String, Item> = with(&pool, &b, |c| c.list(&dir))?.into_iter().map(|i| (i.name.to_lowercase(), i)).collect();
+            drop(setup_slot);
             let mut taken: HashSet<String> = existing.keys().cloned().collect();
             let (secret_a, secret_b) = (|| store::secret(&a.id), || store::secret(&b.id));
             enum Place {
@@ -408,52 +484,139 @@ pub fn between_servers(s: &mut State, from: &Location, items: Vec<Entry>, to: &L
                 let mut kept = false;
                 let mut wrote = false;
                 if one {
-                    let mut lease = pool.take(&a, secret_a)?;
-                    let done = copy_tree(&mut Ends::One(&mut *lease), &a, &b, at, &to, e.is_dir, size, merge, &child_src, &child_dst, resolver.as_ref(), &mut kept, &mut wrote, p, 0);
-                    if done.is_err() && !e.is_dir && !merge && !replace {
-                        let _ = lease.remove(&to, false);
-                    }
-                    lease.done();
-                    done
-                } else {
-                    let (mut la, mut lb) = pool.take_two((&a, &secret_a), (&b, &secret_b))?;
-                    // Within one WebDAV server, the server copies by itself (when not merging/replacing).
-                    let done = match same && !cut && !merge && !replace {
-                        true => match la.copy(at, &to) {
-                            Ok(true) => {
-                                p.add_bytes(p.total.load(std::sync::atomic::Ordering::Relaxed));
-                                Ok(())
+                    if e.is_dir {
+                        let Some(_slot) = ticket.acquire_or_wait(p, || p.cancelled()) else {
+                            return Err(CANCELLED.into());
+                        };
+                        let mut lease = pool.take(&a, secret_a)?;
+                        let done = copy_tree(&mut Ends::One(&mut *lease), &a, &b, at, &to, true, size, merge, &child_src, &child_dst, resolver.as_ref(), &mut kept, &mut wrote, p, 0);
+                        lease.done();
+                        done
+                    } else {
+                        let tmp = Temp::new()?;
+                        retry_file(p, &ticket, true, || {
+                            let mut lease = pool.take(&a, secret_a)?;
+                            let mut file = std::fs::File::create(&tmp.0).map_err(|err| tr!("relay.couldnt_create_the_temporary_file", error = err))?;
+                            let mut last = 0;
+                            let got = lease.download(at, &mut file, &mut |n| {
+                                p.reached(&mut last, n);
+                                !p.cancelled() && !p.is_paused()
+                            });
+                            lease.done();
+                            got.map_err(|err| if p.cancelled() { CANCELLED.into() } else { err })
+                        })?;
+                        retry_file(p, &ticket, b.protocol.by_path(), || {
+                            let mut lease = pool.take(&a, secret_a)?;
+                            let mut file = std::fs::File::open(&tmp.0).map_err(|err| tr!("relay.couldnt_read_the_temporary_file", error = err))?;
+                            let mut last = 0;
+                            let sent = lease.upload(&to, &mut file, size, &mut |n| {
+                                p.reached(&mut last, n);
+                                p.wait_if_paused()
+                            });
+                            if sent.is_err() && !merge && !replace {
+                                let _ = lease.remove(&to, false);
                             }
-                            Ok(false) => copy_tree(&mut Ends::Two(&mut *la, &mut *lb), &a, &b, at, &to, e.is_dir, size, merge, &child_src, &child_dst, resolver.as_ref(), &mut kept, &mut wrote, p, 0),
-                            Err(e) => Err(e),
-                        },
-                        false => copy_tree(&mut Ends::Two(&mut *la, &mut *lb), &a, &b, at, &to, e.is_dir, size, merge, &child_src, &child_dst, resolver.as_ref(), &mut kept, &mut wrote, p, 0),
-                    };
-                    if done.is_err() && !e.is_dir && !merge && !replace {
-                        let _ = lb.remove(&to, false);
+                            lease.done();
+                            sent.map_err(|err| if p.cancelled() { CANCELLED.into() } else { err })
+                        })
                     }
+                } else {
+                    let mut run_two = || {
+                        kept = false;
+                        wrote = false;
+                        let (mut la, mut lb) = pool.take_two((&a, &secret_a), (&b, &secret_b))?;
+                        // Within one WebDAV server, the server copies by itself (when not merging/replacing).
+                        let done = match same && !cut && !merge && !replace {
+                            true => match la.copy(at, &to) {
+                                Ok(true) => {
+                                    p.add_bytes(p.total.load(std::sync::atomic::Ordering::Relaxed));
+                                    Ok(())
+                                }
+                                Ok(false) => copy_tree(&mut Ends::Two(&mut *la, &mut *lb), &a, &b, at, &to, e.is_dir, size, merge, &child_src, &child_dst, resolver.as_ref(), &mut kept, &mut wrote, p, 0),
+                                Err(e) => Err(e),
+                            },
+                            false => copy_tree(&mut Ends::Two(&mut *la, &mut *lb), &a, &b, at, &to, e.is_dir, size, merge, &child_src, &child_dst, resolver.as_ref(), &mut kept, &mut wrote, p, 0),
+                        };
+                        if done.is_err() && !e.is_dir && !merge && !replace {
+                            let _ = lb.remove(&to, false);
+                        }
+                        la.done();
+                        lb.done();
+                        done
+                    };
+                    let done = if e.is_dir {
+                        let Some(_slot) = ticket.acquire_or_wait(p, || p.cancelled()) else {
+                            return Err(CANCELLED.into());
+                        };
+                        run_two()
+                    } else {
+                        retry_file(p, &ticket, b.protocol.by_path(), run_two)
+                    };
                     // Recortar: the original goes once all of it arrived without skipped items.
-                    let done = done.and_then(|_| if cut && !kept { la.remove(at, e.is_dir) } else { Ok(()) });
-                    la.done();
-                    lb.done();
-                    done
+                    done.and_then(|_| {
+                        if cut && !kept {
+                            let mut la = pool.take(&a, secret_a)?;
+                            let removed = la.remove(at, e.is_dir);
+                            la.done();
+                            removed
+                        } else {
+                            Ok(())
+                        }
+                    })
                 }
             };
             let next = std::sync::atomic::AtomicUsize::new(0);
+            let mut deferred: std::collections::VecDeque<(usize, &Progress)> = std::collections::VecDeque::new();
             let mut more = true;
-            while more {
+            while more || !deferred.is_empty() {
                 let mut rows = Vec::new();
                 while rows.len() < most {
-                    let Some((i, p)) = batch.next(&next) else {
-                        more = false;
-                        break;
+                    let next_item = if let Some(pos) = deferred.iter().position(|(_, p)| !p.is_paused()) {
+                        let (i, p) = deferred.remove(pos).unwrap();
+                        if p.cancelled() || !p.begin() {
+                            p.end(Err(CANCELLED.into()));
+                            continue;
+                        }
+                        Some((i, p))
+                    } else if more {
+                        match batch.try_next_unpaused(&next) {
+                            Some(transfers::NextRow::Ready(i, p)) => Some((i, p)),
+                            Some(transfers::NextRow::Paused(i, p)) => {
+                                deferred.push_back((i, p));
+                                continue;
+                            }
+                            None => {
+                                more = false;
+                                None
+                            }
+                        }
+                    } else {
+                        None
                     };
+                    let Some((i, p)) = next_item else { break };
                     match place(i, p) {
                         Ok(Place::Go { to, merge, replace }) => rows.push((i, p, to, merge, replace)),
                         Ok(Place::Skip) => p.skip(),
                         Ok(Place::Cancel) => p.end(Err(CANCELLED.into())),
                         Err(e) => p.end(Err(e)),
                     }
+                }
+                if rows.is_empty() {
+                    deferred.retain(|(_, p)| {
+                        if p.cancelled() {
+                            p.end(Err(CANCELLED.into()));
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if !more && !deferred.is_empty() {
+                        let _yield = ticket.pause_yield();
+                        while deferred.iter().all(|(_, p)| p.is_paused() && !p.cancelled()) {
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                    }
+                    continue;
                 }
                 let batchable = rows.len() > 1 && rows.iter().all(|(_, _, _, merge, replace)| !merge && !replace);
                 match rows.len() {
@@ -465,6 +628,12 @@ pub fn between_servers(s: &mut State, from: &Location, items: Vec<Entry>, to: &L
                     }
                     // Copies within one server that has a batch for them, together.
                     _ => {
+                        let Some(_slot) = ticket.acquire_unless(|| batch.all_stopped()) else {
+                            for (_, p, ..) in rows {
+                                p.end(Err(CANCELLED.into()));
+                            }
+                            continue;
+                        };
                         let copies: Vec<(String, String)> = rows.iter().map(|(i, _, to, ..)| (pinned[*i].clone(), to.clone())).collect();
                         let copied = match pool.take(&a, secret_a) {
                             Ok(mut lease) => {
@@ -474,6 +643,7 @@ pub fn between_servers(s: &mut State, from: &Location, items: Vec<Entry>, to: &L
                             }
                             Err(e) => vec![Err(e); copies.len()],
                         };
+                        drop(_slot);
                         for ((i, p, to, merge, replace), r) in rows.into_iter().zip(copied) {
                             p.end(match r {
                                 Ok(true) => {
@@ -557,10 +727,11 @@ pub fn server_to_drive(s: &mut State, from: &Location, items: Vec<Entry>, to: &L
     let ticket = s.transfer_lanes.relay.register();
     let work = move |d: &Drive| {
         let _finish_guard = finish_guard;
-        let Some(_slot) = ticket.acquire_unless(|| batch.all_stopped()) else {
+        wait_all_paused(&batch, &ticket);
+        let Some(setup_slot) = ticket.acquire_unless(|| batch.all_stopped()) else {
             return batch.summary();
         };
-        with(&pool, &server, |c| {
+        let (existing, mut taken, paths) = with(&pool, &server, |c| {
             // Down and then up: the bar counts the bytes twice.
             for ((p, e), path) in batch.rows().iter().zip(&items).zip(&paths) {
                 p.size(2 * if e.is_dir { measure(c, path, &|| p.cancelled()) } else { e.size.unwrap_or(0) });
@@ -572,50 +743,74 @@ pub fn server_to_drive(s: &mut State, from: &Location, items: Vec<Entry>, to: &L
                 existing.entry(f.name.clone()).or_insert(f);
             }
             // Each item as it is now, whatever Recortar does to the others meanwhile.
-            let paths = pin_all(c, &paths);
-            batch.run(|i, p| {
-                let e = &items[i];
-                let (name, into, replace) = match existing.get(&e.name) {
-                    None => {
-                        let chosen = if taken.contains(&e.name.to_lowercase()) { free_name(&e.name, e.is_dir, &taken) } else { e.name.clone() };
-                        taken.insert(chosen.to_lowercase());
-                        (chosen, None, None)
-                    }
-                    Some(ex) if e.is_dir && ex.is_dir => (ex.name.clone(), Some(ex.id.clone()), None),
-                    Some(ex) => {
-                        let renamed = free_name(&e.name, e.is_dir, &taken);
-                        let src_ref = (!e.is_dir).then(|| crate::compare::CompareRef::Server {
-                            server: Box::new(server.clone()),
-                            path: paths[i].clone(),
-                        });
-                        let dst_ref = (!ex.is_dir).then(|| crate::compare::CompareRef::Drive {
-                            email: dst_email.clone(),
-                            file: ex.clone(),
-                        });
-                        match resolver.resolve_with_refs(FileInfo::entry(e, src_place.clone()), FileInfo::drive(ex, dst_place.clone()), src_ref, dst_ref, renamed, || p.cancelled()) {
-                            Decision::Cancel => return Err(CANCELLED.into()),
-                            Decision::Skip => {
-                                p.skip();
-                                return Ok(());
-                            }
-                            Decision::Replace if !e.is_dir && !ex.is_dir && !ex.mime.starts_with("application/vnd.google-apps.") => {
-                                (ex.name.clone(), None, Some(ex.id.clone()))
-                            }
-                            Decision::KeepBoth | Decision::Replace => {
-                                let free = free_name(&e.name, e.is_dir, &taken);
-                                taken.insert(free.to_lowercase());
-                                (free, None, None)
-                            }
+            Ok((existing, taken, pin_all(c, &paths)))
+        })?;
+        drop(setup_slot);
+        // Single files split download/upload so neither the relay slot nor the server connection
+        // is pinned while paused or uploading to Drive.
+        batch.run_yielded(&ticket, |i, p| {
+            let e = &items[i];
+            let (name, into, replace) = match existing.get(&e.name) {
+                None => {
+                    let chosen = if taken.contains(&e.name.to_lowercase()) { free_name(&e.name, e.is_dir, &taken) } else { e.name.clone() };
+                    taken.insert(chosen.to_lowercase());
+                    (chosen, None, None)
+                }
+                Some(ex) if e.is_dir && ex.is_dir => (ex.name.clone(), Some(ex.id.clone()), None),
+                Some(ex) => {
+                    let renamed = free_name(&e.name, e.is_dir, &taken);
+                    let src_ref = (!e.is_dir).then(|| crate::compare::CompareRef::Server {
+                        server: Box::new(server.clone()),
+                        path: paths[i].clone(),
+                    });
+                    let dst_ref = (!ex.is_dir).then(|| crate::compare::CompareRef::Drive {
+                        email: dst_email.clone(),
+                        file: ex.clone(),
+                    });
+                    match resolver.resolve_with_refs(FileInfo::entry(e, src_place.clone()), FileInfo::drive(ex, dst_place.clone()), src_ref, dst_ref, renamed, || p.cancelled()) {
+                        Decision::Cancel => return Err(CANCELLED.into()),
+                        Decision::Skip => {
+                            p.skip();
+                            return Ok(());
+                        }
+                        Decision::Replace if !e.is_dir && !ex.is_dir && !ex.mime.starts_with("application/vnd.google-apps.") => {
+                            (ex.name.clone(), None, Some(ex.id.clone()))
+                        }
+                        Decision::KeepBoth | Decision::Replace => {
+                            let free = free_name(&e.name, e.is_dir, &taken);
+                            taken.insert(free.to_lowercase());
+                            (free, None, None)
                         }
                     }
+                }
+            };
+            let mut kept = false;
+            let mut wrote = false;
+            let next_src = if e.is_dir { child_place(&src_place, &e.name) } else { src_place.clone() };
+            let next_dst = if e.is_dir { child_place(&dst_place, &name) } else { dst_place.clone() };
+            if e.is_dir {
+                let Some(_slot) = ticket.acquire_or_wait(p, || p.cancelled()) else {
+                    return Err(CANCELLED.into());
                 };
-                let mut kept = false;
-                let mut wrote = false;
-                let next_src = if e.is_dir { child_place(&src_place, &e.name) } else { src_place.clone() };
-                let next_dst = if e.is_dir { child_place(&dst_place, &name) } else { dst_place.clone() };
-                up(c, d, &server, &dst_email, &paths[i], e.is_dir, &parent, &name, into.as_deref(), replace.as_deref(), shared.as_deref(), &next_src, &next_dst, &resolver, &mut kept, &mut wrote, p, 0)?;
-                if cut && !kept { c.remove(&paths[i], e.is_dir) } else { Ok(()) }
-            })
+                with(&pool, &server, |c| {
+                    up(c, d, &server, &dst_email, &paths[i], true, &parent, &name, into.as_deref(), replace.as_deref(), shared.as_deref(), &next_src, &next_dst, &resolver, &mut kept, &mut wrote, p, 0)
+                })?;
+            } else {
+                let tmp = Temp::new()?;
+                retry_file(p, &ticket, true, || {
+                    with(&pool, &server, |c| {
+                        let mut file = std::fs::File::create(&tmp.0).map_err(|err| tr!("relay.couldnt_create_the_temporary_file", error = err))?;
+                        let mut last = 0;
+                        c.download(&paths[i], &mut file, &mut |n| {
+                            p.reached(&mut last, n);
+                            !p.cancelled() && !p.is_paused()
+                        })
+                        .map_err(|err| if p.cancelled() { CANCELLED.into() } else { err })
+                    })
+                })?;
+                drive_upload_phase(d, &tmp.0, &parent, &name, replace.as_deref(), p, &ticket)?;
+            }
+            if cut && !kept { with(&pool, &server, |c| c.remove(&paths[i], e.is_dir)) } else { Ok(()) }
         })
     };
     drive_task(s, &email, t!("relay.copy_to_drive"), work, move |result| Msg::Done { reload, result });
@@ -644,7 +839,7 @@ fn up(
     p: &Progress,
     depth: usize,
 ) -> Result<(), String> {
-    if p.cancelled() {
+    if !p.wait_if_paused() {
         return Err(CANCELLED.into());
     }
     if is_dir {
@@ -666,6 +861,9 @@ fn up(
         let mut child_wrote = false;
         let filled = c.list(path).and_then(|items| {
             items.iter().try_for_each(|it| {
+                if !p.wait_if_paused() {
+                    return Err(CANCELLED.into());
+                }
                 let at = child(path, &it.name);
                 if it.is_dir && c.passed_over(&at) {
                     return Ok(());
@@ -725,14 +923,14 @@ fn up(
     let mut last = 0;
     c.download(path, &mut file, &mut |n| {
         p.reached(&mut last, n);
-        !p.cancelled()
+        p.wait_if_paused()
     })
     .map_err(|e| if p.cancelled() { CANCELLED.into() } else { e })?;
     drop(file);
     let mut last = 0;
     let mut sent = |n: u64| {
         p.reached(&mut last, n);
-        !p.cancelled()
+        p.wait_if_paused()
     };
     let uploaded = match replace {
         Some(id) => d.upload_version(id, &tmp.0, &mut sent),
@@ -787,79 +985,106 @@ fn drive_to_server_account(s: &mut State, email: &str, from: &Location, items: V
             return batch.summary();
         }
         let ticket = early_ticket.unwrap_or_else(|| lane.register());
-        let Some(_slot) = ticket.acquire_unless(|| batch.all_stopped()) else {
+        wait_all_paused(&batch, &ticket);
+        let Some(setup_slot) = ticket.acquire_unless(|| batch.all_stopped()) else {
             return batch.summary();
         };
-        with(&pool, &server, |c| {
+        let existing: HashMap<String, Item> = with(&pool, &server, |c| {
             // Down and then up: the bar counts the bytes twice. A folder's size isn't known.
             for (p, f) in batch.rows().iter().zip(&files) {
                 if let (false, Some(size)) = (f.is_dir, f.size) {
                     p.size(2 * size);
                 }
             }
-            let existing: HashMap<String, Item> = c.list(&dir)?.into_iter().map(|i| (i.name.to_lowercase(), i)).collect();
-            let mut taken: HashSet<String> = existing.keys().cloned().collect();
-            batch.run(|i, p| {
-                let f = &files[i];
-                let is_dir = f.is_dir;
-                if !fetchable(f) {
-                    return Err(tr!("relay.name_is_a_google_item", name = f.name));
+            Ok(c.list(&dir)?.into_iter().map(|i| (i.name.to_lowercase(), i)).collect())
+        })?;
+        drop(setup_slot);
+        let mut taken: HashSet<String> = existing.keys().cloned().collect();
+        // Single files split download/upload so neither the relay slot nor the server connection
+        // is pinned while paused or downloading from Drive.
+        batch.run_yielded(&ticket, |i, p| {
+            let f = &files[i];
+            let is_dir = f.is_dir;
+            if !fetchable(f) {
+                return Err(tr!("relay.name_is_a_google_item", name = f.name));
+            }
+            let local_name = shown(&openexplorer_gdrive::download::local_name(f));
+            let (name, merge, replace) = match existing.get(&local_name.to_lowercase()) {
+                None => {
+                    let chosen = if taken.contains(&local_name.to_lowercase()) { free_name(&local_name, is_dir, &taken) } else { local_name };
+                    taken.insert(chosen.to_lowercase());
+                    (chosen, false, false)
                 }
-                let local_name = shown(&openexplorer_gdrive::download::local_name(f));
-                let (name, merge, replace) = match existing.get(&local_name.to_lowercase()) {
-                    None => {
-                        let chosen = if taken.contains(&local_name.to_lowercase()) { free_name(&local_name, is_dir, &taken) } else { local_name };
-                        taken.insert(chosen.to_lowercase());
-                        (chosen, false, false)
-                    }
-                    Some(ex) if is_dir && ex.is_dir => (ex.name.clone(), true, false),
-                    Some(ex) => {
-                        let renamed = free_name(&local_name, is_dir, &taken);
-                        let src_ref = (!is_dir).then(|| crate::compare::CompareRef::Drive {
-                            email: src_email.clone(),
-                            file: f.clone(),
-                        });
-                        let dst_ref = (!ex.is_dir).then(|| crate::compare::CompareRef::Server {
-                            server: Box::new(server.clone()),
-                            path: child(&dir, &ex.name),
-                        });
-                        match resolver.resolve_with_refs(FileInfo::drive(f, src_place.clone()), FileInfo::remote(ex, dst_place.clone()), src_ref, dst_ref, renamed, || p.cancelled()) {
-                            Decision::Cancel => return Err(CANCELLED.into()),
-                            Decision::Skip => {
-                                p.skip();
-                                return Ok(());
-                            }
-                            Decision::Replace if !is_dir && !ex.is_dir => (ex.name.clone(), false, true),
-                            Decision::KeepBoth | Decision::Replace => {
-                                let free = free_name(&local_name, is_dir, &taken);
-                                taken.insert(free.to_lowercase());
-                                (free, false, false)
-                            }
+                Some(ex) if is_dir && ex.is_dir => (ex.name.clone(), true, false),
+                Some(ex) => {
+                    let renamed = free_name(&local_name, is_dir, &taken);
+                    let src_ref = (!is_dir).then(|| crate::compare::CompareRef::Drive {
+                        email: src_email.clone(),
+                        file: f.clone(),
+                    });
+                    let dst_ref = (!ex.is_dir).then(|| crate::compare::CompareRef::Server {
+                        server: Box::new(server.clone()),
+                        path: child(&dir, &ex.name),
+                    });
+                    match resolver.resolve_with_refs(FileInfo::drive(f, src_place.clone()), FileInfo::remote(ex, dst_place.clone()), src_ref, dst_ref, renamed, || p.cancelled()) {
+                        Decision::Cancel => return Err(CANCELLED.into()),
+                        Decision::Skip => {
+                            p.skip();
+                            return Ok(());
+                        }
+                        Decision::Replace if !is_dir && !ex.is_dir => (ex.name.clone(), false, true),
+                        Decision::KeepBoth | Decision::Replace => {
+                            let free = free_name(&local_name, is_dir, &taken);
+                            taken.insert(free.to_lowercase());
+                            (free, false, false)
                         }
                     }
+                }
+            };
+            let target = child(&dir, &name);
+            let next_src = if is_dir { child_place(&src_place, &f.name) } else { src_place.clone() };
+            let next_dst = if is_dir { child_place(&dst_place, &name) } else { dst_place.clone() };
+            // A shortcut's target, or an item found in a search, may sit in another shared drive.
+            let item_shared = f.drive_id.as_deref().or(shared.as_deref());
+            let mut wrote = false;
+            let mut left_out = 0usize;
+            if is_dir {
+                let Some(_slot) = ticket.acquire_or_wait(p, || p.cancelled()) else {
+                    return Err(CANCELLED.into());
                 };
-                let target = child(&dir, &name);
-                let next_src = if is_dir { child_place(&src_place, &f.name) } else { src_place.clone() };
-                let next_dst = if is_dir { child_place(&dst_place, &name) } else { dst_place.clone() };
-                // A shortcut's target, or an item found in a search, may sit in another shared drive.
-                let item_shared = f.drive_id.as_deref().or(shared.as_deref());
-                let mut wrote = false;
-                let left_out = match down(c, d, &src_email, &server, f, &target, merge, item_shared, &next_src, &next_dst, &resolver, &mut wrote, p, 0) {
-                    Ok(n) => n,
-                    Err(e) => {
-                        if !is_dir && !merge && !replace {
+                with(&pool, &server, |c| {
+                    match down(c, d, &src_email, &server, f, &target, merge, item_shared, &next_src, &next_dst, &resolver, &mut wrote, p, 0) {
+                        Ok(n) => {
+                            left_out = n;
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
+                })?;
+            } else {
+                let tmp = Temp::new()?;
+                let len = drive_download_phase(d, f, &tmp.0, p, &ticket)?;
+                retry_file(p, &ticket, server.protocol.by_path(), || {
+                    with(&pool, &server, |c| {
+                        let mut file = std::fs::File::open(&tmp.0).map_err(|err| tr!("relay.couldnt_read_the_temporary_file", error = err))?;
+                        let mut last = 0;
+                        let sent = c.upload(&target, &mut file, len, &mut |n| {
+                            p.reached(&mut last, n);
+                            p.wait_if_paused()
+                        });
+                        if sent.is_err() && !merge && !replace {
                             let _ = c.remove(&target, false);
                         }
-                        return Err(e);
-                    }
-                };
-                match (cut, left_out) {
-                    (true, 0) => d.trash(&f.id).map(|_| ()),
-                    // Recortar keeps the original when something in it couldn't come or was skipped.
-                    (true, _) => Ok(()),
-                    (false, _) => Ok(()),
-                }
-            })
+                        sent.map_err(|err| if p.cancelled() { CANCELLED.into() } else { err })
+                    })
+                })?;
+            }
+            match (cut, left_out) {
+                (true, 0) => d.trash(&f.id).map(|_| ()),
+                // Recortar keeps the original when something in it couldn't come or was skipped.
+                (true, _) => Ok(()),
+                (false, _) => Ok(()),
+            }
         })
     };
     drive_task(s, &email, t!("relay.copy_from_drive"), work, move |result| Msg::Done { reload, result });
@@ -890,7 +1115,7 @@ fn down(
     p: &Progress,
     depth: usize,
 ) -> Result<usize, String> {
-    if p.cancelled() {
+    if !p.wait_if_paused() {
         return Err(CANCELLED.into());
     }
     if f.is_dir {
@@ -909,6 +1134,9 @@ fn down(
         let mut child_wrote = false;
         let filled = drive_list(d, &folder, shared).and_then(|kids| {
             for kid in kids {
+                if !p.wait_if_paused() {
+                    return Err(CANCELLED.into());
+                }
                 if !fetchable(&kid) {
                     left_out += 1;
                     continue;
@@ -973,14 +1201,14 @@ fn down(
     let len = d
         .download(f, &tmp.0, false, &mut |n| {
             p.reached(&mut last, n);
-            !p.cancelled()
+            p.wait_if_paused()
         })
         .map_err(|e| if p.cancelled() { CANCELLED.into() } else { e })?;
     let mut file = std::fs::File::open(&tmp.0).map_err(|e| tr!("relay.couldnt_read_the_temporary_file", error = e))?;
     let mut last = 0;
     c.upload(target, &mut file, len, &mut |n| {
         p.reached(&mut last, n);
-        !p.cancelled()
+        p.wait_if_paused()
     })
     .map(|_| {
         *wrote = true;
@@ -1026,7 +1254,8 @@ pub fn drive_to_drive(s: &mut State, src: &str, from: &Location, items: Vec<Entr
             return batch.summary();
         }
         let ticket = early_ticket.unwrap_or_else(|| lane.register());
-        let Some(_slot) = ticket.acquire_unless(|| batch.all_stopped()) else {
+        wait_all_paused(&batch, &ticket);
+        let Some(setup_slot) = ticket.acquire_unless(|| batch.all_stopped()) else {
             return batch.summary();
         };
         // Down and then up: the bar counts the bytes twice. A folder's size isn't known.
@@ -1041,7 +1270,8 @@ pub fn drive_to_drive(s: &mut State, src: &str, from: &Location, items: Vec<Entr
             taken.insert(f.name.to_lowercase());
             existing.entry(f.name.clone()).or_insert(f);
         }
-        batch.run(|i, p| {
+        drop(setup_slot);
+        batch.run_yielded(&ticket, |i, p| {
             let f = &files[i];
             if !fetchable(f) {
                 return Err(tr!("relay.name_is_a_google_item", name = f.name));
@@ -1095,7 +1325,19 @@ pub fn drive_to_drive(s: &mut State, src: &str, from: &Location, items: Vec<Entr
             };
             let mut left_out = 0;
             let mut wrote = false;
-            across(&ends, f, &parent, &name, into.as_deref(), replace.as_deref(), &next_src, &next_dst, &resolver, &mut left_out, &mut wrote, p, 0)?;
+            if f.is_dir {
+                let Some(_slot) = ticket.acquire_or_wait(p, || p.cancelled()) else {
+                    return Err(CANCELLED.into());
+                };
+                across(&ends, f, &parent, &name, into.as_deref(), replace.as_deref(), &next_src, &next_dst, &resolver, &mut left_out, &mut wrote, p, 0)?;
+            } else {
+                if f.mime.starts_with("application/vnd.google-apps.") {
+                    left_out += 1;
+                }
+                let tmp = Temp::new()?;
+                drive_download_phase(a, f, &tmp.0, p, &ticket)?;
+                drive_upload_phase(b, &tmp.0, &parent, &name, replace.as_deref(), p, &ticket)?;
+            }
             if cut && left_out == 0 { a.trash(&f.id).map(|_| ()) } else { Ok(()) }
         })
     };
@@ -1135,7 +1377,7 @@ fn across(
     p: &Progress,
     depth: usize,
 ) -> Result<(), String> {
-    if p.cancelled() {
+    if !p.wait_if_paused() {
         return Err(CANCELLED.into());
     }
     let (a, b) = (ends.a, ends.b);
@@ -1162,6 +1404,9 @@ fn across(
         let mut child_wrote = false;
         let filled = drive_list(a, &source, ends.shared_a).and_then(|kids| {
             kids.iter().try_for_each(|kid| {
+                if !p.wait_if_paused() {
+                    return Err(CANCELLED.into());
+                }
                 if !fetchable(kid) {
                     *left_out += 1;
                     return Ok(());
@@ -1227,13 +1472,13 @@ fn across(
     let mut last = 0;
     a.download(f, &tmp.0, false, &mut |n| {
         p.reached(&mut last, n);
-        !p.cancelled()
+        p.wait_if_paused()
     })
     .map_err(|e| if p.cancelled() { CANCELLED.into() } else { e })?;
     let mut last = 0;
     let mut sent = |n: u64| {
         p.reached(&mut last, n);
-        !p.cancelled()
+        p.wait_if_paused()
     };
     let uploaded = match replace {
         Some(id) => b.upload_version(id, &tmp.0, &mut sent),

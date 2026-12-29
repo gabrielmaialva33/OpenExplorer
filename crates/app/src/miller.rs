@@ -1824,19 +1824,90 @@ pub(crate) fn refresh_local_if_changed(s: &mut State, p: usize, skip_covered: bo
 
 /// Refreshes any open local Miller column in pane `p` matching `dir` (called by `local_watch`).
 pub(crate) fn refresh_local_dir(s: &mut State, p: usize, dir: &std::path::Path) -> bool {
+    refresh_local_dir_if_stale(s, p, dir, None)
+}
+
+/// Refreshes any open local Miller column in pane `p` matching `dir` whose recorded `folder_time`
+/// differs from `only_if_time_ne` (or unconditionally when `None`).
+pub(crate) fn refresh_local_dir_if_stale(
+    s: &mut State,
+    p: usize,
+    dir: &std::path::Path,
+    only_if_time_ne: Option<Option<std::time::SystemTime>>,
+) -> bool {
     let indices: Vec<usize> = s.panes[p]
         .miller
         .cols
         .iter()
         .enumerate()
         .filter_map(|(idx, col)| match &col.loc {
-            Location::Local(col_dir) if !col.loading && crate::local_watch::same_dir(col_dir, dir) => {
+            Location::Local(col_dir)
+                if !col.loading
+                    && crate::local_watch::same_dir(col_dir, dir)
+                    && only_if_time_ne.is_none_or(|cur| col.folder_time != cur) =>
+            {
                 Some(idx)
             }
             _ => None,
         })
         .collect();
     refresh_local_col_indices(s, p, &indices)
+}
+
+/// Updates modified metadata for known entries inside any open local Miller column matching `dir`.
+/// Returns `None` when a full column reload is needed.
+pub(crate) fn update_local_modified_files(
+    s: &mut State,
+    p: usize,
+    dir: &std::path::Path,
+    files: &std::collections::HashSet<std::path::PathBuf>,
+) -> Option<bool> {
+    let indices: Vec<usize> = s.panes[p]
+        .miller
+        .cols
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, col)| match &col.loc {
+            Location::Local(col_dir)
+                if !col.loading && crate::local_watch::same_dir(col_dir, dir) =>
+            {
+                Some(idx)
+            }
+            _ => None,
+        })
+        .collect();
+    if indices.is_empty() {
+        return Some(false);
+    }
+    let show_hidden = s.settings.show_hidden;
+    let sort = s.panes[p].sort;
+    let mut changed = false;
+    for idx in indices {
+        let (col_dir, recorded_ft) = match &s.panes[p].miller.cols[idx].loc {
+            Location::Local(d) => (d.clone(), s.panes[p].miller.cols[idx].folder_time),
+            _ => continue,
+        };
+        if s.panes[p].miller.cols[idx].error.is_some() || model::folder_time(&col_dir) != recorded_ft {
+            return None;
+        }
+        let col = &mut s.panes[p].miller.cols[idx];
+        let (col_changed, reordered) =
+            crate::local_watch::apply_modified_in_place(&mut col.entries, sort, show_hidden, files)?;
+        if !col_changed {
+            continue;
+        }
+        changed = true;
+        if reordered {
+            model::sort_entries(&Location::Local(col_dir.clone()), sort, &mut col.entries);
+        }
+        col.version += 1;
+        let updated = col.entries.clone();
+        s.panes[p].miller.put_cache(Location::Local(col_dir), updated, recorded_ft);
+    }
+    if changed {
+        sync_to_pane_live(s, p);
+    }
+    Some(changed)
 }
 
 fn refresh_local_col_indices(s: &mut State, p: usize, indices: &[usize]) -> bool {
@@ -3274,5 +3345,50 @@ mod tests {
             click_row(s, tx, 0, 0, "Documentos", false, false);
             assert_eq!(s.panes[0].miller.cols[1].anim_dir, -2);
         });
+    }
+
+    #[test]
+    fn update_local_modified_files_syncs_active_column_to_pane() {
+        let base = std::env::temp_dir().join(format!("oe-miller-mod-sync-{}", std::process::id()));
+        let sub = base.join("sub");
+        let note = sub.join("note.txt");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(&note, b"hi").unwrap();
+
+        let mut s = State::placeholder();
+        let mut col0 = MillerCol::new(Location::Local(base.clone()));
+        col0.entries = crate::model::read_local(&base, false).unwrap();
+        col0.opened_child = Some("sub".into());
+        col0.folder_time = crate::model::folder_time(&base);
+
+        let mut col1 = MillerCol::new(Location::Local(sub.clone()));
+        col1.entries = crate::model::read_local(&sub, false).unwrap();
+        col1.folder_time = crate::model::folder_time(&sub);
+
+        s.panes[0].miller.cols = vec![col0, col1];
+        s.panes[0].miller.active_col = 1;
+        sync_to_pane(&mut s.panes[0]);
+        assert_eq!(
+            s.panes[0].entries.iter().find(|e| e.id == "note.txt").and_then(|e| e.size),
+            Some(2),
+        );
+
+        std::fs::write(&note, b"hello world").unwrap();
+        // Match recorded folder_time to simulate in-place write that didn't update dir mtime.
+        s.panes[0].miller.cols[1].folder_time = crate::model::folder_time(&sub);
+        let col_ver_before = s.panes[0].miller.cols[1].version;
+        let pane_ver_before = s.panes[0].version;
+        let files = std::collections::HashSet::from([note]);
+        let res = update_local_modified_files(&mut s, 0, &sub, &files);
+        assert_eq!(res, Some(true), "expected active Miller column to update in place");
+        assert_eq!(s.panes[0].miller.cols[1].version, col_ver_before + 1);
+        assert_eq!(s.panes[0].version, pane_ver_before + 1, "expected pane version bump from sync");
+        assert_eq!(
+            s.panes[0].entries.iter().find(|e| e.id == "note.txt").and_then(|e| e.size),
+            Some(11),
+            "expected pane.entries synced with updated Miller column metadata",
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

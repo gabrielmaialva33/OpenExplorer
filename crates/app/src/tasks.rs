@@ -518,6 +518,12 @@ pub struct Running {
     ended: Option<mpsc::Receiver<RunRecord>>,
 }
 
+impl Running {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+}
+
 impl Scheduler {
     /// The scheduler of a copy of the app opened by the system at login (`autostarted`, from
     /// `--autostart`), or by the user. One producer of a sign-in per copy: in a copy that
@@ -1072,6 +1078,7 @@ pub fn stop(s: &mut State, id: &str) {
         }
     }
     sched.unqueue(id);
+    crate::power::sync_keep_awake(s);
 }
 
 /// What a run sent; whether the window changed.
@@ -1379,7 +1386,10 @@ fn run_due(lock: &Path, login: bool, wait: Duration, clock: &mut dyn FnMut() -> 
                 cancel.store(true, Ordering::Relaxed);
             }
         };
-        let report = work(&task, &cancel, &told);
+        let report = {
+            let _keep_awake = crate::power::acquire_system_keep_awake();
+            work(&task, &cancel, &told)
+        };
         let _ = std::fs::remove_file(&stop);
         // A look as the run ends, while it still counts as under way: as in the app, its own
         // times that came meanwhile are dropped, and the other tasks' wait their turn.

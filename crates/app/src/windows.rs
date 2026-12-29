@@ -120,6 +120,8 @@ thread_local! {
     pub(crate) static PENDING_MAIN_FOCUS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Sleep, wake, lock and user switch events that came before the window's state was made.
     pub(crate) static PENDING_POWER: std::cell::RefCell<Vec<rune::PowerEvent>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Network connectivity changes that came before the window's state was made.
+    pub(crate) static PENDING_NETWORK: std::cell::RefCell<Vec<rune::NetworkStatus>> = const { std::cell::RefCell::new(Vec::new()) };
     static RULE_EDITOR_NATIVE: std::cell::RefCell<Option<rune::WindowHandle>> = const { std::cell::RefCell::new(None) };
     static RULE_EDITOR_LAST_SIZE: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
     static PICKER_NATIVE: std::cell::RefCell<Option<rune::WindowHandle>> = const { std::cell::RefCell::new(None) };
