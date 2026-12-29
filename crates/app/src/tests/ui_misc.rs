@@ -1874,3 +1874,54 @@ fn account_cert_copy_button_copies_fingerprint_and_expires() {
         assert!(s.account_form.as_ref().is_some_and(|f| !f.cert_copy.is_copied()));
     });
 }
+
+#[test]
+fn non_oauth_hover_tip_uses_hover_card_and_closes_on_pin_x() {
+    // 1. Task log date tip uses HoverCard overlay, stays on pin, and closes via X.
+    let mut s = init();
+    tasks_ui::scene_editor(&mut s, "sample-copy", tasks_ui::Section::Log);
+    let mut rt = rune::Runtime::new(s, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    let [tx, ty, tw, th] = rt.presented("tip-task-log-date").expect("tip-task-log-date trigger").0;
+    let (px, py) = (tx + tw * 0.5, ty + th * 0.5);
+    rt.pointer_move(px, py);
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, _| {
+        tips::tick(&mut s.tasks.tip, 0.0);
+        tips::tick(&mut s.tasks.tip, tips::OPEN_DELAY);
+    });
+    rt.frame(1.0 / 60.0);
+    let card_title = t!("tasks_ui.one_file_a_day");
+    let card_el = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.role == "dialog" && e.label.as_deref() == Some(card_title));
+    assert!(card_el.is_some(), "HoverCard overlay should mount with dialog role after OPEN_DELAY");
+
+    // Pin by clicking the (i) icon, move away, then close via X.
+    press_at(&mut rt, px, py);
+    rt.pointer_move(10.0, 10.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.tasks.tip.as_ref().is_some_and(|t| t.pinned && t.shown));
+    let [cx, cy, cw, ch] = rt.presented("tip-task-log-date-close").expect("close button").0;
+    press_at(&mut rt, cx + cw * 0.5, cy + ch * 0.5);
+    assert!(rt.state.tasks.tip.is_none(), "X must close pinned HoverCard tip");
+
+    // 2. Account window "about" tip also mounts HoverCard overlay.
+    let mut s2 = init();
+    let mut f = servers::Form::for_provider(servers::Provider::GoogleDrive);
+    f.custom_oauth = false;
+    f.tip = Some(tips::Tip::hovered("about"));
+    s2.open_account_form(f);
+    let mut rt2 = rune::Runtime::new(s2, ui::account_window_view, (980.0, 640.0), rune::Env::new(false, 1.0));
+    for _ in 0..3 {
+        rt2.frame(1.0 / 60.0);
+    }
+    let about_title = t!("ui.how_it_works");
+    assert!(
+        rt2.elements().into_iter().any(|e| !e.exiting && e.role == "dialog" && e.label.as_deref() == Some(about_title)),
+        "account window about HoverCard should mount"
+    );
+}

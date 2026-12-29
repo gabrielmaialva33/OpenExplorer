@@ -1760,7 +1760,7 @@ fn log_page(s: &State, k: &Kit, ed: &Editor, menus: &mut Vec<El>) -> El {
         let path = rules_ui::field_box(k, t!("tasks_ui.file"), t!("tasks_ui.log_placeholder"), None, invalid, &s.tasks.fields.log, |s: &mut State| &mut s.tasks.fields.log, None);
         let example = format!("Tasks-{}.txt", now().date().format("%Y-%m-%d"));
         let body = tips::Body::new(t!("tasks_ui.one_file_a_day")).about(tr!("tasks_ui.one_file_a_day_about", date = "{DATE}", example));
-        let tip = tips::tip(k, s.tasks.tip.as_ref(), task_tip, "task-log-date", body, menus);
+        let tip = tips::hover_tip(k, s.tasks.tip.as_ref(), task_tip, "task-log-date", body, menus);
         card = card.child(ui::opt_divider(k)).child(ui::acct_line(k, "task-log-file", t!("tasks_ui.file"), row().w_full().gap(8.0).center_y().child(row().grow(1.0).w(0.0).min_w(0.0).child(path)).child(tip)));
     }
     ui::opt_page_about(k, "task-page-log", Section::Log.label(), t!("tasks_ui.log_about")).child(card)

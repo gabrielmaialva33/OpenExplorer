@@ -389,6 +389,10 @@ pub(crate) const MAIN: &[Scene] = &[
     ("task-schedule-sign-in", |s| tasks_ui::scene_sign_in(s, false)),
     ("task-schedule-sign-in-closed", |s| tasks_ui::scene_sign_in(s, true)),
     ("task-log", |s| tasks_ui::scene_editor(s, "sample-copy", tasks_ui::Section::Log)),
+    ("task-log-tip", |s| {
+        tasks_ui::scene_editor(s, "sample-copy", tasks_ui::Section::Log);
+        s.tasks.tip = Some(crate::tips::Tip::hovered("task-log-date"));
+    }),
     ("task-status", |s| tasks_ui::scene_editor(s, "sample-copy", tasks_ui::Section::Status)),
     // A folder chosen on the left, and where to browse from open on the right.
     ("sync-browse-menu", |s| {

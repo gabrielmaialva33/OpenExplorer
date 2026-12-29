@@ -647,17 +647,31 @@ impl RuleConfig {
 pub const DEFAULT_LATIN_TRANSLIT: &str = "á=a, à=a, ã=a, â=a, ä=a, å=a\né=e, è=e, ê=e, ë=e\ní=i, ì=i, î=i, ï=i\nó=o, ò=o, õ=o, ô=o, ö=o, ø=o\nú=u, ù=u, û=u, ü=u\nç=c, ñ=n, ý=y, ÿ=y, ß=ss";
 pub const CYRILLIC_TRANSLIT: &str = "а=a, б=b, в=v, г=g, д=d, е=e, ё=yo, ж=zh, з=z, и=i, й=y, к=k, л=l, м=m, н=n, о=o, п=p, р=r, с=s, т=t, у=u, ф=f, х=kh, ц=ts, ч=ch, ш=sh, щ=shch, ъ=, ы=y, ь=, э=e, ю=yu, я=ya";
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+static NEXT_RULE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub fn next_rule_id() -> u64 {
+    NEXT_RULE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+#[derive(Clone, Debug, Eq, Serialize, Deserialize)]
 pub struct Rule {
+    #[serde(skip, default = "next_rule_id")]
+    pub id: u64,
     pub enabled: bool,
     #[serde(default)]
     pub comment: String,
     pub config: RuleConfig,
 }
 
+impl PartialEq for Rule {
+    fn eq(&self, other: &Self) -> bool {
+        self.enabled == other.enabled && self.comment == other.comment && self.config == other.config
+    }
+}
+
 impl Rule {
     pub fn new(config: RuleConfig) -> Self {
-        Self { enabled: true, comment: String::new(), config }
+        Self { id: next_rule_id(), enabled: true, comment: String::new(), config }
     }
 
     pub fn summary(&self) -> String {
@@ -1334,12 +1348,12 @@ impl RuleEditorState {
     }
 }
 
-pub const DEFAULT_RULE_COLS: [f32; 3] = [56.0, 150.0, 480.0];
+pub const DEFAULT_RULE_COLS: [f32; 3] = [76.0, 150.0, 460.0];
 pub const DEFAULT_PREVIEW_COLS: [f32; 4] = [78.0, 290.0, 290.0, 120.0];
 
 pub fn clamp_rule_col(i: usize, w: f32) -> f32 {
     match i {
-        0 => w.clamp(42.0, 140.0),
+        0 => w.clamp(72.0, 150.0),
         1 => w.clamp(80.0, 380.0),
         _ => w.clamp(140.0, 1400.0),
     }
@@ -1480,7 +1494,8 @@ impl RulesState {
 
     pub fn duplicate_selected(&mut self) {
         let Some(i) = self.selected else { return };
-        if let Some(cloned) = self.rules.get(i).cloned() {
+        if let Some(mut cloned) = self.rules.get(i).cloned() {
+            cloned.id = next_rule_id();
             let at = i + 1;
             self.rules.insert(at, cloned);
             self.selected = Some(at);
@@ -1535,6 +1550,16 @@ impl RulesState {
             self.rules.swap(i, j);
             self.selected = Some(j);
             self.all_selected = false;
+        }
+    }
+
+    pub fn move_rule(&mut self, from: usize, to: usize) {
+        if from < self.rules.len() && to < self.rules.len() && from != to {
+            let rule = self.rules.remove(from);
+            self.rules.insert(to, rule);
+            self.selected = Some(to);
+            self.all_selected = false;
+            self.hovered = None;
         }
     }
 }

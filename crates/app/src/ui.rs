@@ -116,6 +116,11 @@ pub(crate) fn window_kit(s: &State, cx: &mut Cx<State>, hover: Anim) -> Kit {
     DISPLAY_SCALE.with(|d| d.set(cx.env().scale));
     let mut k = kit(s.settings.theme.dark(cx.system_dark()));
     k.motion = k.motion.hover_motion(hover, hover);
+    cx.help_look(
+        rune_kit::TooltipStyle::from_kit(&k, rune_kit::TooltipAppearance::Compact)
+            .max_width(300.0)
+            .help_look(),
+    );
     k
 }
 

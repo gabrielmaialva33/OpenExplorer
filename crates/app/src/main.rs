@@ -690,6 +690,7 @@ struct State {
     account_titled: Option<bool>,
     /// State of the independent "Renomear em massa" window when open.
     batch_rename: Option<Box<batch_rename::BatchRename>>,
+    pub(crate) rules_sortable: rune_kit::SortableState,
     batch_rename_aux: AuxWindow,
     batch_rename_dirty: bool,
     batch_rename_shown: bool,
