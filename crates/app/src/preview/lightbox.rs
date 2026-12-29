@@ -94,6 +94,74 @@ pub(super) fn transform_controls(k: &Kit, lb: &Lightbox, zoom: &ImageZoom, windo
     ui::popup_surface(k, pill)
 }
 
+fn office_overlay_open(s: &State) -> bool {
+    s.dialog.is_some()
+        || s.compare.is_some()
+        || s.licenses.is_some()
+        || s.quit_asked
+        || s.menu.is_some()
+        || s.tree_menu.is_some()
+        || s.sidebar_customize.is_some()
+        || s.sidebar_section_menu.is_some()
+        || s.popup.is_some()
+        || s.view_menu_open
+        || s.more_menu_open
+        || s.view_mode_menu.is_some()
+        || s.search_scope_menu.is_some()
+        || s.tab_menu.is_some()
+        || s.address_menu.is_some()
+        || s.address_field_menu.is_some()
+        || s.transfer_menu.is_some()
+}
+
+pub(super) fn header_icon_btn(
+    k: &Kit,
+    key: &'static str,
+    glyph: &'static rune::Icon,
+    label: &'static str,
+    active: bool,
+    press: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    icon_toggle_btn(k, key, glyph, label, 7.0, 15.0, active, false, press)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn icon_toggle_btn(
+    k: &Kit,
+    key: &'static str,
+    glyph: &'static rune::Icon,
+    label: &'static str,
+    radius: f32,
+    icon_size: f32,
+    active: bool,
+    keeps_selection: bool,
+    press: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    let mut btn = row()
+        .key(key)
+        .role("button")
+        .label(label.to_string())
+        .help(label.to_string())
+        .size(24.0, 24.0)
+        .center()
+        .radius(radius)
+        .instant_changes()
+        .transition_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, k.c.border_focus)
+        .cursor(Cursor::Pointer)
+        .hover_fill(k.alpha(k.c.text_base, 0.08))
+        .on_press(press)
+        .child(icon(glyph, icon_size).color(if active { k.c.text_accent } else { k.c.icon_muted }));
+    if keeps_selection {
+        btn = btn.keeps_text_selection();
+    }
+    if active {
+        btn = btn.fill(k.alpha(k.c.text_accent, if k.dark { 0.24 } else { 0.14 }));
+    }
+    btn
+}
+
 /// The preview over everything else in the main window, on the dialogs' scrim, in a window of
 /// `window` points drawn at `scale` pixels a point.
 pub fn layer(s: &State, k: &Kit, window: [f32; 2], scale: f32, layer: &mut Vec<El>) {
@@ -129,9 +197,12 @@ pub fn layer(s: &State, k: &Kit, window: [f32; 2], scale: f32, layer: &mut Vec<E
     } else if matches!(lb.shown, Shown::Doc(_)) {
         let level = format!("{}%", preview_text::LEVELS[lb.level.min(preview_text::LEVELS.len() - 1)]);
         let mut root = waiting_root(Some(preview_text::scroll_key(lb.seq)))
-            .child(preview_text::sheet(s, k, doc, lb.seq, lb.level, wide(lb), window))
+            .child(preview_text::sheet_with_find(s, k, doc, lb.seq, lb.level, wide(lb), window, Some(&lb.find)))
             .child(header(s, k, lb, e))
             .child(preview_text::zoom_bar(k, level, zoom_text, close));
+        if lb.find.open {
+            root = root.child(find::bar(k, lb, window));
+        }
         if many {
             root = root.child(counter(k, lb, window, None, ZOOM_BAR_W));
         }
@@ -144,9 +215,12 @@ pub fn layer(s: &State, k: &Kit, window: [f32; 2], scale: f32, layer: &mut Vec<E
         let level = format!("{}%", doc.percent(lb.pdf_zoom).round());
         let page = (doc.pages() >= 2).then(|| preview_pdf::page_chip(k, doc));
         let mut root = waiting_root(Some(preview_pdf::scroll_key(lb.seq)))
-            .child(preview_pdf::pages(k, doc, lb.pdf_zoom, window, scale, s.waker.clone()))
+            .child(preview_pdf::pages(k, doc, lb.pdf_zoom, window, scale, s.waker.clone(), lb.find.version))
             .child(header(s, k, lb, e))
             .child(preview_text::zoom_bar(k, level, zoom_pdf, close));
+        if lb.find.open {
+            root = root.child(find::bar(k, lb, window));
+        }
         if many || page.is_some() {
             root = root.child(counter(k, lb, window, page, ZOOM_BAR_W));
         }
@@ -169,23 +243,7 @@ pub fn layer(s: &State, k: &Kit, window: [f32; 2], scale: f32, layer: &mut Vec<E
         }
         root
     } else if let Shown::Office(office) = &lb.shown {
-        let overlay_open = s.dialog.is_some()
-            || s.compare.is_some()
-            || s.licenses.is_some()
-            || s.quit_asked
-            || s.menu.is_some()
-            || s.tree_menu.is_some()
-            || s.sidebar_customize.is_some()
-            || s.sidebar_section_menu.is_some()
-            || s.popup.is_some()
-            || s.view_menu_open
-            || s.more_menu_open
-            || s.view_mode_menu.is_some()
-            || s.search_scope_menu.is_some()
-            || s.tab_menu.is_some()
-            || s.address_menu.is_some()
-            || s.address_field_menu.is_some()
-            || s.transfer_menu.is_some();
+        let overlay_open = office_overlay_open(s);
         match office.attach_once() {
             Ok(()) => {
                 office.set_visible(!overlay_open);
@@ -256,7 +314,7 @@ pub(super) fn waiting_root(scroll: Option<String>) -> El {
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
-        .modal_tx(false, close)
+        .modal_tx(false, escape_or_close)
         // A press on the backdrop closes it; the cards keep theirs.
         .on_background_press(close)
         .focusable(true)
@@ -305,30 +363,31 @@ pub(super) fn header(s: &State, k: &Kit, lb: &Lightbox, e: &Entry) -> El {
             copy_as_webp,
         )
         .size(24.0, 24.0);
-        let save_btn = row()
-            .key("image-preview-save-webp")
-            .role("button")
-            .label(t!("preview.save_as_webp").to_string())
-            .help(t!("preview.save_as_webp").to_string())
-            .size(24.0, 24.0)
-            .center()
-            .radius(7.0)
-            .instant_changes()
-            .transition_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
-            .focusable(true)
-            .focus_ring(2.0, 1.0, k.c.border_focus)
-            .cursor(Cursor::Pointer)
-            .hover_fill(k.alpha(k.c.text_base, 0.08))
-            .on_press(save_as_webp)
-            .child(icon(&icons::DOWNLOAD, 15.0).color(k.c.icon_muted));
+        let save_btn = header_icon_btn(
+            k,
+            "image-preview-save-webp",
+            &icons::DOWNLOAD,
+            t!("preview.save_as_webp"),
+            false,
+            save_as_webp,
+        );
         bar.child(copy_btn).child(save_btn)
     } else {
         bar
     };
     let bar = if preview_text::form(e).is_some() || preview_pdf::is_pdf(e) {
+        let find_btn = header_icon_btn(
+            k,
+            "image-preview-find",
+            &icons::SEARCH,
+            t!("preview.find_in_file"),
+            lb.find.open,
+            toggle_find,
+        );
         let wide = if preview_pdf::is_pdf(e) { lb.pdf_zoom == Zoom::Width } else { wide(lb) };
         let (glyph, label) = if wide { (&icons::FOLD_HORIZONTAL, t!("preview.reading_width")) } else { (&icons::UNFOLD_HORIZONTAL, t!("preview.full_width")) };
-        bar.child(crate::rules_ui::icon_btn(k, "image-preview-width".into(), glyph, label, true, false, toggle_width).size(24.0, 24.0))
+        bar.child(find_btn)
+            .child(crate::rules_ui::icon_btn(k, "image-preview-width".into(), glyph, label, true, false, toggle_width).size(24.0, 24.0))
     } else {
         bar
     };

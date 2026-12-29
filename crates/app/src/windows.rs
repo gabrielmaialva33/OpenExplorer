@@ -320,6 +320,7 @@ impl State {
             posters: Default::default(),
             icons_for: [u64::MAX; MAX_PANES],
             local_check_at: 0.0,
+            local_watch: crate::local_watch::LocalWatch::default(),
             account_form: None,
             main_win: None,
             tray: None,
@@ -771,6 +772,7 @@ pub(crate) fn setup(s: &mut State, waker: Waker) {
         .chain(shell_new_icon_keys(&s.shell_new_templates));
     s.icons.start(rune::ImageCache::new(waker.clone()), s.outbox.clone(), waker.clone(), fixed);
     s.previews.start(rune::ImageCache::new(waker.clone()));
+    s.previews.set_math_waker(waker.clone());
     s.thumbs.start(rune::ImageCache::new(waker.clone()), waker.clone());
     let combined: Waker = Arc::new(move || {
         waker();
@@ -845,6 +847,10 @@ pub(crate) fn setup(s: &mut State, waker: Waker) {
                 wake();
             }
         });
+        if !in_scene() {
+            s.local_watch.start(Some(combined.clone()));
+            crate::local_watch::sync(s);
+        }
     }
     // A window Ctrl+N opened shows its folder, once the window shows (a network folder may
     // take a while to list).
@@ -1096,6 +1102,7 @@ pub(crate) fn poll_picker_window(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     s.picker_aux.sync(&s.settings, tx);
     let mut changed = std::mem::take(&mut s.picker_dirty);
+    changed |= crate::local_watch::poll_picker(s, tx);
     // What its actions say shows here too, and goes when its time is up.
     changed |= notice(s, now, &mut |text, how| tx.announce(text, how));
     if !s.status.is_empty() && now < s.status_until {

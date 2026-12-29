@@ -719,9 +719,14 @@ pub fn local_transfer(
         crate::transfers::track_local_moving(&mut s.moving, &mut s.moving_version, &sources, batch.rows(), Some(batch_done));
         guard
     });
+    let suspend = (op == Op::Move).then(|| s.local_watch.suspend_subtrees(sources.clone()));
     let ticket = s.transfer_lanes.local.register();
     undo::local_job(s, reload, move |n| transfer_words(op, n), move |rec| {
         let _finish_guard = finish_guard;
+        let _sub_guard = suspend.map(|(guard, waiter)| {
+            waiter.wait();
+            guard
+        });
         let Some(_slot) = ticket.acquire_unless(|| batch.all_stopped()) else {
             return batch.summary();
         };
@@ -976,8 +981,13 @@ pub fn upload(s: &mut State, sources: Vec<PathBuf>, to: &Location, remove: bool,
         crate::transfers::track_local_moving(&mut s.moving, &mut s.moving_version, &sources, batch.rows(), Some(batch_done));
         guard
     });
+    let suspend = remove.then(|| s.local_watch.suspend_subtrees(sources.clone()));
     drive_job(s, &email.clone(), reload, move |d| {
         let _finish_guard = finish_guard;
+        let _sub_guard = suspend.map(|(guard, waiter)| {
+            waiter.wait();
+            guard
+        });
         crate::uploads::run_with_conflict(d, &email, &batch, &sources, &parent, &dst_place, initial_existing, remove, at_once, &ticket, Some(&resolver))
     });
 }

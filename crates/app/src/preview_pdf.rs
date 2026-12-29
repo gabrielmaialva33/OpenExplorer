@@ -20,10 +20,15 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use fontique::{Collection, CollectionOptions, FontInfo, FontStyle, Script};
-use hayro::hayro_interpret::InterpreterSettings;
-use hayro::hayro_interpret::font::{FontData, FontQuery};
-use hayro::hayro_interpret::hayro_cmap::CidFamily;
+use hayro::hayro_interpret::font::{FontData, FontQuery, Glyph, GlyphRun};
+use hayro::hayro_interpret::hayro_cmap::{BfString, CidFamily};
+use hayro::hayro_interpret::util::TransformExt;
+use hayro::hayro_interpret::{
+    BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, ImageDrawProps, InterpreterCache,
+    InterpreterSettings, interpret_page,
+};
 use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
+use hayro::kurbo::{BezPath, Point, Rect};
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::vello_cpu::peniko::ImageAlphaType;
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
@@ -93,14 +98,56 @@ pub enum Zoom {
 /// Exported PDF page dimensions and straight RGBA8 bytes `(width, height, rgba)`.
 pub type ExportRgba = (u32, u32, Arc<[u8]>);
 
+/// Maximum total extracted text + glyph index memory stored per PDF for in-preview search (16 MiB).
+const MAX_TEXT_BYTES: usize = 16 << 20;
+
+/// Extracted text and per-glyph page-space bounds for a single PDF page.
+pub struct PdfPageText {
+    pub text: String,
+    pub glyphs: Vec<PdfGlyph>,
+}
+
+impl PdfPageText {
+    /// Approximate retained heap footprint counting both UTF-8 text and `PdfGlyph` entries.
+    pub(crate) fn mem_bytes(&self) -> usize {
+        self.text
+            .len()
+            .saturating_add(self.glyphs.len().saturating_mul(std::mem::size_of::<PdfGlyph>()))
+    }
+}
+
+/// UTF-8 byte span inside [`PdfPageText::text`] mapped to `[x, y, w, h]` in PDF render points.
+#[derive(Clone, Copy, Debug)]
+pub struct PdfGlyph {
+    pub start: u32,
+    pub end: u32,
+    pub rect: [f32; 4],
+}
+
+/// Extracted text index across every page of an opened PDF.
+pub struct PdfTextIndex {
+    pub pages: Vec<PdfPageText>,
+    pub total_bytes: usize,
+}
+
+/// One highlight rectangle to paint over a PDF page in PDF render points.
+#[derive(Clone, Copy, Debug)]
+pub struct PdfHighlight {
+    pub rect: [f32; 4],
+    pub active: bool,
+    pub key_active: bool,
+}
+
 /// What the window asks the PDF worker thread for: viewing pages at `scale` pixels a PDF point,
-/// or exporting one full-resolution page at `2.0 * PT` (capped via [`capped`]).
+/// exporting one full-resolution page at `2.0 * PT` (capped via [`capped`]), or extracting text
+/// incrementally for in-preview search.
 pub enum Ask {
     View { scale: f32, pages: Vec<usize> },
     Export {
         page: usize,
         reply: Sender<Result<ExportRgba, String>>,
     },
+    ExtractText,
 }
 
 /// What the thread brings.
@@ -110,6 +157,8 @@ pub enum Got {
     /// Page `page` drawn for an ask at `scale`: straight RGBA, `w` × `h`. None (0 × 0) when it
     /// couldn't be drawn.
     Page { page: usize, scale: f32, w: u32, h: u32, rgba: Arc<[u8]> },
+    /// Extracted text index for all pages, once the incremental pass completes.
+    TextIndex(Arc<PdfTextIndex>),
 }
 
 /// A page's picture and the scale of the ask it was drawn for.
@@ -151,6 +200,10 @@ pub struct Doc {
     /// While the scroll should follow the last zoom: the zoom (as a factor) before it, the page
     /// then at the view's top, and how far down that page the view started (0 to 1).
     anchor: Option<(f32, usize, f32)>,
+    /// Extracted searchable text across all pages, fetched lazily on first FindBar open.
+    text_index: Option<Arc<PdfTextIndex>>,
+    /// Whether `Ask::ExtractText` has already been sent for this PDF.
+    text_requested: bool,
 }
 
 /// Starts PDF `seq` from its bytes: a thread opens it and draws its pages from then on, its
@@ -160,7 +213,23 @@ pub fn open(s: &State, seq: u64, bytes: Vec<u8>) -> Doc {
     let worker_bytes = Arc::clone(&raw_bytes);
     let (ask, asks) = channel();
     crate::background(s, move |emit| serve(worker_bytes, seq, asks, emit));
-    Doc { seq, raw_bytes, ask, sizes: Vec::new(), widest: 0.0, shots: Vec::new(), visible: None, asked: None, page_words: LiveText::new(""), at: 0, placed: Vec::new(), view: [0.0; 2], anchor: None }
+    Doc {
+        seq,
+        raw_bytes,
+        ask,
+        sizes: Vec::new(),
+        widest: 0.0,
+        shots: Vec::new(),
+        visible: None,
+        asked: None,
+        page_words: LiveText::new(""),
+        at: 0,
+        placed: Vec::new(),
+        view: [0.0; 2],
+        anchor: None,
+        text_index: None,
+        text_requested: false,
+    }
 }
 
 /// The thread of one PDF: opens it, then draws what the newest ask wants, one page at a time,
@@ -183,20 +252,29 @@ fn serve(bytes: Arc<Vec<u8>>, seq: u64, asks: Receiver<Ask>, emit: &dyn Fn(Msg))
     let mut cache = RenderCache::new();
     let mut next_view: Option<(f32, Vec<usize>)> = None;
     let mut exports: VecDeque<(usize, Sender<Result<ExportRgba, String>>)> = VecDeque::new();
-    let push_ask = |ask: Ask, view_slot: &mut Option<(f32, Vec<usize>)>, exports: &mut VecDeque<_>| match ask {
+    let mut extract_state: Option<(usize, Vec<PdfPageText>, usize, InterpreterCache<'_>)> = None;
+    let push_ask = |ask: Ask,
+                    view_slot: &mut Option<(f32, Vec<usize>)>,
+                    exports: &mut VecDeque<_>,
+                    extract: &mut Option<(usize, Vec<PdfPageText>, usize, InterpreterCache<'_>)>| match ask {
         Ask::View { scale, pages } => *view_slot = Some((scale, pages)),
         Ask::Export { page, reply } => exports.push_back((page, reply)),
+        Ask::ExtractText => {
+            if extract.is_none() {
+                *extract = Some((0, Vec::with_capacity(pages.len()), 0, InterpreterCache::new()));
+            }
+        }
     };
     loop {
-        if exports.is_empty() && next_view.is_none() {
+        if exports.is_empty() && next_view.is_none() && extract_state.is_none() {
             match asks.recv() {
-                Ok(ask) => push_ask(ask, &mut next_view, &mut exports),
+                Ok(ask) => push_ask(ask, &mut next_view, &mut exports, &mut extract_state),
                 Err(_) => return,
             }
         }
         loop {
             match asks.try_recv() {
-                Ok(newer) => push_ask(newer, &mut next_view, &mut exports),
+                Ok(newer) => push_ask(newer, &mut next_view, &mut exports, &mut extract_state),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
             }
@@ -218,33 +296,236 @@ fn serve(bytes: Arc<Vec<u8>>, seq: u64, asks: Receiver<Ask>, emit: &dyn Fn(Msg))
             };
             let _ = reply.send(res);
         }
-        let Some((scale, view_pages)) = next_view.take() else { continue };
-        for (pos, &i) in view_pages.iter().enumerate() {
-            loop {
-                match asks.try_recv() {
-                    Ok(newer) => push_ask(newer, &mut next_view, &mut exports),
-                    Err(TryRecvError::Disconnected) => return,
-                    Err(TryRecvError::Empty) => break,
+        if let Some((scale, view_pages)) = next_view.take() {
+            for (pos, &i) in view_pages.iter().enumerate() {
+                loop {
+                    match asks.try_recv() {
+                        Ok(newer) => push_ask(newer, &mut next_view, &mut exports, &mut extract_state),
+                        Err(TryRecvError::Disconnected) => return,
+                        Err(TryRecvError::Empty) => break,
+                    }
                 }
+                if !exports.is_empty() || next_view.is_some() {
+                    if !exports.is_empty() && next_view.is_none() {
+                        next_view = Some((scale, view_pages[pos..].to_vec()));
+                    }
+                    break;
+                }
+                let Some(page) = pages.get(i) else { continue };
+                let (w, h, rgba) = match crate::catch_panic(doing, || Ok(draw(page, &cache, &settings, scale))) {
+                    Ok(drawn) => drawn,
+                    Err(_) => {
+                        // A panic may have left the cache half-filled.
+                        cache = RenderCache::new();
+                        (0, 0, Arc::from(Vec::new()))
+                    }
+                };
+                send(Got::Page { page: i, scale, w, h, rgba });
             }
-            if !exports.is_empty() || next_view.is_some() {
-                if !exports.is_empty() && next_view.is_none() {
-                    next_view = Some((scale, view_pages[pos..].to_vec()));
+            continue;
+        }
+        // Extract one page per iteration so view/export asks always stay responsive.
+        if let Some((next_idx, mut extracted, mut total_bytes, mut text_cache)) = extract_state.take() {
+            if next_idx < pages.len() && total_bytes < MAX_TEXT_BYTES {
+                let page_text = match crate::catch_panic(doing, || Ok(extract_page_text(&pages[next_idx], &text_cache, &settings, MAX_TEXT_BYTES - total_bytes))) {
+                    Ok(pt) => pt,
+                    Err(_) => {
+                        // A panic may have poisoned the interpreter cache mutex.
+                        text_cache = InterpreterCache::new();
+                        PdfPageText { text: String::new(), glyphs: Vec::new() }
+                    }
+                };
+                total_bytes = total_bytes.saturating_add(page_text.mem_bytes());
+                extracted.push(page_text);
+                extract_state = Some((next_idx + 1, extracted, total_bytes, text_cache));
+            } else {
+                drop(text_cache);
+                while extracted.len() < pages.len() {
+                    extracted.push(PdfPageText { text: String::new(), glyphs: Vec::new() });
                 }
-                break;
+                send(Got::TextIndex(Arc::new(PdfTextIndex { pages: extracted, total_bytes })));
             }
-            let Some(page) = pages.get(i) else { continue };
-            let (w, h, rgba) = match crate::catch_panic(doing, || Ok(draw(page, &cache, &settings, scale))) {
-                Ok(drawn) => drawn,
-                Err(_) => {
-                    // A panic may have left the cache half-filled.
-                    cache = RenderCache::new();
-                    (0, 0, Arc::from(Vec::new()))
-                }
-            };
-            send(Got::Page { page: i, scale, w, h, rgba });
         }
     }
+}
+
+/// Minimal `hayro_interpret::Device` that records only positioned Unicode glyphs.
+struct TextCollector {
+    out: PdfPageText,
+    page_w: f32,
+    page_h: f32,
+    max_bytes: usize,
+    prev: Option<(Point, Point, f64, f64, f64)>,
+}
+
+impl Device<'_> for TextCollector {
+    fn draw_path(&mut self, _: &BezPath, _: DrawProps<'_>, _: &DrawMode) {}
+    fn push_clip_path(&mut self, _: &ClipPath) {}
+    fn push_transparency_group(&mut self, _: f32, _: Option<hayro::hayro_interpret::SoftMask<'_>>, _: BlendMode) {}
+    fn draw_image(&mut self, _: hayro::hayro_interpret::Image<'_, '_>, _: ImageDrawProps<'_>) {}
+    fn pop_clip(&mut self) {}
+    fn pop_transparency_group(&mut self) {}
+
+    fn draw_glyph_run(&mut self, glyph_run: &GlyphRun<'_, '_>, props: DrawProps<'_>, _: &DrawMode) {
+        if self.out.mem_bytes() >= self.max_bytes {
+            return;
+        }
+        for glyph in glyph_run.glyphs() {
+            if self.out.mem_bytes() >= self.max_bytes {
+                break;
+            }
+            let Some(uni) = glyph.as_unicode() else { continue };
+            let mut piece = String::new();
+            match uni {
+                BfString::Char(c) if c != '\0' => piece.push(c),
+                BfString::String(s) => {
+                    for c in s.chars() {
+                        if c != '\0' {
+                            piece.push(c);
+                        }
+                    }
+                }
+                _ => continue,
+            }
+            if piece.is_empty() {
+                continue;
+            }
+            let t = props.transform * glyph.transform();
+            let [a, b, c, d, _, _] = t.as_coeffs();
+            let em = (c.hypot(d) * 1000.0).max(4.0);
+            let adv_len = a.hypot(b).max(1e-6);
+            let (dir_x, dir_y) = (a / adv_len, b / adv_len);
+            let local_x = match &**glyph {
+                Glyph::Outline(o) => {
+                    let path = o.outline();
+                    let bb = hayro::kurbo::Shape::bounding_box(&path);
+                    if bb.width() > 0.0 {
+                        (bb.x0, bb.x1)
+                    } else {
+                        (0.0, 280.0)
+                    }
+                }
+                Glyph::Type3(t3) => (0.0, t3.advance_width().unwrap_or(500.0) as f64),
+            };
+            let local_rect = Rect::new(local_x.0, -220.0, local_x.1.max(local_x.0 + 1.0), 850.0);
+            let r = t.transform_rect_bbox(local_rect);
+            let origin = t * Point::ZERO;
+            let end_pt = t * Point::new(local_x.1.max(local_x.0), 0.0);
+            if !(r.x0.is_finite()
+                && r.y0.is_finite()
+                && r.x1.is_finite()
+                && r.y1.is_finite()
+                && origin.x.is_finite()
+                && origin.y.is_finite()
+                && end_pt.x.is_finite()
+                && end_pt.y.is_finite())
+                || self.page_w < 0.0
+                || self.page_h < 0.0
+            {
+                continue;
+            }
+
+            if let Some((prev_origin, prev_end, prev_dx, prev_dy, prev_em)) = self.prev {
+                let ref_em = em.min(prev_em);
+                let rel_x = origin.x - prev_origin.x;
+                let rel_y = origin.y - prev_origin.y;
+                let perp = (-prev_dy * rel_x + prev_dx * rel_y).abs();
+                if perp > ref_em * 0.55 {
+                    if !self.out.text.ends_with('\n') && self.out.mem_bytes() < self.max_bytes {
+                        self.out.text.push('\n');
+                    }
+                } else {
+                    let along = prev_dx * (origin.x - prev_end.x) + prev_dy * (origin.y - prev_end.y);
+                    if along > ref_em * 0.18
+                        && !self.out.text.ends_with(|ch: char| ch.is_whitespace())
+                        && !piece.starts_with(|ch: char| ch.is_whitespace())
+                        && self.out.mem_bytes() < self.max_bytes
+                    {
+                        self.out.text.push(' ');
+                    }
+                }
+            }
+            if self
+                .out
+                .mem_bytes()
+                .saturating_add(piece.len())
+                .saturating_add(std::mem::size_of::<PdfGlyph>())
+                > self.max_bytes
+            {
+                break;
+            }
+            let start = self.out.text.len();
+            self.out.text.push_str(&piece);
+            let end = self.out.text.len();
+            if let (Ok(s), Ok(e)) = (u32::try_from(start), u32::try_from(end)) {
+                let x0 = (r.x0 as f32).clamp(0.0, self.page_w);
+                let y0 = (r.y0 as f32).clamp(0.0, self.page_h);
+                let x1 = (r.x1 as f32).clamp(x0, self.page_w);
+                let y1 = (r.y1 as f32).clamp(y0, self.page_h);
+                let rect = [x0, y0, (x1 - x0).max(1.0), (y1 - y0).max(1.0)];
+                self.out.glyphs.push(PdfGlyph { start: s, end: e, rect });
+            }
+            self.prev = Some((origin, end_pt, dir_x, dir_y, em));
+        }
+    }
+}
+
+/// Extracts Unicode text and per-glyph PDF-point rectangles from `page`.
+fn extract_page_text<'a>(
+    page: &'a hayro::hayro_syntax::page::Page<'a>,
+    cache: &InterpreterCache<'a>,
+    settings: &InterpreterSettings,
+    max_bytes: usize,
+) -> PdfPageText {
+    let (w, h) = page.render_dimensions();
+    let transform = page.initial_transform(true).to_kurbo();
+    let target = Rect::new(0.0, 0.0, w as f64, h as f64);
+    let mut ctx = Context::new(transform, target, cache, page.xref(), settings.clone());
+    let mut collector = TextCollector {
+        out: PdfPageText { text: String::new(), glyphs: Vec::new() },
+        page_w: w,
+        page_h: h,
+        max_bytes,
+        prev: None,
+    };
+    interpret_page(page, &mut ctx, &mut collector);
+    collector.out.text.shrink_to_fit();
+    collector.out.glyphs.shrink_to_fit();
+    collector.out
+}
+
+/// Converts a UTF-8 byte `range` inside `page.text` into merged same-line highlight rectangles
+/// in PDF render points, clamped to `page_size`.
+pub fn match_rects(page: &PdfPageText, range: Range<usize>, page_size: [f32; 2]) -> Vec<[f32; 4]> {
+    let first = page.glyphs.partition_point(|g| (g.end as usize) <= range.start);
+    let mut out: Vec<[f32; 4]> = Vec::new();
+    for g in &page.glyphs[first..] {
+        if (g.start as usize) >= range.end {
+            break;
+        }
+        let r = g.rect;
+        if let Some(last) = out.last_mut() {
+            let cy_last = last[1] + last[3] * 0.5;
+            let cy_cur = r[1] + r[3] * 0.5;
+            if (cy_cur - cy_last).abs() <= last[3].min(r[3]) * 0.6 {
+                let x0 = last[0].min(r[0]);
+                let y0 = last[1].min(r[1]);
+                let x1 = (last[0] + last[2]).max(r[0] + r[2]);
+                let y1 = (last[1] + last[3]).max(r[1] + r[3]);
+                *last = [x0, y0, x1 - x0, y1 - y0];
+                continue;
+            }
+        }
+        out.push(r);
+    }
+    for r in &mut out {
+        let x0 = (r[0] - 1.0).clamp(0.0, page_size[0]);
+        let y0 = (r[1] - 1.0).clamp(0.0, page_size[1]);
+        let x1 = (r[0] + r[2] + 1.0).clamp(x0, page_size[0]);
+        let y1 = (r[1] + r[3] + 1.0).clamp(y0, page_size[1]);
+        *r = [x0, y0, (x1 - x0).max(1.0), (y1 - y0).max(1.0)];
+    }
+    out
 }
 
 /// How pages are drawn: hayro's own settings, with fonts for Chinese, Japanese and Korean text
@@ -412,8 +693,55 @@ impl Doc {
         rx
     }
 
-    /// What the thread brought: the pages' sizes, or a page drawn. Why it can't be shown, when
-    /// it didn't open.
+    /// Requests lazy off-thread text extraction across all pages for FindBar search.
+    pub fn request_text(&mut self) {
+        if self.opened() && !self.text_requested {
+            self.text_requested = true;
+            let _ = self.ask.send(Ask::ExtractText);
+        }
+    }
+
+    /// The extracted text index once ready.
+    pub fn text_index(&self) -> Option<&Arc<PdfTextIndex>> {
+        self.text_index.as_ref()
+    }
+
+    /// Each page's dimensions in PDF points.
+    pub fn sizes(&self) -> &[[f32; 2]] {
+        &self.sizes
+    }
+
+    /// The widest page's width in PDF points.
+    pub fn widest(&self) -> f32 {
+        self.widest
+    }
+
+    /// Vertical scroll offset that roughly centres `y_pdf` on 0-based `page` at `zoom`.
+    pub fn scroll_y_for(&self, page: usize, y_pdf: f32, zoom: Zoom) -> f32 {
+        let (window, _) = VIEW.with(Cell::get);
+        let z = self.factor(zoom, window[0]);
+        let before: f32 = self.sizes.iter().take(page).map(|s| s[1] * PT * z + GAP).sum();
+        let view_h = (window[1] - 2.0 * TOP).max(1.0);
+        (before + y_pdf * PT * z - view_h * 0.5).max(0.0)
+    }
+
+    /// Horizontal scroll offset to reveal `x_pdf` on 0-based `page` at `zoom` when zoomed wider
+    /// than the view room; `None` when pages fit horizontally.
+    pub fn scroll_x_for(&self, page: usize, x_pdf: f32, zoom: Zoom) -> Option<f32> {
+        let (window, _) = VIEW.with(Cell::get);
+        let z = self.factor(zoom, window[0]);
+        let widest = self.widest * PT * z;
+        let room = room(window[0]);
+        if widest <= room + 0.5 {
+            return None;
+        }
+        let pw = self.sizes.get(page).map_or(self.widest, |s| s[0]) * PT * z;
+        let left_offset = ((widest - pw) * 0.5).max(0.0);
+        Some((left_offset + x_pdf * PT * z - room * 0.5).max(0.0))
+    }
+
+    /// What the thread brought: the pages' sizes, a page drawn, or extracted text. Why it can't
+    /// be shown, when it didn't open.
     pub fn arrived(&mut self, got: Got, images: &ImageCache) -> Result<(), String> {
         match got {
             Got::Opened(sizes) => {
@@ -431,6 +759,9 @@ impl Doc {
                     images.rgba_into(&pixels, w, h, rgba);
                 }
                 *slot = Some(Shot { pixels, scale, size: (w, h), failed });
+            }
+            Got::TextIndex(idx) => {
+                self.text_index = Some(idx);
             }
         }
         Ok(())
@@ -650,7 +981,7 @@ pub fn shown_in(window: [f32; 2], scale: f32) {
 
 /// PDF `doc`'s pages at `zoom` in a window of `window` points drawn at `scale` pixels a point:
 /// the pages one under the other, centred, with their scroll bar on a strip beside them.
-pub fn pages(k: &Kit, doc: &Doc, zoom: Zoom, window: [f32; 2], scale: f32, waker: Option<rune::Waker>) -> El {
+pub fn pages(k: &Kit, doc: &Doc, zoom: Zoom, window: [f32; 2], scale: f32, waker: Option<rune::Waker>, find_ver: u64) -> El {
     shown_in(window, scale);
     let z = doc.factor(zoom, window[0]);
     let (seq, n) = (doc.seq, doc.sizes.len());
@@ -674,6 +1005,7 @@ pub fn pages(k: &Kit, doc: &Doc, zoom: Zoom, window: [f32; 2], scale: f32, waker
     let zkey = (z * 10_000.0).round() as u32;
     let last = n.saturating_sub(1);
     let shade = k.dark_a(0.22);
+    let hl_colors = k.find_highlight_colors();
     let kit = k.clone();
     let build = move |s: &State, i: usize| {
         let Some(doc) = crate::preview::pdf(s) else { return el() };
@@ -685,6 +1017,24 @@ pub fn pages(k: &Kit, doc: &Doc, zoom: Zoom, window: [f32; 2], scale: f32, waker
             // Not drawn yet: a spinner amid the part of it the view can show.
             Some(None) => page = page.child(col().w_full().h(ph.min(view_h)).center().child(Spinner::new().size(16.0).color(kit.c.icon_muted).build(&kit))),
             _ => {}
+        }
+        let factor = PT * z;
+        for hl in crate::preview::pdf_highlights(s, i) {
+            let mut mark = el()
+                .absolute(hl.rect[0] * factor, hl.rect[1] * factor)
+                .size(hl.rect[2] * factor, hl.rect[3] * factor)
+                .radius(2.0)
+                .fill(if hl.active { hl_colors.current_bg } else { hl_colors.bg })
+                .a11y_hidden();
+            if hl.active
+                && let Some((rc, rw)) = hl_colors.current_ring
+            {
+                mark = mark.border(rw, rc);
+            }
+            if hl.key_active {
+                mark = mark.key(crate::preview::FIND_ACTIVE_KEY);
+            }
+            page = page.child(mark);
         }
         let gap = if i < last { GAP } else { 0.0 };
         // Where the window lays each page out says the page in view, and keeps it through a zoom.
@@ -703,7 +1053,7 @@ pub fn pages(k: &Kit, doc: &Doc, zoom: Zoom, window: [f32; 2], scale: f32, waker
         .pr(right)
         .growth(GrowthSpec::default())
         .virtual_rows(n, heights.first().copied().unwrap_or(0.0) + GAP, move |_: &State, i| row_key(z, i).into(), build)
-        .virtual_rows_version((seq, zkey))
+        .virtual_rows_version((seq, zkey, find_ver))
         // Each page's own height, so the scroll bar, End and a jump know where every page is
         // before the window lays it out, in a PDF of mixed page sizes too.
         .virtual_row_heights(move |_: &State, i| heights[i] + if i < last { GAP } else { 0.0 })
@@ -740,6 +1090,22 @@ pub fn pages(k: &Kit, doc: &Doc, zoom: Zoom, window: [f32; 2], scale: f32, waker
         area = area.child(strip(wide, GUTTER).absolute(0.0, h - GUTTER));
     }
     area.child(bars)
+}
+
+/// The window's page area `(x, w)` (excluding the scroll strip) for positioning FindBar.
+pub fn area_bounds(window: [f32; 2], widest_pt: f32, zoom: Zoom) -> (f32, f32) {
+    let room = room(window[0]);
+    let z = match zoom {
+        Zoom::Open => room.min(OPEN_W) / (widest_pt.max(1.0) * PT),
+        Zoom::Width => room / (widest_pt.max(1.0) * PT),
+        Zoom::Percent(p) => p as f32 / 100.0,
+    }
+    .max(0.01);
+    let widest = widest_pt * PT * z;
+    let shown = widest.min(room);
+    let x = ((window[0] - shown) / 2.0).min(window[0] - SIDE - GUTTER - BAR_GAP - shown).max(SIDE);
+    let left = if widest > room + 0.5 { 0.0 } else { SHADOW };
+    (x - left, left + shown)
 }
 
 /// "Page 3 of 12", following the scroll, on a chip as the file counter's.
@@ -978,6 +1344,34 @@ mod tests {
     }
 
     #[test]
+    fn extracts_text_and_rects_from_manual_pdf() {
+        const MANUAL: &[u8] = include_bytes!("../tests/data/manual.pdf");
+        let pdf = load(Arc::new(MANUAL.to_vec())).expect("opens");
+        let cache = InterpreterCache::new();
+        let settings = settings();
+        let pages = pdf.pages();
+        let p0 = extract_page_text(&pages[0], &cache, &settings, MAX_TEXT_BYTES);
+        assert!(p0.text.contains("Orçamento de obra"), "page 0 text: {:?}", p0.text);
+        let pos = p0.text.find("Orçamento").expect("found Orçamento");
+        let size: [f32; 2] = pages[0].render_dimensions().into();
+        let rects = match_rects(&p0, pos..pos + "Orçamento".len(), size);
+        assert_eq!(rects.len(), 1, "single line highlight: {rects:?}");
+        let r = rects[0];
+        assert!(r[0] >= 0.0 && r[1] >= 0.0 && r[0] + r[2] <= size[0] && r[1] + r[3] <= size[1], "{r:?} in {size:?}");
+        assert!(r[2] > 20.0 && r[3] > 5.0, "{r:?}");
+
+        let p1 = extract_page_text(&pages[1], &cache, &settings, MAX_TEXT_BYTES);
+        assert!(p1.text.contains("Instalação"), "page 1 text: {:?}", p1.text);
+
+        // Budget includes PdfGlyph entries, preventing memory amplification.
+        let tiny_cap = 200;
+        let capped = extract_page_text(&pages[0], &cache, &settings, tiny_cap);
+        assert!(capped.mem_bytes() <= tiny_cap, "mem_bytes {} > {tiny_cap}", capped.mem_bytes());
+        assert!(!capped.glyphs.is_empty());
+        assert!(capped.text.len() < p0.text.len());
+    }
+
+    #[test]
     fn current_page_and_export_render_at_two_x_without_dropping_on_view_asks() {
         let (ask_tx, ask_rx) = channel();
         let (msg_tx, _msg_rx) = channel();
@@ -986,7 +1380,7 @@ mod tests {
                 let _ = msg_tx.send(m);
             });
         });
-        let doc = Doc { seq: 42, raw_bytes: Arc::new(THREE.to_vec()), ask: ask_tx, sizes: vec![[595.0, 842.0]; 3], widest: 595.0, shots: Vec::new(), visible: None, asked: None, page_words: LiveText::new(""), at: 1, placed: Vec::new(), view: [0.0; 2], anchor: None };
+        let doc = Doc { seq: 42, raw_bytes: Arc::new(THREE.to_vec()), ask: ask_tx, sizes: vec![[595.0, 842.0]; 3], widest: 595.0, shots: Vec::new(), visible: None, asked: None, page_words: LiveText::new(""), at: 1, placed: Vec::new(), view: [0.0; 2], anchor: None, text_index: None, text_requested: false };
         assert_eq!(doc.current_page(), 1);
         let rx = doc.export_page(2);
         // Send a View ask immediately after Export; Export must still be answered.
@@ -1061,6 +1455,6 @@ mod tests {
 
     fn open_doc() -> Doc {
         let (ask, _) = channel();
-        Doc { seq: 1, raw_bytes: Arc::new(Vec::new()), ask, sizes: Vec::new(), widest: 0.0, shots: Vec::new(), visible: None, asked: None, page_words: LiveText::new(""), at: 0, placed: Vec::new(), view: [0.0; 2], anchor: None }
+        Doc { seq: 1, raw_bytes: Arc::new(Vec::new()), ask, sizes: Vec::new(), widest: 0.0, shots: Vec::new(), visible: None, asked: None, page_words: LiveText::new(""), at: 0, placed: Vec::new(), view: [0.0; 2], anchor: None, text_index: None, text_requested: false }
     }
 }

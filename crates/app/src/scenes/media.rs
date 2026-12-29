@@ -363,8 +363,27 @@ flowchart LR
 | gateway-auth | https://auth.exemplo.com/v2/token | Plataforma | 18 ms | Assinatura Ed25519 verificada localmente |
 | sync-worker | https://sync.exemplo.com/v1/deltas | Arquivos | 42 ms | Lote incremental com reenvio automático |
 ";
+    let formulas_md = "# Fórmulas matemáticas
+
+A identidade de Euler $e^{i\\pi} + 1 = 0$ relaciona as constantes fundamentais; preços como $12.50 e variáveis como $HOME ficam como texto.
+
+## Integral gaussiana
+
+```math
+\\int_{-\\infty}^{\\infty} e^{-x^2}\\,dx = \\sqrt{\\pi}
+```
+
+## Fórmula quadrática e série
+
+```latex
+x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}, \\qquad \\sum_{n=0}^{\\infty} \\frac{x^n}{n!} = e^x
+```
+
+Fim do resumo.
+";
     let _ = std::fs::write(dir.join("README.md"), readme);
     let _ = std::fs::write(dir.join("Arquitetura.md"), rich_md);
+    let _ = std::fs::write(dir.join("Formulas.md"), formulas_md);
     let _ = std::fs::write(dir.join("budget.rs"), code);
     let _ = std::fs::write(dir.join("custos.csv"), "etapa;fornecedor;quantidade;preço\nFundação;Concreta;12;150,00\n");
     let notes = "Reunião de obra, 28/11\n\nPresentes: cliente, arquiteta e mestre de obras.\n\n1. Fundação: o fornecedor de concreto subiu o preço em 8%. Pedir mais dois orçamentos antes de fechar e conferir se o prazo de entrega muda com a troca.\n2. Esquadrias: medidas conferidas na planta revisada.\n\tFalta a da janela do banheiro.\n3. Próxima reunião na sexta, às 9h.\n";

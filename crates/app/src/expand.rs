@@ -237,9 +237,15 @@ impl ExpandState {
         !self.expanded.is_empty()
     }
 
-    /// Whether any expanded folder is a tracked local disk folder (for 1 Hz `local_changed`).
-    pub fn has_tracked_local(&self) -> bool {
-        self.nodes.values().any(|st| matches!(st, ChildState::Ready { folder_time: Some(_), .. }))
+    /// Whether any expanded local disk folder is not currently covered by `watch`.
+    pub(crate) fn has_uncovered_local(&self, watch: &crate::local_watch::LocalWatch) -> bool {
+        self.expanded.iter().any(|key| {
+            matches!(
+                self.nodes.get(key),
+                Some(ChildState::Ready { loc: Location::Local(dir), folder_time: Some(_), .. })
+                    if !watch.covers_dir(dir)
+            )
+        })
     }
 
     /// Looks up `loc` in the per-pane LRU cache, promoting it to most-recently-used.
@@ -1597,9 +1603,9 @@ pub(crate) fn next_timer_at(s: &State) -> Option<f64> {
     next
 }
 
-/// Re-reads any expanded local folders in pane `p` whose directory mtime changed on disk,
-/// refreshing them in place without collapsing the tree.
-pub(crate) fn refresh_local_if_changed(s: &mut State, p: usize) -> bool {
+/// Re-reads any expanded local folders in pane `p` whose directory mtime changed on disk
+/// (optionally skipping those covered by `local_watch`), refreshing them in place without collapsing.
+pub(crate) fn refresh_local_if_changed(s: &mut State, p: usize, skip_covered: bool) -> bool {
     if p >= s.panes.len() || s.panes[p].expand.expanded.is_empty() {
         return false;
     }
@@ -1609,22 +1615,91 @@ pub(crate) fn refresh_local_if_changed(s: &mut State, p: usize) -> bool {
         .iter()
         .filter_map(|key| match s.panes[p].expand.nodes.get(key) {
             Some(ChildState::Ready { loc: Location::Local(dir), folder_time: Some(prev_ft), .. })
-                if model::folder_time(dir) != Some(*prev_ft) =>
+                if (!skip_covered || !s.local_watch.covers_dir(dir)) && model::folder_time(dir) != Some(*prev_ft) =>
             {
                 Some((key.clone(), dir.clone()))
             }
             _ => None,
         })
         .collect();
+    refresh_local_keys(s, p, to_reload, None)
+}
 
+/// Refreshes any expanded local folder in pane `p` matching `dir` (called by `local_watch`).
+pub(crate) fn refresh_local_dir(s: &mut State, p: usize, dir: &std::path::Path, tx: &mut Tx) -> bool {
+    if p >= s.panes.len() || s.panes[p].expand.expanded.is_empty() {
+        return false;
+    }
+    let to_reload: Vec<(String, PathBuf)> = s.panes[p]
+        .expand
+        .expanded
+        .iter()
+        .filter_map(|key| match s.panes[p].expand.nodes.get(key) {
+            Some(ChildState::Ready { loc: Location::Local(node_dir), .. })
+                if crate::local_watch::same_dir(node_dir, dir) =>
+            {
+                Some((key.clone(), node_dir.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    refresh_local_keys(s, p, to_reload, Some(tx))
+}
+
+fn refresh_local_keys(
+    s: &mut State,
+    p: usize,
+    to_reload: Vec<(String, PathBuf)>,
+    tx: Option<&mut Tx>,
+) -> bool {
     if to_reload.is_empty() {
         return false;
     }
     let show_hidden = s.settings.show_hidden;
+    let sort = s.panes[p].sort;
+    let mut updates = Vec::new();
     for (key, dir) in to_reload {
         let loc = Location::Local(dir.clone());
         let ft = model::folder_time(&dir);
         match model::read_local(&dir, show_hidden) {
+            Ok(mut entries) => {
+                let unchanged = match s.panes[p].expand.nodes.get(&key) {
+                    Some(ChildState::Ready { entries: prev, .. }) if prev.len() == entries.len() => {
+                        let mut prev_sorted = prev.clone();
+                        model::sort_entries(&loc, sort, &mut prev_sorted);
+                        model::sort_entries(&loc, sort, &mut entries);
+                        prev_sorted == entries
+                    }
+                    _ => false,
+                };
+                if unchanged {
+                    if let Some(ChildState::Ready { folder_time, .. }) = s.panes[p].expand.nodes.get_mut(&key) {
+                        *folder_time = ft;
+                    }
+                    continue;
+                }
+                updates.push((key, loc, ft, Ok(entries)));
+            }
+            Err(e) => {
+                let message = format!("{}: {e}", dir.display());
+                if matches!(
+                    s.panes[p].expand.nodes.get(&key),
+                    Some(ChildState::Failed { message: prev, .. }) if prev == &message
+                ) {
+                    continue;
+                }
+                updates.push((key, loc, ft, Err(message)));
+            }
+        }
+    }
+    if updates.is_empty() {
+        return false;
+    }
+    if let Some(tx) = tx {
+        crate::scroll_anchor::capture_for_refresh(s, p, tx);
+    }
+    for (key, loc, ft, res) in updates {
+        match res {
             Ok(entries) => {
                 s.panes[p].expand.cache_put(loc.clone(), entries.clone(), ft);
                 s.panes[p]
@@ -1632,12 +1707,12 @@ pub(crate) fn refresh_local_if_changed(s: &mut State, p: usize) -> bool {
                     .nodes
                     .insert(key, ChildState::Ready { loc, entries, folder_time: ft });
             }
-            Err(e) => {
+            Err(message) => {
                 s.panes[p].expand.cache_invalidate(&loc);
                 s.panes[p]
                     .expand
                     .nodes
-                    .insert(key, ChildState::Failed { loc, message: format!("{}: {e}", dir.display()) });
+                    .insert(key, ChildState::Failed { loc, message });
             }
         }
     }

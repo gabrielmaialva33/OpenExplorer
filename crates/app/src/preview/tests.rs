@@ -3354,7 +3354,13 @@ fn remote_media_stream_prefetches_tail_and_reads_ahead_sequentially() {
     assert!(overlapped.load(Ordering::Acquire), "head (block 0) and tail (block 15) must fetch concurrently");
 
     // 2. Sequential reads across blocks 2..6 return exact bytes with zero duplicate RPCs.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     for i in 0..8usize {
+        // A slow machine would still be busy with earlier blocks, and skip the next ones.
+        while stream.reading_ahead() {
+            assert!(std::time::Instant::now() < deadline, "read-ahead must end");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         let off = 2 * block_size + i * (block_size / 2);
         let mut sbuf = vec![0u8; block_size / 2];
         assert_eq!(stream.read_at(off as u64, &mut sbuf).unwrap(), sbuf.len());
