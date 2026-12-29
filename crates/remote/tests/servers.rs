@@ -311,9 +311,17 @@ fn ftp_keeps_the_old_file_until_the_new_one_arrived() {
     probe(&mut s, secret).unwrap();
     let folder = served.dir.join("raiz/Fotos de férias");
     let files = || {
-        let mut all: Vec<_> = std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap().path()).map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read(&p).unwrap())).collect();
+        let mut all: Vec<_> = std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap().path()).filter_map(|p| Some((p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read(&p).ok()?))).collect();
         all.sort();
         all
+    };
+    // The server takes a moment to finish with a stopped upload and delete it.
+    let becomes = |wanted: &[(String, Vec<u8>)]| {
+        let start = Instant::now();
+        while files() != wanted && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(files(), wanted);
     };
     let before = files();
     let old = "/Fotos de férias/praia #1.txt";
@@ -321,14 +329,14 @@ fn ftp_keeps_the_old_file_until_the_new_one_arrived() {
     let connected = || connect(&s, secret).unwrap();
     let broke = connected().upload(old, &mut Breaks(false), 8, &mut |_| true).unwrap_err();
     assert!(broke.contains("connection lost"), "{broke}");
-    assert_eq!(files(), before);
+    becomes(&before);
     assert_eq!(connected().upload(old, &mut &b"mar"[..], 3, &mut |_| false).unwrap_err(), openexplorer_remote::CANCELLED);
-    assert_eq!(files(), before);
+    becomes(&before);
     // A new file that fails still leaves nothing.
     assert!(connected().upload("/Fotos de férias/nova.txt", &mut Breaks(false), 8, &mut |_| true).is_err());
-    assert_eq!(files(), before);
+    becomes(&before);
     connected().upload(old, &mut &b"mar"[..], 3, &mut |_| true).unwrap();
-    assert_eq!(files(), [("praia #1.txt".to_string(), b"mar".to_vec())]);
+    becomes(&[("praia #1.txt".to_string(), b"mar".to_vec())]);
 }
 
 #[test]

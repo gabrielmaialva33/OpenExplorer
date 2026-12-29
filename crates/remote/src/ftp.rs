@@ -125,10 +125,15 @@ impl Ftp {
             Err(FtpError::UnexpectedResponse(r)) if matches!(r.status.code(), 450 | 550) => return None,
             Err(_) => false,
         };
+        // Some give a folder's size too (rclone's), and listing one tells what's inside it.
+        if sized && self.enters(path) {
+            return None;
+        }
         let (folder, name) = path.rsplit_once('/')?;
+        let folder = if folder.is_empty() { "/" } else { folder };
         // The file alone, or its folder for a server that won't list one, or takes the name for
         // a pattern ("photo [1].jpg").
-        for place in [path, if folder.is_empty() { "/" } else { folder }] {
+        for place in sized.then_some(path).into_iter().chain([folder]) {
             let lines = self.s.list(Some(place)).unwrap_or_default();
             let mut files = lines.iter().filter_map(|l| ListParser::parse_posix(l).map(|f| (f, true)).or_else(|_| ListParser::parse_dos(l).map(|f| (f, false))).ok());
             if let Some((old, modes)) = files.find(|(f, _)| f.name().rsplit('/').next() == Some(name)) {
@@ -145,18 +150,22 @@ impl Ftp {
     }
 
     /// Gives `part` the name of the file at `path`, which is never deleted before that.
-    fn replace(&mut self, part: &str, path: &str) -> std::result::Result<(), FtpError> {
-        let first = self.s.rename(part, path);
-        if !matches!(first, Err(FtpError::UnexpectedResponse(_))) {
-            return first;
+    fn replace(&mut self, part: &str, path: &str) -> Result<()> {
+        let name = part.rsplit('/').next().unwrap_or(part);
+        let failed = |e| tr!("remote.the_new_file_arrived_as_name", name, error = said(server(), e));
+        match self.s.rename(part, path) {
+            Err(FtpError::UnexpectedResponse(_)) => {}
+            first => return first.map_err(failed),
         }
         // This server doesn't rename over a file, so the old one steps aside, and comes back if
         // the new one still can't take its name.
         let aside = format!("{part}-old");
-        self.s.rename(path, &aside)?;
+        self.s.rename(path, &aside).map_err(failed)?;
         if let Err(e) = self.s.rename(part, path) {
-            let _ = self.s.rename(aside.as_str(), path);
-            return Err(e);
+            return Err(match self.s.rename(aside.as_str(), path) {
+                Ok(()) => failed(e),
+                Err(_) => tr!("remote.the_old_file_is_now_old", old = format!("{name}-old"), name, error = said(server(), e)),
+            });
         }
         let _ = self.s.rm(&aside);
         Ok(())
@@ -354,10 +363,7 @@ impl Conn for Ftp {
         if let Some(mode) = mode {
             let _ = self.s.site(format!("CHMOD {mode:o} {part}"));
         }
-        self.replace(part, path).map_err(|e| {
-            let name = part.rsplit('/').next().unwrap_or(part);
-            tr!("remote.the_new_file_arrived_as_name", name, error = said(server(), e))
-        })
+        self.replace(part, path)
     }
 
     fn sets_dates(&self) -> bool {
@@ -446,8 +452,11 @@ mod tests {
                     "RNFR" => say("350 to what?"),
                     // The name is free once the old file was renamed to "…-old".
                     "RNTO" if features.contains(&"no rename over") && rest == "/a.txt" && !log.lock().unwrap().iter().any(|l| l.ends_with("-old")) => say("550 already there"),
+                    "RNTO" if features.contains(&"name taken") && rest == "/a.txt" => say("550 already there"),
                     "RNTO" | "DELE" => say("250 done"),
+                    "SIZE" if features.contains(&"no SIZE") => say("502 no such command"),
                     "SIZE" => say("213 3"),
+                    "CWD" => say(if features.contains(&"folder") { "250 in" } else { "550 not a folder" }),
                     "PASV" => {
                         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
                         let port = l.local_addr().unwrap().port();
@@ -455,7 +464,9 @@ mod tests {
                         say(&format!("227 Passive (127,0,0,1,{},{})", port >> 8, port & 255))
                     }
                     "LIST" => {
-                        let line = if features.contains(&"dos") { "12-29-26  10:00AM                    3 a.txt" } else { "-rw-r-----   1 u g 3 Dec 29 10:00 a.txt" };
+                        let line = if features.contains(&"folder") && rest == "/" {
+                            "drwxr-x---   2 u g 3 Dec 29 10:00 a.txt"
+                        } else if features.contains(&"dos") { "12-29-26  10:00AM                    3 a.txt" } else { "-rw-r-----   1 u g 3 Dec 29 10:00 a.txt" };
                         say("150 here") && data.take().unwrap().accept().unwrap().0.write_all(format!("{line}\r\n").as_bytes()).is_ok() && say("226 done")
                     }
                     "STOR" if features.contains(&"busy") => say("451 try later"),
@@ -537,6 +548,12 @@ mod tests {
         assert_eq!(swap(&["UTF8"]), (true, "RNFR /a.part, RNTO /a.txt".into()));
         assert_eq!(swap(&["UTF8", "no rename over"]), (true, "RNFR /a.part, RNTO /a.txt, RNFR /a.txt, RNTO /a.part-old, RNFR /a.part, RNTO /a.txt, DELE /a.part-old".into()));
         assert_eq!(swap(&["UTF8", "no rename"]), (false, "RNFR /a.part, RNFR /a.txt".into()));
+
+        // When it can't come back either, the message gives the name it has now.
+        let (server, _) = fake(&["UTF8", "name taken"]);
+        let mut c = Ftp::connect(&server, "p", &crate::tls::Trust::default()).unwrap();
+        let said = c.replace("/a.part", "/a.txt").unwrap_err();
+        assert!(said.contains("a.part-old"), "{said}");
     }
 
     /// What an upload over "/a.txt" asks of the server: permissions only where they are listed,
@@ -548,7 +565,7 @@ mod tests {
             let mut c = Ftp::connect(&server, "p", &crate::tls::Trust::default()).unwrap();
             let done = c.upload("/a.txt", &mut &b"new"[..], 3, &mut |_| true).is_ok();
             let heard = heard.lock().unwrap();
-            let part = heard.iter().find_map(|l| l.strip_prefix("STOR ").filter(|p| p.ends_with("-part"))).unwrap();
+            let part = heard.iter().find_map(|l| l.strip_prefix("STOR ").filter(|p| p.ends_with("-part"))).unwrap_or("PART");
             let said: Vec<String> = heard.iter().filter(|l| ["STOR", "SITE", "RNTO", "DELE"].contains(&&l[..4])).map(|l| l.replace(part, "PART")).collect();
             (done, said.join(", "))
         };
@@ -557,6 +574,10 @@ mod tests {
         assert_eq!(send(&["UTF8", "busy"]), (false, "STOR PART".into()));
         assert_eq!(send(&["UTF8", "full"]), (false, "STOR PART, DELE PART".into()));
         assert_eq!(send(&["UTF8", "no new files"]), (true, "STOR PART, STOR /a.txt".into()));
+        // A folder "a.txt" with a file "a.txt" in it isn't that file, whether SIZE answers or not.
+        assert_eq!(send(&["UTF8", "folder"]), (true, "STOR /a.txt".into()));
+        assert_eq!(send(&["UTF8", "folder", "no SIZE"]), (true, "STOR /a.txt".into()));
+        assert_eq!(send(&["UTF8", "no SIZE"]), (true, "STOR PART, SITE CHMOD 640 PART, RNTO /a.txt".into()));
         assert_eq!(send(&["UTF8", "no new files", "full"]), (false, "STOR PART, STOR /a.txt".into()));
     }
 
