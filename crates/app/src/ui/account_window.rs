@@ -1,5 +1,38 @@
 use super::*;
 
+fn cert_copy_button(k: &Kit, fingerprint: String, copied: bool) -> El {
+    rune_kit::CopyButton::on_press_tx(move |s: &mut State, tx: &mut Tx| {
+        let _ = &*s;
+        let value = fingerprint.clone();
+        #[cfg(test)]
+        {
+            s.last_copied = Some(value.clone());
+        }
+        tx.copy_then(value, |s: &mut State, result: Result<(), rune::CopyError>, tx: &mut Tx| match result {
+            Ok(()) => {
+                if let Some(f) = &mut s.account_form {
+                    f.cert_copy.trigger_tx(rune_kit::CopyButton::DEFAULT_DURATION, tx);
+                }
+            }
+            Err(rune::CopyError::Superseded) => {}
+            Err(e) => {
+                openexplorer_gdrive::log(&format!("copiar para a área de transferência: {e:?}"));
+                if let Some(f) = &mut s.account_form {
+                    f.error = Some(t!("actions.couldnt_copy_another_program_is").into());
+                }
+            }
+        });
+    })
+    .show_label(true)
+    .label(t!("common.copy"))
+    .copied_label(t!("ui.copied"))
+    .variant(ButtonVariant::Neutral)
+    .copied(copied)
+    .build(k)
+    .cursor(Cursor::Pointer)
+    .key("cert-copy")
+}
+
 /// How many accounts or servers of `provider` are already connected.
 fn connected_count(s: &State, provider: crate::servers::Provider) -> usize {
     use crate::servers::Provider;
@@ -380,7 +413,7 @@ fn account_pick_body(
             az_grid = az_grid.child(line);
         }
         let az_label = tr!("ui.all_clouds_count", number = variants.len());
-        let waiting_oauth = s.login.is_some() || s.servers.onedrive.login.is_some() || s.servers.dropbox_login.is_some();
+        let waiting_oauth = s.login.is_some() || s.servers.onedrive.login.is_some() || s.servers.dropbox_login.is_some() || s.servers.box_login.is_some();
         let note = if waiting_oauth {
             t!("ui.waiting_for_authorization_in_the")
         } else {
@@ -443,8 +476,10 @@ fn account_configure_body(
         (Provider::OneDrive, _) => (t!("ui.personal_work_or_school_accounts"), "OAuth 2.0"),
         (Provider::Mega, _) => (t!("ui.end_to_end_encryption_files"), "E2EE"),
         (Provider::Dropbox, _) => (t!("ui.secure_oauth_2_0_pkce"), "OAuth 2.0"),
+        (Provider::Box, _) => crate::box_cloud::summary(),
         (Provider::B2, _) => crate::b2::summary(),
         (Provider::Telegram, _) => crate::telegram::summary(),
+        (Provider::S3, _) => crate::s3::summary(f.s3_preset),
         (Provider::Seafile, _) => crate::seafile::summary(),
         (Provider::Nextcloud, Protocol::Davs) => (t!("ui.nextcloud_server_encrypted_connection"), "HTTPS"),
         (Provider::Nextcloud, _) => (t!("ui.nextcloud_server_unencrypted_connection"), "HTTP"),
@@ -469,13 +504,14 @@ fn account_configure_body(
         Provider::GoogleDrive => Some(t!("ui.when_you_continue_the_browser_opens")),
         Provider::OneDrive => Some(crate::onedrive::intro(f)),
         Provider::Dropbox => Some(crate::dropbox::intro()),
+        Provider::Box => Some(crate::box_cloud::intro()),
         Provider::Telegram => Some(crate::telegram::intro()),
         _ => None,
     };
-    let about = about.map(|words| tips::tip(k, f.tip.as_ref(), account_tip, "about", Body::new(t!("ui.how_it_works")).about(words), layer));
+    let about = about.map(|words| tips::hover_tip(k, f.tip.as_ref(), account_tip, "about", Body::new(t!("ui.how_it_works")).about(words), layer));
     // The cloud being set up, in a card at the page's top, as the clouds' tiles are drawn.
     let banner = opt_surface(k, row().key("provider-banner").w_full().px(14.0).py(12.0).gap(12.0).center_y())
-        .child(icon(f.provider.icon(), 32.0))
+        .child(icon(f.icon(), 32.0))
         .child(
             col()
                 .grow(1.0)
@@ -490,8 +526,10 @@ fn account_configure_body(
     let (inner, actions) = match f.provider {
         Provider::OneDrive => crate::onedrive::configure(s, k, f, banner, close_account_win, layer),
         Provider::Dropbox => crate::dropbox::account_step(s, k, f, banner, close_account_win, layer),
+        Provider::Box => crate::box_cloud::account_step(s, k, f, banner, close_account_win, layer),
         Provider::B2 => crate::b2::form(k, f, banner, account_password_eye(k, f.reveal_password), close_account_win, layer),
         Provider::Telegram => crate::telegram::form(k, f, banner, account_password_eye(k, f.reveal_password), layer),
+        Provider::S3 => crate::s3::form(k, f, banner, account_password_eye(k, f.reveal_password), close_account_win, layer),
         Provider::Seafile => crate::seafile::form(k, f, banner, account_password_eye(k, f.reveal_password), close_account_win, layer),
         Provider::GoogleDrive => {
             let mut inner = col().w_full().gap(16.0).child(banner);
@@ -627,14 +665,13 @@ fn account_configure_body(
                     .build(k),
             );
 
-            let muted = |t: String| row().w_full().px(2.0).child(text(t).font(k.ty.text_xsmall).color(k.c.text_muted).wrap().w_full().min_w(0.0));
             let port_hint = proto.default_port().to_string();
             let host_hint = match f.provider {
                 Provider::Nextcloud => t!("ui.cloud_example_com_or_https"),
                 Provider::OwnCloud => t!("ui.owncloud_example_com_or_https"),
                 Provider::Sftp => t!("ui.sftp_host_hint"),
                 Provider::Ftp => t!("ui.ftp_host_hint"),
-                Provider::WebDav | Provider::GoogleDrive | Provider::Mega | Provider::Dropbox | Provider::B2 | Provider::OneDrive | Provider::Telegram | Provider::Seafile => t!("ui.webdav_host_hint"),
+                Provider::WebDav | Provider::GoogleDrive | Provider::Mega | Provider::Dropbox | Provider::B2 | Provider::Box | Provider::OneDrive | Provider::Telegram | Provider::S3 | Provider::Seafile => t!("ui.webdav_host_hint"),
                 Provider::Service(_) => match service.map(|svc| svc.host) {
                     Some(crate::services::Host::Part { hint, .. }) => openexplorer_i18n::text(hint),
                     Some(crate::services::Host::Pasted { hint }) => hint,
@@ -649,7 +686,7 @@ fn account_configure_body(
                     _ => t!("ui.the_top_folder_if_empty"),
                 },
                 Provider::Sftp => t!("ui.the_home_folder_if_empty"),
-                Provider::Ftp | Provider::GoogleDrive | Provider::Mega | Provider::Dropbox | Provider::B2 | Provider::OneDrive | Provider::Telegram | Provider::Seafile => t!("ui.the_login_folder_if_empty"),
+                Provider::Ftp | Provider::GoogleDrive | Provider::Mega | Provider::Dropbox | Provider::B2 | Provider::Box | Provider::OneDrive | Provider::Telegram | Provider::S3 | Provider::Seafile => t!("ui.the_login_folder_if_empty"),
             };
             let name_hint = match f.provider {
                 Provider::Nextcloud => t!("ui.nextcloud_server_if_empty"),
@@ -716,7 +753,7 @@ fn account_configure_body(
                         .key("tls-toggle"),
                     );
                 }
-                Provider::Sftp | Provider::GoogleDrive | Provider::Mega | Provider::Dropbox | Provider::B2 | Provider::OneDrive | Provider::Telegram | Provider::Seafile | Provider::Service(_) => {}
+                Provider::Sftp | Provider::GoogleDrive | Provider::Mega | Provider::Dropbox | Provider::B2 | Provider::Box | Provider::OneDrive | Provider::Telegram | Provider::S3 | Provider::Seafile | Provider::Service(_) => {}
             }
             let how = if proto == Protocol::Sftp {
                 Some(t!("ui.with_no_password_or_key"))
@@ -727,7 +764,7 @@ fn account_configure_body(
             } else {
                 None
             };
-            let tip = how.map(|words| tips::tip(k, f.tip.as_ref(), account_tip, "server", Body::new(t!("ui.signing_in")).about(words), layer));
+            let tip = how.map(|words| tips::hover_tip(k, f.tip.as_ref(), account_tip, "server", Body::new(t!("ui.signing_in")).about(words), layer));
             inner = inner.child(acct_group(k, t!("ui.server"), tip, server));
 
             // The rest, optional, in a second card.
@@ -752,28 +789,32 @@ fn account_configure_body(
 
             let active_fp = f.active_trusted();
             if let (Some(fp), None) = (active_fp, &f.untrusted) {
-                inner = inner.child(muted(tr!("ui.trusted_certificate_sha_256_fingerprint", fingerprint_lines = fingerprint_lines(fp))));
+                inner = inner.child(
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .center_y()
+                        .child(
+                            text(tr!("ui.trusted_certificate_sha_256_fingerprint", fingerprint_lines = fingerprint_lines(fp)))
+                                .font(k.ty.text_xsmall)
+                                .color(k.c.text_muted)
+                                .selectable(true)
+                                .selection_color(k.selection())
+                                .wrap_anywhere()
+                                .grow(1.0)
+                                .w(0.0)
+                                .min_w(0.0),
+                        )
+                        .child(cert_copy_button(k, fp.to_string(), f.cert_copy.is_copied())),
+                );
             }
             if proto.plain() {
                 let secure_alt = if proto == Protocol::Ftp { t!("ui.ssl_tls_ftps_or_sftp") } else { "HTTPS (SSL/TLS)" };
-                inner = inner.child(
-                    row()
-                        .key("plain-warn")
-                        .w_full()
-                        .px(10.0)
-                        .py(7.0)
-                        .radius(k.radius.sm)
-                        .fill(k.alpha(k.c.warning.fg, if k.dark { 0.12 } else { 0.08 }))
-                        .border(1.0, k.alpha(k.c.warning.fg, 0.38))
-                        .child(
-                            text(tr!("ui.label_isnt_encrypted_the_password", label = proto.label(), secure_alt))
-                            .font(k.ty.text_xsmall)
-                            .color(k.c.text_base)
-                            .wrap()
-                            .w_full()
-                            .min_w(0.0),
-                        ),
-                );
+                inner = inner.child(warn_strip(
+                    k,
+                    "plain-warn",
+                    &tr!("ui.label_isnt_encrypted_the_password", label = proto.label(), secure_alt),
+                ));
             }
             inner = inner.children(account_error(k, f.error.as_deref()));
             if let Some(r) = &f.untrusted {
@@ -783,15 +824,32 @@ fn account_configure_body(
                 } else {
                     tr!("ui.the_servers_certificate_why_this", why = r.why)
                 };
-                let warn = col()
-                    .key("untrusted")
-                    .w_full()
-                    .gap(6.0)
-                    .padding(10.0)
-                    .radius(k.radius.sm)
-                    .border(1.0, k.c.warning.fg)
-                    .child(text(lead).font(k.ty.text_small).color(k.c.text_base).wrap().w_full().min_w(0.0))
-                    .child(text(format!("SHA-256: {}", fingerprint_lines(&r.fingerprint))).font(k.ty.text_xsmall).color(k.c.text_muted).wrap().w_full().min_w(0.0));
+                let fp_font = rune::TextStyle { size: k.text_size(11.5), line_height: k.text_size(16.0), ..k.ty.mono };
+                let warn = rune_kit::Callout::warning()
+                    .icon(&icons::TRIANGLE_ALERT)
+                    .description(lead)
+                    .description_font(k.ty.text_small)
+                    .child(
+                        row()
+                            .w_full()
+                            .pt(4.0)
+                            .gap(10.0)
+                            .center_y()
+                            .child(
+                                text(format!("SHA-256: {}", fingerprint_lines(&r.fingerprint)))
+                                    .font(fp_font)
+                                    .color(k.c.text_base)
+                                    .selectable(true)
+                                    .selection_color(k.selection())
+                                    .wrap_anywhere()
+                                    .grow(1.0)
+                                    .w(0.0)
+                                    .min_w(0.0),
+                            )
+                            .child(cert_copy_button(k, r.fingerprint.clone(), f.cert_copy.is_copied())),
+                    )
+                    .build(k)
+                    .key("untrusted");
                 inner = inner.child(warn);
             }
 

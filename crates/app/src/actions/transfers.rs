@@ -719,9 +719,14 @@ pub fn local_transfer(
         crate::transfers::track_local_moving(&mut s.moving, &mut s.moving_version, &sources, batch.rows(), Some(batch_done));
         guard
     });
+    let suspend = (op == Op::Move).then(|| s.local_watch.suspend_subtrees(sources.clone()));
     let ticket = s.transfer_lanes.local.register();
     undo::local_job(s, reload, move |n| transfer_words(op, n), move |rec| {
         let _finish_guard = finish_guard;
+        let _sub_guard = suspend.map(|(guard, waiter)| {
+            waiter.wait();
+            guard
+        });
         let Some(_slot) = ticket.acquire_unless(|| batch.all_stopped()) else {
             return batch.summary();
         };
@@ -1219,8 +1224,13 @@ pub fn upload(s: &mut State, sources: Vec<PathBuf>, to: &Location, remove: bool,
         crate::transfers::track_local_moving(&mut s.moving, &mut s.moving_version, &sources, batch.rows(), Some(batch_done));
         guard
     });
+    let suspend = remove.then(|| s.local_watch.suspend_subtrees(sources.clone()));
     drive_job(s, &email.clone(), reload, move |d| {
         let _finish_guard = finish_guard;
+        let _sub_guard = suspend.map(|(guard, waiter)| {
+            waiter.wait();
+            guard
+        });
         crate::uploads::run_with_conflict(d, &email, &batch, &sources, &parent, &dst_place, initial_existing, remove, at_once, &ticket, Some(&resolver))
     });
 }
@@ -1452,11 +1462,39 @@ fn download_batch(
                     }
                     Ok(())
                 }
-                Then::Open => ops::open(path),
+                Then::Open => crate::opened::arrived(path, f.size, f.modified),
             }
         };
         crate::downloads::run(d, &who, &batch, &files, &dst, &src_root, at_once, segmented, &ticket, resolver.as_ref(), &finish)
     });
+}
+
+/// Pause a single row manually (also upgrades an offline pause so reconnecting won't resume it).
+pub fn pause_transfer(s: &mut State, row: &ops::Progress) {
+    row.pause_manual();
+    crate::power::sync_keep_awake(s);
+}
+
+/// Resume a single paused row (manual or offline).
+pub fn resume_transfer(s: &mut State, row: &ops::Progress) {
+    row.resume_manual();
+    crate::power::sync_keep_awake(s);
+}
+
+/// Pause all unfinished, uncancelled rows manually.
+pub fn pause_all_transfers(s: &mut State) {
+    for t in &s.transfers {
+        t.progress.pause_manual();
+    }
+    crate::power::sync_keep_awake(s);
+}
+
+/// Resume all unfinished, uncancelled, paused rows.
+pub fn resume_all_transfers(s: &mut State) {
+    for t in &s.transfers {
+        t.progress.resume_manual();
+    }
+    crate::power::sync_keep_awake(s);
 }
 
 /// Cancelar on a row of the queue.
@@ -1477,6 +1515,7 @@ pub fn cancel_all_transfers(s: &mut State) {
     while let Some(p) = s.conflict_waiting.pop_front() {
         p.send_cancel();
     }
+    crate::power::sync_keep_awake(s);
 }
 
 /// Takes a row off the list, once it's over.

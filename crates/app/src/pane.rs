@@ -15,7 +15,7 @@ use rune::{Key, Mods, Tx, Waker};
 use crate::layout::{MAX_PANES, PICKER_PANE};
 use crate::model::{Entry, Location, SortCol, Space};
 use crate::{
-    MainTab, Msg, Part, State, accounts, actions, anim, background, cache, catch_panic, dropbox,
+    MainTab, Msg, Part, State, accounts, actions, anim, background, box_cloud, cache, catch_panic, dropbox,
     encrypted, fail, finder, layout, layouts, model, mounts, network, onedrive, plugins,
     scroll_anchor, servers, settings, tabs, tree, ui, watch,
 };
@@ -333,6 +333,11 @@ pub(crate) fn set_pane_layout(s: &mut State, layout: settings::PaneLayout) {
     for p in before..count {
         if !s.tabs[p].is_picker() {
             load(s, p);
+            if s.panes[p].is_miller_split() {
+                let _ = crate::miller::refresh_local_if_changed(s, p, false);
+            } else if s.panes[p].shown_mode() == model::ViewMode::Details {
+                let _ = crate::expand::refresh_local_if_changed(s, p, false);
+            }
         }
     }
     if s.renaming.as_ref().is_some_and(|(p, _)| *p >= count) {
@@ -343,6 +348,7 @@ pub(crate) fn set_pane_layout(s: &mut State, layout: settings::PaneLayout) {
     }
     s.main_tab = MainTab::Explore;
     sync_plugin_roots(s);
+    crate::local_watch::sync(s);
 }
 
 /// Keeps plugin filesystem confinement aligned with the local folders whose plugin views are
@@ -587,21 +593,32 @@ pub(crate) fn load(s: &mut State, p: usize) {
     list(s, p, true);
 }
 
-/// Once a second, lists again each local folder shown whose modified time moved since its
-/// listing was read: another program added, renamed or deleted something in it. Only the time
-/// is asked, never a watch kept open on the folder: an open watch on `a\b` makes renaming `a`
-/// fail with "Access denied" and keeps a USB disk from being ejected. A folder a server answers
-/// for has no time recorded when it's listed (see [`mounts::on_local_disk`]) and keeps Atualizar
-/// only, since asking a computer that's off would hold the window. Whether a pane's listing was
-/// read again.
+/// Keeps visible local folders fresh: directories actively watched by [`crate::local_watch`]
+/// update immediately via native OS notifications (skipping this check). Uncovered local folders
+/// (removable USB drives, failed/unsupported watches) fall back to checking their modified time
+/// once a second without holding open handles. Folders a server answers for have no time recorded
+/// when listed (see [`mounts::on_local_disk`]) and keep Atualizar only, since asking a computer
+/// that's off would hold the window. Whether a pane's listing was read again.
 pub(crate) fn local_changed(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    if s.local_watch.is_paused() {
+        return false;
+    }
     let shown = 0..s.settings.pane_layout.count();
-    let any_local = shown.clone().any(|p| {
-        s.panes[p].folder_time.is_some()
-            || s.panes[p].expand.has_tracked_local()
-            || (s.panes[p].is_miller_split() && s.panes[p].miller.has_tracked_local())
+    let any_uncovered = shown.clone().any(|p| {
+        if s.tabs[p].is_picker() {
+            return false;
+        }
+        let pane = &s.panes[p];
+        if pane.is_miller_split() {
+            return pane.miller.has_uncovered_local(&s.local_watch);
+        }
+        let root_uncovered = matches!(
+            (&pane.loc, &pane.folder_time),
+            (Location::Local(dir), Some((read, _))) if read == dir && !s.local_watch.covers_dir(dir)
+        );
+        root_uncovered || pane.expand.has_uncovered_local(&s.local_watch)
     });
-    if !any_local {
+    if !any_uncovered {
         return false;
     }
     if now < s.local_check_at {
@@ -616,12 +633,14 @@ pub(crate) fn local_changed(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             continue;
         }
         if s.panes[p].is_miller_split() {
-            changed |= crate::miller::refresh_local_if_changed(s, p);
+            changed |= crate::miller::refresh_local_if_changed(s, p, true);
             continue;
         }
         let pane = &s.panes[p];
         if let (Location::Local(dir), Some((read, time))) = (&pane.loc, &pane.folder_time)
             && read == dir
+            && !s.local_watch.covers_dir(dir)
+            && !crate::local_watch::is_dir_suppressed(s, dir)
             && !pane.loading
             && model::folder_time(dir) != *time
             && !crate::transfers::has_moving_in(&s.moving, &pane.loc)
@@ -630,7 +649,7 @@ pub(crate) fn local_changed(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             load(s, p);
             changed = true;
         }
-        changed |= crate::expand::refresh_local_if_changed(s, p);
+        changed |= crate::expand::refresh_local_if_changed(s, p, true);
     }
     changed
 }
@@ -655,9 +674,18 @@ pub(crate) fn computer_entries(s: &State) -> Vec<Entry> {
         .collect()
 }
 
-/// Atualizar: [`load`], with a Dropbox or OneDrive folder read whole rather than from its kept
-/// listing.
+/// Programmatic reload of pane `p`: keeps healthy OS watches and reset backoff intact.
 pub(crate) fn refresh(s: &mut State, p: usize) {
+    refresh_inner(s, p, false);
+}
+
+/// Explicit manual Atualizar (F5 / Ctrl+R / Reload button / context menu): also clears failed
+/// watch marks and forces the watcher to re-arm.
+pub(crate) fn refresh_manual(s: &mut State, p: usize) {
+    refresh_inner(s, p, true);
+}
+
+fn refresh_inner(s: &mut State, p: usize, force_rearm: bool) {
     // Este Computador: the disks read again, a `subst` the system didn't tell about too.
     if s.panes[p].loc == Location::Computer {
         tree::read_drives(s);
@@ -666,6 +694,32 @@ pub(crate) fn refresh(s: &mut State, p: usize) {
     }
     dropbox::forget_shown(s, p);
     onedrive::forget_shown(s, p);
+    box_cloud::forget_shown(s, p);
+    let mut local_dirs = Vec::new();
+    if let Location::Local(dir) = &s.panes[p].loc {
+        local_dirs.push(dir.clone());
+    }
+    local_dirs.extend(
+        s.panes[p]
+            .expand
+            .expanded
+            .iter()
+            .filter_map(|key| match s.panes[p].expand.nodes.get(key) {
+                Some(crate::expand::ChildState::Ready { loc: Location::Local(d), .. }
+                | crate::expand::ChildState::Failed { loc: Location::Local(d), .. }) => Some(d.clone()),
+                _ => None,
+            })
+            .chain(s.panes[p].miller.cols.iter().filter_map(|c| match &c.loc {
+                Location::Local(d) => Some(d.clone()),
+                _ => None,
+            })),
+    );
+    for dir in &local_dirs {
+        s.local_watch.on_self_reload(dir);
+    }
+    if force_rearm {
+        s.local_watch.clear_failed_many(&local_dirs);
+    }
     s.panes[p].expand.clear_cache();
     s.panes[p].miller.clear_cache();
     load(s, p);
@@ -725,7 +779,7 @@ pub(crate) fn is_sync_listing(s: &State, loc: &Location) -> bool {
 pub(crate) fn refresh_with_scroll(s: &mut State, p: usize, tx: &mut Tx) {
     let sync_listing = is_sync_listing(s, &s.panes[p].loc);
     scroll_anchor::capture_for_refresh_with_sync(s, p, sync_listing, tx);
-    refresh(s, p);
+    refresh_manual(s, p);
 }
 
 /// Closes tab `idx` on pane `p` and restores any saved scroll anchors for the incoming tab.
@@ -1447,6 +1501,7 @@ pub(crate) fn switch(s: &mut State, p: usize, loc: Location) {
     }
     list(s, p, false);
     sync_plugin_roots(s);
+    crate::local_watch::sync(s);
     tree::follow(s, p);
 }
 

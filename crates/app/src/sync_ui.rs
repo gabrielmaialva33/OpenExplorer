@@ -585,7 +585,7 @@ fn side_icon(s: &State, k: &Kit, loc: Option<&SyncLocation>) -> El {
         Some(SyncLocation::Drive { .. }) => icon(&icons::PROVIDER_GDRIVE, 15.0),
         Some(SyncLocation::Server { server_id, .. }) => {
             let server = s.servers.list.iter().find(|sv| sv.id == *server_id);
-            icon(server.map_or(&icons::GLOBE, |sv| crate::servers::Provider::of_server(sv).icon()), 15.0)
+            icon(server.map_or(&icons::GLOBE, |sv| crate::servers::Provider::server_icon(sv)), 15.0)
         }
         None => icon(&icons::CLOUD, 15.0).color(k.c.icon_muted),
     }
@@ -1749,7 +1749,7 @@ pub fn picker_window_view(s: &State, cx: &mut rune::Cx<State>) -> El {
         crate::ui::dialog(s, &k, window, false, false, &mut layer);
     }
     let pane = crate::ui::pane(s, &k, layout::PICKER_PANE, false, &mut layer);
-    crate::ui::notice_toast(s, &k, &mut layer);
+    crate::ui::notice_toast(s, &k, crate::runtime::NoticeWindow::Picker, &mut layer);
 
     // The folder chosen, and why it can't be when it can't.
     let chosen = sync::browse_chosen(s);

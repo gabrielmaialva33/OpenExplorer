@@ -14,10 +14,12 @@ pub(super) const STREAM_BLOCK: u64 = 512 << 10;
 pub(super) const STREAM_CACHE_BLOCKS: usize = 24;
 
 /// The video and audio formats this system's player is tried on: others show why there's no
-/// preview, and nothing is downloaded for them. On macOS, only the formats AVFoundation is known
-/// to read (Rune refuses Ogg, WebM and Matroska there; AVI, Windows Media and MPEG files aren't
-/// AVFoundation's either); on Windows, Media Foundation opens all but Flash video; on Linux,
-/// GStreamer opens what its plugins installed do, and says so when it can't.
+/// preview, and nothing is downloaded for them. On macOS, AVFoundation handles MP4/MOV/M4V and
+/// common audio containers, while Rune's `ogg-audio` decoder adds Ogg Vorbis/Opus and
+/// WebM/Matroska audio (`ogg`, `oga`, `opus`, `mka`, `weba`); video-only WebM/Matroska, AVI,
+/// Windows Media, FLV and MPEG stay rejected there. On Windows, Media Foundation (with `ogg-audio`
+/// fallback for Ogg Vorbis/Opus and WebM/Matroska audio when OS codecs are absent) opens all but
+/// Flash video. On Linux, GStreamer opens what its installed plugins do, and says so when it can't.
 pub(super) fn plays(e: &Entry) -> bool {
     if !is_media(e) {
         return false;
@@ -25,7 +27,7 @@ pub(super) fn plays(e: &Entry) -> bool {
     let mut buf = [0u8; 8];
     let ext = e.ext_ascii_lower(&mut buf);
     if cfg!(target_os = "macos") {
-        matches!(ext, Some("mp4" | "m4v" | "mov" | "mp3" | "m4a" | "aac" | "wav" | "flac"))
+        matches!(ext, Some("mp4" | "m4v" | "mov" | "mp3" | "m4a" | "aac" | "wav" | "flac" | "ogg" | "oga" | "opus" | "mka" | "weba"))
     } else if cfg!(windows) {
         ext != Some("flv")
     } else {
@@ -51,9 +53,11 @@ pub(super) fn media_mime(ext: &str) -> &'static str {
         "wav" => "audio/wav",
         "flac" => "audio/flac",
         "aac" => "audio/aac",
-        "ogg" => "audio/ogg",
+        "ogg" | "oga" => "audio/ogg",
         "m4a" => "audio/mp4",
         "opus" => "audio/opus",
+        "mka" => "audio/x-matroska",
+        "weba" => "audio/webm",
         "wma" => "audio/x-ms-wma",
         _ => "application/octet-stream",
     }
@@ -137,7 +141,7 @@ impl BlockCache {
 }
 
 fn has_tail_metadata(ext: &str) -> bool {
-    matches!(ext, "mp4" | "m4v" | "mov" | "m4a" | "mkv" | "webm" | "avi")
+    matches!(ext, "mp4" | "m4v" | "mov" | "m4a" | "mkv" | "mka" | "webm" | "weba" | "avi")
 }
 
 fn prefetch_concurrency(source: &MediaRangeSource, len: u64, block_size: u64, max_blocks: usize) -> usize {
@@ -493,6 +497,12 @@ impl RemoteMediaStream {
         Self { inner, mime, cache }
     }
 
+    /// Whether blocks are being read ahead now. While too many are, no more are asked for.
+    #[cfg(test)]
+    pub(super) fn reading_ahead(&self) -> bool {
+        self.inner.active_prefetch.load(Ordering::Acquire) > 0
+    }
+
     fn for_drive(drive: Arc<openexplorer_gdrive::Drive>, file: openexplorer_gdrive::DriveFile, len: u64, ext: String, latest: Arc<AtomicU64>, seq: u64) -> Self {
         Self::new(MediaRangeSource::Drive { drive, file }, len, ext, latest, seq, STREAM_BLOCK, STREAM_CACHE_BLOCKS)
     }
@@ -570,8 +580,33 @@ pub(super) fn start_media(s: &mut State, e: Entry, loc: Location, seq: u64) {
     match (&loc, plan) {
         (_, MediaPlan::Local) => {
             let Some(path) = loc.local_path(&e) else { return };
-            let player = if e.kind() == Kind::Audio { Player::audio(path) } else { Player::file(path) };
-            lb.shown = Shown::Media(play(player, waker, volume, muted));
+            let is_audio = e.kind() == Kind::Audio;
+            let player = if is_audio { Player::audio(path.clone()) } else { Player::file(path.clone()) };
+            let size = e.size;
+            lb.shown = Shown::Media(play(player, waker.clone(), volume, muted));
+            lb.media_info_loading = true;
+            if !is_audio {
+                let (asset_id, scope) = s.previews.next_scrub_ids();
+                let pool = s.previews.ensure_scrub_pool();
+                pool.register(asset_id, path.clone(), None);
+                if let Some(lb) = &mut s.preview {
+                    lb.scrubber.asset_id = Some(asset_id);
+                    lb.scrubber.scope = scope;
+                }
+            } else {
+                super::waveform::start_local(s, path.clone(), size, seq, latest.clone(), waker);
+            }
+            let probe_path = path;
+            let probe_latest = latest;
+            crate::background(s, move |emit| {
+                if probe_latest.load(Ordering::Relaxed) != seq {
+                    return;
+                }
+                let info = crate::catch_panic(t!("preview.read_the_file"), || Ok(crate::media_probe::probe_local(&probe_path)))
+                    .ok()
+                    .flatten();
+                emit(Msg::PreviewMediaInfo { seq, info });
+            });
             return;
         }
         (Location::Drive { .. } | Location::DriveSearch(_), MediaPlan::Stream(len)) => {
@@ -643,14 +678,44 @@ pub fn arrived_media(s: &mut State, seq: u64, result: Result<Arc<[u8]>, String>)
     lb.reading = false;
     let e = &lb.items[lb.at];
     let (volume, muted) = (lb.volume, lb.muted);
+    let is_audio = e.kind() == Kind::Audio;
+    let ext = e.ext().unwrap_or_default();
+    let probe_input = result.as_ref().ok().cloned();
+    let latest = s.previews.latest.clone();
     lb.shown = match result {
         Ok(bytes) => {
-            let ext = e.ext().unwrap_or_default();
-            let stream = MediaStream::from_bytes(bytes, media_mime(&ext), ext);
-            Shown::Media(play_stream(e, stream, waker, volume, muted))
+            let stream = MediaStream::from_bytes(bytes, media_mime(&ext), ext.clone());
+            Shown::Media(play_stream(e, stream, waker.clone(), volume, muted))
         }
         Err(why) => Shown::Failed(why),
     };
+    if let Some(bytes) = probe_input {
+        if let Some(lb) = &mut s.preview {
+            lb.media_info_loading = true;
+        }
+        if is_audio {
+            super::waveform::start_bytes(s, bytes.clone(), ext.clone(), seq, latest.clone(), waker);
+        }
+        crate::background(s, move |emit| {
+            if latest.load(Ordering::Relaxed) != seq {
+                return;
+            }
+            let info = crate::catch_panic(t!("preview.read_the_file"), || Ok(crate::media_probe::probe_bytes(&bytes, &ext)))
+                .ok()
+                .flatten();
+            emit(Msg::PreviewMediaInfo { seq, info });
+        });
+    }
+}
+
+/// Applies off-UI-thread probed container metadata to preview `seq`, dropping stale answers.
+pub fn arrived_media_info(s: &mut State, seq: u64, info: Option<crate::media_probe::MediaMetadata>) {
+    let Some(lb) = &mut s.preview else { return };
+    if lb.seq != seq {
+        return;
+    }
+    lb.media_info_loading = false;
+    lb.media_info = info;
 }
 
 /// What opening a streaming account brought for video or audio file `seq`: its stream, played on
@@ -719,5 +784,43 @@ pub(crate) fn set_volume(s: &mut State, volume: f32) {
     if let Shown::Media(player) = &lb.shown {
         player.set_volume(v);
         player.set_muted(lb.muted);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn audio_entry(name: &str) -> Entry {
+        Entry {
+            id: name.into(),
+            name: name.into(),
+            is_dir: false,
+            size: Some(1024),
+            modified: None,
+            target: None,
+            mime: None,
+            md5: None,
+            starred: false,
+            drive_origin: None,
+        }
+    }
+
+    #[test]
+    fn ogg_and_webm_audio_extensions_play_and_have_mimes() {
+        for (name, mime) in [
+            ("song.ogg", "audio/ogg"),
+            ("song.oga", "audio/ogg"),
+            ("voice.opus", "audio/opus"),
+            ("track.mka", "audio/x-matroska"),
+            ("audio.weba", "audio/webm"),
+        ] {
+            let e = audio_entry(name);
+            assert_eq!(e.kind(), Kind::Audio, "{name}");
+            assert!(plays(&e), "{name} should play with ogg-audio enabled");
+            assert_eq!(media_mime(&e.ext().unwrap()), mime, "{name}");
+        }
+        assert!(has_tail_metadata("mka"));
+        assert!(has_tail_metadata("weba"));
     }
 }

@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+use openexplorer_box::fake::Fake as BoxFake;
 use openexplorer_dropbox::fake::Fake as DropboxFake;
 use openexplorer_gdrive::store::StoredAccount;
 use openexplorer_i18n::{t, tn, tr};
@@ -31,7 +32,7 @@ fn s_vec(args: &[&str]) -> Vec<String> {
     args.iter().map(|a| a.to_string()).collect()
 }
 
-fn run_on(s: &mut State, args: &[&str]) -> (i32, String, String) {
+pub(super) fn run_on(s: &mut State, args: &[&str]) -> (i32, String, String) {
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = match parse_args(&s_vec(args)) {
@@ -44,17 +45,17 @@ fn run_on(s: &mut State, args: &[&str]) -> (i32, String, String) {
     (code, String::from_utf8_lossy(&out).into_owned(), String::from_utf8_lossy(&err).into_owned())
 }
 
-struct TempDir(PathBuf);
+pub(super) struct TempDir(PathBuf);
 
 impl TempDir {
-    fn new(tag: &str) -> TempDir {
+    pub(super) fn new(tag: &str) -> TempDir {
         let dir = std::env::temp_dir().join(format!("oe-cli-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         TempDir(dir)
     }
 
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -65,7 +66,7 @@ impl Drop for TempDir {
     }
 }
 
-fn clean_state() -> State {
+pub(super) fn clean_state() -> State {
     let mut s = init_state();
     s.accounts.clear();
     s.servers.list.clear();
@@ -103,6 +104,7 @@ fn parity(a: Act) -> Parity {
         Act::AddStar | Act::RemoveStar => GuiOnly("Drive's stars have no command"),
         Act::CopyLink => GuiOnly("puts a sharing or public link on the clipboard; no command makes links"),
         Act::Share => GuiOnly("Drive's sharing dialog"),
+        Act::ShareFile => GuiOnly("opens the OS native share sheet for local files"),
         Act::RemoveLink => GuiOnly("no command makes or removes links"),
         Act::DeleteEveryVersion => GuiOnly("B2's older versions have no command"),
         Act::UnfinishedUploads => GuiOnly("a dialog of a B2 bucket's unfinished uploads"),
@@ -544,7 +546,7 @@ fn duplicate_remote_name_is_refused() {
     assert!(stderr.contains("NAS"), "{stderr}");
 }
 
-fn assert_counts(err: &str, copied: usize, skipped: usize, errors: usize) {
+pub(super) fn assert_counts(err: &str, copied: usize, skipped: usize, errors: usize) {
     let expected = tr!("cli.stats_counts", copied, skipped, errors);
     assert!(err.lines().any(|l| l == expected), "expected line {expected:?} in:\n{err}");
 }
@@ -841,6 +843,93 @@ fn seafile_fake_cli_roundtrip_about_delete_and_locked_library() {
     assert_eq!(code, EXIT_ERR);
     assert!(err.contains(&tr!("seafile.library_is_locked", name = "Vault")), "{err}");
     assert!(s.dialog.is_none());
+}
+
+#[test]
+fn box_fake_cli_roundtrip_about_copy_move_delete_and_trash() {
+    let fake = BoxFake::start();
+    fake.set_quota(2 * 1024 * 1024 * 1024, 10 * 1024 * 1024 * 1024);
+    let email = format!("cli-box-{}@box.test", std::process::id());
+    openexplorer_box::account::adopt(&email, Arc::new(fake.account()));
+    let server = Server::box_cloud(&email);
+    let mut s = clean_state();
+    s.servers.list = vec![server];
+
+    // listremotes names the remote box-<email>.
+    let (code, out, err) = run_on(&mut s, &["listremotes", "--long"]);
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert!(out.contains(&format!("box-{email}")) && out.contains("Box"), "{out}");
+
+    // about reports finite quota (human & JSON) and unlimited quota (-1).
+    let (code, out, err) = run_on(&mut s, &["about", &format!("box-{email}:")]);
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert!(out.contains(t!("cli.about_total")) && out.contains(t!("cli.about_used")) && out.contains(t!("cli.about_free")), "{out}");
+
+    let (code, json_out, err) = run_on(&mut s, &["about", &format!("box-{email}:"), "--json"]);
+    assert_eq!(code, EXIT_OK, "{err}");
+    let qv: serde_json::Value = serde_json::from_str(json_out.trim()).unwrap();
+    assert_eq!(qv["total"], 10 * 1024 * 1024 * 1024u64);
+    assert_eq!(qv["used"], 2 * 1024 * 1024 * 1024u64);
+
+    fake.set_quota(1024, -1);
+    let (code, out, err) = run_on(&mut s, &["about", &format!("box-{email}:")]);
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert!(out.contains(t!("cli.about_unlimited")) && out.contains(t!("cli.about_used")), "{out}");
+
+    // mkdir + copy upload + ls + lsf + download roundtrip.
+    let remote_dir = format!("box-{email}:All Files/Backup");
+    let (code, _, err) = run_on(&mut s, &["mkdir", &remote_dir]);
+    assert_eq!(code, EXIT_OK, "{err}");
+
+    let tmp = TempDir::new("box");
+    let src = tmp.path().join("up");
+    let down = tmp.path().join("down");
+    std::fs::create_dir_all(src.join("sub")).unwrap();
+    std::fs::write(src.join("alpha.txt"), b"box payload").unwrap();
+    std::fs::write(src.join("sub/beta.txt"), b"nested box").unwrap();
+
+    let (code, _, err) = run_on(&mut s, &["copy", &src.display().to_string(), &remote_dir, "--transfers", "2"]);
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert_counts(&err, 2, 0, 0);
+
+    let (code, out, err) = run_on(&mut s, &["ls", &remote_dir]);
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert!(out.contains("alpha.txt") && out.contains("sub/beta.txt"), "{out}");
+
+    let (code, out, err) = run_on(&mut s, &["lsf", &remote_dir]);
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert!(out.contains("alpha.txt") && out.contains("sub/"), "{out}");
+
+    let (code, _, err) = run_on(&mut s, &["copy", &remote_dir, &down.display().to_string(), "--transfers", "2"]);
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert_eq!(std::fs::read(down.join("alpha.txt")).unwrap(), b"box payload");
+    assert_eq!(std::fs::read(down.join("sub/beta.txt")).unwrap(), b"nested box");
+
+    // copyto & moveto within Box (copyto targets another folder because Backup already contains alpha.txt).
+    let remote_dir2 = format!("box-{email}:All Files/Backup2");
+    let (code, _, err) = run_on(&mut s, &["mkdir", &remote_dir2]);
+    assert_eq!(code, EXIT_OK, "{err}");
+
+    let (code, _, err) = run_on(&mut s, &["copyto", &format!("{remote_dir}/alpha.txt"), &format!("{remote_dir2}/copy.txt")]);
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert!(fake.has("Backup2/copy.txt"));
+
+    let (code, _, err) = run_on(&mut s, &["moveto", &format!("{remote_dir2}/copy.txt"), &format!("{remote_dir2}/moved.txt")]);
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert!(!fake.has("Backup2/copy.txt") && fake.has("Backup2/moved.txt"));
+
+    // deletefile moves to Box Trash without --permanent.
+    let (code, _, err) = run_on(&mut s, &["deletefile", &format!("{remote_dir2}/moved.txt")]);
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert!(!fake.has("Backup2/moved.txt"));
+
+    // Inside Box Trash, deletefile requires --permanent.
+    let trash_item = format!("box-{email}:{}/moved.txt", openexplorer_box::Area::Trash.label());
+    let (code, _, err) = run_on(&mut s, &["deletefile", &trash_item]);
+    assert_eq!(code, EXIT_ERR, "expected refusal without --permanent: {err}");
+    let (code, _, err) = run_on(&mut s, &["deletefile", &trash_item, "--permanent"]);
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert!(openexplorer_box::account::cached(&email).unwrap().list_trash().unwrap().is_empty());
 }
 
 /// End-to-end CLI test against a local `rclone serve webdav` instance.
@@ -3749,4 +3838,62 @@ fn extract_here_non_first_conflict_leaves_no_partial_files_and_rejects_remote_ar
     let (code, _, err) = run_on(&mut s, &["extract", &root_path]);
     assert_eq!(code, EXIT_ERR);
     assert_eq!(err.trim(), tr!("cli.invalid_archive_source", path = &root_path));
+}
+
+#[test]
+fn extract_cli_handles_tar_zst_and_zst_and_refuses_traversal() {
+    let tmp = TempDir::new("cli-zst");
+    let mut s = clean_state();
+
+    // Valid .tar.zst: default folder, explicit dest, --here overwrite guard.
+    let tz = tmp.path().join("pkg.tar.zst");
+    crate::archive::build_test_tar_zst(
+        &tz,
+        &[("hello.txt", "", b'0', b"world"), ("dir/inner.txt", "", b'0', b"inside")],
+    );
+
+    let (code, _, err) = run_on(&mut s, &["extract", &tz.display().to_string()]);
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert_eq!(std::fs::read(tmp.path().join("pkg/hello.txt")).unwrap(), b"world");
+    assert_eq!(std::fs::read(tmp.path().join("pkg/dir/inner.txt")).unwrap(), b"inside");
+
+    let explicit = tmp.path().join("explicit");
+    let (code, _, err) = run_on(&mut s, &["extract", &tz.display().to_string(), &explicit.display().to_string()]);
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert_eq!(std::fs::read(explicit.join("hello.txt")).unwrap(), b"world");
+
+    std::fs::write(tmp.path().join("hello.txt"), b"existing").unwrap();
+    let (code, _, _) = run_on(&mut s, &["extract", &tz.display().to_string(), "--here"]);
+    assert_eq!(code, EXIT_ERR);
+    assert_eq!(std::fs::read(tmp.path().join("hello.txt")).unwrap(), b"existing");
+
+    // Traversal in .tar.zst is refused without writing outside.
+    let evil_tz = tmp.path().join("evil.tar.zst");
+    crate::archive::build_test_tar_zst(&evil_tz, &[("../escaped.txt", "", b'0', b"nope")]);
+    let safe = tmp.path().join("safe");
+    let (code, _, _) = run_on(&mut s, &["extract", &evil_tz.display().to_string(), &safe.display().to_string()]);
+    assert_eq!(code, EXIT_ERR);
+    assert!(!tmp.path().join("escaped.txt").exists());
+
+    // Valid plain .zst: default folder, --here, overwrite guard.
+    let zst_dir = tmp.path().join("single");
+    std::fs::create_dir_all(&zst_dir).unwrap();
+    let zst = zst_dir.join("note.txt.zst");
+    std::fs::write(&zst, rune_zstd::compress(b"plain zstd body", 3)).unwrap();
+
+    let (code, _, err) = run_on(&mut s, &["extract", &zst.display().to_string()]);
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert_eq!(std::fs::read(zst_dir.join("note.txt/note.txt")).unwrap(), b"plain zstd body");
+
+    let here_zst_dir = tmp.path().join("single-here");
+    std::fs::create_dir_all(&here_zst_dir).unwrap();
+    let here_zst = here_zst_dir.join("note.txt.zst");
+    std::fs::copy(&zst, &here_zst).unwrap();
+    let (code, _, err) = run_on(&mut s, &["extract", &here_zst.display().to_string(), "--here"]);
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert_eq!(std::fs::read(here_zst_dir.join("note.txt")).unwrap(), b"plain zstd body");
+
+    // Overwrite refused when target exists.
+    let (code, _, _) = run_on(&mut s, &["extract", &here_zst.display().to_string(), "--here"]);
+    assert_eq!(code, EXIT_ERR);
 }

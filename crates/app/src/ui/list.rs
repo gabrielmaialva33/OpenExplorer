@@ -197,7 +197,7 @@ fn cloud_tiles(s: &State, k: &Kit, p: usize, cols: usize) -> Option<El> {
                     .hover(k.alpha(k.c.text_base, if k.dark { 0.065 } else { 0.05 }))
                     .cursor(Cursor::Pointer)
                     .on_press(move |s: &mut State| navigate(s, p, to.clone()))
-                    .child(row().size(icon_size, icon_size).center().child(icon(c.provider.icon(), icon_size - 10.0)))
+                    .child(row().size(icon_size, icon_size).center().child(icon(c.icon, icon_size - 10.0)))
                     .child(about),
             );
         }
@@ -573,7 +573,9 @@ fn build_details_item_row(
             } else if let Some(origin) = &e.drive_origin {
                 origin.label.clone()
             } else {
-                crate::onedrive::origin_of(parent_loc, e).unwrap_or_else(|| e.kind_label())
+                crate::onedrive::origin_of(parent_loc, e)
+                    .or_else(|| crate::box_cloud::origin_of(parent_loc, e))
+                    .unwrap_or_else(|| e.kind_label())
             })),
         };
         cells.push(c);
@@ -1137,10 +1139,10 @@ pub(super) fn list(s: &State, k: &Kit, p: usize) -> El {
         let col_meta: [(&'static str, &str, SortCol, bool); 4] = [
             ("h-name", t!("common.name"), SortCol::Name, false),
             ("h-size", t!("ui.size"), SortCol::Size, true),
-            ("h-mod", crate::onedrive::bin_columns(&pane.loc).map_or(t!("ui.date_modified"), |c| c.0), SortCol::Modified, false),
+            ("h-mod", crate::onedrive::bin_columns(&pane.loc).or_else(|| crate::box_cloud::bin_columns(&pane.loc)).map_or(t!("ui.date_modified"), |c| c.0), SortCol::Modified, false),
             (
                 "h-kind",
-                if let Some(c) = crate::onedrive::bin_columns(&pane.loc) {
+                if let Some(c) = crate::onedrive::bin_columns(&pane.loc).or_else(|| crate::box_cloud::bin_columns(&pane.loc)) {
                     c.1
                 } else if pane.loc.finds() {
                     t!("common.folder")

@@ -8,7 +8,7 @@ use crate::{
     transfers, tree,
 };
 
-use super::{default_account, scene_account, scene_quota};
+use super::{default_account, scene_account, scene_quota, view_sample};
 
 /// Compartilhar on a file shared with a few people and the link, without a network.
 pub(crate) fn share_scene(s: &mut State) {
@@ -35,6 +35,7 @@ pub(crate) fn share_scene(s: &mut State) {
         role: openexplorer_gdrive::Role::Writer,
         notify: true,
         menu: None,
+        link_copy: rune_kit::CopyButtonState::new(),
     })));
 }
 
@@ -101,10 +102,26 @@ pub(crate) fn clash_scene(s: &mut State, many: bool) {
     })));
 }
 
+/// Abrir on a server's file whose copy here was edited; with `original_changed`, the server's too.
+pub(crate) fn edited_scene(s: &mut State, original_changed: bool) {
+    let now = SystemTime::now();
+    let hours = |n: u64| Some(now - std::time::Duration::from_secs(n * 3600));
+    let loc = Location::Drive { email: "voce@gmail.com".into(), space: Space::MyDrive, path: vec![("x".into(), "Projects".into()), ("y".into(), "House".into())] };
+    let mut item = view_sample().into_iter().find(|e| !e.is_dir).expect("a file in the sample");
+    (item.name, item.size, item.modified, item.mime) = ("Budget.docx".into(), Some(1_205_862), hours(if original_changed { 1 } else { 72 }), None);
+    s.dialog = Some(actions::Dialog::Edited(Box::new(crate::opened::Edited {
+        loc,
+        item,
+        copy: "Budget.docx".into(),
+        here: crate::opened::Stamp { size: Some(1_321_206), modified: hours(0) },
+        original_changed,
+    })));
+}
+
 /// Opções open on Cache, its sizes fixed, then `then` applied to the page.
 pub(crate) fn cache_scene(s: &mut State, then: fn(&mut caches::Page)) {
     let mut v = settings::OptionsView::open(settings::OptionsTab::Cache, &s.settings);
-    v.cache.usage = Some(caches::Usage { drive: 3_565_158, mega: 48_211_968, dropbox: 1_204_224, b2: 1_204_224, onedrive: 1_310_720, telegram: 524_288, seafile: 655_360 });
+    v.cache.usage = Some(caches::Usage { drive: 3_565_158, mega: 48_211_968, dropbox: 1_204_224, b2: 1_204_224, onedrive: 1_310_720, box_cloud: 819_200, telegram: 524_288, s3: 786_432, seafile: 655_360 });
     then(&mut v.cache);
     s.dialog = Some(actions::Dialog::Options(Box::new(v)));
 }

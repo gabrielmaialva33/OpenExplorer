@@ -52,6 +52,8 @@ pub fn parse_address(text: &str) -> Option<Address> {
         Some((Protocol::Mega, "mega.nz"))
     } else if scheme.eq_ignore_ascii_case("dropbox") {
         Some((Protocol::Dropbox, "dropbox.com"))
+    } else if scheme.eq_ignore_ascii_case("box") {
+        Some((Protocol::Box, "api.box.com"))
     } else {
         None
     };
@@ -74,6 +76,9 @@ pub fn parse_address(text: &str) -> Option<Address> {
     if scheme.eq_ignore_ascii_case("onedrive") {
         let (email, path) = crate::onedrive::address(&decode(rest))?;
         return Some(Address { protocol: Protocol::OneDrive, user: email, password: None, host: "graph.microsoft.com".into(), port: None, path });
+    }
+    if scheme.eq_ignore_ascii_case("s3") {
+        return crate::s3::address(rest, decode);
     }
     if scheme.eq_ignore_ascii_case("seafile") {
         return crate::seafile::address(rest, decode);
@@ -147,6 +152,9 @@ pub fn address_text(loc: &Location) -> String {
 pub fn reach(servers: &[Server], a: &Address) -> Result<Location, String> {
     if a.protocol == Protocol::B2 {
         return crate::b2::reach_address(servers, a);
+    }
+    if a.protocol == Protocol::S3 {
+        return crate::s3::reach_address(servers, a);
     }
     if a.protocol == Protocol::Seafile {
         return crate::seafile::reach_address(servers, a);

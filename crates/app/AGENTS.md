@@ -62,10 +62,12 @@ New UI screens/components must follow [open-explorer-design](../../.agents/skill
 - `icons.rs` — custom SVG file/place icons and Lucide UI icons
 
 ### Local Filesystem, System & Drag-and-Drop
+- `local_watch.rs` — real-time native non-recursive local folder watching (`rune-fs-watch`), debounce, and self-op suppression
 - `ops.rs` + `ops/` — blocking local file ops (`progress`, `shell`, `copy`, `merge`, `tests`), `IGNORES_CASE`
 - `dnd.rs` — drag-and-drop planning, hit-testing, feedback, `same_disk`, `dropped_into`
 - `archive.rs` — external and OS-native local archive extraction and `.zip` creation
 - `open_with.rs` — cross-platform "Open with..." helper
+- `opened.rs` — the copy Open makes of a server or Drive file, and the question when it was edited
 - `shell_new.rs` — OS-registered "New" file templates (`ShellNew` / `XDG_TEMPLATES_DIR`)
 - `places.rs` — OS special folders (Desktop, Documents, Downloads, etc.) and WSL distros
 - `mounts.rs` — drive/USB/network mount change detection (`WM_DEVICECHANGE`)
@@ -79,7 +81,7 @@ New UI screens/components must follow [open-explorer-design](../../.agents/skill
 - `accounts.rs` — unified traits/differences for non-Drive cloud accounts (`servers.rs` connections)
 - `servers.rs` + `servers/` — pane listing/encrypted check (`servers.rs`), `transfers.rs`, account catalog/form (`form.rs`), `address.rs`, `tests.rs`, `real.rs`
 - `services.rs` — pre-filled WebDAV cloud presets (Stack, kDrive, Onlime, InfiniCLOUD, etc.)
-- `b2.rs`, `dropbox.rs`, `mega.rs`, `onedrive.rs`, `seafile.rs`, `telegram.rs` — per-provider account UI/tree/auth hooks
+- `b2.rs`, `box_cloud.rs`, `dropbox.rs`, `mega.rs`, `onedrive.rs`, `s3.rs`, `seafile.rs`, `telegram.rs` — per-provider account UI/tree/auth hooks
 - `encrypted.rs` — encrypted folders UI, folder padlocks, password prompt, and entry tracking (`remote::crypt`)
 - `sharing.rs` — Google Drive link copy and sharing permissions dialog
 - `cache.rs` — Google Drive folder listing cache (`%LOCALAPPDATA%\OpenExplorer\cache`)

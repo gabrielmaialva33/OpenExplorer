@@ -576,14 +576,14 @@ fn options_grow_with_the_window() {
             rt.frame(1.0 / 60.0);
         }
         let d = rt.presented("options-dialog").expect("Opções").0;
-        // The dialog's edge pads its body by a point on each side; the layer around it pads 16.
-        let want_h = (want_h + 2.0).min(h - 32.0);
+        // rune_kit::Dialog's border is paint-only; the layer around it pads 16 on each side.
+        let want_h = want_h.min(h - 32.0);
         assert!((d[2] - want_w).abs() < 1.0, "{w}×{h}: Opções {d:?} is {want_w} wide");
         assert!((d[3] - want_h).abs() < 1.0, "{w}×{h}: Opções {d:?} is {want_h} tall");
         assert!(d[0] >= 0.0 && d[1] >= 0.0 && d[0] + d[2] <= w && d[1] + d[3] <= h, "{w}×{h}: Opções {d:?} inside the window");
         // Concluído's footer whole, inside the dialog's edge.
         let f = rt.presented("opt-footer").expect("the footer").0;
-        assert!(f[1] + f[3] <= d[1] + d[3] - 1.0 + 0.01, "{w}×{h}: the footer {f:?} inside Opções {d:?}");
+        assert!(f[1] + f[3] <= d[1] + d[3] + 0.01, "{w}×{h}: the footer {f:?} inside Opções {d:?}");
     }
 }
 
@@ -1193,4 +1193,799 @@ fn zoom_steps_at_240hz_without_stalling_near_end() {
     assert!((rt.state.zoom[0].row_height() - target).abs() < 1e-6, "zoom must reach exact target");
     assert!(advances >= 35, "expected smooth 240 Hz progression across 180 ms, got {advances} advancing frames");
     assert_ne!(rt.next_wake(), Some(std::time::Duration::ZERO), "settled zoom must stop requesting Duration::ZERO");
+}
+
+#[test]
+fn options_switch_stretches_on_hover_and_restores_on_leave() {
+    let mut s = init();
+    let view = settings::OptionsView::open(settings::OptionsTab::General, &s.settings);
+    s.dialog = Some(actions::Dialog::Options(Box::new(view)));
+    let mut rt = rune::Runtime::new(s, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    let thumb_rect = |rt: &rune::Runtime<State>| -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.path.ends_with("sw-opt-open-at-login/thumb"))
+            .expect("opt-open-at-login switch thumb")
+            .rect
+    };
+
+    let [sx, sy, sw, sh] = rt.presented("sw-opt-open-at-login").expect("sw-opt-open-at-login").0;
+    let r0 = thumb_rect(&rt);
+    assert!((r0[2] - 16.0).abs() < 0.1, "resting knob width should be 16 pt, got {}", r0[2]);
+    assert!(((r0[0] - sx) - 2.0).abs() < 0.2, "OFF knob should sit 2 pt from left edge, got {}", r0[0] - sx);
+    assert!(((r0[1] - sy) - 2.0).abs() < 0.2, "knob should sit 2 pt from top edge, got {}", r0[1] - sy);
+
+    rt.pointer_move(sx + sw * 0.5, sy + sh * 0.5);
+    for _ in 0..40 {
+        rt.frame(1.0 / 60.0);
+    }
+    let rh = thumb_rect(&rt);
+    assert!(rh[2] > 16.5 && rh[2] <= 19.2, "hovered knob should stretch toward 19 pt, got {}", rh[2]);
+
+    rt.pointer_move(10.0, 10.0);
+    for _ in 0..40 {
+        rt.frame(1.0 / 60.0);
+    }
+    let rl = thumb_rect(&rt);
+    assert!((rl[2] - 16.0).abs() < 0.2, "knob should return to 16 pt after leave, got {}", rl[2]);
+
+    // Turned on: resting 16 pt knob pins 2 pt from the right edge of the 36 pt track (`x = 18`).
+    rt.update(|s, _| s.settings.open_at_login = true);
+    for _ in 0..40 {
+        rt.frame(1.0 / 60.0);
+    }
+    let r_on = thumb_rect(&rt);
+    assert!(((r_on[0] - sx) - 18.0).abs() < 0.2, "ON knob should sit 2 pt from right edge, got {}", r_on[0] - sx);
+}
+
+#[test]
+fn options_cache_renders_bar_chart_and_callouts() {
+    let mut s = init();
+    cache_scene(&mut s, |p| {
+        p.usage = Some(caches::Usage {
+            drive: 3_565_158,
+            mega: 48_211_968,
+            dropbox: 0,
+            b2: 0,
+            box_cloud: 0,
+            onedrive: 0,
+            telegram: 0,
+            s3: 0,
+            seafile: 0,
+        });
+        p.confirming = true;
+        p.error = Some("Erro de teste ao limpar cache".into());
+    });
+    let mut rt = rune::Runtime::new(s, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.presented("cache-chart").is_some(), "BarChart should render when cache usage > 0");
+    let chart_texts: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| !e.exiting && e.path.contains("cache-chart"))
+        .filter_map(|e| e.text)
+        .collect();
+    let mega_pos = chart_texts.iter().position(|x| x == t!("ui.mega_accounts")).expect("MEGA bar label");
+    let drive_pos = chart_texts.iter().position(|x| x == t!("ui.google_drive_listings")).expect("Drive bar label");
+    assert!(mega_pos < drive_pos, "bars should be sorted descending: {chart_texts:?}");
+    assert!(!chart_texts.iter().any(|x| x == t!("ui.dropbox_accounts")), "zero-byte providers should be omitted");
+
+    let confirm_texts: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| !e.exiting && e.path.contains("cache-confirm"))
+        .filter_map(|e| e.text)
+        .collect();
+    assert!(confirm_texts.iter().any(|x| x == t!("ui.clear_the_cache")), "confirm Callout title missing: {confirm_texts:?}");
+    let err_texts: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| !e.exiting && e.path.contains("cache-error"))
+        .filter_map(|e| e.text)
+        .collect();
+    assert!(err_texts.iter().any(|x| x == "Erro de teste ao limpar cache"), "error Callout text missing: {err_texts:?}");
+}
+
+#[test]
+fn options_logs_sanitizes_untrusted_ansi_and_control_sequences() {
+    let s = init();
+    let mut view = settings::OptionsView::open(settings::OptionsTab::Logs, &s.settings);
+    view.set_logs(
+        vec![
+            "10:00:01.000 \x1b[2Kerro: \x1b[8msegredo\x1b[0m \x1bPpayload-swallow".into(),
+            "10:00:02.000 aviso: HTTP 429 retry\rspoof".into(),
+            "10:00:03.000 erro: falha após tentativa 3".into(),
+        ],
+        200,
+    );
+    assert_eq!(view.log_ansi.line_count(), 3, "DCS/StringSeq must not swallow later lines");
+    let plain = view.log_ansi.plain_text();
+    assert!(!plain.contains('\x1b'), "plain text must not contain ESC");
+    assert!(!plain.contains('\r'), "plain text must not contain CR");
+    assert!(plain.contains("10:00:01.000"), "CSI 2K must not erase timestamp");
+    assert!(plain.contains("segredo"), "SGR 8 must not hide text");
+    assert!(plain.contains("10:00:02.000"), "second line must survive");
+    assert!(plain.contains("10:00:03.000"), "third line must survive");
+    // Error line containing "tentativa" must still be styled red (31/error, bold), not yellow warning.
+    // The first run is the dim timestamp; check the styled message run.
+    let err_line = view.log_ansi.line(2).unwrap();
+    assert!(
+        err_line.runs().first().is_some_and(|r| r.style.dim),
+        "timestamp run should be dim"
+    );
+    assert!(
+        err_line
+            .runs()
+            .iter()
+            .any(|r| r.style.fg == Some(rune_kit::AnsiColor::Indexed(1)) && r.style.bold),
+        "error containing tentativa should stay bold red: {:?}",
+        err_line.runs()
+    );
+    let warn_line = view.log_ansi.line(1).unwrap();
+    assert!(
+        warn_line
+            .runs()
+            .iter()
+            .any(|r| r.style.fg == Some(rune_kit::AnsiColor::Indexed(3))),
+        "HTTP 429 warning should be amber/yellow: {:?}",
+        warn_line.runs()
+    );
+}
+
+#[test]
+fn options_logs_uses_log_view_find_bar_and_copy_button() {
+    let mut s = init();
+    let mut view = settings::OptionsView::open(settings::OptionsTab::Logs, &s.settings);
+    view.set_logs(
+        vec![
+            "10:00:01.000 conta Google conectada: voce@gmail.com".into(),
+            "10:00:02.000 aviso: HTTP 429 recebido; tentativa 2".into(),
+            "10:00:03.000 erro: HTTP 500 falha no servidor".into(),
+        ],
+        200,
+    );
+    view.log_filter = rune::TextEdit::new("HTTP");
+    s.dialog = Some(actions::Dialog::Options(Box::new(view)));
+
+    let mut rt = rune::Runtime::new(s, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+    let clip = rune::clipboard::memory();
+    rt.use_clipboard(&clip);
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    assert!(rt.presented("log-box").is_some(), "LogView should mount");
+    assert!(rt.presented("log-find").is_some(), "FindBar should mount");
+    assert!(rt.presented("log-copy").is_some(), "CopyButton should mount");
+
+    let [nx, ny, nw, nh] = rt.presented("log-toggle-numbers").expect("line numbers toggle").0;
+    press_at(&mut rt, nx + nw * 0.5, ny + nh * 0.5);
+    assert!(matches!(&rt.state.dialog, Some(actions::Dialog::Options(opt)) if !opt.log_line_numbers));
+
+    let [wx, wy, ww, wh] = rt.presented("log-toggle-wrap").expect("wrap toggle").0;
+    press_at(&mut rt, wx + ww * 0.5, wy + wh * 0.5);
+    assert!(matches!(&rt.state.dialog, Some(actions::Dialog::Options(opt)) if !opt.log_wrap));
+
+    // Step to next FindBar match.
+    let next = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.path.ends_with("log-find/next"))
+        .expect("FindBar next button");
+    let [bx, by, bw, bh] = next.rect;
+    press_at(&mut rt, bx + bw * 0.5, by + bh * 0.5);
+    assert!(matches!(&rt.state.dialog, Some(actions::Dialog::Options(opt)) if opt.log_match_idx == 1));
+
+    // Copy button captures trimmed plain text via tx.copy_then, flips CopyButtonState in the Ok(()) callback, and resets through runtime::poll.
+    let expected = "10:00:01.000 conta Google conectada: voce@gmail.com\n10:00:02.000 aviso: HTTP 429 recebido; tentativa 2\n10:00:03.000 erro: HTTP 500 falha no servidor";
+    let [cx, cy, cw, ch] = rt.presented("log-copy").expect("log-copy").0;
+    press_at(&mut rt, cx + cw * 0.5, cy + ch * 0.5);
+    rt.frame(0.0);
+    assert_eq!(clip.content().map(|c| c.text().to_owned()).as_deref(), Some(expected));
+    assert_eq!(rt.state.last_copied.as_deref(), Some(expected));
+    assert!(
+        matches!(&rt.state.dialog, Some(actions::Dialog::Options(opt)) if opt.log_copy.is_copied()),
+        "tx.copy_then Ok(()) callback should mark CopyButton copied"
+    );
+    rt.update(|s, tx| {
+        let now = s.now + rune_kit::CopyButton::DEFAULT_DURATION + 0.5;
+        assert!(runtime::poll(s, now, tx), "runtime::poll should expire CopyButtonState");
+        assert!(matches!(&s.dialog, Some(actions::Dialog::Options(opt)) if !opt.log_copy.is_copied()));
+    });
+}
+
+#[test]
+fn toast_stack_caps_at_three_evicts_oldest_and_sets_roles_and_countdown() {
+    let mut s = init();
+    let mut said = Vec::new();
+    let mut push = |s: &mut State, msg: &str, err: bool, t: f64| {
+        if err {
+            fail(s, msg.into());
+        } else {
+            s.status = msg.into();
+        }
+        runtime::notice(s, t, &mut |text, how| said.push((text, how)));
+    };
+    push(&mut s, "Aviso 1", false, 0.0);
+    push(&mut s, "Falha 2", true, 0.5);
+    push(&mut s, "Aviso 3", false, 1.0);
+    push(&mut s, "Aviso 4", false, 1.5);
+
+    assert_eq!(s.notices.entries().len(), 3, "stack must stay bounded at VISIBLE (3)");
+    let msgs: Vec<&str> = s.notices.entries().iter().map(|e| e.options.message.as_str()).collect();
+    assert_eq!(msgs, vec!["Falha 2", "Aviso 3", "Aviso 4"], "oldest toast should be evicted");
+    assert_eq!(said.len(), 4, "each of the 4 distinct notices should be announced once");
+    assert_eq!(said[1], ("Falha 2".to_string(), LiveRegion::Assertive));
+    assert_eq!(said[2], ("Aviso 3".to_string(), LiveRegion::Polite));
+
+    let ids: Vec<u64> = s.notices.entries().iter().map(|e| e.id).collect();
+    let mut rt = rune::Runtime::new(s, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    let elems = rt.elements();
+    let region = elems
+        .iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some("toast-region"))
+        .expect("toast-region mounted");
+    assert_eq!(region.label.as_deref(), Some(t!("notify.group_label")));
+    for (i, id) in ids.iter().enumerate() {
+        let key = format!("notice-{id}");
+        let toast_el = elems
+            .iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some(key.as_str()))
+            .unwrap_or_else(|| panic!("missing toast {key}"));
+        let expected_role = if i == 0 { "alert" } else { "status" };
+        assert_eq!(toast_el.role, expected_role, "wrong role on {key}");
+        assert!(
+            elems.iter().any(|e| !e.exiting && e.path.contains(&key) && e.key.as_deref() == Some("progress-fill")),
+            "toast {key} should render its countdown bar fill"
+        );
+    }
+}
+
+#[test]
+fn toast_stack_pauses_on_hover_and_focus_and_resumes_cleanly() {
+    let mut s = init();
+    s.status = "Primeiro aviso".into();
+    runtime::notice(&mut s, 0.0, &mut |_, _| {});
+    s.status = "Segundo aviso".into();
+    runtime::notice(&mut s, 1.0, &mut |_, _| {});
+    let first_id = s.notices.entries()[0].id;
+    let second_id = s.notices.entries()[1].id;
+
+    let mut tx = Tx::default();
+    let main = runtime::NoticeWindow::Main;
+    runtime::set_notice_hovered(&mut s, main, true, &mut tx);
+    assert!(s.notices.is_paused());
+    assert!(
+        s.notices.entries().iter().all(|e| matches!(e.timer, rune_kit::ToastTimer::Paused { .. })),
+        "hovering must pause every running timer"
+    );
+    // Past NOTICE_SECS while hovered: nothing expires.
+    assert!(!runtime::notice(&mut s, 20.0, &mut |_, _| {}));
+    assert_eq!(s.notices.entries().len(), 2);
+
+    // Dismissing 1 of 2 while hovered must keep the remaining toast paused.
+    runtime::dismiss_notice(&mut s, main, first_id);
+    assert_eq!(s.notices.entries().len(), 1);
+    assert!(s.notices.is_paused(), "last toast must stay paused while pointer remains inside");
+    assert!(!runtime::notice(&mut s, 30.0, &mut |_, _| {}));
+
+    // Focus-within also keeps timers paused after pointer leaves.
+    runtime::set_notice_focused(&mut s, main, true, &mut tx);
+    runtime::set_notice_hovered(&mut s, main, false, &mut tx);
+    assert!(s.notices.is_paused(), "focus within must keep timer paused");
+    assert!(!runtime::notice(&mut s, 40.0, &mut |_, _| {}));
+
+    // Leaving focus resumes the timer with remaining time (Segundo aviso was due at 6.0 and
+    // bare Tx::default() has clock()=0.0, so pausing stored left=6.0 and leaving sets due=6.0).
+    runtime::set_notice_focused(&mut s, main, false, &mut tx);
+    assert!(!s.notices.is_paused());
+    let due = s.notices.next_due().expect("resumed toast must have a due time");
+    assert!((due - 6.0).abs() < 0.01, "expected ~6 s remaining from tx.clock()=0, got due={due}");
+    assert!(runtime::notice(&mut s, due, &mut |_, _| {}));
+    assert!(s.notices.entries().is_empty());
+
+    // Dismissing the last toast while hovered resets hover state so the next toast runs normally.
+    s.status = "Terceiro aviso".into();
+    runtime::notice(&mut s, 50.0, &mut |_, _| {});
+    let third_id = s.notices.entries()[0].id;
+    assert_ne!(third_id, second_id);
+    runtime::set_notice_hovered(&mut s, main, true, &mut tx);
+    runtime::dismiss_notice(&mut s, main, third_id);
+    assert!(!s.notices.is_paused());
+    s.status = "Quarto aviso".into();
+    runtime::notice(&mut s, 51.0, &mut |_, _| {});
+    assert!(!s.notices.is_paused(), "new toast after empty stack must run normally");
+    assert!(s.notices.next_due().is_some());
+
+    // Drive hover/leave through rune::Runtime without pre-calling notice() so stale s.now cannot
+    // reset or immediately expire the toast (L1/D3), and confirm a wake deadline is scheduled.
+    let mut s_rt = init();
+    s_rt.status = "Hover via Runtime".into();
+    let mut rt = rune::Runtime::new(s_rt, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+    rt.update(|s, _| {
+        runtime::notice(s, 0.0, &mut |_, _| {});
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    let [rx, ry, rw, rh] = rt.presented("toast-region").expect("toast-region").0;
+    rt.frame(2.0);
+    rt.pointer_move(rx + rw * 0.5, ry + rh * 0.5);
+    rt.frame(0.0);
+    assert!(rt.state.notices.is_paused(), "pointer entering toast-region must pause timer");
+    rt.frame(3.0);
+    rt.pointer_move(10.0, 10.0);
+    rt.frame(0.0);
+    assert!(!rt.state.notices.is_paused(), "pointer leaving toast-region must resume timer");
+    // Hover entered at t=2.05 (left=2.95 s), left at t=5.05 (due=~8.0 s, wake=~2.95 s).
+    // If stale s.now (0.0) were used, left would reset to 5.0 s and wake would be ~5.0 s.
+    let due = rt.state.notices.next_due().expect("resumed toast must keep a valid future due time");
+    assert!((due - 8.0).abs() < 0.15, "expected resumed due near 8.0 s, got {due}");
+    assert!(
+        rt.next_wake().is_some_and(|d| d > std::time::Duration::from_secs(2) && d < std::time::Duration::from_secs(4)),
+        "leaving hover must schedule ~2.95 s wake, got {:?}",
+        rt.next_wake()
+    );
+}
+
+#[test]
+fn toast_stack_close_and_undo_act_per_toast_and_clear_status_dismisses_front() {
+    let mut s = init();
+    let dir = std::env::temp_dir().join(format!("oe-toast-undo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let renamed = dir.join("nota.txt");
+    std::fs::write(&renamed, "ok").unwrap();
+    let steps = vec![undo::Step::Move { from: dir.join("notas.txt"), to: renamed }];
+    let record = undo::Record { what: "renomear".into(), steps, reload: vec![Location::Local(dir.clone())] };
+    let said = "Renomeado para \"nota.txt\".".to_string();
+    undo::arrived(&mut s, undo::Answer::Did { record: Some(record), reload: Vec::new(), result: Ok(said.clone()) });
+    s.status = said.clone();
+    runtime::notice(&mut s, 0.0, &mut |_, _| {});
+    s.status = "Outro aviso".into();
+    runtime::notice(&mut s, 0.5, &mut |_, _| {});
+    s.status = "Terceiro aviso".into();
+    runtime::notice(&mut s, 1.0, &mut |_, _| {});
+    assert_eq!(s.notices.entries().len(), 3);
+    let mid_id = s.notices.entries()[1].id;
+    let front_id = s.notices.entries()[2].id;
+
+    // Clearing s.status dismisses only the matching front toast ("Terceiro aviso") and must
+    // NOT resurrect an older stacked toast back into s.status / s.status_seen.
+    s.status.clear();
+    runtime::notice(&mut s, 1.1, &mut |_, _| {});
+    assert!(s.status.is_empty(), "clearing s.status must not resurrect older stacked toasts");
+    assert!(s.status_seen.is_empty(), "clearing s.status must leave s.status_seen empty");
+    assert_eq!(s.notices.entries().len(), 2);
+    assert_ne!(s.notices.front().unwrap().id, front_id);
+    assert_eq!(s.notices.front().map(|e| e.options.message.as_str()), Some("Outro aviso"));
+
+    let undo_id = s.notices.entries()[0].id;
+    let mut rt = rune::Runtime::new(s, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    // Click the close (×) button on the second toast ("Outro aviso") and confirm the undo toast stays.
+    let mid_key = format!("notice-{mid_id}");
+    let close_btn = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.path.contains(&mid_key) && e.key.as_deref() == Some("close"))
+        .expect("close button on non-undo toast");
+    let [cx, cy, cw, ch] = close_btn.rect;
+    press_at(&mut rt, cx + cw * 0.5, cy + ch * 0.5);
+    assert_eq!(rt.state.notices.entries().len(), 1);
+    assert_eq!(rt.state.notices.front().map(|e| e.id), Some(undo_id));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    let undo_key = format!("notice-{undo_id}");
+    let undo_btn = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.path.contains(&undo_key) && e.role == "button" && e.label.as_deref() == Some(t!("common.undo")))
+        .or_else(|| {
+            let elems = rt.elements();
+            let text_el = elems.iter().find(|e| !e.exiting && e.path.contains(&undo_key) && e.text.as_deref() == Some(t!("common.undo")))?;
+            elems.iter().find(|e| !e.exiting && e.role == "button" && text_el.path.starts_with(&e.path)).cloned()
+        })
+        .expect("undo button on toast");
+    let [ux, uy, uw, uh] = undo_btn.rect;
+    press_at(&mut rt, ux + uw * 0.5, uy + uh * 0.5);
+    assert!(
+        !rt.state.notices.entries().iter().any(|e| e.id == undo_id),
+        "pressing Undo should dismiss its toast"
+    );
+    assert_eq!(rt.state.status, tr!("undo.undoing_what", what = "renomear"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn toast_stack_new_folder_clears_earlier_toast_undo_offer() {
+    let mut s = init();
+    let dir = std::env::temp_dir().join(format!("oe-toast-x1-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let renamed = dir.join("b.txt");
+    std::fs::write(&renamed, "ok").unwrap();
+    let r1 = undo::Record {
+        what: "renomear".into(),
+        steps: vec![undo::Step::Move { from: dir.join("a.txt"), to: renamed }],
+        reload: vec![Location::Local(dir.clone())],
+    };
+    let rename_msg = "Renomeado para \"b.txt\".".to_string();
+    undo::arrived(&mut s, undo::Answer::Did { record: Some(r1), reload: Vec::new(), result: Ok(rename_msg.clone()) });
+    s.status = rename_msg.clone();
+    runtime::notice(&mut s, 0.0, &mut |_, _| {});
+    assert_eq!(s.undo.offers(&rename_msg), Some(false));
+
+    // Direct push (same path as actions::mutate::new_folder) must clear the earlier toast's offer.
+    let folder = dir.join("Nova pasta");
+    std::fs::create_dir(&folder).unwrap();
+    s.undo.push(undo::Record {
+        what: "criar pasta".into(),
+        steps: vec![undo::Step::RemoveDir { path: folder }],
+        reload: vec![Location::Local(dir.clone())],
+    });
+    s.status = "Pasta \"Nova pasta\" criada.".into();
+    runtime::notice(&mut s, 0.5, &mut |_, _| {});
+
+    assert_eq!(s.undo.offers(&rename_msg), None, "earlier toast must not keep stale Desfazer offer");
+    let first_id = s.notices.entries()[0].id;
+    let first_key = format!("notice-{first_id}");
+    let mut rt = rune::Runtime::new(s, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        !rt.elements().iter().any(|e| !e.exiting && e.path.contains(&first_key) && e.text.as_deref() == Some(t!("common.undo"))),
+        "earlier stacked toast must not render a Desfazer button after a newer direct undo push"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn toast_stack_poll_preserves_status_alert_after_handle_msg() {
+    let mut s = init();
+    s.outbox
+        .send(Msg::Reached { pane: 0, moves: s.panes[0].moves, result: Err("Falha ao abrir pasta.".into()) })
+        .unwrap();
+    let mut tx = Tx::default();
+    runtime::poll(&mut s, 1.0, &mut tx);
+    assert_eq!(s.status_alert, "Falha ao abrir pasta.", "non-headless poll() callers read status_alert after poll()");
+    assert_eq!(s.notices.front().map(|e| e.options.alert), Some(true), "alert toast should appear immediately");
+
+    // A later non-error status clears status_alert.
+    s.status = "Pasta aberta.".into();
+    runtime::notice(&mut s, 1.5, &mut |_, _| {});
+    assert!(s.status_alert.is_empty());
+}
+
+#[test]
+fn toast_stack_picker_clock_and_close_preserve_main_deadlines() {
+    let mut s = init();
+    s.notices.record_main_clock(60.0);
+    s.now = 60.0;
+    s.status = "Aviso no seletor".into();
+    let (changed, notice_now) = runtime::notice_picker(&mut s, 0.0, &mut |_, _| {});
+    assert!(changed);
+    assert!(notice_now >= 60.0, "picker notice must use main timeline, got {notice_now}");
+    assert_eq!(s.now, 60.0, "picker poll must not overwrite main s.now");
+    let due = s.notices.next_due().expect("picker toast deadline");
+    assert!(due >= 64.9, "deadline must be on main timeline (~65 s), got {due}");
+    assert!(!runtime::notice(&mut s, 60.5, &mut |_, _| {}));
+    assert_eq!(s.notices.entries().len(), 1);
+
+    let mut tx = Tx::default();
+    s.notices.set_hovered(runtime::NoticeWindow::Picker, true, 0.5, &mut tx);
+    assert!(s.notices.is_paused());
+    assert!(s.notices.clear_window(runtime::NoticeWindow::Picker, 60.5));
+    assert!(!s.notices.is_paused(), "closing picker must resume pause held only by picker");
+
+    // When Main still holds hover, closing Picker must keep the stack paused until Main releases.
+    s.notices.set_hovered(runtime::NoticeWindow::Picker, true, 0.6, &mut tx);
+    s.notices.set_hovered(runtime::NoticeWindow::Main, true, 60.6, &mut tx);
+    assert!(!s.notices.clear_window(runtime::NoticeWindow::Picker, 60.7));
+    assert!(s.notices.is_paused(), "pause held by main must survive picker close");
+    s.notices.set_hovered(runtime::NoticeWindow::Main, false, 60.8, &mut tx);
+    assert!(!s.notices.is_paused(), "releasing main must resume pause");
+}
+
+#[test]
+fn toast_stack_wakes_sibling_window_on_notice_updates() {
+    let mut s = init();
+    s.picker_shown = true;
+    let mut tx = Tx::default();
+
+    // Main poll pushing a new notice wakes the open picker window.
+    s.status = "Aviso inicial".into();
+    assert!(runtime::poll(&mut s, 10.0, &mut tx));
+    assert!(s.picker_dirty, "runtime::poll must mark picker dirty when a notice starts");
+    s.picker_dirty = false;
+    s.main_dirty = false;
+
+    // Hovering in picker pauses the stack and wakes main.
+    runtime::set_notice_hovered(&mut s, runtime::NoticeWindow::Picker, true, &mut tx);
+    assert!(s.main_dirty, "picker hover must mark main dirty");
+    s.main_dirty = false;
+
+    // Focus in main while picker already holds hover does not toggle held state.
+    runtime::set_notice_focused(&mut s, runtime::NoticeWindow::Main, true, &mut tx);
+    assert!(!s.picker_dirty, "already-paused focus change must not spuriously dirty picker");
+
+    // Releasing picker while main still holds focus keeps it paused without waking main.
+    runtime::set_notice_hovered(&mut s, runtime::NoticeWindow::Picker, false, &mut tx);
+    assert!(!s.main_dirty, "releasing picker while main still holds focus must not dirty main");
+
+    // Releasing main resumes the stack and wakes picker.
+    runtime::set_notice_focused(&mut s, runtime::NoticeWindow::Main, false, &mut tx);
+    assert!(s.picker_dirty, "resuming from main focus must mark picker dirty");
+    s.picker_dirty = false;
+
+    // Picker poll expiring the toast wakes main so it clears the expired toast too.
+    let due = s.notices.next_due().expect("running toast deadline");
+    s.notices.record_main_clock(due + 0.1);
+    assert!(windows::poll_picker_window(&mut s, 0.0, &mut tx));
+    assert!(s.notices.entries().is_empty());
+    assert!(s.main_dirty, "poll_picker_window must mark main dirty when a notice expires");
+    s.main_dirty = false;
+
+    // Dismissing in picker wakes main, and dismissing in main wakes picker (only while shown).
+    s.status = "Outro aviso".into();
+    runtime::notice(&mut s, due + 1.0, &mut |_, _| {});
+    let id = s.notices.entries()[0].id;
+    runtime::dismiss_notice(&mut s, runtime::NoticeWindow::Picker, id);
+    assert!(s.main_dirty, "dismissing in picker must mark main dirty");
+    s.main_dirty = false;
+
+    s.status = "Terceiro aviso".into();
+    runtime::notice(&mut s, due + 2.0, &mut |_, _| {});
+    let id = s.notices.entries()[0].id;
+    runtime::dismiss_notice(&mut s, runtime::NoticeWindow::Main, id);
+    assert!(s.picker_dirty, "dismissing in main must mark picker dirty while picker is open");
+    s.picker_dirty = false;
+
+    s.picker_shown = false;
+    s.status = "Sem seletor".into();
+    runtime::notice(&mut s, due + 3.0, &mut |_, _| {});
+    let id = s.notices.entries()[0].id;
+    runtime::dismiss_notice(&mut s, runtime::NoticeWindow::Main, id);
+    assert!(!s.picker_dirty, "dismissing in main must not dirty closed picker");
+}
+
+#[test]
+fn alert_dialogs_use_alertdialog_role_and_ignore_outside_click() {
+    // 1. Purge (small_alert_dialog) uses role="alertdialog" and ignores outside clicks.
+    let mut s = init();
+    s.dialog = Some(actions::Dialog::Purge {
+        loc: Location::Local(std::path::PathBuf::from(".")),
+        items: vec![Entry {
+            id: "a".into(),
+            name: "arquivo.txt".into(),
+            is_dir: false,
+            size: Some(12),
+            modified: None,
+            target: None,
+            mime: None,
+            md5: None,
+            starred: false,
+            drive_origin: None,
+        }],
+    });
+    let mut rt = rune::Runtime::new(s, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    let purge_el = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some("purge-dialog"))
+        .expect("purge-dialog mounted");
+    assert_eq!(purge_el.role, "alertdialog");
+    press_at(&mut rt, 10.0, 10.0);
+    assert!(rt.state.dialog.is_some(), "outside click must NOT dismiss Purge alertdialog");
+    let [cx, cy, cw, ch] = rt.presented("cancel").expect("cancel button").0;
+    press_at(&mut rt, cx + cw * 0.5, cy + ch * 0.5);
+    assert!(rt.state.dialog.is_none(), "Cancel must close Purge alertdialog");
+
+    // 2. Conflict (alert_page_dialog) uses role="alertdialog" and ignores outside clicks.
+    let mut s2 = init();
+    clash_scene(&mut s2, true);
+    let mut rt2 = rune::Runtime::new(s2, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+    for _ in 0..3 {
+        rt2.frame(1.0 / 60.0);
+    }
+    let conflict_el = rt2
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some("conflict-dialog"))
+        .expect("conflict-dialog mounted");
+    assert_eq!(conflict_el.role, "alertdialog");
+    press_at(&mut rt2, 10.0, 10.0);
+    assert!(rt2.state.dialog.is_some(), "outside click must NOT dismiss Conflict alertdialog");
+    let [kx, ky, kw, kh] = rt2.presented("conflict-cancel").expect("conflict-cancel").0;
+    press_at(&mut rt2, kx + kw * 0.5, ky + kh * 0.5);
+    assert!(rt2.state.dialog.is_none(), "Cancel must close Conflict alertdialog");
+
+    // 3. Non-alert Rename (small_dialog) keeps role="dialog" and DOES close on outside click.
+    let mut s3 = init();
+    s3.dialog = Some(actions::Dialog::Rename {
+        pane: 0,
+        loc: Location::Local(std::path::PathBuf::from(".")),
+        item: Entry {
+            id: "a".into(),
+            name: "arquivo.txt".into(),
+            is_dir: false,
+            size: Some(12),
+            modified: None,
+            target: None,
+            mime: None,
+            md5: None,
+            starred: false,
+            drive_origin: None,
+        },
+        error: None,
+    });
+    let mut rt3 = rune::Runtime::new(s3, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+    for _ in 0..3 {
+        rt3.frame(1.0 / 60.0);
+    }
+    let name_el = rt3
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some("name-dialog"))
+        .expect("name-dialog mounted");
+    assert_eq!(name_el.role, "dialog");
+    press_at(&mut rt3, 10.0, 10.0);
+    assert!(rt3.state.dialog.is_none(), "outside click should still dismiss non-alert Rename dialog");
+}
+
+#[test]
+fn share_dialog_copy_link_uses_copy_button_with_clipboard_ack() {
+    let mut s = init();
+    share_scene(&mut s);
+    let mut rt = rune::Runtime::new(s, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+    let clip = rune::clipboard::memory();
+    rt.use_clipboard(&clip);
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    let [bx, by, bw, bh] = rt.presented("copy-link").expect("copy-link CopyButton").0;
+    press_at(&mut rt, bx + bw * 0.5, by + bh * 0.5);
+    rt.frame(0.0);
+    let expected = "https://drive.google.com/file/d/x/view";
+    assert_eq!(clip.content().map(|c| c.text().to_owned()).as_deref(), Some(expected));
+    assert_eq!(rt.state.last_copied.as_deref(), Some(expected));
+    assert_eq!(rt.state.status, t!("sharing.link_copied"));
+    assert!(
+        matches!(&rt.state.dialog, Some(actions::Dialog::Share(sh)) if sh.link_copy.is_copied()),
+        "tx.copy_then Ok(()) callback should mark Share copy-link button as copied"
+    );
+    rt.update(|s, tx| {
+        let now = s.now + rune_kit::CopyButton::DEFAULT_DURATION + 0.5;
+        assert!(runtime::poll(s, now, tx), "runtime::poll should expire Share link_copy");
+        assert!(matches!(&s.dialog, Some(actions::Dialog::Share(sh)) if !sh.link_copy.is_copied()));
+    });
+
+    // When Share is hosted inside the picker window, runtime::poll must not consume its expiry;
+    // poll_picker_window owns it on the picker's clock.
+    press_at(&mut rt, bx + bw * 0.5, by + bh * 0.5);
+    rt.frame(0.0);
+    assert!(matches!(&rt.state.dialog, Some(actions::Dialog::Share(sh)) if sh.link_copy.is_copied()));
+    rt.state.dialog_in_picker = true;
+    rt.update(|s, tx| {
+        let now = s.now + rune_kit::CopyButton::DEFAULT_DURATION + 0.5;
+        let _ = runtime::poll(s, now, tx);
+        assert!(
+            matches!(&s.dialog, Some(actions::Dialog::Share(sh)) if sh.link_copy.is_copied()),
+            "runtime::poll must leave picker-hosted Share link_copy to poll_picker_window"
+        );
+        assert!(
+            windows::poll_picker_window(s, now, tx),
+            "poll_picker_window should expire picker-hosted Share link_copy"
+        );
+        assert!(matches!(&s.dialog, Some(actions::Dialog::Share(sh)) if !sh.link_copy.is_copied()));
+    });
+}
+
+#[test]
+fn account_cert_copy_button_copies_fingerprint_and_expires() {
+    let fp = "75:25:66:B8:60:50:B3:6B:5E:1A:58:FE:38:DE:1A:DB:F5:D6:86:41:DC:8C:9F:50:75:A6:E5:33:69:5A:A6:36";
+    let mut s = init();
+    let mut f = servers::Form::for_provider(servers::Provider::WebDav);
+    f.protocol = openexplorer_remote::Protocol::Davs;
+    f.host = rune::TextEdit::new("nas.local");
+    f.user = rune::TextEdit::new("ana");
+    f.untrusted = Some(openexplorer_remote::Rejected {
+        fingerprint: fp.into(),
+        why: "certificado próprio".into(),
+    });
+    s.open_account_form(f);
+
+    let mut rt = rune::Runtime::new(s, ui::account_window_view, (980.0, 900.0), rune::Env::new(false, 1.0));
+    let clip = rune::clipboard::memory();
+    rt.use_clipboard(&clip);
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.presented("untrusted").is_some(), "untrusted Callout should mount");
+    let [cx, cy, cw, ch] = rt.presented("cert-copy").expect("cert-copy CopyButton").0;
+    press_at(&mut rt, cx + cw * 0.5, cy + ch * 0.5);
+    rt.frame(0.0);
+    assert_eq!(clip.content().map(|c| c.text().to_owned()).as_deref(), Some(fp));
+    assert_eq!(rt.state.last_copied.as_deref(), Some(fp));
+    assert!(
+        rt.state.account_form.as_ref().is_some_and(|f| f.cert_copy.is_copied()),
+        "tx.copy_then Ok(()) callback should mark cert-copy button as copied"
+    );
+    rt.update(|s, tx| {
+        let now = s.now + rune_kit::CopyButton::DEFAULT_DURATION + 0.5;
+        assert!(
+            windows::poll_account_window(s, now, tx),
+            "poll_account_window should expire cert_copy"
+        );
+        assert!(s.account_form.as_ref().is_some_and(|f| !f.cert_copy.is_copied()));
+    });
+}
+
+#[test]
+fn non_oauth_hover_tip_uses_hover_card_and_closes_on_pin_x() {
+    // 1. Task log date tip uses HoverCard overlay, stays on pin, and closes via X.
+    let mut s = init();
+    tasks_ui::scene_editor(&mut s, "sample-copy", tasks_ui::Section::Log);
+    let mut rt = rune::Runtime::new(s, ui::view, (1280.0, 800.0), rune::Env::new(false, 1.0));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    let [tx, ty, tw, th] = rt.presented("tip-task-log-date").expect("tip-task-log-date trigger").0;
+    let (px, py) = (tx + tw * 0.5, ty + th * 0.5);
+    rt.pointer_move(px, py);
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, _| {
+        tips::tick(&mut s.tasks.tip, 0.0);
+        tips::tick(&mut s.tasks.tip, tips::OPEN_DELAY);
+    });
+    rt.frame(1.0 / 60.0);
+    let card_title = t!("tasks_ui.one_file_a_day");
+    let card_el = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.role == "dialog" && e.label.as_deref() == Some(card_title));
+    assert!(card_el.is_some(), "HoverCard overlay should mount with dialog role after OPEN_DELAY");
+
+    // Pin by clicking the (i) icon, move away, then close via X.
+    press_at(&mut rt, px, py);
+    rt.pointer_move(10.0, 10.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.tasks.tip.as_ref().is_some_and(|t| t.pinned && t.shown));
+    let [cx, cy, cw, ch] = rt.presented("tip-task-log-date-close").expect("close button").0;
+    press_at(&mut rt, cx + cw * 0.5, cy + ch * 0.5);
+    assert!(rt.state.tasks.tip.is_none(), "X must close pinned HoverCard tip");
+
+    // 2. Account window "about" tip also mounts HoverCard overlay.
+    let mut s2 = init();
+    let mut f = servers::Form::for_provider(servers::Provider::GoogleDrive);
+    f.custom_oauth = false;
+    f.tip = Some(tips::Tip::hovered("about"));
+    s2.open_account_form(f);
+    let mut rt2 = rune::Runtime::new(s2, ui::account_window_view, (980.0, 640.0), rune::Env::new(false, 1.0));
+    for _ in 0..3 {
+        rt2.frame(1.0 / 60.0);
+    }
+    let about_title = t!("ui.how_it_works");
+    assert!(
+        rt2.elements().into_iter().any(|e| !e.exiting && e.role == "dialog" && e.label.as_deref() == Some(about_title)),
+        "account window about HoverCard should mount"
+    );
 }

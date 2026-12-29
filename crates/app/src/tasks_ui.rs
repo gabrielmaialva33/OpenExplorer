@@ -1149,7 +1149,7 @@ pub fn dialogs(s: &State, k: &Kit, window_h: Option<f32>, layer: &mut Vec<El>) {
         let cancel = Button::new(t!("common.cancel")).variant(ButtonVariant::Neutral).on_press(close).build(k).cursor(Cursor::Pointer).key("cancel").default_button();
         let go = ui::danger_button(k, "confirm", t!("common.delete"), delete_confirmed);
         let title = tr!("tasks_ui.delete_the_task_name", name);
-        ui::small_dialog(k, "task-delete", &title, t!("tasks_ui.delete_note"), &icons::M_DELETE, k.c.danger.fg, Vec::new(), el(), vec![cancel, go], 380.0, close, layer);
+        ui::small_alert_dialog(k, "task-delete", &title, t!("tasks_ui.delete_note"), &icons::M_DELETE, k.c.danger.fg, Vec::new(), el(), vec![cancel, go], 380.0, close, layer);
     }
 }
 
@@ -1346,7 +1346,7 @@ fn loc_icon(s: &State, k: &Kit, loc: Option<&SyncLocation>) -> El {
         Some(SyncLocation::Drive { .. }) => icon(&icons::PROVIDER_GDRIVE, 15.0),
         Some(SyncLocation::Server { server_id, .. }) => {
             let server = s.servers.list.iter().find(|sv| sv.id == *server_id);
-            icon(server.map_or(&icons::GLOBE, |sv| crate::servers::Provider::of_server(sv).icon()), 15.0)
+            icon(server.map_or(&icons::GLOBE, |sv| crate::servers::Provider::server_icon(sv)), 15.0)
         }
         None => icon(&icons::FOLDER, 15.0).color(k.c.icon_muted),
     }
@@ -1496,7 +1496,7 @@ pub fn picker_window_view(s: &State, cx: &mut rune::Cx<State>) -> El {
         ui::dialog(s, &k, window, false, false, &mut layer);
     }
     let pane = ui::pane(s, &k, crate::layout::PICKER_PANE, false, &mut layer);
-    ui::notice_toast(s, &k, &mut layer);
+    ui::notice_toast(s, &k, crate::runtime::NoticeWindow::Picker, &mut layer);
 
     let chosen = sync::browse_chosen(s);
     let place = SyncLocation::from_location(&chosen).filter(|l| l.reachable(s));
@@ -1761,7 +1761,7 @@ fn log_page(s: &State, k: &Kit, ed: &Editor, menus: &mut Vec<El>) -> El {
         let path = rules_ui::field_box(k, t!("tasks_ui.file"), t!("tasks_ui.log_placeholder"), None, invalid, &s.tasks.fields.log, |s: &mut State| &mut s.tasks.fields.log, None);
         let example = format!("Tasks-{}.txt", now().date().format("%Y-%m-%d"));
         let body = tips::Body::new(t!("tasks_ui.one_file_a_day")).about(tr!("tasks_ui.one_file_a_day_about", date = "{DATE}", example));
-        let tip = tips::tip(k, s.tasks.tip.as_ref(), task_tip, "task-log-date", body, menus);
+        let tip = tips::hover_tip(k, s.tasks.tip.as_ref(), task_tip, "task-log-date", body, menus);
         card = card.child(ui::opt_divider(k)).child(ui::acct_line(k, "task-log-file", t!("tasks_ui.file"), row().w_full().gap(8.0).center_y().child(row().grow(1.0).w(0.0).min_w(0.0).child(path)).child(tip)));
     }
     ui::opt_page_about(k, "task-page-log", Section::Log.label(), t!("tasks_ui.log_about")).child(card)

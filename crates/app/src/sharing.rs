@@ -31,6 +31,8 @@ pub struct Share {
     pub notify: bool,
     /// The role menu open: `role-new` for the one added, `role-{id}` for a person's.
     pub menu: Option<String>,
+    /// Brief "Copied" confirmation state for the share link copy button.
+    pub link_copy: rune_kit::CopyButtonState,
 }
 
 impl Share {
@@ -161,7 +163,7 @@ pub fn ask_share(s: &mut State, p: usize, _: &mut Tx) {
     let id = item.id.clone();
     let key = item.id.clone();
     drive_task(s, &email, t!("sharing.share"), move |d| d.sharing(&id), move |r| Msg::Share { item: key, update: Update::Loaded(r) });
-    s.dialog = Some(Dialog::Share(Box::new(Share { email, item, sharing: None, busy: false, error: None, role: Role::Reader, notify: true, menu: None })));
+    s.dialog = Some(Dialog::Share(Box::new(Share { email, item, sharing: None, busy: false, error: None, role: Role::Reader, notify: true, menu: None, link_copy: rune_kit::CopyButtonState::new() })));
 }
 
 fn share_mut(s: &mut State) -> Option<&mut Share> {
@@ -426,15 +428,35 @@ pub fn share_dialog(s: &State, k: &Kit, sh: &Share, layer: &mut Vec<El>) {
                         .center_y()
                         .child(text(shown).font(k.ty.text_xsmall).color(k.c.text_muted).truncate().grow(1.0).w(0.0).min_w(0.0))
                         .child(
-                            Button::new(t!("common.copy_link"))
-                                .icon(&crate::icons::M_COPY)
-                                .variant(ButtonVariant::Neutral)
-                                .on_press(move |s: &mut State, tx: &mut Tx| {
-                                    crate::actions::copy_and_say(s, tx, url.clone(), t!("sharing.link_copied"));
-                                })
-                                .build(k)
-                                .cursor(Cursor::Pointer)
-                                .key("copy-link"),
+                            rune_kit::CopyButton::on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                                let _ = &*s;
+                                let value = url.clone();
+                                #[cfg(test)]
+                                {
+                                    s.last_copied = Some(value.clone());
+                                }
+                                tx.copy_then(value, |s: &mut State, result: Result<(), rune::CopyError>, tx: &mut Tx| match result {
+                                    Ok(()) => {
+                                        if let Some(Dialog::Share(sh)) = &mut s.dialog {
+                                            sh.link_copy.trigger_tx(rune_kit::CopyButton::DEFAULT_DURATION, tx);
+                                        }
+                                        s.status = t!("sharing.link_copied").into();
+                                    }
+                                    Err(rune::CopyError::Superseded) => {}
+                                    Err(e) => {
+                                        openexplorer_gdrive::log(&format!("copiar para a área de transferência: {e:?}"));
+                                        s.status = t!("actions.couldnt_copy_another_program_is").into();
+                                    }
+                                });
+                            })
+                            .show_label(true)
+                            .label(t!("common.copy_link"))
+                            .copied_label(t!("ui.copied"))
+                            .variant(ButtonVariant::Neutral)
+                            .copied(sh.link_copy.is_copied())
+                            .build(k)
+                            .cursor(Cursor::Pointer)
+                            .key("copy-link"),
                         ),
                 );
             }
@@ -522,7 +544,7 @@ mod tests {
     #[test]
     fn a_bad_email_is_refused_before_any_call() {
         let mut s = state();
-        s.dialog = Some(Dialog::Share(Box::new(Share { email: "voce@gmail.com".into(), item: item(), sharing: Some(Ok(sharing(false, true))), busy: false, error: None, role: Role::Reader, notify: true, menu: None })));
+        s.dialog = Some(Dialog::Share(Box::new(Share { email: "voce@gmail.com".into(), item: item(), sharing: Some(Ok(sharing(false, true))), busy: false, error: None, role: Role::Reader, notify: true, menu: None, link_copy: rune_kit::CopyButtonState::new() })));
         s.name_edit = rune::TextEdit::new("ana@");
         add_person(&mut s);
         let Some(Dialog::Share(sh)) = &s.dialog else { panic!() };
@@ -533,7 +555,7 @@ mod tests {
     fn a_failed_change_keeps_the_list_and_shows_googles_reason() {
         let mut s = state();
         let before = sharing(false, true);
-        s.dialog = Some(Dialog::Share(Box::new(Share { email: "voce@gmail.com".into(), item: item(), sharing: Some(Ok(before.clone())), busy: true, error: None, role: Role::Reader, notify: true, menu: None })));
+        s.dialog = Some(Dialog::Share(Box::new(Share { email: "voce@gmail.com".into(), item: item(), sharing: Some(Ok(before.clone())), busy: true, error: None, role: Role::Reader, notify: true, menu: None, link_copy: rune_kit::CopyButtonState::new() })));
         s.name_edit = rune::TextEdit::new("ana@exemplo.com");
         update(&mut s, "f1", Update::Saved { result: Err("Compartilhar: HTTP 403: Sharing is restricted".into()), added: true });
         let Some(Dialog::Share(sh)) = &s.dialog else { panic!() };

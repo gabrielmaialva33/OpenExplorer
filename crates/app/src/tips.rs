@@ -261,16 +261,13 @@ fn act(s: &mut State, slot: Slot, key: &'static str, ev: Event) {
     }
 }
 
-/// The (i) icon of the tip `key`, keyed `tip-{key}`; with the tip itself, when shown, in
-/// `layer`, under the icon.
-pub fn tip(k: &Kit, open: Option<&Tip>, slot: Slot, key: &'static str, body: Body, layer: &mut Vec<El>) -> El {
+fn tip_trigger(k: &Kit, mine: Option<&Tip>, slot: Slot, key: &'static str, title: &str) -> El {
     let anchor = format!("tip-{key}");
-    let mine = open.filter(|t| t.key == key);
     let lit = mine.is_some_and(|t| t.shown);
-    let trigger = row()
-        .key(anchor.clone())
+    row()
+        .key(anchor)
         .role("button")
-        .label(body.title.clone())
+        .label(title.to_string())
         .checked(mine.is_some_and(|t| t.pinned))
         .focusable(true)
         .focus_ring(2.0, 1.0, k.c.border_focus)
@@ -281,17 +278,19 @@ pub fn tip(k: &Kit, open: Option<&Tip>, slot: Slot, key: &'static str, body: Bod
         .cursor(Cursor::Pointer)
         .on_press(move |s: &mut State| act(s, slot, key, Event::Press))
         .on_hover_change(move |s: &mut State, over, _: &mut Tx| act(s, slot, key, if over { Event::EnterIcon } else { Event::LeaveIcon }))
-        .child(icon(&icons::INFO, 15.0).color(if lit { k.c.text_accent } else { k.c.icon_muted }));
-    let Some(open) = mine.filter(|t| t.shown) else {
-        return trigger;
-    };
+        .child(icon(&icons::INFO, 15.0).color(if lit { k.c.text_accent } else { k.c.icon_muted }))
+}
 
-    // All of it in the page's small type, 12 points: the title in medium, the steps in the body's
-    // colour, their numbers and the paragraph muted, the link in the accent.
-    let title = body.title.clone();
-    let width = if body.wide { WIDE } else { WIDTH };
-    let mut head = row().w_full().h(20.0).px(14.0).mt(10.0).gap(8.0).center_y().child(text(body.title).font(k.ty.text_xsmall_medium).color(k.c.text_base).truncate().grow(1.0).min_w(0.0));
-    if open.pinned {
+fn tip_head(k: &Kit, slot: Slot, key: &'static str, title: String, pinned: bool, px: f32, mt: f32) -> El {
+    let mut head = row()
+        .w_full()
+        .h(20.0)
+        .px(px)
+        .mt(mt)
+        .gap(8.0)
+        .center_y()
+        .child(text(title).font(k.ty.text_xsmall_medium).color(k.c.text_base).truncate().grow(1.0).min_w(0.0));
+    if pinned {
         head = head.child(
             row()
                 .key(format!("tip-{key}-close"))
@@ -308,6 +307,61 @@ pub fn tip(k: &Kit, open: Option<&Tip>, slot: Slot, key: &'static str, body: Bod
                 .child(icon(k.glyph.close, 11.0).color(k.c.icon_muted)),
         );
     }
+    head
+}
+
+/// The (i) icon of a general plain-text non-OAuth tip backed by `rune_kit::HoverCard`, keyed
+/// `tip-{key}`. Use [`tip`] for multi-step, link, or copy-code tips.
+pub fn hover_tip(k: &Kit, open: Option<&Tip>, slot: Slot, key: &'static str, body: Body, layer: &mut Vec<El>) -> El {
+    debug_assert!(body.steps.is_empty() && body.link.is_none(), "use tips::tip for step/link tips");
+    let anchor = format!("tip-{key}");
+    let mine = open.filter(|t| t.key == key);
+    let trigger = tip_trigger(k, mine, slot, key, &body.title);
+    let Some(open) = mine.filter(|t| t.shown) else {
+        return trigger;
+    };
+    let title = body.title.clone();
+    let width = if body.wide { WIDE } else { WIDTH };
+    let head = tip_head(k, slot, key, body.title, open.pinned, 0.0, 0.0);
+    let about = body
+        .about
+        .map(|about| text(about).font(k.ty.text_xsmall).color(k.c.text_muted).wrap().w_full().min_w(0.0));
+    let content = col()
+        .w_full()
+        .px(10.0)
+        .py(8.0)
+        .gap(6.0)
+        .child(head)
+        .children(about);
+    rune_kit::HoverCard::new(format!("tip-{key}"))
+        .anchor_key(anchor)
+        .open(true)
+        .placement(Placement::BottomStart)
+        .gutter(10.0)
+        .width(width)
+        .role("dialog")
+        .label(title)
+        .on_hover_tx(move |s: &mut State, over, _: &mut Tx| act(s, slot, key, if over { Event::EnterTip } else { Event::LeaveTip }))
+        .child(content)
+        .build_overlay(k, layer);
+    trigger
+}
+
+/// The (i) icon of the tip `key`, keyed `tip-{key}`; with the tip itself, when shown, in
+/// `layer`, under the icon.
+pub fn tip(k: &Kit, open: Option<&Tip>, slot: Slot, key: &'static str, body: Body, layer: &mut Vec<El>) -> El {
+    let anchor = format!("tip-{key}");
+    let mine = open.filter(|t| t.key == key);
+    let trigger = tip_trigger(k, mine, slot, key, &body.title);
+    let Some(open) = mine.filter(|t| t.shown) else {
+        return trigger;
+    };
+
+    // All of it in the page's small type, 12 points: the title in medium, the steps in the body's
+    // colour, their numbers and the paragraph muted, the link in the accent.
+    let title = body.title.clone();
+    let width = if body.wide { WIDE } else { WIDTH };
+    let head = tip_head(k, slot, key, body.title, open.pinned, 14.0, 10.0);
     // What it says scrolls under the title when the window is too short for all of it.
     let mut card = col().w_full().px(14.0).pt(8.0).pb(12.0).gap(8.0);
     if let Some(about) = body.about {

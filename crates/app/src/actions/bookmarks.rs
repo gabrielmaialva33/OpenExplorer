@@ -131,6 +131,7 @@ pub fn pin_folder(s: &mut State, loc: &Location) {
                 s.settings.save();
             }
             s.tree.version += 1;
+            crate::jump_list::sync(s);
             s.status = tr!("actions.pinned_name", name = &label);
         }
         crate::tree_bookmarks::PinOutcome::AlreadyPinned => {
@@ -160,6 +161,7 @@ pub fn unpin_folder(s: &mut State, id: &str) {
             s.settings.save();
         }
         s.tree.version += 1;
+        crate::jump_list::sync(s);
         s.status = tr!("actions.unpinned_name", name = &label);
     }
 }

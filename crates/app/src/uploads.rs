@@ -360,6 +360,7 @@ fn send(d: &Drive, path: &Path, name: &str, parent: &str, replace: Option<&str>,
             return Err(openexplorer_i18n::t!("plugins.err_symlink_upload").into());
         }
     }
+    let idempotent = replace.is_some();
     let mut reported = 0u64;
     let mut sent = |done: u64| {
         if done > reported {
@@ -368,13 +369,13 @@ fn send(d: &Drive, path: &Path, name: &str, parent: &str, replace: Option<&str>,
             p.sub_bytes(reported - done);
         }
         reported = done;
-        !p.cancelled()
+        if idempotent { !p.cancelled() && !p.is_paused() } else { p.wait_if_paused() }
     };
     let result = match replace {
         Some(id) => d.upload_version(id, path, &mut sent),
         None => d.upload(path, parent, name, &mut sent),
     };
-    result.map(|_| ())
+    result.map(|_| ()).inspect_err(|_| p.sub_bytes(reported))
 }
 
 fn child_place(place: &str, name: &str) -> String {
@@ -459,13 +460,27 @@ pub fn run_with_conflict_named(
     }
     let existing = match initial_existing {
         Some(list) => list,
-        None => match listing(d, parent) {
-            Ok(list) => list,
-            Err(err) => {
-                for row in rows {
-                    row.end(Err(err.clone()));
+        None => loop {
+            if batch.all_stopped() {
+                return batch.summary();
+            }
+            if batch.rows().iter().all(|p| p.over() || p.cancelled() || p.is_paused()) {
+                let _yield = ticket.pause_yield();
+                while !batch.all_stopped() && batch.rows().iter().all(|p| p.over() || p.cancelled() || p.is_paused()) {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
                 }
-                return Err(err);
+                continue;
+            }
+            let epochs: Vec<u64> = batch.rows().iter().map(|p| p.pause_epoch()).collect();
+            match listing(d, parent) {
+                Ok(list) => break list,
+                Err(_) if batch.rows().iter().zip(&epochs).all(|(p, &e)| p.over() || p.cancelled() || p.is_paused() || p.pause_epoch() != e) => continue,
+                Err(err) => {
+                    for row in rows {
+                        row.end(Err(err.clone()));
+                    }
+                    return Err(err);
+                }
             }
         },
     };
@@ -716,16 +731,31 @@ pub fn run_with_conflict_named(
                                 }
                             }
                             if do_send {
-                                let _slot = ticket.acquire_unless(skip);
-                                dispatch_done();
-                                if skip() {
-                                    st.skipped.store(true, Ordering::Relaxed);
-                                } else {
+                                let mut dispatched = false;
+                                let mut mark_dispatched = || {
+                                    if !dispatched {
+                                        dispatched = true;
+                                        dispatch_done();
+                                    }
+                                };
+                                loop {
+                                    let slot = ticket.acquire_or_wait(p, skip);
+                                    mark_dispatched();
+                                    if slot.is_none() || skip() {
+                                        st.skipped.store(true, Ordering::Relaxed);
+                                        break;
+                                    }
                                     if p.stage() == Stage::Waiting {
                                         p.begin();
                                     }
+                                    let epoch = p.pause_epoch();
                                     match send(d, &path, &name, &parent, replace.as_deref(), p, skip_symlinks) {
                                         Ok(()) => {}
+                                        Err(_) if p.cancelled() => st.skipped.store(true, Ordering::Relaxed),
+                                        Err(_) if replace.is_some() && (p.is_paused() || p.pause_epoch() != epoch) => {
+                                            drop(slot);
+                                            continue;
+                                        }
                                         Err(e) if e == CANCELLED => st.skipped.store(true, Ordering::Relaxed),
                                         Err(e) => {
                                             if let Ok(mut first) = st.error.lock() {
@@ -733,25 +763,36 @@ pub fn run_with_conflict_named(
                                             }
                                         }
                                     }
+                                    break;
                                 }
                             } else {
                                 dispatch_done();
                             }
                         }
                         CWork::Folder { dir, name, parent, into, dst_place, .. } => {
-                            let _slot = ticket.acquire_unless(skip);
-                            if skip() {
-                                st.skipped.store(true, Ordering::Relaxed);
-                            } else {
+                            loop {
+                                let slot = ticket.acquire_or_wait(p, skip);
+                                if slot.is_none() || skip() {
+                                    st.skipped.store(true, Ordering::Relaxed);
+                                    break;
+                                }
                                 if p.stage() == Stage::Waiting {
                                     p.begin();
                                 }
+                                let epoch = p.pause_epoch();
                                 match open_folder_conflict(d, row, &dir, &name, &parent, into.as_deref(), &dst_place, resolver, p, st, skip_symlinks) {
                                     Ok(more) => {
                                         st.left.fetch_add(more.len(), Ordering::Relaxed);
                                         p.add_items(more.len() as u64);
                                         undispatched.fetch_add(more.len(), Ordering::AcqRel);
                                         queue.add(more);
+                                    }
+                                    Err(_) if p.cancelled() => st.skipped.store(true, Ordering::Relaxed),
+                                    // Only retry merging into an existing folder ID so a new folder
+                                    // created before a local read_dir error is never duplicated.
+                                    Err(e) if e != CANCELLED && into.is_some() && (p.is_paused() || p.pause_epoch() != epoch) => {
+                                        drop(slot);
+                                        continue;
                                     }
                                     Err(e) if e == CANCELLED => st.skipped.store(true, Ordering::Relaxed),
                                     Err(e) => {
@@ -760,6 +801,7 @@ pub fn run_with_conflict_named(
                                         }
                                     }
                                 }
+                                break;
                             }
                             dispatch_done();
                         }

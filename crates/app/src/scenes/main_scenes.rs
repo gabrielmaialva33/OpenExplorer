@@ -118,6 +118,24 @@ pub(crate) const MAIN: &[Scene] = &[
         // Said at once, as the one frame drawn may come before `poll` reads the inbox.
         s.status = said;
     }),
+    // A 3-toast stack paused at distinct remaining fractions (error, info, undoable rename).
+    ("toasts", |s| {
+        let dir = std::env::temp_dir().join("openexplorer-toasts-scene");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("notas.txt"), "txt");
+        switch(s, 0, Location::Local(dir.clone()));
+        let steps = vec![undo::Step::Move { from: dir.join("notas.txt"), to: dir.join("nota.txt") }];
+        let record = undo::Record { what: "renomear “nota.txt” para “notas.txt”".into(), steps, reload: vec![Location::Local(dir)] };
+        let said = "Renomeado para \"notas.txt\".".to_string();
+        undo::arrived(s, undo::Answer::Did { record: Some(record), reload: Vec::new(), result: Ok(said.clone()) });
+        let now = s.now;
+        s.notices.push_scene_paused("Falha no SFTP: nas.local recusou a conexão.".into(), true, crate::runtime::NOTICE_SECS, 1.6, now);
+        s.notices.push_scene_paused("4 arquivos movidos para Projetos.".into(), false, crate::runtime::NOTICE_SECS, 3.0, now);
+        s.notices.push_scene_paused(said.clone(), false, crate::runtime::NOTICE_SECS, 4.3, now);
+        s.status = said.clone();
+        s.status_seen = said;
+    }),
     // This computer's own shared folders (as the network shows them) and WSL's
     // distributions, read only.
     ("network", |s| {
@@ -371,6 +389,10 @@ pub(crate) const MAIN: &[Scene] = &[
     ("task-schedule-sign-in", |s| tasks_ui::scene_sign_in(s, false)),
     ("task-schedule-sign-in-closed", |s| tasks_ui::scene_sign_in(s, true)),
     ("task-log", |s| tasks_ui::scene_editor(s, "sample-copy", tasks_ui::Section::Log)),
+    ("task-log-tip", |s| {
+        tasks_ui::scene_editor(s, "sample-copy", tasks_ui::Section::Log);
+        s.tasks.tip = Some(crate::tips::Tip::hovered("task-log-date"));
+    }),
     ("task-status", |s| tasks_ui::scene_editor(s, "sample-copy", tasks_ui::Section::Status)),
     // A folder chosen on the left, and where to browse from open on the right.
     ("sync-browse-menu", |s| {
@@ -426,24 +448,32 @@ pub(crate) const MAIN: &[Scene] = &[
     // Opções › Cache with fixed sizes (not the real folders'), as measured, asking to
     // clear, and after a clear that left a file in use.
     ("options-cache", |s| cache_scene(s, |_| {})),
-    ("options-cache-confirm", |s| cache_scene(s, |p| p.confirming = true)),
+    ("options-cache-confirm", |s| {
+        cache_scene(s, |p| p.confirming = true);
+        if let Some(actions::Dialog::Options(v)) = &mut s.dialog {
+            v.at_end = true;
+        }
+    }),
     ("options-cache-error", |s| {
         cache_scene(s, |p| {
-            p.usage = Some(caches::Usage { drive: 0, mega: 48_211_968, dropbox: 0, b2: 0, onedrive: 0, telegram: 0, seafile: 0 });
+            p.usage = Some(caches::Usage { drive: 0, mega: 48_211_968, dropbox: 0, b2: 0, onedrive: 0, box_cloud: 0, telegram: 0, s3: 0, seafile: 0 });
             p.error = Some(tr!("main.couldnt_delete_path_the_process", path = r"C:\Users\voce\AppData\Local\OpenExplorer\mega\3f9a0c1b.tree"));
         })
     }),
     ("options-logs", |s| {
         let mut v = settings::OptionsView::open(settings::OptionsTab::Logs, &s.settings);
         if v.log_lines.is_empty() {
-            v.log_lines = vec![
-                "22:14:03.118 conta Google conectada: voce@gmail.com".into(),
-                "22:14:04.402 list root: 248 ms (42 itens)".into(),
-                "22:15:19.084 servidor salvo: Nextcloud (cloud.exemplo.com) (https://ana@cloud.exemplo.com)".into(),
-                "22:16:40.911 operação: Enviado: 3 itens.".into(),
-                "22:18:02.330 erro: 192.168.0.10 recusou o usuário ou a senha.".into(),
-            ];
-            v.log_bytes = 412;
+            v.set_logs(
+                vec![
+                    "22:14:03.118 conta Google conectada: voce@gmail.com".into(),
+                    "22:14:04.402 list root: 248 ms (42 itens)".into(),
+                    "22:15:19.084 servidor salvo: Nextcloud (cloud.exemplo.com) (https://ana@cloud.exemplo.com)".into(),
+                    "22:16:08.510 aviso: HTTP 429 recebido em files.get; tentativa 2 em 1,5 s".into(),
+                    "22:16:40.911 operação: Enviado: 3 itens (Relatorio_Anual_2026_Final_Revisado_Cliente_Sul_v4.pdf).".into(),
+                    "22:18:02.330 erro: 192.168.0.10 recusou o usuário ou a senha.".into(),
+                ],
+                612,
+            );
         }
         s.dialog = Some(actions::Dialog::Options(Box::new(v)));
     }),
@@ -500,6 +530,8 @@ pub(crate) const MAIN: &[Scene] = &[
     // of three asked on its own.
     ("clash", |s| clash_scene(s, true)),
     ("clash-each", |s| clash_scene(s, false)),
+    ("edited-copy", |s| edited_scene(s, false)),
+    ("edited-copy-both", |s| edited_scene(s, true)),
     // The transfer queue with a row in each state.
     ("copying", |s| {
         use transfers::{End, Op};
@@ -532,6 +564,42 @@ pub(crate) const MAIN: &[Scene] = &[
         for _ in 0..37 {
             p(4).item_done();
         }
+    }),
+    // The transfer queue showing offline-paused and manually paused rows alongside active ones.
+    ("queue-paused", |s| {
+        use transfers::{End, Op};
+        let from = |name: &str| End::local(&PathBuf::from(r"D:\Desenhos").join(name));
+        let drive = Location::drive("voce@gmail.com", Space::MyDrive);
+        let rows = [
+            (Op::Copy, from("Episódio 05.mkv"), End::local(&PathBuf::from(r"C:\Users\voce\Vídeos"))),
+            (Op::Copy, from("Episódio 06.mkv"), End::local(&PathBuf::from(r"C:\Users\voce\Vídeos"))),
+            (Op::Download, End::drive(&drive, Some("Backup 2026.zip")), End::local(&PathBuf::from(r"C:\Users\voce\Downloads"))),
+            (Op::Upload, from("Relatório final.pdf"), End::drive(&drive, None)),
+            (Op::Copy, from("Episódio 07.mkv"), End::local(&PathBuf::from(r"E:\"))),
+            (Op::Download, End::drive(&drive, Some("Contrato.pdf")), End::local(&PathBuf::from(r"C:\Users\voce\Downloads"))),
+        ];
+        for (op, a, b) in rows {
+            std::mem::forget(transfers::queue(&mut s.transfers, None, op, [(a, b)]));
+        }
+        let p = |i: usize| s.transfers[i].progress.clone();
+        p(0).size(2_858_000_000);
+        p(0).begin();
+        p(0).add_bytes(540_000_000);
+        p(1).size(1_240_000_000);
+        p(2).size(1_900_000_000);
+        p(2).begin();
+        p(2).add_bytes(620_000_000);
+        p(2).pause_offline();
+        p(3).size(120_000_000);
+        p(3).begin();
+        p(3).add_bytes(45_000_000);
+        p(3).pause_manual();
+        p(4).size(900_000_000);
+        p(4).begin();
+        p(4).end(Err("Copiar \"Episódio 07.mkv\": Não há espaço suficiente no disco.".into()));
+        p(5).size(14_000_000);
+        p(5).begin();
+        p(5).end(Ok(()));
     }),
     // The right-click menu on an item of a Drive folder, without a network.
     ("menu-item", |s| {
@@ -709,6 +777,7 @@ pub(crate) const MAIN: &[Scene] = &[
             size: 18_400_000,
             sha256: None,
             signed: None,
+            delta: None,
         });
         s.updater.download = updater::DownloadState::Idle;
         s.dialog = Some(actions::Dialog::Update);
@@ -724,6 +793,7 @@ pub(crate) const MAIN: &[Scene] = &[
             size: 18_400_000,
             sha256: None,
             signed: None,
+            delta: None,
         });
         s.updater.download = updater::DownloadState::Downloading { received: 11_200_000, total: 18_400_000 };
         s.dialog = Some(actions::Dialog::Update);
@@ -777,6 +847,30 @@ pub(crate) const MAIN: &[Scene] = &[
     }),
     // A Markdown file with a Mermaid diagram, a wide table and a link inside inline code.
     ("text-preview-markdown-rich", |s| text_preview_scene(s, "Arquitetura.md")),
+    // A Markdown file with sandboxed WebAssembly LaTeX math fences and inline math.
+    ("text-preview-markdown-math", |s| text_preview_scene(s, "Formulas.md")),
+    ("text-preview-markdown-math-dark", |s| {
+        text_preview_scene(s, "Formulas.md");
+        s.settings.theme = settings::Theme::Dark;
+    }),
+    // FindBar open over code, Markdown and PDF previews.
+    ("text-preview-find-code", |s| {
+        text_preview_scene(s, "budget.rs");
+        preview::scene_open_find(s, "line", false, false);
+    }),
+    ("text-preview-find-code-dark", |s| {
+        text_preview_scene(s, "budget.rs");
+        s.settings.theme = settings::Theme::Dark;
+        preview::scene_open_find(s, "line", false, false);
+    }),
+    ("text-preview-find-markdown", |s| {
+        text_preview_scene(s, "README.md");
+        preview::scene_open_find(s, "orçamento", false, false);
+    }),
+    ("pdf-preview-find", |s| {
+        text_preview_scene(s, "Manual do usuário.pdf");
+        preview::scene_open_find(s, "capítulo", false, false);
+    }),
     // Meeting notes in the preview: numbered lines wrapped at reading width.
     ("text-preview-plain", |s| text_preview_scene(s, "notas da reunião.txt")),
     // A Rust file in the preview: coloured, numbered, full width.
@@ -804,8 +898,15 @@ pub(crate) const MAIN: &[Scene] = &[
     ("pdf-preview-password", |s| text_preview_scene(s, "Contrato assinado.pdf")),
     // A 2-second video in the preview, playing (`setup` opens it): the counter says 4.
     ("video-preview", |s| media_preview_scene(s, "visita à obra.mp4")),
-    // A 2-second tone in the preview, playing.
+    // The same video with the timeline hover/scrub thumbnail popover active.
+    ("video-preview-scrub", |s| {
+        media_preview_scene(s, "visita à obra.mp4");
+        preview::set_scene_scrub(s, 0.5);
+    }),
+    // A 2-second modulated audio clip in the preview with waveform.
     ("audio-preview", |s| media_preview_scene(s, "gravação da reunião.wav")),
+    // Properties › Details for a local video showing probed media metadata.
+    ("properties-media", properties_media_scene),
     // A video in a cloud too large to read into memory: no preview, and why.
     ("video-preview-cloud-too-large", |s| {
         let e = |name: &str, size: u64| Entry { size: Some(size), modified: Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_762_000_000)), ..preview_entry(name) };
@@ -828,6 +929,7 @@ pub(crate) const MAIN: &[Scene] = &[
             size: 18_400_000,
             sha256: None,
             signed: None,
+            delta: None,
         });
         s.updater.download = updater::DownloadState::Ready(updater::Staged {
             version: "0.5.0".into(),

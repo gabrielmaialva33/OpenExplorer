@@ -23,18 +23,23 @@ pub struct Usage {
     pub drive: u64,
     pub mega: u64,
     pub dropbox: u64,
+    /// `b2\`, each B2 key's sealed folder listings
     pub b2: u64,
+    /// `box\`: each Box account's sealed folder listings.
+    pub box_cloud: u64,
     /// `onedrive\`: each OneDrive account's sealed listings (see `openexplorer_onedrive::cache`).
     pub onedrive: u64,
     /// `telegram\`: each Telegram account's sealed tree (see `openexplorer_telegram::cache`).
     pub telegram: u64,
+    /// `s3\`: each S3 account's sealed folder listings (see `openexplorer_s3::cache`).
+    pub s3: u64,
     /// `seafile\`: each Seafile account's sealed folder listings (see `openexplorer_seafile::cache`).
     pub seafile: u64,
 }
 
 impl Usage {
     pub fn total(self) -> u64 {
-        self.drive + self.mega + self.dropbox + self.b2 + self.onedrive + self.telegram + self.seafile
+        self.drive + self.mega + self.dropbox + self.b2 + self.box_cloud + self.onedrive + self.telegram + self.s3 + self.seafile
     }
 
     /// Measured now. Walks the folders, so it runs off the UI thread.
@@ -44,8 +49,10 @@ impl Usage {
             mega: openexplorer_mega::cache::dir().map_or(0, |d| dir_size(&d)),
             dropbox: openexplorer_dropbox::cache::dir().map_or(0, |d| dir_size(&d)),
             b2: openexplorer_b2::cache::dir().map_or(0, |d| dir_size(&d)),
+            box_cloud: openexplorer_box::cache::dir().map_or(0, |d| dir_size(&d)),
             onedrive: openexplorer_onedrive::cache::dir().map_or(0, |d| dir_size(&d)),
             telegram: openexplorer_telegram::cache::dir().map_or(0, |d| dir_size(&d)),
+            s3: openexplorer_s3::cache::dir().map_or(0, |d| dir_size(&d)),
             seafile: openexplorer_seafile::cache::dir().map_or(0, |d| dir_size(&d)),
         }
     }
@@ -62,6 +69,8 @@ pub struct Page {
     pub clearing: bool,
     /// Limpar cache was pressed: its confirmation shows.
     pub confirming: bool,
+    /// Bar chart category under the pointer, if any.
+    pub hovered: Option<usize>,
     /// What the last clear couldn't delete.
     pub error: Option<String>,
 }
@@ -111,7 +120,7 @@ pub fn clear(s: &mut State) {
         return;
     }
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    *page = Page { usage: page.usage, waiting: id, clearing: true, confirming: false, error: None };
+    *page = Page { usage: page.usage, waiting: id, clearing: true, confirming: false, hovered: None, error: None };
     let drive = s.cache.clear();
     openexplorer_gdrive::log("cache: limpando as listagens do Google Drive e as árvores do MEGA");
     crate::background(s, move |emit| {
@@ -120,10 +129,12 @@ pub fn clear(s: &mut State) {
         let mega = openexplorer_mega::cache::clear_with(clear_dir).unwrap_or(Ok(()));
         let dropbox = openexplorer_dropbox::cache::clear_with(clear_dir).unwrap_or(Ok(()));
         let b2 = openexplorer_b2::cache::clear_with(clear_dir).unwrap_or(Ok(()));
+        let box_cloud = openexplorer_box::cache::clear_with(clear_dir).unwrap_or(Ok(()));
         let onedrive = openexplorer_onedrive::cache::clear_with(clear_dir).unwrap_or(Ok(()));
         let telegram = openexplorer_telegram::cache::clear_with(clear_dir).unwrap_or(Ok(()));
+        let s3 = openexplorer_s3::cache::clear_with(clear_dir).unwrap_or(Ok(()));
         let seafile = openexplorer_seafile::cache::clear_with(clear_dir).unwrap_or(Ok(()));
-        let errors: Vec<String> = [drive, mega, dropbox, b2, onedrive, telegram, seafile].into_iter().filter_map(Result::err).collect();
+        let errors: Vec<String> = [drive, mega, dropbox, b2, box_cloud, onedrive, telegram, s3, seafile].into_iter().filter_map(Result::err).collect();
         let result = if errors.is_empty() { Ok(()) } else { Err(errors.join("\n")) };
         emit(Msg::Caches(Answer::Cleared { id, result, usage: Usage::now() }));
     });
@@ -142,6 +153,7 @@ pub fn arrived(s: &mut State, answer: Answer) {
             page.usage = Some(usage);
             page.waiting = 0;
             page.clearing = false;
+            page.hovered = None;
             if let Some(Err(e)) = &cleared {
                 page.error = Some(e.clone());
             }
@@ -239,7 +251,7 @@ mod tests {
         assert_eq!(dir_size(&dir), 1240);
         assert_eq!(dir_size(&dir.join("conta")), 240);
         assert_eq!(dir_size(&dir.join("nada")), 0);
-        assert_eq!(Usage { drive: 1240, mega: 60, dropbox: 700, b2: 7, onedrive: 5, telegram: 3, seafile: 9 }.total(), 2024);
+        assert_eq!(Usage { drive: 1240, mega: 60, dropbox: 700, b2: 7, box_cloud: 10, onedrive: 5, telegram: 3, s3: 11, seafile: 9 }.total(), 2045);
         let _ = std::fs::remove_dir_all(dir);
     }
 

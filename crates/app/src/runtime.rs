@@ -8,14 +8,14 @@ use rune::{LiveRegion, Tx};
 
 use crate::layout::{MAX_PANES, PICKER_PANE};
 use crate::model::{Location, Space};
-use crate::windows::{MICA_ASKED, MICA_FADE, MICA_OFF_AT, PENDING_MAIN_FOCUS, PENDING_POWER};
+use crate::windows::{MICA_ASKED, MICA_FADE, MICA_OFF_AT, PENDING_MAIN_FOCUS, PENDING_NETWORK, PENDING_POWER};
 use crate::{
     MainTab, Msg, Part, State, accounts, actions, adapt, anim, ask_quota,
-    autoscroll, b2, cache, caches, changed_here, compare, drag_scrolled, dragged_away,
+    autoscroll, b2, box_cloud, cache, caches, changed_here, compare, drag_scrolled, dragged_away,
     drop_stale_rename, dropbox, encrypted, expand, finder, handle_plugin_action, in_scene, is_sync_listing,
-    keep_drive, lasso, load, local_changed, media_rename, mega, miller, name_shared_drives, navigate,
+    keep_drive, lasso, load, local_changed, local_watch, media_rename, mega, miller, name_shared_drives, navigate,
     notify_badge, onedrive, ops, placed, plugin_catalog, power, preview, refresh,
-    refresh_drive_map, reveal, scroll_anchor, scrollbars, seafile, servers, sharing,
+    refresh_drive_map, reveal, s3, scroll_anchor, scrollbars, seafile, servers, sharing,
     shell_new_icon_keys, sync, sync_plugin_roots, sysicons, tabs, tasks, telegram, tips, transfers,
     tray_memory, tree, ui, undo, updater, watch, window_place,
 };
@@ -46,37 +46,261 @@ pub(crate) fn background(s: &State, work: impl FnOnce(&dyn Fn(Msg)) + Send + 'st
     });
 }
 
-/// Starts the notice for a new message, and takes it away when its time is up; a wake is
-/// set for then, as nothing else may draw a frame. The same message said again later shows
-/// again, as the expired one is cleared.
+/// Which window hosts a `ToastRegion` (each Rune window has its own `wall_start` clock).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoticeWindow {
+    Main = 0,
+    Picker = 1,
+}
+
+/// One toast notification kept inside [`Notices`].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct NoticeToast {
+    pub(crate) message: String,
+    pub(crate) alert: bool,
+    pub(crate) duration: f64,
+}
+
+/// Bounded stack of in-window toast notices backed by [`rune_kit::ToastStack`].
+/// Anchors all deadlines on the main window's clock timeline so main and picker windows stay
+/// synchronized, and tracks pointer hover and keyboard focus per window so timers pause while
+/// the user reads or interacts with a toast and resume cleanly even if the picker closes.
+#[derive(Default)]
+pub(crate) struct Notices {
+    stack: rune_kit::ToastStack<NoticeToast>,
+    hovered: [bool; 2],
+    focused: [bool; 2],
+    main_clock: Option<(std::time::Instant, f64)>,
+}
+
+impl Notices {
+    pub(crate) fn entries(&self) -> &[rune_kit::ToastEntry<NoticeToast>] {
+        self.stack.entries()
+    }
+
+    pub(crate) fn front(&self) -> Option<&rune_kit::ToastEntry<NoticeToast>> {
+        self.stack.front()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn next_due(&self) -> Option<f64> {
+        self.stack.next_due()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_paused(&self) -> bool {
+        self.stack.stack().expanded()
+    }
+
+    fn is_held(&self) -> bool {
+        self.hovered[0] || self.hovered[1] || self.focused[0] || self.focused[1]
+    }
+
+    pub(crate) fn record_main_clock(&mut self, now: f64) {
+        self.main_clock = Some((std::time::Instant::now(), now));
+    }
+
+    pub(crate) fn main_now(&self, fallback: f64) -> f64 {
+        self.main_clock.map_or(fallback, |(at, base)| base + at.elapsed().as_secs_f64())
+    }
+
+    pub(crate) fn clock_for(&self, window: NoticeWindow, win_now: f64) -> f64 {
+        match window {
+            NoticeWindow::Main => win_now,
+            NoticeWindow::Picker => self.main_now(win_now),
+        }
+    }
+
+    pub(crate) fn schedule_wake(&self, now: f64, tx: &mut Tx) {
+        if let Some(due) = self.stack.next_due() {
+            let rem = due - now;
+            if rem.is_finite() {
+                tx.wake_after(std::time::Duration::from_secs_f64(rem.max(0.0)));
+            }
+        }
+    }
+
+    pub(crate) fn push(&mut self, message: String, alert: bool, secs: f64, now: f64) {
+        if !self.stack.entries().iter().any(|e| e.key == message)
+            && self.stack.entries().len() >= rune_kit::toast_stack::VISIBLE
+            && let Some(oldest) = self.stack.entries().first().map(|e| e.id)
+        {
+            self.stack.step(rune_kit::ToastEvent::Dismissed { id: Some(oldest), now });
+        }
+        self.stack.step(rune_kit::ToastEvent::Shown {
+            key: message.clone(),
+            options: NoticeToast { message, alert, duration: secs },
+            secs: Some(secs),
+            now,
+        });
+        if self.is_held() {
+            self.stack.step(rune_kit::ToastEvent::PointerOver { now });
+        }
+    }
+
+    pub(crate) fn tick(&mut self, now: f64) -> bool {
+        let effects = self.stack.step(rune_kit::ToastEvent::Tick { now });
+        let closed = effects.into_iter().any(|ef| matches!(ef, rune_kit::ToastEffect::Closed(_)));
+        if self.stack.entries().is_empty() {
+            self.hovered = [false; 2];
+            self.focused = [false; 2];
+            self.stack.step(rune_kit::ToastEvent::PointerLeft { now });
+        }
+        closed
+    }
+
+    pub(crate) fn dismiss(&mut self, id: u64, now: f64) {
+        self.stack.step(rune_kit::ToastEvent::Dismissed { id: Some(id), now });
+        if self.stack.entries().is_empty() {
+            self.hovered = [false; 2];
+            self.focused = [false; 2];
+            self.stack.step(rune_kit::ToastEvent::PointerLeft { now });
+        } else if self.is_held() {
+            // Keep the last remaining toast paused while the pointer or focus is still inside it.
+            self.stack.step(rune_kit::ToastEvent::PointerOver { now });
+        }
+    }
+
+    pub(crate) fn set_hovered(&mut self, window: NoticeWindow, over: bool, win_now: f64, tx: &mut Tx) {
+        self.hovered[window as usize] = over;
+        let now = self.clock_for(window, win_now);
+        self.sync_pause(now, tx);
+    }
+
+    pub(crate) fn set_focused(&mut self, window: NoticeWindow, within: bool, win_now: f64, tx: &mut Tx) {
+        self.focused[window as usize] = within;
+        let now = self.clock_for(window, win_now);
+        self.sync_pause(now, tx);
+    }
+
+    pub(crate) fn clear_window(&mut self, window: NoticeWindow, fallback_now: f64) -> bool {
+        self.hovered[window as usize] = false;
+        self.focused[window as usize] = false;
+        if !self.is_held() && self.stack.stack().expanded() && !self.stack.entries().is_empty() {
+            let now = self.main_now(fallback_now);
+            self.stack.step(rune_kit::ToastEvent::PointerLeft { now });
+            return true;
+        }
+        false
+    }
+
+    fn sync_pause(&mut self, now: f64, tx: &mut Tx) {
+        if self.stack.entries().is_empty() {
+            self.hovered = [false; 2];
+            self.focused = [false; 2];
+            self.stack.step(rune_kit::ToastEvent::PointerLeft { now });
+            return;
+        }
+        if self.is_held() {
+            self.stack.step(rune_kit::ToastEvent::PointerOver { now });
+        } else {
+            self.stack.step(rune_kit::ToastEvent::PointerLeft { now });
+            self.schedule_wake(now, tx);
+        }
+    }
+
+    /// Pushes a paused toast with a fixed remaining fraction for deterministic headless scenes.
+    pub(crate) fn push_scene_paused(&mut self, message: String, alert: bool, total_secs: f64, remaining_secs: f64, now: f64) {
+        self.push(message, alert, remaining_secs, now);
+        if let Some(front) = self.stack.entries_mut().last_mut() {
+            front.options.duration = total_secs;
+        }
+        self.stack.step(rune_kit::ToastEvent::PointerOver { now });
+    }
+}
+
+fn clear_status_if_gone(s: &mut State) {
+    if !s.status.is_empty() && !s.notices.entries().iter().any(|e| e.options.message == s.status) {
+        s.status.clear();
+        s.status_seen.clear();
+    }
+    if !s.status_alert.is_empty()
+        && !s.notices.entries().iter().any(|e| e.options.alert && e.options.message == s.status_alert)
+    {
+        s.status_alert.clear();
+    }
+}
+
+fn notify_other_notice_window(s: &mut State, window: NoticeWindow) {
+    match window {
+        NoticeWindow::Main if s.picker_shown => s.notify_picker(),
+        NoticeWindow::Main => {}
+        NoticeWindow::Picker => s.notify_main(),
+    }
+}
+
+pub(crate) fn dismiss_notice(s: &mut State, window: NoticeWindow, id: u64) {
+    let had = s.notices.entries().iter().any(|e| e.id == id);
+    let now = s.notices.clock_for(window, s.now);
+    s.notices.dismiss(id, now);
+    clear_status_if_gone(s);
+    if had {
+        notify_other_notice_window(s, window);
+    }
+}
+
+pub(crate) fn set_notice_hovered(s: &mut State, window: NoticeWindow, over: bool, tx: &mut Tx) {
+    let was_held = s.notices.is_held();
+    s.notices.set_hovered(window, over, tx.clock(), tx);
+    if s.notices.is_held() != was_held {
+        notify_other_notice_window(s, window);
+    }
+}
+
+pub(crate) fn set_notice_focused(s: &mut State, window: NoticeWindow, within: bool, tx: &mut Tx) {
+    let was_held = s.notices.is_held();
+    s.notices.set_focused(window, within, tx.clock(), tx);
+    if s.notices.is_held() != was_held {
+        notify_other_notice_window(s, window);
+    }
+}
+
+/// Starts a toast notice for a new message, and removes expired ones when their time is up;
+/// callers schedule wakes via [`Notices::schedule_wake`]. The same message said again later
+/// shows again once the previous toast has closed.
 ///
 /// Each message the notice starts for is handed to `say` once, for a screen reader: at once
 /// (assertive) when it's the error [`State::status_alert`] names, else when the reader is idle.
-/// The notice itself isn't a live region (see `ui::view`), so nothing says it twice.
+/// Each toast itself keeps `LiveRegion::Off` so nothing says it twice.
 pub(crate) fn notice(s: &mut State, now: f64, say: &mut dyn FnMut(String, LiveRegion)) -> bool {
-    s.now = now;
+    s.notices.record_main_clock(now);
+    notice_at(s, now, true, say)
+}
+
+/// Picker-window variant of [`notice`] that maps onto the main window's clock timeline without
+/// overwriting `s.now` with the picker's independent Rune clock.
+pub(crate) fn notice_picker(s: &mut State, picker_now: f64, say: &mut dyn FnMut(String, LiveRegion)) -> (bool, f64) {
+    let now = s.notices.main_now(picker_now);
+    (notice_at(s, now, false, say), now)
+}
+
+fn notice_at(s: &mut State, now: f64, update_main_now: bool, say: &mut dyn FnMut(String, LiveRegion)) -> bool {
+    if update_main_now {
+        s.now = now;
+    }
+    let mut changed = false;
     if s.status != s.status_seen {
-        s.status_seen = s.status.clone();
-        s.status_until = now + NOTICE_SECS;
+        let prev = std::mem::replace(&mut s.status_seen, s.status.clone());
+        let alert = !s.status.is_empty() && s.status == s.status_alert;
+        // Keep `status_alert` intact while this alert toast is active so non-headless `poll()`
+        // callers inspecting `s.status_alert` still detect failures raised inside `handle_msg`.
+        if !alert {
+            s.status_alert.clear();
+        }
         if !s.status.is_empty() {
-            let alert = s.status == s.status_alert;
             say(s.status.clone(), if alert { LiveRegion::Assertive } else { LiveRegion::Polite });
+            s.notices.push(s.status.clone(), alert, NOTICE_SECS, now);
+        } else if let Some(id) = s.notices.front().filter(|e| e.options.message == prev).map(|e| e.id) {
+            // Never resurrect older stacked toasts into `s.status` when callers clear it.
+            s.notices.dismiss(id, now);
         }
-        s.status_alert.clear();
-        if let Some(wake) = s.waker.clone() {
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_secs_f64(NOTICE_SECS + 0.1));
-                wake();
-            });
-        }
-        return true;
+        changed = true;
     }
-    if !s.status.is_empty() && now >= s.status_until {
-        s.status.clear();
-        s.status_seen.clear();
-        return true;
+    if s.notices.tick(now) {
+        changed = true;
+        clear_status_if_gone(s);
     }
-    false
+    changed
 }
 
 /// Shows `msg` in the notice as an error (see [`State::status_alert`]).
@@ -117,6 +341,16 @@ pub(crate) fn main_power(s: &mut State, event: rune::PowerEvent, tx: &mut Tx) {
     }
 }
 
+/// Network reachability changed (`App::on_network_change`). Before the window's state is made,
+/// it waits for the first frame.
+pub(crate) fn main_network(s: &mut State, status: rune::NetworkStatus, tx: &mut Tx) {
+    if s.is_placeholder {
+        PENDING_NETWORK.with(|c| c.borrow_mut().push(status));
+    } else {
+        power::network_event(s, status, tx);
+    }
+}
+
 /// The system is tight on memory (`App::on_memory_warning`): drop icons of folders no longer
 /// shown and downloaded batch-rename posters when that window is closed.
 pub(crate) fn main_memory_warning(s: &mut State, _: &mut Tx) -> bool {
@@ -132,6 +366,7 @@ pub(crate) fn main_memory_warning(s: &mut State, _: &mut Tx) -> bool {
     s.icons.trim_memory(keep);
     let keep_thumbs = s.thumbs.active_keys();
     s.thumbs.trim(&keep_thumbs);
+    s.previews.trim_scrub_memory();
     if !s.batch_rename_shown && s.batch_rename.is_none() {
         s.posters.clear();
     }
@@ -378,6 +613,7 @@ pub(crate) fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed
             }
             s.settled.retain(|l| !reload.contains(l));
             s.relist.clear();
+            local_watch::on_self_reload_locs(s, &reload);
             tabs::changed(s, &reload);
             // A folder no pane shows (one changed from the tree's menu) is read again for
             // the tree; a pane's listing tells the tree itself.
@@ -419,8 +655,10 @@ pub(crate) fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed
         Msg::Mega(answer) => mega::arrived(s, answer, tx, now),
         Msg::Dropbox(answer) => dropbox::arrived(s, answer, tx, now),
         Msg::B2(answer) => b2::arrived(s, answer),
+        Msg::Box(answer) => box_cloud::arrived(s, answer, tx, now),
         Msg::OneDrive(answer) => onedrive::arrived(s, answer, tx, now),
         Msg::Telegram(answer) => telegram::arrived(s, answer),
+        Msg::S3(answer) => s3::arrived(s, answer),
         Msg::Seafile(answer) => seafile::arrived(s, answer),
         Msg::Caches(answer) => caches::arrived(s, answer),
         Msg::Sync(answer) => {
@@ -472,13 +710,18 @@ pub(crate) fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed
         }
         Msg::Preview { seq, result } => preview::arrived(s, seq, result),
         Msg::PreviewDoc { seq, result } => preview::arrived_doc(s, seq, result),
+        Msg::PreviewFind { seq, search_id, result } => preview::arrived_find(s, seq, search_id, result, tx),
         Msg::PreviewPdf { seq, got } => preview::arrived_pdf(s, seq, got),
         Msg::PreviewMedia { seq, result } => preview::arrived_media(s, seq, result),
+        Msg::PreviewMediaInfo { seq, info } => preview::arrived_media_info(s, seq, info),
+        Msg::PreviewWaveform { seq, result } => preview::arrived_waveform(s, seq, result),
         Msg::PreviewStream { seq, result } => preview::arrived_stream(s, seq, result),
         Msg::PreviewOffice { seq, result } => preview::arrived_office(s, seq, result),
         Msg::CompareLoaded { seq, result } => compare::arrived(s, seq, result),
         Msg::WebpSaved { seq, path, result } => preview::webp_saved(s, seq, path, result),
         Msg::WebpReadyForCopy { seq, result } => preview::webp_ready_for_copy(s, seq, result, tx),
+        #[cfg(not(target_os = "macos"))]
+        Msg::PreviewPrinted { seq, result } => preview::printed(s, seq, result),
         Msg::Found { pane, request, result, info } => {
             if s.live[pane].load(Ordering::Relaxed) != request {
                 return;
@@ -715,6 +958,9 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     for event in PENDING_POWER.with(|c| std::mem::take(&mut *c.borrow_mut())) {
         power::event(s, event, tx);
     }
+    for status in PENDING_NETWORK.with(|c| std::mem::take(&mut *c.borrow_mut())) {
+        power::network_event(s, status, tx);
+    }
     window_place::write_when_rested(s, tx);
     // Mica follows Opções while the window lives; turning it on promotes the window to transparent
     // on Windows 11. Turned off, the view paints the window's own background at once and fades it
@@ -768,10 +1014,20 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     // A viewport's content became wider or narrower than it: its bottom scroll bar comes or goes.
     changed |= scrollbars::take_stale();
-    changed |= notice(s, now, &mut |text, how| tx.announce(text, how));
+    let notice_changed = notice(s, now, &mut |text, how| tx.announce(text, how));
+    changed |= notice_changed;
+    for_picker |= notice_changed;
     // The task editor's tip opens and closes on its own time.
     if s.tasks.editor.is_some() {
         changed |= tips::poll(&mut s.tasks.tip, now, tx);
+    }
+    if let Some(actions::Dialog::Options(opt)) = &mut s.dialog {
+        changed |= opt.log_copy.poll(now);
+    }
+    if !s.dialog_in_picker
+        && let Some(actions::Dialog::Share(sh)) = &mut s.dialog
+    {
+        changed |= sh.link_copy.poll(now);
     }
     // Smooth Ctrl+wheel / pinch zoom, keyboard selection glide, and sort row reorder animations.
     let mut anim_wake = false;
@@ -876,11 +1132,16 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.moving_version += 1;
         changed = true;
     }
+    let notice_changed = notice(s, now, &mut |text, how| tx.announce(text, how));
+    changed |= notice_changed;
+    for_picker |= notice_changed;
+    s.notices.schedule_wake(now, tx);
     // Accounts on screen are asked what changed elsewhere, every few seconds; after the
     // messages, so a listing that just ended is read again here if changes came during it.
     if let Some(at) = power::poll(s, now) {
         tx.wake_at(at);
     }
+    changed |= std::mem::take(&mut s.main_dirty);
     changed |= watch::tick(s, now, tx);
     // Scheduled tasks whose time came start, after the messages: a run that just ended frees
     // the way for the next.
@@ -889,6 +1150,9 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if let Some(at) = accounts::next_ask(s) {
         tx.wake_at(at);
     }
+    let (lw_changed, lw_picker) = local_watch::poll(s, now, tx);
+    changed |= lw_changed;
+    for_picker |= lw_picker;
     changed |= local_changed(s, now, tx);
     changed |= expand::tick_timers(s, tx, now);
     if let Some(at) = expand::next_timer_at(s) {
@@ -928,6 +1192,7 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     dismiss_and_advance_dialogs(s, &mut changed);
     notify_badge::poll(s);
+    power::sync_keep_awake(s);
     if for_picker && s.picker_shown {
         s.notify_picker();
     }
@@ -1083,6 +1348,7 @@ fn finish_created_item(
     rename_after_reveal: Option<bool>,
 ) {
     changed_here(s, std::slice::from_ref(loc));
+    local_watch::on_self_reload_locs(s, std::slice::from_ref(loc));
     if let Some((reveal_id, name)) = reveal {
         s.status = tr!("actions.file_shown_name_created", shown_name = &name);
         if pane < MAX_PANES && s.panes[pane].loc == *loc {
