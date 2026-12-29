@@ -200,6 +200,9 @@ fn format_channels(ch: u16) -> String {
 
 /// Probes a local media file strictly off the UI thread.
 pub fn probe_local(path: &Path) -> Option<MediaMetadata> {
+    if !std::fs::metadata(path).ok().is_some_and(|m| m.is_file()) {
+        return None;
+    }
     let mut out = MediaMetadata::default();
     if let Ok(info) = rune::probe_media(path) {
         out.duration = info.duration.filter(|d| d.is_finite() && *d > 0.0);
@@ -241,9 +244,6 @@ pub fn probe_bytes(bytes: &[u8], ext: &str) -> Option<MediaMetadata> {
 }
 
 fn probe_local_headers(path: &Path, ext: &str) -> Option<MediaMetadata> {
-    if !std::fs::metadata(path).ok().is_some_and(|m| m.is_file()) {
-        return None;
-    }
     let mut file = File::open(path).ok()?;
     let file_len = file.metadata().ok().filter(|m| m.is_file())?.len();
     let head = read_bounded(&mut file, HEAD_CAP)?;
