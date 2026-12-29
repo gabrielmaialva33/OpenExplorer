@@ -35,7 +35,7 @@ type MkdirLockMap = HashMap<(String, String), Arc<Mutex<()>>>;
 static PLUGIN_MKDIR_LOCKS: LazyLock<Mutex<MkdirLockMap>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn mkdir_lock_for(email: &str, parent_id: &str) -> Arc<Mutex<()>> {
+pub(super) fn mkdir_lock_for(email: &str, parent_id: &str) -> Arc<Mutex<()>> {
     let mut map = PLUGIN_MKDIR_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
     if map.len() > 128 {
         map.retain(|_, lock| Arc::strong_count(lock) > 1);
@@ -825,15 +825,41 @@ pub(crate) fn revalidate_items(items: &[TransferItem], roots: &[PathBuf]) -> Res
 }
 
 /// Pure subfolder resolution step parameterized by Drive callbacks for unit testing.
+#[cfg(test)]
 pub(crate) fn ensure_subfolders_with(
     start_id: &str,
     subfolders: &[String],
     cancelled: &dyn Fn() -> bool,
+    find_child: impl FnMut(&str, &str) -> Result<Option<(String, bool, bool)>, String>,
+    create_folder: impl FnMut(&str, &str) -> Result<String, String>,
+) -> Result<String, String> {
+    ensure_subfolders_locked(
+        start_id,
+        subfolders,
+        cancelled,
+        |_cur_id| Arc::new(Mutex::new(())),
+        find_child,
+        create_folder,
+    )
+}
+
+/// Resolves or creates each segment of `subfolders`, acquiring and releasing `lock_for(cur_id)`
+/// around each segment's lookup-and-create step so at most one parent lock is held at a time.
+pub(super) fn ensure_subfolders_locked(
+    start_id: &str,
+    subfolders: &[String],
+    cancelled: &dyn Fn() -> bool,
+    lock_for: impl Fn(&str) -> Arc<Mutex<()>>,
     mut find_child: impl FnMut(&str, &str) -> Result<Option<(String, bool, bool)>, String>,
     mut create_folder: impl FnMut(&str, &str) -> Result<String, String>,
 ) -> Result<String, String> {
     let mut cur_id = start_id.to_string();
     for seg in subfolders {
+        if cancelled() {
+            return Err(crate::ops::CANCELLED.into());
+        }
+        let lock = lock_for(&cur_id);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         if cancelled() {
             return Err(crate::ops::CANCELLED.into());
         }
@@ -857,7 +883,8 @@ pub(crate) fn ensure_subfolders_with(
 }
 
 /// Resolves or creates each segment of `subfolders` under `parent_id`, serialized per
-/// `(email, parent_id)` so concurrent transfers to the same folder don't create duplicates.
+/// `(email, cur_id)` for each segment so concurrent transfers from overlapping roots don't
+/// create duplicate sibling folders.
 pub(crate) fn ensure_drive_subfolders(
     d: &Drive,
     email: &str,
@@ -866,21 +893,11 @@ pub(crate) fn ensure_drive_subfolders(
     subfolders: &[String],
     cancelled: &dyn Fn() -> bool,
 ) -> Result<String, String> {
-    if subfolders.is_empty() {
-        return Ok(parent_id.to_string());
-    }
-    if cancelled() {
-        return Err(crate::ops::CANCELLED.into());
-    }
-    let lock = mkdir_lock_for(email, parent_id);
-    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if cancelled() {
-        return Err(crate::ops::CANCELLED.into());
-    }
-    ensure_subfolders_with(
+    ensure_subfolders_locked(
         parent_id,
         subfolders,
         cancelled,
+        |cur_id| mkdir_lock_for(email, cur_id),
         |cur, seg| {
             let found = d.child_named(cur, shared_drive, seg)?;
             Ok(found.map(|f| (f.id, f.is_dir, f.target.is_some())))

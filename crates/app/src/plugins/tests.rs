@@ -3396,3 +3396,185 @@ module.exports = {{
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn ensure_subfolders_locks_each_parent_segment_separately() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let email = "overlap-lock-test@example.com";
+    let show_id = Mutex::new(None::<String>);
+    let creates = AtomicUsize::new(0);
+    let a_in_f1 = (Mutex::new(false), std::sync::Condvar::new());
+    let root_unlocked_in_f1 = AtomicBool::new(false);
+
+    let (res_a, res_b) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| {
+            remote::ensure_subfolders_locked(
+                "root",
+                &["Filmes".into(), "Show".into()],
+                &|| false,
+                |cur| remote::mkdir_lock_for(email, cur),
+                |cur, seg| match (cur, seg) {
+                    ("root", "Filmes") => Ok(Some(("f1".into(), true, false))),
+                    ("f1", "Show") => {
+                        let unlocked = remote::mkdir_lock_for(email, "root").try_lock().is_ok();
+                        root_unlocked_in_f1.store(unlocked, Ordering::SeqCst);
+                        *a_in_f1.0.lock().unwrap() = true;
+                        a_in_f1.1.notify_all();
+                        std::thread::sleep(Duration::from_millis(80));
+                        let found = show_id.lock().unwrap().clone();
+                        Ok(found.map(|id| (id, true, false)))
+                    }
+                    other => panic!("unexpected lookup: {other:?}"),
+                },
+                |seg, cur| {
+                    assert_eq!((seg, cur), ("Show", "f1"));
+                    creates.fetch_add(1, Ordering::SeqCst);
+                    let id = "show-id".to_string();
+                    *show_id.lock().unwrap() = Some(id.clone());
+                    Ok(id)
+                },
+            )
+        });
+        let b = scope.spawn(|| {
+            let mut started = a_in_f1.0.lock().unwrap();
+            while !*started {
+                started = a_in_f1.1.wait(started).unwrap();
+            }
+            drop(started);
+            remote::ensure_subfolders_locked(
+                "f1",
+                &["Show".into()],
+                &|| false,
+                |cur| remote::mkdir_lock_for(email, cur),
+                |cur, seg| {
+                    assert_eq!((cur, seg), ("f1", "Show"));
+                    let found = show_id.lock().unwrap().clone();
+                    Ok(found.map(|id| (id, true, false)))
+                },
+                |seg, cur| {
+                    assert_eq!((seg, cur), ("Show", "f1"));
+                    creates.fetch_add(1, Ordering::SeqCst);
+                    let id = "show-id-dup".to_string();
+                    *show_id.lock().unwrap() = Some(id.clone());
+                    Ok(id)
+                },
+            )
+        });
+        (a.join().unwrap(), b.join().unwrap())
+    });
+
+    assert!(root_unlocked_in_f1.load(Ordering::SeqCst), "previous segment lock must be released before locking next segment");
+    assert_eq!(res_a.unwrap(), "show-id");
+    assert_eq!(res_b.unwrap(), "show-id");
+    assert_eq!(creates.load(Ordering::SeqCst), 1, "overlapping roots must not create duplicate sibling folders");
+}
+
+#[test]
+fn media_organizer_switching_category_strips_old_provider_tag() {
+    let repo_plugins = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+    let tmp = make_temp_dir("media-org-cat-strip-tag");
+    let media_dir = tmp.join("Downloads");
+    let storage_dir = tmp.join("plugins-storage");
+    std::fs::create_dir_all(&media_dir).unwrap();
+    std::fs::create_dir_all(&storage_dir).unwrap();
+    std::fs::write(media_dir.join("[SubsPlease] Sousou no Frieren - 01.mkv"), b"ep1").unwrap();
+    let storage_json = serde_json::json!({
+        "prefs": { "category": "animes", "keepOriginal": true },
+        "driveRoots": {
+            "animes": { "token": "dest-1", "label": "Google Drive (user@example.com) / Animes", "shortLabel": "Animes" },
+            "filmes": { "token": "dest-2", "label": "Google Drive (user@example.com) / Filmes", "shortLabel": "Filmes" }
+        },
+        "searchCache": {
+            "anilist:anime:sousou no frieren": {
+                "t": 1,
+                "results": [
+                    { "id": "154587", "provider": "anilist", "mediaType": "anime", "title": "Sousou no Frieren", "originalTitle": "Frieren", "year": 2023, "rating": 9.1, "posterUrl": null }
+                ]
+            }
+        }
+    });
+    std::fs::write(
+        storage_dir.join("media-organizer.json"),
+        serde_json::to_vec_pretty(&storage_json).unwrap(),
+    )
+    .unwrap();
+
+    let mut s = State::placeholder();
+    s.is_placeholder = false;
+    s.plugins.set_state_path(tmp.join("plugins-state.json"));
+    s.plugins.start(&repo_plugins, dummy_cache(), Arc::new(|| {}), Some(s.outbox.clone()));
+    let mi = s.plugins.index_of("media-organizer").expect("media-organizer plugin");
+    s.plugins.set_permissions(
+        "media-organizer",
+        PluginPermissions { read_files: false, open_files: false, write_remote: true, network: Vec::new() },
+    );
+    s.panes[0].go(Location::Local(media_dir.clone()));
+    s.panes[0].plugin_view = Some((mi, 0, s.panes[0].moves));
+    s.plugins.sync_roots(&[media_dir.as_path()], &[media_dir.as_path()]);
+
+    fn render_mo(s: &State, cx: &mut rune::Cx<State>) -> El {
+        let Some((pi, ci, _)) = s.panes[0].plugin_view else { return rune::el() };
+        let Location::Local(ref dir) = s.panes[0].loc else { return rune::el() };
+        s.plugins.render_pane_view(0, pi, ci, dir, s.panes[0].version, s.settings.theme.dark(cx.system_dark()))
+    }
+
+    let mut rt = rune::Runtime::new(s, render_mo, (860.0, 760.0), rune::Env::new(false, 1.0));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    rt.update(|st, tx| { let _ = st.plugins.poll(0.0, tx); });
+    rt.frame(1.0 / 60.0);
+    while Instant::now() < deadline && (rt.presented("cat-filmes").is_none() || rt.presented("match-0").is_none()) {
+        std::thread::sleep(Duration::from_millis(10));
+        rt.update(|st, tx| { let _ = st.plugins.poll(0.05, tx); });
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.presented("cat-filmes").is_some());
+    assert!(rt.presented("match-0").is_some(), "expected cached AniList match-0");
+
+    let batch_label = |rt: &rune::Runtime<State>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("btn-identify-batch"))
+            .and_then(|e| e.label)
+    };
+    assert_eq!(
+        batch_label(&rt).as_deref(),
+        Some("Todas identificadas"),
+        "expected cached AniList match to start identified"
+    );
+
+    rt.click("cat-filmes");
+    rt.update(|st, tx| { let _ = st.plugins.poll(0.05, tx); });
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(
+        batch_label(&rt).as_deref(),
+        Some("Identificar selecionadas (1)"),
+        "work must no longer count as matched after switching category without TMDB key"
+    );
+
+    rt.click("btn-transfer");
+    rt.frame(1.0 / 60.0);
+    let tx_deadline = Instant::now() + Duration::from_secs(3);
+    let mut got_tx = None;
+    while Instant::now() < tx_deadline && got_tx.is_none() {
+        rt.update(|st, tx| { let _ = st.plugins.poll(0.05, tx); });
+        while let Ok(msg) = rt.state.inbox.try_recv() {
+            if let crate::Msg::PluginTransfer(p) = msg {
+                got_tx = Some(p);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let prompt = got_tx.expect("expected Msg::PluginTransfer after switching to filmes");
+    assert_eq!(prompt.groups.len(), 1);
+    let g = &prompt.groups[0];
+    assert_eq!(g.destination_token, "dest-2");
+    assert_eq!(
+        g.subfolders,
+        vec!["Sousou no Frieren (2023)"],
+        "switching category must strip previous provider tag while preserving year"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

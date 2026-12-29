@@ -913,6 +913,7 @@ function runSearchForWork(work, overrideQuery, opts) {
         work.searchResults = [];
         work.searchAttempted = true;
         work.searching = false;
+        work.selectedMatchKey = "";
         if (!o.silentMissingKey) {
             setStatus(
                 "warn",
@@ -1776,6 +1777,10 @@ function renderOrganizeColumn(c) {
                 work.category = nextCat.id;
                 work.useSeason = nextCat.defaultSeason;
                 work.selectedMatchKey = "";
+                const tagMatch = sanitizeSegment(work.folderName, MAX_SEGMENT_LEN).match(TRAILING_TAG_RE);
+                if (tagMatch) {
+                    work.folderName = sanitizeSegment(tagMatch[1], MAX_SEGMENT_LEN);
+                }
                 savePrefs(nextCat.id);
                 if (work.searchQuery.trim()) {
                     runSearchForWork(work, work.searchQuery);
