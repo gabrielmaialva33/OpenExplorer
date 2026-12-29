@@ -266,7 +266,7 @@ fn large_file_caps_matches_and_drops_stale_results() {
     rt.update(|s, tx| {
         let seq = s.preview.as_ref().unwrap().seq;
         let stale = s.preview.as_ref().unwrap().find.search_id.saturating_sub(1);
-        let result = find::FindResult { matches: find::FindMatches::None, capped: false, invalid_regex: false };
+        let result = find::FindResult { matches: find::FindMatches::None, capped: false, invalid_regex: false, pdf_truncated_pages: None };
         find::arrived(s, seq, stale, result, tx);
     });
     assert_eq!(read_find(&mut rt).2, find::MAX_MATCHES);
@@ -440,4 +440,102 @@ fn pdf_preview_find_jumps_pages_and_renders_highlights() {
     assert!(!read_find(&mut rt).0);
     hit(&mut rt, Key::Escape);
     assert!(!is_open(&mut rt));
+}
+
+/// Truncated PDF text index reports how many leading pages were searched instead of silently
+/// showing plain "no results" or an unmarked match count.
+#[test]
+fn pdf_find_reports_truncated_index_in_status_text() {
+    let dir = folder("openexplorer-find-test-pdf-trunc", &[]);
+    std::fs::write(dir.join("manual.pdf"), include_bytes!("../../tests/data/manual.pdf")).unwrap();
+    let mut rt = windowed(dir, "manual.pdf");
+    hit(&mut rt, Key::Text(" ".into()));
+    pdf_settled(&mut rt);
+
+    let full_index = Arc::new(preview_pdf::PdfTextIndex {
+        pages: vec![
+            preview_pdf::PdfPageText {
+                text: "alpha beta".into(),
+                glyphs: vec![preview_pdf::PdfGlyph { start: 0, end: 5, rect: [10.0, 10.0, 20.0, 10.0] }],
+            },
+            preview_pdf::PdfPageText { text: String::new(), glyphs: Vec::new() },
+            preview_pdf::PdfPageText { text: String::new(), glyphs: Vec::new() },
+        ],
+        total_bytes: 100,
+        indexed_pages: 3,
+        truncated: false,
+    });
+    let trunc_index = Arc::new(preview_pdf::PdfTextIndex {
+        pages: vec![
+            preview_pdf::PdfPageText {
+                text: "alpha beta".into(),
+                glyphs: vec![preview_pdf::PdfGlyph { start: 0, end: 5, rect: [10.0, 10.0, 20.0, 10.0] }],
+            },
+            preview_pdf::PdfPageText { text: String::new(), glyphs: Vec::new() },
+            preview_pdf::PdfPageText { text: String::new(), glyphs: Vec::new() },
+        ],
+        total_bytes: 100,
+        indexed_pages: 2,
+        truncated: true,
+    });
+    let sizes = vec![[595.0, 842.0]; 3];
+    let full_res = find::execute_job(
+        find::SearchJob::Pdf { index: full_index, sizes: sizes.clone() },
+        "alpha",
+        false,
+        false,
+        &std::sync::atomic::AtomicU64::new(1),
+        1,
+    )
+    .unwrap();
+    assert_eq!(full_res.pdf_truncated_pages, None);
+
+    let trunc_hit = find::execute_job(
+        find::SearchJob::Pdf { index: Arc::clone(&trunc_index), sizes: sizes.clone() },
+        "alpha",
+        false,
+        false,
+        &std::sync::atomic::AtomicU64::new(1),
+        1,
+    )
+    .unwrap();
+    assert_eq!(trunc_hit.pdf_truncated_pages, Some(2));
+    assert_eq!(trunc_hit.matches.len(), 1);
+
+    let trunc_none = find::execute_job(
+        find::SearchJob::Pdf { index: trunc_index, sizes },
+        "missing",
+        false,
+        false,
+        &std::sync::atomic::AtomicU64::new(1),
+        1,
+    )
+    .unwrap();
+    assert_eq!(trunc_none.pdf_truncated_pages, Some(2));
+    assert_eq!(trunc_none.matches.len(), 0);
+
+    // Mount FindBar with truncated hit and truncated empty result and verify status text renders.
+    ctrl_f(&mut rt);
+    rt.update(|s, tx| {
+        if let Some(lb) = &mut s.preview {
+            lb.find.query = rune::TextEdit::new("alpha");
+            lb.find.apply_result(trunc_hit);
+        }
+        let _ = tx;
+    });
+    frames(&mut rt);
+    let expected_hit = openexplorer_i18n::tn!("preview.find_pdf_truncated_count", 2, at = 1, total = 1);
+    let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(texts.iter().any(|t| t == &expected_hit), "expected {expected_hit:?} in {texts:?}");
+
+    rt.update(|s, _| {
+        if let Some(lb) = &mut s.preview {
+            lb.find.query = rune::TextEdit::new("missing");
+            lb.find.apply_result(trunc_none);
+        }
+    });
+    frames(&mut rt);
+    let expected_none = openexplorer_i18n::tn!("preview.find_pdf_truncated_none", 2);
+    let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(texts.iter().any(|t| t == &expected_none), "expected {expected_none:?} in {texts:?}");
 }
