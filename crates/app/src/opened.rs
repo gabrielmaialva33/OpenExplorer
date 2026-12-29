@@ -15,9 +15,6 @@ use crate::ops::{self, Progress};
 use crate::transfers::{self, End, Op};
 use crate::{Msg, State, conflict, servers};
 
-/// The note kept beside a copy, which has its folder to itself.
-const NOTE: &str = ".openexplorer-opened";
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Stamp {
     pub size: Option<u64>,
@@ -61,10 +58,15 @@ fn name_of(copy: &Path) -> String {
     copy.file_name().unwrap_or_default().to_string_lossy().into_owned()
 }
 
+/// Where the note on a copy is: beside its folder, so no file's name can be the note's.
+fn note_of(copy: &Path) -> PathBuf {
+    copy.parent().unwrap_or(copy).with_extension("opened")
+}
+
 fn keep_note(copy: &Path, here: Stamp, original: Stamp) {
     let note = Note { name: name_of(copy), copy: here, original };
     if let Ok(text) = serde_json::to_string(&note) {
-        let _ = std::fs::write(copy.with_file_name(NOTE), text);
+        let _ = std::fs::write(note_of(copy), text);
     }
 }
 
@@ -73,7 +75,7 @@ fn find(copy: &Path, original: &Stamp) -> Found {
     if original.modified.is_some() && here == *original {
         return Found::Current;
     }
-    let note = std::fs::read(copy.with_file_name(NOTE)).ok().and_then(|b| serde_json::from_slice::<Note>(&b).ok()).filter(|n| n.name == name_of(copy));
+    let note = std::fs::read(note_of(copy)).ok().and_then(|b| serde_json::from_slice::<Note>(&b).ok()).filter(|n| n.name == name_of(copy));
     match note {
         Some(n) if n.copy == here => Found::Outdated,
         Some(n) => Found::Edited { original_changed: !n.original.same_version(original) },

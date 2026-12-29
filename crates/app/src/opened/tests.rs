@@ -21,6 +21,7 @@ impl Folder {
 impl Drop for Folder {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+        let _ = std::fs::remove_file(note_of(&self.0.join("copy")));
     }
 }
 
@@ -67,6 +68,15 @@ fn only_an_edited_copy_counts_as_edited() {
     assert_eq!(find(&copy, &stamp(3, 0)), Found::Edited { original_changed: false }, "as long as before");
     assert_eq!(find(&copy, &stamp(5, 60)), Found::Edited { original_changed: true });
     assert_eq!(find(&copy, &Stamp { size: Some(3), modified: None }), Found::Edited { original_changed: false }, "a server that gives no dates");
+}
+
+#[test]
+fn the_note_leaves_the_copys_folder_alone() {
+    let dir = Folder::new("alone");
+    let copy = dir.0.join("notes.txt");
+    downloaded(&copy, "one", 0);
+    let names: Vec<_> = std::fs::read_dir(&dir.0).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(names, ["notes.txt"]);
 }
 
 #[test]
