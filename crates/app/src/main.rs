@@ -34,6 +34,7 @@ mod expand;
 mod finder;
 mod history;
 mod icons;
+mod jump_list;
 mod keyboard;
 mod keystore;
 mod lasso;
@@ -41,6 +42,7 @@ mod layout;
 mod layouts;
 mod licenses;
 mod local_watch;
+mod media_probe;
 mod media_rename;
 mod mega;
 mod miller;
@@ -303,6 +305,8 @@ enum Msg {
     /// Text file number `seq` for the preview, read and ready (see [`preview::arrived_doc`]),
     /// or why not.
     PreviewDoc { seq: u64, result: Result<preview_text::Doc, String> },
+    /// Search results for text, Markdown or PDF preview `seq` under `search_id`.
+    PreviewFind { seq: u64, search_id: u64, result: preview::FindResult },
     /// A background bookmark probe failed: mark bookmark missing and show `message`.
     #[allow(dead_code)]
     BookmarkMissing { id: String, message: String },
@@ -318,6 +322,10 @@ enum Msg {
     /// The bytes of video or audio file number `seq` for the preview, ready for the player (see
     /// [`preview::arrived_media`]), or why not.
     PreviewMedia { seq: u64, result: Result<Arc<[u8]>, String> },
+    /// Container metadata probed off the UI thread for preview item `seq`.
+    PreviewMediaInfo { seq: u64, info: Option<media_probe::MediaMetadata> },
+    /// Background `WaveformBuilder` job started for audio preview `seq`.
+    PreviewWaveform { seq: u64, result: Result<rune::WaveformJob, ()> },
     /// A streaming media source opened for video or audio file number `seq` (see
     /// [`preview::arrived_stream`]), or why not.
     PreviewStream { seq: u64, result: Result<rune::MediaStream, String> },
@@ -329,6 +337,9 @@ enum Msg {
     WebpSaved { seq: u64, path: PathBuf, result: Result<(), String> },
     /// Background WebP (+ optional PNG fallback) encoding completed for clipboard copy.
     WebpReadyForCopy { seq: u64, result: Result<(Vec<u8>, Option<Vec<u8>>), String> },
+    /// Native print job started from Quick Preview finished.
+    #[cfg(not(target_os = "macos"))]
+    PreviewPrinted { seq: u64, result: Result<rune::PrintOutcome, String> },
     /// OS-registered "New" file templates discovered off the UI thread at startup.
     ShellNewLoaded(Vec<shell_new::NewTemplate>),
     /// Background creation of a local file from an OS-registered template finished.
@@ -913,6 +924,10 @@ fn rune_labels_on(label: rune::Label<'_>, mac: bool) -> Option<String> {
         L::ZoomOut => word(key!("rune.zoom_out")),
         L::ZoomToFit => pick(key!("rune.zoom_to_fit"), key!("rune.zoom_to_fit_mac")),
         L::ContextMenu => pick(key!("rune.context_menu"), key!("rune.context_menu_mac")),
+        L::PreviousMatch => word(key!("rune.previous_match")),
+        L::NextMatch => word(key!("rune.next_match")),
+        L::NoMatches => word(key!("rune.no_matches")),
+        L::MatchCount(at, total) => tr!("rune.match_count", at, total),
         // A dictionary's or a menu's own name, other keycap words, and labels Rune adds later:
         // as Rune has them.
         _ => return None,
@@ -1042,11 +1057,13 @@ fn main() {
             if s.is_placeholder {
                 windows::SHARED_STATE.with(|c| {
                     c.borrow().as_ref().is_none_or(|st| {
-                        preview::settled(st) && st.plugins.settled() && st.thumbs.settled() && compare::settled(st)
+                        let props_busy = matches!(&st.dialog, Some(actions::Dialog::Properties(p)) if p.media_loading);
+                        !props_busy && preview::settled(st) && st.plugins.settled() && st.thumbs.settled() && compare::settled(st)
                     })
                 })
             } else {
-                preview::settled(s) && s.plugins.settled() && s.thumbs.settled() && compare::settled(s)
+                let props_busy = matches!(&s.dialog, Some(actions::Dialog::Properties(p)) if p.media_loading);
+                !props_busy && preview::settled(s) && s.plugins.settled() && s.thumbs.settled() && compare::settled(s)
             }
         })
         .release_gpu_when_minimized(tray_memory::TRAY_GPU_RELEASE_TIMEOUT)

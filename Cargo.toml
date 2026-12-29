@@ -23,6 +23,8 @@ rune-notify = { git = "https://github.com/anomalyco/rune", branch = "dev" }
 rune-fs-watch = { git = "https://github.com/anomalyco/rune", branch = "dev" }
 # Self-updating and native Windows per-user setup (`win-install`).
 rune-update = { git = "https://github.com/anomalyco/rune", branch = "dev" }
+# Pure-Rust RFC 8878 Zstandard decompression (already pulled by `rune-update/tar-zst`).
+rune-zstd = { git = "https://github.com/anomalyco/rune", branch = "dev" }
 
 [profile.dev]
 # File and line numbers in backtraces and panics, without full variable debug info: the

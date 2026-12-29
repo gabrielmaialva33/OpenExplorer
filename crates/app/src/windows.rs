@@ -772,6 +772,7 @@ pub(crate) fn setup(s: &mut State, waker: Waker) {
         .chain(shell_new_icon_keys(&s.shell_new_templates));
     s.icons.start(rune::ImageCache::new(waker.clone()), s.outbox.clone(), waker.clone(), fixed);
     s.previews.start(rune::ImageCache::new(waker.clone()));
+    s.previews.set_math_waker(waker.clone());
     s.thumbs.start(rune::ImageCache::new(waker.clone()), waker.clone());
     let combined: Waker = Arc::new(move || {
         waker();
@@ -834,6 +835,7 @@ pub(crate) fn setup(s: &mut State, waker: Waker) {
             });
         }
         tree::read_drive_names(s);
+        crate::jump_list::sync(s);
         tree::read_space(s);
         // The bars of the cloud accounts in the tree.
         ensure_all_quotas(s);

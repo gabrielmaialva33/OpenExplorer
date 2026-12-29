@@ -564,6 +564,12 @@ pub fn ask_rename(s: &mut State, p: usize, tx: &mut Tx) {
         return;
     }
     let Some((parent_loc, items)) = groups.into_iter().next() else { return };
+    open_batch_rename_group(s, p, parent_loc, items);
+}
+
+/// Validates editability and share restrictions, then opens Batch rename for `items` in
+/// `parent_loc` (handling expanded subfolder selections whose `parent_loc != s.panes[p].loc`).
+pub(crate) fn open_batch_rename_group(s: &mut State, p: usize, parent_loc: Location, items: Vec<Entry>) {
     if !items_editable(&parent_loc) {
         s.status = why_not(&parent_loc);
         return;
