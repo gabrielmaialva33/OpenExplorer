@@ -445,6 +445,7 @@ fn account_configure_body(
         (Provider::Dropbox, _) => (t!("ui.secure_oauth_2_0_pkce"), "OAuth 2.0"),
         (Provider::B2, _) => crate::b2::summary(),
         (Provider::Telegram, _) => crate::telegram::summary(),
+        (Provider::S3, _) => crate::s3::summary(f.s3_preset),
         (Provider::Seafile, _) => crate::seafile::summary(),
         (Provider::Nextcloud, Protocol::Davs) => (t!("ui.nextcloud_server_encrypted_connection"), "HTTPS"),
         (Provider::Nextcloud, _) => (t!("ui.nextcloud_server_unencrypted_connection"), "HTTP"),
@@ -492,6 +493,7 @@ fn account_configure_body(
         Provider::Dropbox => crate::dropbox::account_step(s, k, f, banner, close_account_win, layer),
         Provider::B2 => crate::b2::form(k, f, banner, account_password_eye(k, f.reveal_password), close_account_win, layer),
         Provider::Telegram => crate::telegram::form(k, f, banner, account_password_eye(k, f.reveal_password), layer),
+        Provider::S3 => crate::s3::form(k, f, banner, account_password_eye(k, f.reveal_password), close_account_win, layer),
         Provider::Seafile => crate::seafile::form(k, f, banner, account_password_eye(k, f.reveal_password), close_account_win, layer),
         Provider::GoogleDrive => {
             let mut inner = col().w_full().gap(16.0).child(banner);
@@ -634,7 +636,7 @@ fn account_configure_body(
                 Provider::OwnCloud => t!("ui.owncloud_example_com_or_https"),
                 Provider::Sftp => t!("ui.sftp_host_hint"),
                 Provider::Ftp => t!("ui.ftp_host_hint"),
-                Provider::WebDav | Provider::GoogleDrive | Provider::Mega | Provider::Dropbox | Provider::B2 | Provider::OneDrive | Provider::Telegram | Provider::Seafile => t!("ui.webdav_host_hint"),
+                Provider::WebDav | Provider::GoogleDrive | Provider::Mega | Provider::Dropbox | Provider::B2 | Provider::OneDrive | Provider::Telegram | Provider::S3 | Provider::Seafile => t!("ui.webdav_host_hint"),
                 Provider::Service(_) => match service.map(|svc| svc.host) {
                     Some(crate::services::Host::Part { hint, .. }) => openexplorer_i18n::text(hint),
                     Some(crate::services::Host::Pasted { hint }) => hint,
@@ -649,7 +651,7 @@ fn account_configure_body(
                     _ => t!("ui.the_top_folder_if_empty"),
                 },
                 Provider::Sftp => t!("ui.the_home_folder_if_empty"),
-                Provider::Ftp | Provider::GoogleDrive | Provider::Mega | Provider::Dropbox | Provider::B2 | Provider::OneDrive | Provider::Telegram | Provider::Seafile => t!("ui.the_login_folder_if_empty"),
+                Provider::Ftp | Provider::GoogleDrive | Provider::Mega | Provider::Dropbox | Provider::B2 | Provider::OneDrive | Provider::Telegram | Provider::S3 | Provider::Seafile => t!("ui.the_login_folder_if_empty"),
             };
             let name_hint = match f.provider {
                 Provider::Nextcloud => t!("ui.nextcloud_server_if_empty"),
@@ -716,7 +718,7 @@ fn account_configure_body(
                         .key("tls-toggle"),
                     );
                 }
-                Provider::Sftp | Provider::GoogleDrive | Provider::Mega | Provider::Dropbox | Provider::B2 | Provider::OneDrive | Provider::Telegram | Provider::Seafile | Provider::Service(_) => {}
+                Provider::Sftp | Provider::GoogleDrive | Provider::Mega | Provider::Dropbox | Provider::B2 | Provider::OneDrive | Provider::Telegram | Provider::S3 | Provider::Seafile | Provider::Service(_) => {}
             }
             let how = if proto == Protocol::Sftp {
                 Some(t!("ui.with_no_password_or_key"))

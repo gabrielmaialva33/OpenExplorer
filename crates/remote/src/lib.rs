@@ -10,6 +10,7 @@ mod dropbox;
 mod ftp;
 mod mega;
 mod onedrive;
+mod s3;
 mod seafile;
 mod sftp;
 mod telegram;
@@ -64,6 +65,8 @@ pub enum Protocol {
     OneDrive,
     /// A Telegram account's storage channel (see `telegram.rs`), kept apart as MEGA is.
     Telegram,
+    /// An S3-compatible account (see `s3.rs`), kept apart from `servers.json` as B2 is.
+    S3,
     /// A Seafile account (see `seafile.rs`), kept apart from `servers.json` as MEGA is.
     Seafile,
     /// An encrypted folder on another server or account, in rclone's crypt format (see
@@ -86,6 +89,7 @@ impl Protocol {
             Protocol::B2 => "Backblaze B2",
             Protocol::OneDrive => "OneDrive",
             Protocol::Telegram => "Telegram",
+            Protocol::S3 => "S3",
             Protocol::Seafile => "Seafile",
             Protocol::Crypt => "Crypt",
         }
@@ -113,6 +117,7 @@ impl Protocol {
             Protocol::B2 => "b2",
             Protocol::OneDrive => "onedrive",
             Protocol::Telegram => "telegram",
+            Protocol::S3 => "s3",
             Protocol::Seafile => "seafile",
             Protocol::Crypt => "crypt",
         }
@@ -134,7 +139,7 @@ impl Protocol {
             Protocol::Ftp | Protocol::Ftps => 21,
             Protocol::Sftp => 22,
             Protocol::Dav => 80,
-            Protocol::Davs | Protocol::Mega | Protocol::Dropbox | Protocol::B2 | Protocol::OneDrive | Protocol::Telegram | Protocol::Seafile => 443,
+            Protocol::Davs | Protocol::Mega | Protocol::Dropbox | Protocol::B2 | Protocol::OneDrive | Protocol::Telegram | Protocol::S3 | Protocol::Seafile => 443,
             // Reached through another server's connection: no port of its own.
             Protocol::Crypt => 0,
         }
@@ -358,6 +363,27 @@ impl Server {
         self.protocol == Protocol::Telegram
     }
 
+    /// The server an S3-compatible account shows as in the panes: `id` is the account key
+    /// (stored in `user` for `openexplorer_s3::reach`), `endpoint` is the service URL, and
+    /// `name` is what the tree shows.
+    pub fn s3(id: &str, endpoint: &str, name: &str) -> Server {
+        let (host, port) = parse_host_port(endpoint);
+        Server {
+            id: format!("s3:{id}"),
+            name: name.to_string(),
+            protocol: Protocol::S3,
+            host,
+            port,
+            user: id.to_string(),
+            connections: 6,
+            ..Server::mega("")
+        }
+    }
+
+    pub fn is_s3(&self) -> bool {
+        self.protocol == Protocol::S3
+    }
+
     /// The server a Seafile account shows as in the panes: `id` is the account key (stored in
     /// `user` for `openexplorer_seafile::reach`), `url` is the server URL, and `name` is what
     /// the tree shows.
@@ -398,6 +424,9 @@ impl Server {
         if self.is_telegram() {
             return format!("telegram://{}", self.user);
         }
+        if self.is_s3() {
+            return format!("s3://{}", self.user);
+        }
         if self.is_seafile() {
             return format!("seafile://{}", self.user);
         }
@@ -428,7 +457,8 @@ impl Server {
             | Protocol::Mega
             | Protocol::Dropbox
             | Protocol::B2
-            | Protocol::OneDrive => true,
+            | Protocol::OneDrive
+            | Protocol::S3 => true,
             Protocol::Ftp | Protocol::Ftps | Protocol::Telegram | Protocol::Seafile | Protocol::Crypt => false,
         }
     }
@@ -693,6 +723,7 @@ fn open(server: &Server, secret: &str, trust: &tls::Trust) -> Result<Box<dyn Con
         Protocol::B2 => Ok(Box::new(b2::B2::connect(server)?)),
         Protocol::OneDrive => Ok(Box::new(onedrive::OneDrive::connect(server)?)),
         Protocol::Telegram => Ok(Box::new(telegram::Telegram::connect(server)?)),
+        Protocol::S3 => Ok(Box::new(s3::S3::connect(server)?)),
         Protocol::Seafile => Ok(Box::new(seafile::Seafile::connect(server)?)),
         Protocol::Crypt => Ok(Box::new(crypt::connect(server, secret)?)),
     }
@@ -1196,7 +1227,7 @@ mod tests {
 
     #[test]
     fn supports_stream_matches_protocol() {
-        for p in [Protocol::Sftp, Protocol::Dav, Protocol::Davs, Protocol::Mega, Protocol::Dropbox, Protocol::B2, Protocol::OneDrive] {
+        for p in [Protocol::Sftp, Protocol::Dav, Protocol::Davs, Protocol::Mega, Protocol::Dropbox, Protocol::B2, Protocol::OneDrive, Protocol::S3] {
             assert!(server(p, 443).supports_stream(), "{p:?}");
         }
         for p in [Protocol::Ftp, Protocol::Ftps, Protocol::Telegram, Protocol::Seafile, Protocol::Crypt] {

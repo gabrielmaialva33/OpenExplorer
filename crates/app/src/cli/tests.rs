@@ -31,7 +31,7 @@ fn s_vec(args: &[&str]) -> Vec<String> {
     args.iter().map(|a| a.to_string()).collect()
 }
 
-fn run_on(s: &mut State, args: &[&str]) -> (i32, String, String) {
+pub(super) fn run_on(s: &mut State, args: &[&str]) -> (i32, String, String) {
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = match parse_args(&s_vec(args)) {
@@ -44,17 +44,17 @@ fn run_on(s: &mut State, args: &[&str]) -> (i32, String, String) {
     (code, String::from_utf8_lossy(&out).into_owned(), String::from_utf8_lossy(&err).into_owned())
 }
 
-struct TempDir(PathBuf);
+pub(super) struct TempDir(PathBuf);
 
 impl TempDir {
-    fn new(tag: &str) -> TempDir {
+    pub(super) fn new(tag: &str) -> TempDir {
         let dir = std::env::temp_dir().join(format!("oe-cli-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         TempDir(dir)
     }
 
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -65,7 +65,7 @@ impl Drop for TempDir {
     }
 }
 
-fn clean_state() -> State {
+pub(super) fn clean_state() -> State {
     let mut s = init_state();
     s.accounts.clear();
     s.servers.list.clear();
@@ -544,7 +544,7 @@ fn duplicate_remote_name_is_refused() {
     assert!(stderr.contains("NAS"), "{stderr}");
 }
 
-fn assert_counts(err: &str, copied: usize, skipped: usize, errors: usize) {
+pub(super) fn assert_counts(err: &str, copied: usize, skipped: usize, errors: usize) {
     let expected = tr!("cli.stats_counts", copied, skipped, errors);
     assert!(err.lines().any(|l| l == expected), "expected line {expected:?} in:\n{err}");
 }

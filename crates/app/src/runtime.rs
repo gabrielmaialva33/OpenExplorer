@@ -15,7 +15,7 @@ use crate::{
     drop_stale_rename, dropbox, encrypted, expand, finder, handle_plugin_action, in_scene, is_sync_listing,
     keep_drive, lasso, load, local_changed, media_rename, mega, miller, name_shared_drives, navigate,
     notify_badge, onedrive, ops, placed, plugin_catalog, power, preview, refresh,
-    refresh_drive_map, reveal, scroll_anchor, scrollbars, seafile, servers, sharing,
+    refresh_drive_map, reveal, s3, scroll_anchor, scrollbars, seafile, servers, sharing,
     shell_new_icon_keys, sync, sync_plugin_roots, sysicons, tabs, tasks, telegram, tips, transfers,
     tray_memory, tree, ui, undo, updater, watch, window_place,
 };
@@ -412,6 +412,7 @@ pub(crate) fn handle_msg(s: &mut State, msg: Msg, now: f64, tx: &mut Tx, changed
         Msg::B2(answer) => b2::arrived(s, answer),
         Msg::OneDrive(answer) => onedrive::arrived(s, answer, tx, now),
         Msg::Telegram(answer) => telegram::arrived(s, answer),
+        Msg::S3(answer) => s3::arrived(s, answer),
         Msg::Seafile(answer) => seafile::arrived(s, answer),
         Msg::Caches(answer) => caches::arrived(s, answer),
         Msg::Sync(answer) => {

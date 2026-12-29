@@ -106,6 +106,7 @@ pub(crate) fn server_quota(s: &State, sv: &openexplorer_remote::Server) -> HubQu
             Some(None) | None => HubQuota::Loading,
         },
         Provider::B2 => HubQuota::Info(t!("ui.pay_as_you_go_storage").into()),
+        Provider::S3 => HubQuota::Info(t!("ui.pay_as_you_go_storage").into()),
         Provider::Telegram => HubQuota::Info(t!("ui.unlimited_storage_private_channel").into()),
         Provider::Seafile => match s.servers.seafile_quotas.get(&sv.id) {
             Some(Some(q)) => match q.limit() {
@@ -188,6 +189,13 @@ pub(crate) fn hub_cards(s: &State) -> Vec<HubCard> {
             Provider::Telegram => {
                 let user_name = (!sv.name.trim().is_empty() && sv.name != sv.user).then(|| sv.name.clone());
                 ("Telegram".into(), user_name, format!("ID {}", sv.user), crate::servers::folder(sv, Vec::new()), None)
+            }
+            Provider::S3 => {
+                let meta = s.servers.s3_accounts.iter().find(|a| a.id == sv.user);
+                let label = meta.map_or("S3", |a| a.preset.label()).to_string();
+                let addr = meta.map_or_else(|| sv.host.clone(), |a| a.endpoint.clone());
+                let user_name = (!sv.name.trim().is_empty() && sv.name != label && sv.name != addr).then(|| sv.name.clone());
+                (label, user_name, addr, crate::s3::top(sv), None)
             }
             Provider::Seafile => ("Seafile".into(), None, sv.name.clone(), crate::seafile::top(sv), None),
             Provider::Nextcloud | Provider::OwnCloud | Provider::Sftp | Provider::Ftp | Provider::WebDav | Provider::GoogleDrive | Provider::Service(_) => {

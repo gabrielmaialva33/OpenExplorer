@@ -19,6 +19,7 @@ openexplorer-i18n = { path = "../i18n" }
 openexplorer-dropbox = { path = "../dropbox" }
 openexplorer-mega = { path = "../mega" }
 openexplorer-onedrive = { path = "../onedrive" }
+openexplorer-s3 = { path = "../s3" }
 openexplorer-seafile = { path = "../seafile" }
 openexplorer-telegram = { path = "../telegram" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
@@ -45,3 +46,5 @@ openexplorer-dropbox = { path = "../dropbox", features = ["fake"] }
 openexplorer-telegram = { path = "../telegram", features = ["fake"] }
 # The Seafile crate's stand-in for the API, for the tests of `seafile.rs`.
 openexplorer-seafile = { path = "../seafile", features = ["fake"] }
+# The S3 crate's stand-in for the API, for the tests of `s3.rs`.
+openexplorer-s3 = { path = "../s3", features = ["fake"] }

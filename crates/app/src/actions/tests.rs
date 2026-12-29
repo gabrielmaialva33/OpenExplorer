@@ -87,6 +87,14 @@ sftp ["x"] find=true: editable=0 items=1 trash=0 why="Os resultados da pesquisa 
         }
     }
     assert_eq!(table, WAS);
+
+    let s3 = Server::s3("s3-test", "https://s3.us-east-1.amazonaws.com", "Amazon S3");
+    let s3_root = crate::servers::folder(&s3, vec![]);
+    let s3_bkt = crate::servers::folder(&s3, vec!["bucket-a".into()]);
+    let s = crate::init();
+    assert!(!editable(&s3_root) && !items_editable(&s3_root));
+    assert!(editable(&s3_bkt) && items_editable(&s3_bkt));
+    assert!(deletes_for_good(&s, &s3_bkt));
 }
 
 /// A search looks where the pane is: under a folder (in its shared drive when it sits in
