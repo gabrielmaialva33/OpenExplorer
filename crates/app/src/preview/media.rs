@@ -497,6 +497,12 @@ impl RemoteMediaStream {
         Self { inner, mime, cache }
     }
 
+    /// Whether blocks are being read ahead now. While too many are, no more are asked for.
+    #[cfg(test)]
+    pub(super) fn reading_ahead(&self) -> bool {
+        self.inner.active_prefetch.load(Ordering::Acquire) > 0
+    }
+
     fn for_drive(drive: Arc<openexplorer_gdrive::Drive>, file: openexplorer_gdrive::DriveFile, len: u64, ext: String, latest: Arc<AtomicU64>, seq: u64) -> Self {
         Self::new(MediaRangeSource::Drive { drive, file }, len, ext, latest, seq, STREAM_BLOCK, STREAM_CACHE_BLOCKS)
     }
