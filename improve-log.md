@@ -397,3 +397,69 @@ SHA-256 verified identical on `big` (same & other disk). Primary local-copy gap 
 - **Cloud Providers (`gdrive`, `onedrive`, `dropbox`, `mega`, `b2`, `seafile`, `telegram`, `dav`)**: Verified all HTTP providers reuse persistent `ureq::Agent` instances (`Agent::config_builder()`), and already adopt the `cloud-provider` performance patterns (`openexplorer_cloud::segmented` take-over engine on Drive/DAV/Seafile/B2/OneDrive, `uploadType=multipart` small-file upload on Drive, `upload_many` batch upload on Dropbox, and `read_ahead` `$batch` listing on OneDrive). No real cloud accounts accessed.
 - **Local Copy (`crates/app/src/ops/copy.rs`)**: Already beats `robocopy /MT:16` on 7 of 8 benchmark sets (`small`, `tree`, `uneven`, `flat`, `big` other disk, `merge`, `deep`) and uses `CopyFile2` / `FICLONE` / `copy_file_range` / `copyfile(COPYFILE_CLONE)`. Attempt 7.2 exposed `copy_file_to_stoppable` so Sync reuses the same fast path directly.
 - **CI (Waves 5-6, `618c8cf`)**: Run `52404154256` passed `linux-x64` (`3m31s`); `macos-arm64` hit a wall-clock assertion flake in the new Attempt 6.1 test (fixed deterministically in `4a1469e`); `windows-x64` hit a pre-existing race flake in `compare::tests::image_decode_scales_over_8192_and_clamps_swipe_split` (`apply_images` calls `tick()` internally before the test's `assert!(modal.tick())`).
+
+---
+
+## Wave 8 — Final End-to-End Verification
+
+- **Verified HEAD**: `ff9e52e` (22 commits ahead of `origin/main` `952130a6014a48718e2a8457a79d4b3a917cf2a7`).
+- **Static & Local Verification**:
+  - `git ls-files --eol` (45 changed files): 100% `w/crlf` (except `Cargo.lock` / `*.sh`).
+  - `python .agents/skills/code-health/scripts/code_health.py check --base 952130a6014a48718e2a8457a79d4b3a917cf2a7`: `0` errors (`exit 0`, 35 pre-existing warnings).
+  - `python tools/third_party_notices.py`: `0` diff in `crates/app/THIRD-PARTY-NOTICES.txt`.
+  - `pwsh tools/mac-check.ps1`: **PASSED** (`27.48 s`).
+  - `mbx clippy --workspace --all-targets -- -D warnings`: **PASSED** (`8.16 s`).
+  - `mbx test --workspace` (unfiltered): **PASSED** (all workspace crates, 1,176 app unit tests, and doctests; `exit 0`).
+- **GitHub Actions CI (Wave 7 / `ff9e52e`)**: Run `52408406697` **PASSED** on all 3 platforms:
+  - `linux-x64`: **PASSED** (`3m 59s`)
+  - `macos-arm64`: **PASSED** (`6m 32s`)
+  - `windows-x64`: **PASSED** (`7m 42s`)
+- **Binary Sizes (Wave 0 Baseline → Final `ff9e52e`)**:
+  - `openexplorer-release.exe`: `90,192,384 B` (`86.0 MiB`) → `93,745,152 B` (`89.4 MiB`, `+3,552,768 B` / **`+3.94%`**)
+  - `openexplorer-tooling.exe`: `94,483,456 B` (`90.1 MiB`) → `98,128,896 B` (`93.6 MiB`, `+3,645,440 B` / **`+3.86%`**)
+  - Cold release build time (vs Wave 0 `593.49 s`): `287 s` (`4m 47s` in Wave 8 with warm `mbx`/crates cache; incremental 1-file release rebuild `285.2 → 141.2 s`, `−50.5%`).
+
+### End-to-End UI & Preview A/B (`bench/test-ab.ps1`, 5 rounds, Wave 0 baseline vs `ff9e52e`)
+Archived in `scratch/bench-results/test-ab-2026-12-28_2046`:
+| Test | Metric | Baseline | Final | Δ |
+|---|---|---:|---:|---:|
+| `hover_sweep_cost` | median µs (best) | `1168` (`1094`) | `1125` (`1065`) | **`−3.7%`** |
+| `wheel_rows_entering_cost` | Fast median µs (other) | `3052` (`1515`) | `2995` (`1468`) | **`−1.9%`** |
+| `wheel_rows_entering_cost` | Smooth median µs (other) | `3170` (`1480`) | `3037` (`1443`) | **`−4.2%`** |
+| `wheel_rows_entering_cost` | Off median µs (other) | `2959` (`8`) | `2920` (`8`) | **`−1.3%`** |
+| `focus_switch_cost` | median µs (best) | `4441` (`3732`) | `4690` (`3902`) | `+5.6%` (host CPU spikes; quiet best `3550–3732` vs `3536–3771 µs`) |
+| `tab_switch_cost` | median µs (best) | `17080` (`16598`) | `18229` (`16162`) | `+6.7%` median / **`−2.6%` best** (host spikes; quiet `14937–17080` vs `15710–18154 µs`) |
+| `turn_swap_cost` | µs / turn | `3.39` | `3.20` | **`−5.6%`** |
+| `list_view_progress_cost` | median µs (best) | `1671` (`1597`) | `1690` (`1444`) | `+1.1%` median / **`−9.6%` best** |
+| `queue_progress_cost` | median µs (best) | `1608` (`1487`) | `1535` (`1384`) | **`−4.5%`** (best **`−6.9%`**) |
+| `compare_table_cost` | 100k 1st / fling / jump ms | `25.4` / `6.38` / `8.18` | `21.7` / `5.94` / `7.76` | **`−14.6%`** / **`−6.9%`** / **`−5.1%`** |
+| `compare_table_cost` | status w/ filter / action filter ms | `5.75` / `9.48` | `4.92` / `8.69` | **`−14.4%`** / **`−8.3%`** |
+| `batch_rename_cost_window` | 55k 1st / change ms | `76.0` / `60.55` | `67.5` / `62.65` | **`−11.2%`** 1st / `+3.5%` change |
+| `text_preview_timings` | `big.rs` 1st / `min.json` 1st / `long.md` 1st ms | `20.6` / `11.0` / `29.5` | `17.5` / `9.1` / `26.4` | **`−15.0%`** / **`−17.3%`** / **`−10.5%`** |
+| `text_preview_timings` | `doc.md` 1st (next) / `table.md` 1st ms | `70.6` (`11.1`) / `187.3` | `68.2` (`7.0`) / `182.6` | **`−3.4%`** / **`−2.5%`** |
+| `pdf_preview_timings` | PgDn p50 / ready p50 ms | `7.4` / `12` | `6.8` / `11` | **`−8.1%`** / **`−8.3%`** |
+
+### End-to-End Headless Memory & CPU (`bench/headless-memory.ps1`, 5 pairs, Wave 0 baseline vs `ff9e52e`)
+| Scene | WS MB (before → after) | Priv MB (before → after) | CPU s (before → after) | Wall s (before → after) | Fails |
+|---|---:|---:|---:|---:|---:|
+| `pasta-50mil-abrir` | `202.7` → `202.9` | `215.6` → `215.2` | `0.78` → `0.73` | `0.55` → `0.53` | `0` |
+| `pasta-50mil-rolar` | `212.3` → `212.7` | `222.5` → `223.6` | `1.81` → `1.83` | `1.37` → `1.39` | `0` |
+| `imagem` | `192.2` → `192.7` | `222.6` → `222.2` | `0.73` → `0.77` | `0.45` → `0.46` | `0` |
+| `texto-codigo` | `174.4` → `175.1` | `185.1` → `185.6` | `0.61` → `0.66` | `0.46` → `0.44` | `0` |
+| `pdf` | `178.0` → `178.6` | `195.2` → `195.5` | `0.69` → `0.70` | `0.43` → `0.44` | `0` |
+
+### Headless Snapshot Parity (SHA-256 baseline vs final, 1280×800 Light, scale 1)
+- `imagem`: `E2139102FAC7` == `E2139102FAC7` (**bit-for-bit identical**, SVG `fachada_render_final.svg` inspected visually)
+- `pasta-50mil-abrir`: `ABBD2AD95FF9` == `ABBD2AD95FF9` (**bit-for-bit identical**, 50,000 items pane inspected visually)
+- `pasta-50mil-rolar`: `1E55E84C5BF6` == `1E55E84C5BF6` (**bit-for-bit identical**)
+- `texto-codigo`: `2E50C6927A92` == `2E50C6927A92` (**bit-for-bit identical**, `budget.rs` inspected visually)
+- `pdf`: `1AB08712995C` == `1AB08712995C` (**bit-for-bit identical**, `Manual do usuário.pdf` inspected visually)
+
+### Local Copy Sanity & SHA-256 Check (`bench/local-copy.ps1`, 3 rounds, `small,mixed,big`)
+- `small → same disk`: old `1.443 s` `[1.411 1.443 1.460]` vs new `1.585 s` `[1.481 1.686 1.585]`
+- `small → other disk`: old `1.284 s` `[1.172 1.344 1.284]` vs new `1.584 s` `[2.301 1.584 1.233]`
+- `mixed → same disk`: old `0.302 s` `[0.305 0.263 0.302]` vs new `0.298 s` `[0.302 0.273 0.298]`
+- `mixed → other disk`: old `0.237 s` `[0.237 0.247 0.235]` vs new `0.378 s` `[0.495 0.242 0.378]`
+- `big (4 GB) → same disk`: old `5.208 s` `[5.208 2.520 6.517]` vs new `5.268 s` `[5.268 2.300 7.188]` (**SHA-256 verified identical**)
+- `big (4 GB) → other disk`: old `24.468 s` `[40.918 24.468 23.416]` vs new `34.084 s` `[39.618 34.064 34.084]` (**SHA-256 verified identical**)
+- Note: `D:` (`NE-256` NVMe SSD) exhibited severe SLC/thermal throttling and Defender contention during this run (`old` `big → other disk` degraded from `3.845 s` in Wave 0 to `23.4–40.9 s`); the `ops/copy.rs` engine itself was unchanged aside from exposing `copy_file_to_stoppable` for Sync.
