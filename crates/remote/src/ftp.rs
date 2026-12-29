@@ -130,8 +130,12 @@ impl Ftp {
         // a pattern ("photo [1].jpg").
         for place in [path, if folder.is_empty() { "/" } else { folder }] {
             let lines = self.s.list(Some(place)).unwrap_or_default();
-            let mut files = lines.iter().filter_map(|l| ListParser::parse_posix(l).or_else(|_| ListParser::parse_dos(l)).ok());
-            if let Some(old) = files.find(|f| f.name().rsplit('/').next() == Some(name)) {
+            let mut files = lines.iter().filter_map(|l| ListParser::parse_posix(l).map(|f| (f, true)).or_else(|_| ListParser::parse_dos(l).map(|f| (f, false))).ok());
+            if let Some((old, modes)) = files.find(|(f, _)| f.name().rsplit('/').next() == Some(name)) {
+                // A DOS line has no permissions, and reads as if everyone had them all.
+                if !modes {
+                    return old.is_file().then_some(None);
+                }
                 let bits = |who| u32::from(old.can_read(who)) << 2 | u32::from(old.can_write(who)) << 1 | u32::from(old.can_execute(who));
                 return old.is_file().then(|| Some(bits(PosixPexQuery::Owner) << 6 | bits(PosixPexQuery::Group) << 3 | bits(PosixPexQuery::Others)));
             }
@@ -325,7 +329,8 @@ impl Conn for Ftp {
             Some((part, _)) => self.s.put_with_stream(part),
             None => self.s.put_with_stream(path),
         };
-        if beside.is_some() && matches!(stream, Err(FtpError::UnexpectedResponse(_))) {
+        // Only when no new file may be made there: a full disk or a dropped transfer may pass.
+        if beside.is_some() && matches!(&stream, Err(FtpError::UnexpectedResponse(r)) if matches!(r.status.code(), 550 | 553)) {
             beside = None;
             stream = self.s.put_with_stream(path);
         }
@@ -339,8 +344,8 @@ impl Conn for Ftp {
             return Err(e);
         }
         if let Err(e) = stream.finish() {
-            if matches!(e, FtpError::UnexpectedResponse(_)) {
-                let _ = self.s.rm(made);
+            if let Some((part, _)) = &beside {
+                let _ = self.s.rm(part);
             }
             return Err(said(server(), e));
         }
@@ -421,6 +426,7 @@ mod tests {
         fn answer(stream: std::net::TcpStream, log: &std::sync::Mutex<Vec<String>>, features: &'static [&'static str]) {
             let mut out = stream.try_clone().unwrap();
             let mut say = move |line: &str| out.write_all(format!("{line}\r\n").as_bytes()).is_ok();
+            let mut data = None;
             say("220 ready");
             for line in BufReader::new(stream).lines() {
                 let Ok(line) = line else { return };
@@ -441,6 +447,20 @@ mod tests {
                     // The name is free once the old file was renamed to "…-old".
                     "RNTO" if features.contains(&"no rename over") && rest == "/a.txt" && !log.lock().unwrap().iter().any(|l| l.ends_with("-old")) => say("550 already there"),
                     "RNTO" | "DELE" => say("250 done"),
+                    "SIZE" => say("213 3"),
+                    "PASV" => {
+                        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                        let port = l.local_addr().unwrap().port();
+                        data = Some(l);
+                        say(&format!("227 Passive (127,0,0,1,{},{})", port >> 8, port & 255))
+                    }
+                    "LIST" => {
+                        let line = if features.contains(&"dos") { "12-29-26  10:00AM                    3 a.txt" } else { "-rw-r-----   1 u g 3 Dec 29 10:00 a.txt" };
+                        say("150 here") && data.take().unwrap().accept().unwrap().0.write_all(format!("{line}\r\n").as_bytes()).is_ok() && say("226 done")
+                    }
+                    "STOR" if features.contains(&"busy") => say("451 try later"),
+                    "STOR" if features.contains(&"no new files") && rest != "/a.txt" => say("553 not allowed"),
+                    "STOR" => say("150 send") && std::io::copy(&mut data.take().unwrap().accept().unwrap().0, &mut std::io::sink()).is_ok() && say(if features.contains(&"full") { "552 no space" } else { "226 done" }),
                     "QUIT" => return,
                     _ => say("200 fine"),
                 };
@@ -517,6 +537,27 @@ mod tests {
         assert_eq!(swap(&["UTF8"]), (true, "RNFR /a.part, RNTO /a.txt".into()));
         assert_eq!(swap(&["UTF8", "no rename over"]), (true, "RNFR /a.part, RNTO /a.txt, RNFR /a.txt, RNTO /a.part-old, RNFR /a.part, RNTO /a.txt, DELE /a.part-old".into()));
         assert_eq!(swap(&["UTF8", "no rename"]), (false, "RNFR /a.part, RNFR /a.txt".into()));
+    }
+
+    /// What an upload over "/a.txt" asks of the server: permissions only where they are listed,
+    /// straight over the old file only where no new one may be made, and never a delete of it.
+    #[test]
+    fn an_upload_over_a_file_leaves_the_old_one_when_it_fails() {
+        let send = |features| {
+            let (server, heard) = fake(features);
+            let mut c = Ftp::connect(&server, "p", &crate::tls::Trust::default()).unwrap();
+            let done = c.upload("/a.txt", &mut &b"new"[..], 3, &mut |_| true).is_ok();
+            let heard = heard.lock().unwrap();
+            let part = heard.iter().find_map(|l| l.strip_prefix("STOR ").filter(|p| p.ends_with("-part"))).unwrap();
+            let said: Vec<String> = heard.iter().filter(|l| ["STOR", "SITE", "RNTO", "DELE"].contains(&&l[..4])).map(|l| l.replace(part, "PART")).collect();
+            (done, said.join(", "))
+        };
+        assert_eq!(send(&["UTF8"]), (true, "STOR PART, SITE CHMOD 640 PART, RNTO /a.txt".into()));
+        assert_eq!(send(&["UTF8", "dos"]), (true, "STOR PART, RNTO /a.txt".into()));
+        assert_eq!(send(&["UTF8", "busy"]), (false, "STOR PART".into()));
+        assert_eq!(send(&["UTF8", "full"]), (false, "STOR PART, DELE PART".into()));
+        assert_eq!(send(&["UTF8", "no new files"]), (true, "STOR PART, STOR /a.txt".into()));
+        assert_eq!(send(&["UTF8", "no new files", "full"]), (false, "STOR PART, STOR /a.txt".into()));
     }
 
     /// A list of features that can't be read (a blank line in it, as rclone's has) says nothing
