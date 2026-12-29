@@ -682,7 +682,11 @@ fn drive_job(s: &State, email: &str, reload: Vec<Location>, work: impl FnOnce(&D
 }
 
 fn local_job(s: &State, reload: Vec<Location>, work: impl FnOnce() -> Result<String, String> + Send + 'static) {
-    background(s, move |emit| emit(Msg::Done { reload, result: crate::catch_panic(t!("common.work_on_the_disk"), work) }));
+    let watch_guard = s.local_watch.suppress_locations(&reload);
+    background(s, move |emit| {
+        let _watch_guard = watch_guard;
+        emit(Msg::Done { reload, result: crate::catch_panic(t!("common.work_on_the_disk"), work) });
+    });
 }
 
 /// How many items, in words: "1 item", "3 itens".

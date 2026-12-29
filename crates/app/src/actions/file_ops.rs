@@ -153,7 +153,9 @@ pub(super) fn extract_selected(s: &mut State, p: usize, to_folder: bool) {
     let settings = s.settings.clone();
 
     s.status = tr!("archive.extracting_name", name = &shown_name);
+    let watch_guard = s.local_watch.suppress_dir(dir_clone.clone());
     crate::background(s, move |emit| {
+        let _watch_guard = watch_guard;
         let detected = crate::archive::detect_extractors();
         let res = (|| -> Result<String, String> {
             let cmd = crate::archive::build_gui_extract_command(
@@ -217,7 +219,9 @@ pub fn compress_to_zip(s: &mut State, p: usize) {
     let loc_clone = loc.clone();
 
     s.status = tr!("archive.compressing_name", name = &final_shown_zip);
+    let watch_guard = s.local_watch.suppress_dir(dir.clone());
     crate::background(s, move |emit| {
+        let _watch_guard = watch_guard;
         let res = crate::archive::compress_to_zip_local(&sources, &dest_zip)
             .map(|_| tr!("archive.compressed_name", name = &final_shown_zip));
         emit(crate::Msg::Done {
@@ -414,7 +418,9 @@ pub fn duplicate(s: &mut State, p: usize) {
             let items: Vec<(String, bool)> =
                 sel.into_iter().map(|e| (e.name, e.is_dir)).collect();
             let ticket = s.transfer_lanes.local.register();
+            let watch_guard = s.local_watch.suppress_dir(dir_clone.clone());
             crate::background(s, move |emit| {
+                let _watch_guard = watch_guard;
                 let Some(_slot) = ticket.acquire_unless(|| batch.all_stopped()) else {
                     emit(crate::Msg::Done { reload: vec![loc_clone], result: batch.summary() });
                     return;

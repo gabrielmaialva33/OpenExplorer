@@ -254,9 +254,12 @@ impl MillerState {
         self.cache.clear();
     }
 
-    /// Whether any open Miller column is a tracked local disk folder (for 1 Hz `local_changed`).
-    pub(crate) fn has_tracked_local(&self) -> bool {
-        self.cols.iter().any(|c| c.folder_time.is_some())
+    /// Whether any open local Miller column is not currently covered by `watch`.
+    pub(crate) fn has_uncovered_local(&self, watch: &crate::local_watch::LocalWatch) -> bool {
+        self.cols.iter().any(|c| {
+            c.folder_time.is_some()
+                && matches!(&c.loc, Location::Local(dir) if !watch.covers_dir(dir))
+        })
     }
 
     /// Replaces the entire column chain with a single root column matching `pane`.
@@ -1799,25 +1802,58 @@ pub(crate) fn tick_timers(s: &mut State, tx: &mut Tx, now: f64) -> bool {
     changed
 }
 
-/// Checks every open tracked local Miller column in pane `p` for filesystem modification-time
-/// changes and refreshes any modified column in place.
+/// Checks every open tracked local Miller column in pane `p` (skipping those covered by
+/// `local_watch`) for filesystem modification-time changes and refreshes modified columns.
 pub(crate) fn refresh_local_if_changed(s: &mut State, p: usize) -> bool {
+    let indices: Vec<usize> = s.panes[p]
+        .miller
+        .cols
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, col)| match (&col.loc, col.folder_time) {
+            (Location::Local(d), Some(ft))
+                if !col.loading && !s.local_watch.covers_dir(d) && model::folder_time(d) != Some(ft) =>
+            {
+                Some(idx)
+            }
+            _ => None,
+        })
+        .collect();
+    refresh_local_col_indices(s, p, &indices)
+}
+
+/// Refreshes any open local Miller column in pane `p` matching `dir` (called by `local_watch`).
+pub(crate) fn refresh_local_dir(s: &mut State, p: usize, dir: &std::path::Path) -> bool {
+    let indices: Vec<usize> = s.panes[p]
+        .miller
+        .cols
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, col)| match &col.loc {
+            Location::Local(col_dir) if !col.loading && crate::local_watch::same_dir(col_dir, dir) => {
+                Some(idx)
+            }
+            _ => None,
+        })
+        .collect();
+    refresh_local_col_indices(s, p, &indices)
+}
+
+fn refresh_local_col_indices(s: &mut State, p: usize, indices: &[usize]) -> bool {
+    if indices.is_empty() {
+        return false;
+    }
     let show_hidden = s.settings.show_hidden;
     let sort = s.panes[p].sort;
     let mut changed = false;
     let mut truncate_after: Option<usize> = None;
 
-    for idx in 0..s.panes[p].miller.cols.len() {
-        let col_ref = &s.panes[p].miller.cols[idx];
-        let (dir, prev_time) = match (&col_ref.loc, col_ref.folder_time) {
-            (Location::Local(d), Some(ft)) if !col_ref.loading => (d.clone(), ft),
+    for &idx in indices {
+        let dir = match s.panes[p].miller.cols.get(idx).map(|c| &c.loc) {
+            Some(Location::Local(d)) => d.clone(),
             _ => continue,
         };
         let cur_time = model::folder_time(&dir);
-        if cur_time == Some(prev_time) {
-            continue;
-        }
-        changed = true;
         let res = model::read_local(&dir, show_hidden).map_err(|e| format!("{}: {e}", dir.display()));
         let loc = Location::Local(dir);
         let col = &mut s.panes[p].miller.cols[idx];
@@ -1825,6 +1861,10 @@ pub(crate) fn refresh_local_if_changed(s: &mut State, p: usize) -> bool {
         match res {
             Ok(mut entries) => {
                 model::sort_entries(&loc, sort, &mut entries);
+                if col.error.is_none() && col.entries == entries {
+                    continue;
+                }
+                changed = true;
                 col.entries = entries.clone();
                 col.error = None;
                 col.prune_selection();
@@ -1836,6 +1876,10 @@ pub(crate) fn refresh_local_if_changed(s: &mut State, p: usize) -> bool {
                 s.panes[p].miller.put_cache(loc, entries, cur_time);
             }
             Err(e) => {
+                if col.error.is_some() && col.entries.is_empty() {
+                    continue;
+                }
+                changed = true;
                 col.error = Some(e);
                 col.entries.clear();
                 col.opened_child = None;

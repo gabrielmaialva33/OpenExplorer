@@ -62,6 +62,7 @@ New UI screens/components must follow [open-explorer-design](../../.agents/skill
 - `icons.rs` — custom SVG file/place icons and Lucide UI icons
 
 ### Local Filesystem, System & Drag-and-Drop
+- `local_watch.rs` — real-time native non-recursive local folder watching (`rune-fs-watch`), debounce, and self-op suppression
 - `ops.rs` + `ops/` — blocking local file ops (`progress`, `shell`, `copy`, `merge`, `tests`), `IGNORES_CASE`
 - `dnd.rs` — drag-and-drop planning, hit-testing, feedback, `same_disk`, `dropped_into`
 - `archive.rs` — external and OS-native local archive extraction and `.zip` creation

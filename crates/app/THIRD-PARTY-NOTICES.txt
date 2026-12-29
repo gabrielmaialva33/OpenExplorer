@@ -1,7 +1,7 @@
 Open Explorer uses the following open-source software. Their licenses follow.
 
 ==============================================================================
-Packages (616)
+Packages (617)
 ==============================================================================
 
 ab_glyph_rasterizer 0.1.10  (Apache-2.0)
@@ -777,6 +777,8 @@ rune-el 0.0.1  (MIT)
 rune-exr 0.1.0  (MIT)
     https://github.com/anomalyco/rune
 rune-font 0.1.0  (MIT)
+    https://github.com/anomalyco/rune
+rune-fs-watch 0.1.0  (MIT)
     https://github.com/anomalyco/rune
 rune-gpu 0.0.1  (MIT)
     https://github.com/anomalyco/rune
@@ -1808,31 +1810,32 @@ procwatch 0.1.0 (repository root), psychoscript 0.9.0, rune 0.0.1 (repository
   rune-dbus 0.0.1 (repository root), rune-deflate 0.1.0 (repository root),
   rune-devtools 0.0.1 (repository root), rune-edit 0.0.1 (repository root),
   rune-el 0.0.1 (repository root), rune-exr 0.1.0 (repository root), rune-font
-  0.1.0 (repository root), rune-gpu 0.0.1 (repository root), rune-headless 0.0.1
-  (repository root), rune-highlights 0.0.1 (repository root), rune-host 0.0.1
-  (repository root), rune-i18n 0.1.0 (repository root), rune-image 0.0.1
-  (repository root), rune-jpeg 0.1.0 (repository root), rune-json 0.1.0
-  (repository root), rune-justify 0.1.0 (repository root), rune-kit 0.0.1
-  (repository root), rune-kit-core 0.0.1 (repository root), rune-layout 0.0.1
-  (repository root), rune-markdown 0.1.0 (repository root), rune-media-av 0.0.1
-  (repository root), rune-media-surface 0.0.1 (repository root), rune-mermaid
-  0.0.1 (repository root), rune-motion 0.1.0 (repository root), rune-notify
-  0.0.1 (repository root), rune-objc 0.1.0 (repository root), rune-paint 0.0.1
-  (repository root), rune-present 0.0.1 (repository root), rune-psychoscript
-  0.0.1 (repository root), rune-rand 0.1.0 (repository root), rune-render-core
-  0.0.1 (repository root), rune-render-fx 0.0.1 (repository root), rune-runtime
-  0.0.1 (repository root), rune-runtime-a11y 0.0.1 (repository root),
-  rune-runtime-paint 0.0.1 (repository root), rune-sha 0.1.0 (repository root),
-  rune-shape 0.0.1 (repository root), rune-shell 0.0.1 (repository root),
-  rune-staging 0.0.1 (repository root), rune-text 0.0.1 (repository root),
-  rune-text-fonts 0.0.1 (repository root), rune-text-raster 0.0.1 (repository
-  root), rune-text-types 0.0.1 (repository root), rune-time 0.1.0 (repository
-  root), rune-transfer 0.0.1 (repository root), rune-unicode 0.1.0 (repository
-  root), rune-unix 0.1.0 (repository root), rune-update 0.0.1 (repository root),
-  rune-vector 0.0.1 (repository root), rune-vk-ffi 0.0.1 (repository root),
-  rune-wayland 0.0.1 (repository root), rune-webp 0.1.0 (repository root),
-  rune-win-com 0.0.1 (repository root), rune-window 0.0.1 (repository root),
-  rune-x11 0.0.1 (repository root), rune-xkb 0.1.0 (repository root):
+  0.1.0 (repository root), rune-fs-watch 0.1.0 (repository root), rune-gpu 0.0.1
+  (repository root), rune-headless 0.0.1 (repository root), rune-highlights
+  0.0.1 (repository root), rune-host 0.0.1 (repository root), rune-i18n 0.1.0
+  (repository root), rune-image 0.0.1 (repository root), rune-jpeg 0.1.0
+  (repository root), rune-json 0.1.0 (repository root), rune-justify 0.1.0
+  (repository root), rune-kit 0.0.1 (repository root), rune-kit-core 0.0.1
+  (repository root), rune-layout 0.0.1 (repository root), rune-markdown 0.1.0
+  (repository root), rune-media-av 0.0.1 (repository root), rune-media-surface
+  0.0.1 (repository root), rune-mermaid 0.0.1 (repository root), rune-motion
+  0.1.0 (repository root), rune-notify 0.0.1 (repository root), rune-objc 0.1.0
+  (repository root), rune-paint 0.0.1 (repository root), rune-present 0.0.1
+  (repository root), rune-psychoscript 0.0.1 (repository root), rune-rand 0.1.0
+  (repository root), rune-render-core 0.0.1 (repository root), rune-render-fx
+  0.0.1 (repository root), rune-runtime 0.0.1 (repository root),
+  rune-runtime-a11y 0.0.1 (repository root), rune-runtime-paint 0.0.1
+  (repository root), rune-sha 0.1.0 (repository root), rune-shape 0.0.1
+  (repository root), rune-shell 0.0.1 (repository root), rune-staging 0.0.1
+  (repository root), rune-text 0.0.1 (repository root), rune-text-fonts 0.0.1
+  (repository root), rune-text-raster 0.0.1 (repository root), rune-text-types
+  0.0.1 (repository root), rune-time 0.1.0 (repository root), rune-transfer
+  0.0.1 (repository root), rune-unicode 0.1.0 (repository root), rune-unix 0.1.0
+  (repository root), rune-update 0.0.1 (repository root), rune-vector 0.0.1
+  (repository root), rune-vk-ffi 0.0.1 (repository root), rune-wayland 0.0.1
+  (repository root), rune-webp 0.1.0 (repository root), rune-win-com 0.0.1
+  (repository root), rune-window 0.0.1 (repository root), rune-x11 0.0.1
+  (repository root), rune-xkb 0.1.0 (repository root):
 MIT License
 Copyright (c) 2026 Anomaly
 

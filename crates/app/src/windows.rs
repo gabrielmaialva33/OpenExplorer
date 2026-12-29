@@ -320,6 +320,7 @@ impl State {
             posters: Default::default(),
             icons_for: [u64::MAX; MAX_PANES],
             local_check_at: 0.0,
+            local_watch: crate::local_watch::LocalWatch::default(),
             account_form: None,
             main_win: None,
             tray: None,
@@ -844,6 +845,10 @@ pub(crate) fn setup(s: &mut State, waker: Waker) {
                 wake();
             }
         });
+        if !in_scene() {
+            s.local_watch.start(Some(combined.clone()));
+            crate::local_watch::sync(s);
+        }
     }
     // A window Ctrl+N opened shows its folder, once the window shows (a network folder may
     // take a while to list).

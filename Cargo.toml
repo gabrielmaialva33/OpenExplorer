@@ -19,6 +19,8 @@ rune-i18n = { git = "https://github.com/anomalyco/rune", branch = "dev" }
 rune-psychoscript = { git = "https://github.com/anomalyco/rune", branch = "dev" }
 # Native desktop notifications (Windows Toast, macOS UNUserNotificationCenter, Linux D-Bus/portal).
 rune-notify = { git = "https://github.com/anomalyco/rune", branch = "dev" }
+# Real-time native filesystem watching (ReadDirectoryChangesW, inotify, FSEvents).
+rune-fs-watch = { git = "https://github.com/anomalyco/rune", branch = "dev" }
 # Self-updating and native Windows per-user setup (`win-install`).
 rune-update = { git = "https://github.com/anomalyco/rune", branch = "dev" }
 
