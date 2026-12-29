@@ -221,18 +221,38 @@ fn clear_status_if_gone(s: &mut State) {
     }
 }
 
+fn notify_other_notice_window(s: &mut State, window: NoticeWindow) {
+    match window {
+        NoticeWindow::Main if s.picker_shown => s.notify_picker(),
+        NoticeWindow::Main => {}
+        NoticeWindow::Picker => s.notify_main(),
+    }
+}
+
 pub(crate) fn dismiss_notice(s: &mut State, window: NoticeWindow, id: u64) {
+    let had = s.notices.entries().iter().any(|e| e.id == id);
     let now = s.notices.clock_for(window, s.now);
     s.notices.dismiss(id, now);
     clear_status_if_gone(s);
+    if had {
+        notify_other_notice_window(s, window);
+    }
 }
 
 pub(crate) fn set_notice_hovered(s: &mut State, window: NoticeWindow, over: bool, tx: &mut Tx) {
+    let was_held = s.notices.is_held();
     s.notices.set_hovered(window, over, tx.clock(), tx);
+    if s.notices.is_held() != was_held {
+        notify_other_notice_window(s, window);
+    }
 }
 
 pub(crate) fn set_notice_focused(s: &mut State, window: NoticeWindow, within: bool, tx: &mut Tx) {
+    let was_held = s.notices.is_held();
     s.notices.set_focused(window, within, tx.clock(), tx);
+    if s.notices.is_held() != was_held {
+        notify_other_notice_window(s, window);
+    }
 }
 
 /// Starts a toast notice for a new message, and removes expired ones when their time is up;
@@ -962,7 +982,9 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     // A viewport's content became wider or narrower than it: its bottom scroll bar comes or goes.
     changed |= scrollbars::take_stale();
-    changed |= notice(s, now, &mut |text, how| tx.announce(text, how));
+    let notice_changed = notice(s, now, &mut |text, how| tx.announce(text, how));
+    changed |= notice_changed;
+    for_picker |= notice_changed;
     // The task editor's tip opens and closes on its own time.
     if s.tasks.editor.is_some() {
         changed |= tips::poll(&mut s.tasks.tip, now, tx);
@@ -1078,7 +1100,9 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.moving_version += 1;
         changed = true;
     }
-    changed |= notice(s, now, &mut |text, how| tx.announce(text, how));
+    let notice_changed = notice(s, now, &mut |text, how| tx.announce(text, how));
+    changed |= notice_changed;
+    for_picker |= notice_changed;
     s.notices.schedule_wake(now, tx);
     // Accounts on screen are asked what changed elsewhere, every few seconds; after the
     // messages, so a listing that just ended is read again here if changes came during it.

@@ -1701,6 +1701,68 @@ fn toast_stack_picker_clock_and_close_preserve_main_deadlines() {
 }
 
 #[test]
+fn toast_stack_wakes_sibling_window_on_notice_updates() {
+    let mut s = init();
+    s.picker_shown = true;
+    let mut tx = Tx::default();
+
+    // Main poll pushing a new notice wakes the open picker window.
+    s.status = "Aviso inicial".into();
+    assert!(runtime::poll(&mut s, 10.0, &mut tx));
+    assert!(s.picker_dirty, "runtime::poll must mark picker dirty when a notice starts");
+    s.picker_dirty = false;
+    s.main_dirty = false;
+
+    // Hovering in picker pauses the stack and wakes main.
+    runtime::set_notice_hovered(&mut s, runtime::NoticeWindow::Picker, true, &mut tx);
+    assert!(s.main_dirty, "picker hover must mark main dirty");
+    s.main_dirty = false;
+
+    // Focus in main while picker already holds hover does not toggle held state.
+    runtime::set_notice_focused(&mut s, runtime::NoticeWindow::Main, true, &mut tx);
+    assert!(!s.picker_dirty, "already-paused focus change must not spuriously dirty picker");
+
+    // Releasing picker while main still holds focus keeps it paused without waking main.
+    runtime::set_notice_hovered(&mut s, runtime::NoticeWindow::Picker, false, &mut tx);
+    assert!(!s.main_dirty, "releasing picker while main still holds focus must not dirty main");
+
+    // Releasing main resumes the stack and wakes picker.
+    runtime::set_notice_focused(&mut s, runtime::NoticeWindow::Main, false, &mut tx);
+    assert!(s.picker_dirty, "resuming from main focus must mark picker dirty");
+    s.picker_dirty = false;
+
+    // Picker poll expiring the toast wakes main so it clears the expired toast too.
+    let due = s.notices.next_due().expect("running toast deadline");
+    s.notices.record_main_clock(due + 0.1);
+    assert!(windows::poll_picker_window(&mut s, 0.0, &mut tx));
+    assert!(s.notices.entries().is_empty());
+    assert!(s.main_dirty, "poll_picker_window must mark main dirty when a notice expires");
+    s.main_dirty = false;
+
+    // Dismissing in picker wakes main, and dismissing in main wakes picker (only while shown).
+    s.status = "Outro aviso".into();
+    runtime::notice(&mut s, due + 1.0, &mut |_, _| {});
+    let id = s.notices.entries()[0].id;
+    runtime::dismiss_notice(&mut s, runtime::NoticeWindow::Picker, id);
+    assert!(s.main_dirty, "dismissing in picker must mark main dirty");
+    s.main_dirty = false;
+
+    s.status = "Terceiro aviso".into();
+    runtime::notice(&mut s, due + 2.0, &mut |_, _| {});
+    let id = s.notices.entries()[0].id;
+    runtime::dismiss_notice(&mut s, runtime::NoticeWindow::Main, id);
+    assert!(s.picker_dirty, "dismissing in main must mark picker dirty while picker is open");
+    s.picker_dirty = false;
+
+    s.picker_shown = false;
+    s.status = "Sem seletor".into();
+    runtime::notice(&mut s, due + 3.0, &mut |_, _| {});
+    let id = s.notices.entries()[0].id;
+    runtime::dismiss_notice(&mut s, runtime::NoticeWindow::Main, id);
+    assert!(!s.picker_dirty, "dismissing in main must not dirty closed picker");
+}
+
+#[test]
 fn alert_dialogs_use_alertdialog_role_and_ignore_outside_click() {
     // 1. Purge (small_alert_dialog) uses role="alertdialog" and ignores outside clicks.
     let mut s = init();

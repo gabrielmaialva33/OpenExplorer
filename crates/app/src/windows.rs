@@ -1118,6 +1118,9 @@ pub(crate) fn poll_picker_window(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // What its actions say shows here too, and goes when its time is up.
     let (notice_changed, notice_now) = crate::runtime::notice_picker(s, now, &mut |text, how| tx.announce(text, how));
     changed |= notice_changed;
+    if notice_changed {
+        s.notify_main();
+    }
     s.notices.schedule_wake(notice_now, tx);
     changed |= bring_into_view(s, PICKER_PANE, tx);
     if s.dialog_in_picker
