@@ -422,7 +422,7 @@ pub fn run(
                     drop(slot);
                     for (k, row, id, dir, src_place) in to_read {
                         let paused_during = rows[row].is_paused() || rows[row].pause_epoch() != read_epochs[k];
-                        if matches!(&read[k], Some(Err(_))) && paused_during && !skip(row) {
+                        if matches!(&read[k], Some(Err(e)) if e != CANCELLED) && paused_during && !skip(row) {
                             let res = {
                                 let _yield = ticket.pause_yield();
                                 rows[row].run_offline_resilient(|| read_folder(d, row, id, dir, src_place, &names, resolver, &state[row], &|| skip(row)))

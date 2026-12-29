@@ -924,3 +924,79 @@ fn free_name_avoiding_skips_numbered_basenames_reserved_by_other_sources() {
     let c_name = super::transfers::free_name_avoiding("report (2).txt", false, &taken, &reserved);
     assert_eq!(c_name, "report (2).txt");
 }
+
+#[test]
+fn paused_first_row_is_deferred_so_following_rows_finish() {
+    use std::sync::atomic::AtomicUsize;
+    let end = || transfers::End::local(Path::new(r"C:\x"));
+    let lease = |work: &mut dyn FnMut(&mut dyn Conn) -> Result<bool, String>| work(&mut Resends(Vec::new()));
+    let mut list = Vec::new();
+    let batch = transfers::queue(&mut list, None, Op::Upload, (0..2).map(|_| (end(), end())));
+    let p0 = list[0].progress.clone();
+    let p1 = list[1].progress.clone();
+    assert!(p0.pause_manual());
+
+    let slots = std::sync::Arc::new(crate::work::Slots::new(1));
+    let ticket = slots.register();
+    let next = AtomicUsize::new(0);
+    let held = AtomicUsize::new(0);
+    let is_file = [true, true];
+    let step = |_: &mut dyn Conn, _: &(), rows: &[(usize, &Progress)], on_dispatched: &dyn Fn()| -> Vec<Result<(), String>> {
+        on_dispatched();
+        rows.iter().map(|_| Ok(())).collect()
+    };
+    std::thread::scope(|scope| {
+        let w = scope.spawn(|| worker(&lease, &|| 0, &|_| false, &ticket, &batch, &next, &is_file, &held, &(), &|_, _| false, &|_, _| false, &step));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !p1.over() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(p1.stage(), crate::ops::Stage::Done, "row 1 must finish while row 0 is paused");
+        assert!(p0.is_paused() && !p0.over(), "row 0 must still be paused");
+        assert!(p0.resume_manual());
+        w.join().unwrap().unwrap();
+        assert_eq!(p0.stage(), crate::ops::Stage::Done, "row 0 must finish after resume");
+    });
+}
+
+#[test]
+fn worker_preserves_wake_login_patience_across_pause_wait() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
+    let end = || transfers::End::local(Path::new(r"C:\x"));
+    let mut list = Vec::new();
+    let batch = transfers::queue(&mut list, None, Op::Download, [(end(), end())]);
+    let p0 = list[0].progress.clone();
+    assert!(p0.pause_offline());
+
+    let wake_count = AtomicU64::new(0);
+    let fail_once = AtomicBool::new(true);
+    let lease = |work: &mut dyn FnMut(&mut dyn Conn) -> Result<bool, String>| {
+        if wake_count.load(SeqCst) > 0 && fail_once.swap(false, SeqCst) {
+            return Err("transient reconnect error".into());
+        }
+        work(&mut Resends(Vec::new()))
+    };
+    let patience_calls = AtomicUsize::new(0);
+    let patience = |tries: u32| {
+        patience_calls.fetch_add(1, SeqCst);
+        tries <= 1
+    };
+    let slots = std::sync::Arc::new(crate::work::Slots::new(1));
+    let ticket = slots.register();
+    let next = AtomicUsize::new(0);
+    let held = AtomicUsize::new(0);
+    let is_file = [true];
+    let step = |_: &mut dyn Conn, _: &(), rows: &[(usize, &Progress)], on_dispatched: &dyn Fn()| -> Vec<Result<(), String>> {
+        on_dispatched();
+        rows.iter().map(|_| Ok(())).collect()
+    };
+    std::thread::scope(|scope| {
+        let w = scope.spawn(|| worker(&lease, &|| wake_count.load(SeqCst), &patience, &ticket, &batch, &next, &is_file, &held, &(), &|_, _| false, &|_, _| false, &step));
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        wake_count.store(1, SeqCst);
+        assert!(p0.resume_offline());
+        w.join().unwrap().unwrap();
+    });
+    assert_eq!(patience_calls.load(SeqCst), 1, "wake during pause wait must grant login patience");
+    assert_eq!(p0.stage(), crate::ops::Stage::Done);
+}

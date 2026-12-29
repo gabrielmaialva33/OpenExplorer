@@ -985,20 +985,58 @@ pub(crate) fn copy_file_to_stoppable(
     copy_file_to_inner(src, to, overwrite, known_size, prog, stop)
 }
 
+pub(super) fn copy_with_offline_retry(
+    prog: &Progress,
+    stop: Option<&AtomicBool>,
+    part: &Path,
+    mut attempt: impl FnMut(&mut u64) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let is_stopped = || stop.is_some_and(|s| s.load(Ordering::Relaxed));
+    let mut retrying = false;
+    loop {
+        if !prog.wait_if_paused_unless(is_stopped) {
+            let _ = std::fs::remove_file(part);
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        if retrying {
+            // Remove any stale partial file after reconnect so CopyFile2/copyfile/create_new
+            // does not fail with AlreadyExists on a share that was unreachable during failure.
+            let _ = std::fs::remove_file(part);
+        }
+        let mut added = 0u64;
+        let epoch = prog.pause_epoch();
+        let res = attempt(&mut added);
+        if res.is_ok() {
+            return res;
+        }
+        let retry = matches!(&res, Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists)
+            && !prog.cancelled()
+            && !is_stopped()
+            && (prog.is_paused() || prog.pause_epoch() != epoch);
+        if retry {
+            prog.sub_bytes(added);
+            retrying = true;
+            continue;
+        }
+        let _ = std::fs::remove_file(part);
+        return res;
+    }
+}
+
 fn copy_file_to_inner(src: &Path, to: &Path, overwrite: bool, known_size: Option<u64>, prog: &Progress, stop: Option<&AtomicBool>) -> std::io::Result<()> {
+    let remote = crate::network::is_network_path(src) || crate::network::is_network_path(to);
     let small = match known_size {
         Some(len) => len < PART_FROM,
         None => std::fs::metadata(src).is_ok_and(|m| m.len() < PART_FROM),
     };
-    if !overwrite && small {
-        return copy_bytes(src, to, known_size, prog, stop);
+    if !overwrite && !remote && small {
+        let mut added = 0u64;
+        return copy_bytes(src, to, known_size, prog, stop, &mut added);
     }
     let part = part_path(to);
-    let res = copy_bytes(src, &part, known_size, prog, stop).and_then(|()| if overwrite { std::fs::rename(&part, to) } else { take_free_name(&part, to) });
-    if res.is_err() {
-        let _ = std::fs::remove_file(&part);
-    }
-    res
+    copy_with_offline_retry(prog, stop, &part, |added| {
+        copy_bytes(src, &part, known_size, prog, stop, added).and_then(|()| if overwrite { std::fs::rename(&part, to) } else { take_free_name(&part, to) })
+    })
 }
 
 /// Gives `part` the name `to` only while no file has it, in one step: on Windows `MoveFileExW`
@@ -1039,7 +1077,7 @@ pub(super) fn take_free_name(part: &Path, to: &Path) -> std::io::Result<()> {
 /// known small files (< 1 MiB) and batching progress updates to >=1 MiB on larger files while
 /// checking Cancelar / `stop` on every callback.
 #[cfg(windows)]
-fn copy_bytes(src: &Path, to: &Path, known_size: Option<u64>, prog: &Progress, stop: Option<&AtomicBool>) -> std::io::Result<()> {
+fn copy_bytes(src: &Path, to: &Path, known_size: Option<u64>, prog: &Progress, stop: Option<&AtomicBool>, added: &mut u64) -> std::io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::{
         COPY_FILE_FAIL_IF_EXISTS, COPYFILE2_CALLBACK_CHUNK_FINISHED, COPYFILE2_CALLBACK_STREAM_FINISHED, COPYFILE2_EXTENDED_PARAMETERS, COPYFILE2_MESSAGE,
         COPYFILE2_MESSAGE_ACTION, COPYFILE2_PROGRESS_CANCEL, COPYFILE2_PROGRESS_CONTINUE, CopyFile2,
@@ -1101,6 +1139,7 @@ fn copy_bytes(src: &Path, to: &Path, known_size: Option<u64>, prog: &Progress, s
         let hr = unsafe { CopyFile2(from.as_ptr(), into.as_ptr(), &params) };
         if hr >= 0 {
             prog.add_bytes(len);
+            *added += len;
             return Ok(());
         } else if aborted() {
             return Err(std::io::ErrorKind::Interrupted.into());
@@ -1119,9 +1158,12 @@ fn copy_bytes(src: &Path, to: &Path, known_size: Option<u64>, prog: &Progress, s
     };
     // SAFETY: NUL-terminated UTF-16 paths and a valid parameters struct whose context outlives the call.
     let hr = unsafe { CopyFile2(from.as_ptr(), into.as_ptr(), &params) };
+    *added += sent.reported;
     if hr >= 0 {
         if sent.seen > sent.reported {
-            prog.add_bytes(sent.seen - sent.reported);
+            let rem = sent.seen - sent.reported;
+            prog.add_bytes(rem);
+            *added += rem;
         }
         Ok(())
     } else if aborted() {
@@ -1162,7 +1204,7 @@ fn wide_path(p: &Path) -> Vec<u16> {
 /// attributes and dates come along), reporting each chunk and stopping, with the partial file
 /// removed, on Cancelar or `stop`. A name taken meanwhile fails, as on Windows.
 #[cfg(target_os = "macos")]
-fn copy_bytes(src: &Path, to: &Path, _known_size: Option<u64>, prog: &Progress, stop: Option<&AtomicBool>) -> std::io::Result<()> {
+fn copy_bytes(src: &Path, to: &Path, _known_size: Option<u64>, prog: &Progress, stop: Option<&AtomicBool>, added: &mut u64) -> std::io::Result<()> {
     use libc::{c_char, c_int, c_void, copyfile_state_t};
     use std::os::unix::ffi::OsStrExt;
     struct Sent<'a> {
@@ -1223,9 +1265,12 @@ fn copy_bytes(src: &Path, to: &Path, _known_size: Option<u64>, prog: &Progress, 
         libc::copyfile_state_free(state);
         (ok, err)
     };
+    *added += sent.bytes;
     if ok == 0 {
         // A clone reports no chunks.
-        prog.add_bytes(len.saturating_sub(sent.bytes));
+        let rem = len.saturating_sub(sent.bytes);
+        prog.add_bytes(rem);
+        *added += rem;
         keep_date(to, mtime);
         return Ok(());
     }
@@ -1242,13 +1287,13 @@ fn copy_bytes(src: &Path, to: &Path, _known_size: Option<u64>, prog: &Progress, 
 /// meanwhile fails, as on Windows. Its permissions and date come along: the copy would otherwise
 /// be dated now and read as newer than what it was copied from.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn copy_bytes(src: &Path, to: &Path, _known_size: Option<u64>, prog: &Progress, stop: Option<&AtomicBool>) -> std::io::Result<()> {
+fn copy_bytes(src: &Path, to: &Path, _known_size: Option<u64>, prog: &Progress, stop: Option<&AtomicBool>, added: &mut u64) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::fs::PermissionsExt;
     let from = std::fs::File::open(src)?;
     let meta = from.metadata()?;
     let into = std::fs::File::options().write(true).create_new(true).mode(meta.permissions().mode()).open(to)?;
-    let res = copy_chunks(&from, &into, meta.len(), prog, stop);
+    let res = copy_chunks(&from, &into, meta.len(), prog, stop, added);
     if res.is_ok() {
         let _ = into.set_permissions(meta.permissions());
         if let Ok(at) = meta.modified() {
@@ -1264,7 +1309,7 @@ fn copy_bytes(src: &Path, to: &Path, _known_size: Option<u64>, prog: &Progress, 
 /// The bytes of `from` onto the end of `into`, a chunk at a time, Cancelar and `stop` checked
 /// between them.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn copy_chunks(from: &std::fs::File, into: &std::fs::File, len: u64, prog: &Progress, stop_flag: Option<&AtomicBool>) -> std::io::Result<()> {
+fn copy_chunks(from: &std::fs::File, into: &std::fs::File, len: u64, prog: &Progress, stop_flag: Option<&AtomicBool>, added: &mut u64) -> std::io::Result<()> {
     use std::io::{Read, Write};
     let stop = || {
         if !prog.wait_if_paused_unless(|| stop_flag.is_some_and(|s| s.load(Ordering::Relaxed))) {
@@ -1289,6 +1334,7 @@ fn copy_chunks(from: &std::fs::File, into: &std::fs::File, len: u64, prog: &Prog
             // SAFETY: two open regular file descriptors; `FICLONE` takes `src` fd as value.
             if unsafe { libc::ioctl(dst, FICLONE as _, src) } == 0 {
                 prog.add_bytes(len);
+                *added += len;
                 return Ok(());
             }
         }
@@ -1306,6 +1352,7 @@ fn copy_chunks(from: &std::fs::File, into: &std::fs::File, len: u64, prog: &Prog
                 };
                 if n > 0 {
                     prog.add_bytes(n as u64);
+                    *added += n as u64;
                     sent += n as u64;
                     continue;
                 }
@@ -1339,6 +1386,7 @@ fn copy_chunks(from: &std::fs::File, into: &std::fs::File, len: u64, prog: &Prog
         };
         into.write_all(&buf[..n])?;
         prog.add_bytes(n as u64);
+        *added += n as u64;
     }
 }
 

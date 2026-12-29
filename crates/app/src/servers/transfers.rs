@@ -213,19 +213,30 @@ pub(super) fn worker<P>(
     }
     // Nothing left that anyone wants: every row over or cancelled.
     let wanted = || !batch.rows().iter().all(|p| p.over() || p.cancelled());
-    // A row taken that doesn't join the run before it starts the next; a row encountered while
-    // paused (not yet begun) waits outside `lease()`; and rows that failed across a sleep or
-    // aborted for a pause go again on a new connection.
+    // A row taken that doesn't join the run before it starts the next; paused rows pulled from
+    // `next` are deferred so unpaused rows behind them keep running; and rows that failed across
+    // a sleep or aborted for a pause go again on a new connection.
     let mut held: Option<(usize, &Progress)> = None;
-    let mut paused_held: Option<(usize, &Progress)> = None;
+    let mut deferred: Vec<(usize, &Progress)> = Vec::new();
     let mut redo: Vec<(usize, &Progress)> = Vec::new();
     // The last connection ended for a wake, and how many logins failed since.
     let (mut woke, mut tries) = (false, 0);
     loop {
-        // Wait for paused rows outside both `lease()` and `_slot`, yielding FIFO priority.
-        if let Some((i, p)) = paused_held.take() {
-            let _yield = ticket.pause_yield();
-            if p.wait_if_paused() && p.begin() {
+        let mut idx = 0;
+        while idx < deferred.len() {
+            if deferred[idx].1.cancelled() {
+                let (_, p) = deferred.swap_remove(idx);
+                p.end(Err(CANCELLED.into()));
+                held_count.fetch_sub(1, Ordering::AcqRel);
+                continue;
+            }
+            idx += 1;
+        }
+        if held.is_none()
+            && let Some(pos) = deferred.iter().position(|(_, p)| !p.is_paused())
+        {
+            let (i, p) = deferred.remove(pos);
+            if p.begin() {
                 held = Some((i, p));
             } else {
                 p.end(Err(CANCELLED.into()));
@@ -234,11 +245,17 @@ pub(super) fn worker<P>(
             maybe_drain();
             continue;
         }
-        if !redo.is_empty() && redo.iter().all(|(_, p)| p.is_paused()) {
+        let all_waiting_paused = redo.iter().all(|(_, p)| p.is_paused()) && deferred.iter().all(|(_, p)| p.is_paused());
+        if held.is_none() && done() && (!redo.is_empty() || !deferred.is_empty()) && all_waiting_paused {
+            let pause_wakes = wakes();
             let _yield = ticket.pause_yield();
-            // Poll briefly so resuming *any* row in `redo` wakes the worker, not only `redo[0]`.
-            while redo.iter().all(|(_, p)| p.is_paused() && !p.cancelled()) {
+            // Poll briefly so resuming *any* deferred/redo row wakes the worker, not only index 0.
+            while redo.iter().chain(deferred.iter()).all(|(_, p)| p.is_paused() && !p.cancelled()) {
                 std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            if wakes() != pause_wakes {
+                woke = true;
+                tries = 0;
             }
             redo.retain(|(_, p)| {
                 if p.cancelled() {
@@ -248,14 +265,30 @@ pub(super) fn worker<P>(
                     true
                 }
             });
+            let mut d = 0;
+            while d < deferred.len() {
+                if deferred[d].1.cancelled() {
+                    let (_, p) = deferred.swap_remove(d);
+                    p.end(Err(CANCELLED.into()));
+                    held_count.fetch_sub(1, Ordering::AcqRel);
+                    continue;
+                }
+                d += 1;
+            }
             maybe_drain();
             continue;
         }
         if let Some((i, p)) = held
             && p.is_paused()
         {
+            let pause_wakes = wakes();
             let _yield = ticket.pause_yield();
-            if !p.wait_if_paused() {
+            let keep = p.wait_if_paused();
+            if wakes() != pause_wakes {
+                woke = true;
+                tries = 0;
+            }
+            if !keep {
                 p.end(Err(CANCELLED.into()));
                 held = None;
                 held_count.fetch_sub(1, Ordering::AcqRel);
@@ -264,6 +297,10 @@ pub(super) fn worker<P>(
             }
             maybe_drain();
             continue;
+        }
+        if redo.is_empty() && held.is_none() && deferred.is_empty() && done() {
+            maybe_drain();
+            return Ok(());
         }
         // The wake count when the last connection was had: a wake while waiting for one isn't
         // what ended it.
@@ -275,7 +312,7 @@ pub(super) fn worker<P>(
             // The slot comes once the connection is held: a worker waiting for the server's pool
             // (two batches on one server) holds none, so it doesn't keep another transfer from
             // starting.
-            let Some(_slot) = ticket.acquire_unless(|| redo.is_empty() && held.is_none() && done()) else {
+            let Some(_slot) = ticket.acquire_unless(|| redo.is_empty() && held.is_none() && deferred.is_empty() && done()) else {
                 maybe_drain();
                 return Ok(false);
             };
@@ -307,7 +344,7 @@ pub(super) fn worker<P>(
                     }
                 }
                 maybe_drain();
-                if for_pause || (ready.is_empty() && !redo.is_empty()) {
+                if for_pause || (ready.is_empty() && !redo.is_empty() && held.is_none() && done()) {
                     for_pause = true;
                     return Ok(true);
                 }
@@ -319,13 +356,12 @@ pub(super) fn worker<P>(
                     None => match next_row(next) {
                         Some(transfers::NextRow::Ready(i, p)) => (i, p),
                         Some(transfers::NextRow::Paused(i, p)) => {
-                            paused_held = Some((i, p));
-                            for_pause = true;
-                            return Ok(true);
+                            deferred.push((i, p));
+                            continue;
                         }
                         None => {
                             maybe_drain();
-                            if !redo.is_empty() {
+                            if !redo.is_empty() || !deferred.is_empty() {
                                 for_pause = true;
                                 return Ok(true);
                             }
@@ -348,7 +384,7 @@ pub(super) fn worker<P>(
                             break;
                         }
                         Some(transfers::NextRow::Paused(i, p)) => {
-                            paused_held = Some((i, p));
+                            deferred.push((i, p));
                             break;
                         }
                         None => break,
@@ -389,8 +425,7 @@ pub(super) fn worker<P>(
                     p.end(r);
                 }
                 maybe_drain();
-                if for_pause || paused_held.is_some() {
-                    for_pause = true;
+                if for_pause {
                     return Ok(true);
                 }
                 if slept || broken && !c.alive() {
@@ -400,7 +435,7 @@ pub(super) fn worker<P>(
         });
         match ran {
             Ok(true) if for_pause => {
-                woke = false;
+                woke = wakes() != since;
                 tries = 0;
             }
             Ok(true) => (woke, tries) = (wakes() != since, 0),
@@ -417,7 +452,7 @@ pub(super) fn worker<P>(
                     held_count.fetch_sub(1, Ordering::AcqRel);
                     p.end(Err(e.clone()));
                 }
-                if let Some((_, p)) = paused_held.take() {
+                for (_, p) in deferred.drain(..) {
                     held_count.fetch_sub(1, Ordering::AcqRel);
                     p.end(Err(e.clone()));
                 }

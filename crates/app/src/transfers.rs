@@ -266,10 +266,12 @@ pub struct Shown {
     pub fill: rune::Live<[f32; 4]>,
     pub speed: rune::LiveText,
     pub left: rune::LiveText,
-    /// The look, bar width (its bits), and size state it was last set for: a row over or still
-    /// waiting with unchanged size is set again only when one of them changes.
-    seen: std::cell::Cell<Option<(Look, u32, bool, u64)>>,
+    /// The look, bar width (its bits), size state, and byte count it was last set for: a row over
+    /// or still waiting/paused with unchanged size and bytes is set again only when one changes.
+    seen: std::cell::Cell<Option<SeenKey>>,
 }
+
+type SeenKey = (Look, u32, bool, u64, u64);
 
 impl Default for Shown {
     fn default() -> Shown {
@@ -346,7 +348,8 @@ impl Transfer {
         let s = &self.shown;
         let sized = p.sized.load(Ordering::Relaxed);
         let total = p.total.load(Ordering::Relaxed);
-        s.seen.set(Some((self.look(), bar_w.to_bits(), sized, total)));
+        let bytes = p.bytes.load(Ordering::Relaxed);
+        s.seen.set(Some((self.look(), bar_w.to_bits(), sized, total, bytes)));
         s.state.set(self.state_text());
         if p.stage() == Stage::Skipped {
             s.size.set(String::new());
@@ -357,7 +360,6 @@ impl Transfer {
             s.left.set(String::new());
             return None;
         }
-        let bytes = p.bytes.load(Ordering::Relaxed);
         s.size.set(if sized { pair(bytes, total) } else { String::new() });
         let fraction = self.fraction();
         s.percent.set(fraction.map(|f| format!("{}%", (f * 100.0).floor())).unwrap_or_else(|| "…".into()));
@@ -453,7 +455,7 @@ pub fn refresh(list: &[Transfer], totals: &Totals, bar_w: f32) {
         let bytes = p.bytes.load(Ordering::Relaxed);
         let row_total = p.total.load(Ordering::Relaxed);
         let sized = p.sized.load(Ordering::Relaxed);
-        let key = (t.look(), bar_bits, sized, row_total);
+        let key = (t.look(), bar_bits, sized, row_total, bytes);
         let unchanged_idle = (over || p.is_paused() || (stage == Stage::Waiting && bytes == 0)) && t.shown.seen.get() == Some(key);
         let row_speed = if unchanged_idle { None } else { t.refresh(bar_w) };
         if !over {
@@ -499,6 +501,27 @@ impl Batch {
     pub fn run(&self, mut each: impl FnMut(usize, &Progress) -> Result<(), String>) -> Result<String, String> {
         for (i, p) in self.rows.iter().enumerate() {
             if !p.wait_if_paused() || !p.begin() {
+                p.end(Err(CANCELLED.into()));
+                continue;
+            }
+            let result = each(i, p);
+            if p.stage() != Stage::Skipped {
+                p.end(result);
+            }
+        }
+        self.summary()
+    }
+
+    /// Like [`Batch::run`], yielding `ticket`'s FIFO slot priority while waiting on a paused row.
+    pub fn run_yielded(&self, ticket: &crate::work::SlotTicket, mut each: impl FnMut(usize, &Progress) -> Result<(), String>) -> Result<String, String> {
+        for (i, p) in self.rows.iter().enumerate() {
+            let keep = if p.is_paused() {
+                let _yield = ticket.pause_yield();
+                p.wait_if_paused()
+            } else {
+                true
+            };
+            if !keep || !p.begin() {
                 p.end(Err(CANCELLED.into()));
                 continue;
             }
@@ -873,6 +896,15 @@ mod tests {
         assert!(p0.begin());
         std::thread::sleep(std::time::Duration::from_millis(80));
         assert!(p0.running_for().unwrap_or(1.0) < 0.05, "paused time must not count toward running_for");
+        // Rewinding bytes while paused must refresh the row's bar and percentage.
+        let totals = Totals::default();
+        p0.size(100);
+        p0.add_bytes(50);
+        refresh(&list, &totals, 100.0);
+        assert_eq!(&*list[0].shown.percent.get(), "50%");
+        p0.sub_bytes(50);
+        refresh(&list, &totals, 100.0);
+        assert_eq!(&*list[0].shown.percent.get(), "0%");
         assert!(p0.resume_manual());
         assert_eq!(list[0].state_text(), t!("transfers.in_progress"));
         assert!(sync_looks(&list, &mut seen));
