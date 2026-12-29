@@ -1893,7 +1893,8 @@ mod tests {
         wait_for_events(&s, Duration::from_secs(5));
         let mut main_tx = Tx::default();
         poll(&mut s, 10.0, &mut main_tx);
-        let (_, picker_changed) = poll(&mut s, 10.0 + DEBOUNCE_SECS + 0.05, &mut main_tx);
+        // Advance past MAX_DEBOUNCE_SECS so a trailing write/close event cannot slide the deadline past this poll.
+        let (_, picker_changed) = poll(&mut s, 10.0 + MAX_DEBOUNCE_SECS + 0.05, &mut main_tx);
         assert!(picker_changed, "poll must signal picker window when PICKER_PANE dir changes");
         assert!(
             s.panes[PICKER_PANE].entry("picked.txt").is_none(),
