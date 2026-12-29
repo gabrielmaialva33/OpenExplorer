@@ -532,6 +532,7 @@ pub(super) fn cmd_sync(s: &mut State, source: &str, dest: &str, opts: SyncOpts, 
         return Ok(true);
     }
 
+    let _keep_awake = crate::power::acquire_system_keep_awake();
     let started = Instant::now();
     // Copies and replacements first, the deletions switched off until every copy is in.
     s.status_alert.clear();

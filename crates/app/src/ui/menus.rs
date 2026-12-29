@@ -62,14 +62,39 @@ pub(super) fn transfer_context(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     };
     let mut menu = spaced(menu_at("queue-menu", anchor, at, |s, _| s.transfer_menu = None)).min_width(200.0);
     if let Some(row) = row {
-        let (over, other) = (row.over(), row.clone());
+        let (over, cancelled, paused, other, pause_ref) = (row.over(), row.cancelled(), row.is_paused(), row.clone(), row.clone());
+        if !over && !cancelled {
+            let (label, is_resume) = if paused { (t!("transfers.resume"), true) } else { (t!("transfers.pause"), false) };
+            menu = menu.item(item(
+                label,
+                true,
+                Box::new(move |s| {
+                    if is_resume {
+                        actions::resume_transfer(s, &pause_ref);
+                    } else {
+                        actions::pause_transfer(s, &pause_ref);
+                    }
+                }),
+            ));
+        }
         menu = menu
-            .item(item(t!("common.cancel"), !over, Box::new(move |_| actions::cancel_transfer(&row))))
+            .item(item(
+                t!("common.cancel"),
+                !over,
+                Box::new(move |s| {
+                    actions::cancel_transfer(&row);
+                    crate::power::sync_keep_awake(s);
+                }),
+            ))
             .item(item(t!("ui.remove_from_list"), over, Box::new(move |s| actions::remove_transfer(s, &other))))
             .separator();
     }
+    let any_pausable = s.transfers.iter().any(|t| !t.progress.over() && !t.progress.cancelled() && !t.progress.is_paused());
+    let any_resumable = s.transfers.iter().any(|t| !t.progress.over() && !t.progress.cancelled() && t.progress.is_paused());
     let (any_live, any_over) = (s.transfers.iter().any(|t| !t.progress.over()), s.transfers.iter().any(|t| t.progress.over()));
-    menu.item(item(t!("ui.cancel_all"), any_live, Box::new(actions::cancel_all_transfers)))
+    menu.item(item(t!("ui.pause_all"), any_pausable, Box::new(actions::pause_all_transfers)))
+        .item(item(t!("ui.resume_all"), any_resumable, Box::new(actions::resume_all_transfers)))
+        .item(item(t!("ui.cancel_all"), any_live, Box::new(actions::cancel_all_transfers)))
         .item(item(t!("ui.clear_finished"), any_over, Box::new(actions::clear_transfers)))
         .build(&menu_kit(k), layer)
 }

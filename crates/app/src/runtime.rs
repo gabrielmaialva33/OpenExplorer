@@ -8,7 +8,7 @@ use rune::{LiveRegion, Tx};
 
 use crate::layout::{MAX_PANES, PICKER_PANE};
 use crate::model::{Location, Space};
-use crate::windows::{MICA_ASKED, MICA_FADE, MICA_OFF_AT, PENDING_MAIN_FOCUS, PENDING_POWER};
+use crate::windows::{MICA_ASKED, MICA_FADE, MICA_OFF_AT, PENDING_MAIN_FOCUS, PENDING_NETWORK, PENDING_POWER};
 use crate::{
     MainTab, Msg, Part, State, accounts, actions, adapt, anim, ask_quota,
     autoscroll, b2, cache, caches, changed_here, compare, drag_scrolled, dragged_away,
@@ -114,6 +114,16 @@ pub(crate) fn main_power(s: &mut State, event: rune::PowerEvent, tx: &mut Tx) {
         PENDING_POWER.with(|c| c.borrow_mut().push(event));
     } else {
         power::event(s, event, tx);
+    }
+}
+
+/// Network reachability changed (`App::on_network_change`). Before the window's state is made,
+/// it waits for the first frame.
+pub(crate) fn main_network(s: &mut State, status: rune::NetworkStatus, tx: &mut Tx) {
+    if s.is_placeholder {
+        PENDING_NETWORK.with(|c| c.borrow_mut().push(status));
+    } else {
+        power::network_event(s, status, tx);
     }
 }
 
@@ -712,6 +722,9 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     for event in PENDING_POWER.with(|c| std::mem::take(&mut *c.borrow_mut())) {
         power::event(s, event, tx);
     }
+    for status in PENDING_NETWORK.with(|c| std::mem::take(&mut *c.borrow_mut())) {
+        power::network_event(s, status, tx);
+    }
     window_place::write_when_rested(s, tx);
     // Mica follows Opções while the window lives; turning it on promotes the window to transparent
     // on Windows 11. Turned off, the view paints the window's own background at once and fades it
@@ -878,6 +891,7 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if let Some(at) = power::poll(s, now) {
         tx.wake_at(at);
     }
+    changed |= std::mem::take(&mut s.main_dirty);
     changed |= watch::tick(s, now, tx);
     // Scheduled tasks whose time came start, after the messages: a run that just ended frees
     // the way for the next.
@@ -928,6 +942,7 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     dismiss_and_advance_dialogs(s, &mut changed);
     notify_badge::poll(s);
+    power::sync_keep_awake(s);
     if for_picker && s.picker_shown {
         s.notify_picker();
     }

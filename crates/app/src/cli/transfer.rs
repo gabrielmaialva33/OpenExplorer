@@ -608,6 +608,8 @@ pub(super) fn run_transfer_locs(
         });
     }
 
+    let _keep_awake = crate::power::acquire_system_keep_awake();
+
     // As the app does (see `actions::copies_instead`), said here and counted as a copy.
     let mut opts = opts;
     if actions::copies_instead(s, opts.mode, &from_loc, &items, &dest_loc) {

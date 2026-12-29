@@ -1632,7 +1632,7 @@ fn waiting_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 /// decode land, math finish, find scrolls pending, or a zoom glide step. Whether the view must be
 /// built again.
 pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
-    let mut changed = s.previews.math.changed();
+    let mut changed = if s.previews.math_used { s.previews.math.changed() } else { false };
     if changed {
         s.previews.math_gen = s.previews.math_gen.wrapping_add(1);
     }
