@@ -560,6 +560,32 @@ fn addresses_are_read_whole() {
     assert!(parse_address("ftp://[::1]:porta").is_none());
 }
 
+/// A shared folder's address, as Windows, a file manager or a person writes it, all say the same.
+#[test]
+fn a_shared_folder_is_read_however_its_written() {
+    let s = crate::init();
+    let read = |host: &str, folder: &str| {
+        let mut f = Form::for_provider(Provider::Smb);
+        f.host = TextEdit::new(host);
+        f.folder = TextEdit::new(folder);
+        f.server(&s).map(|(sv, _)| (sv.protocol, sv.host, sv.port, sv.root, sv.name))
+    };
+    let photos = Ok((Protocol::Smb, "nas".to_string(), 445, "/Fotos/2026".to_string(), "2026 (nas)".to_string()));
+    for (host, folder) in [("nas", "Fotos/2026"), ("nas", r"\Fotos\2026\"), ("nas", "/Fotos/2026/"), (r"\\nas\Fotos\2026", ""), ("//nas/Fotos/2026", ""), ("nas/Fotos/2026", ""), ("smb://nas/Fotos/2026", "")] {
+        assert_eq!(read(host, folder), photos, "{host} + {folder}");
+    }
+    for (host, folder) in [("nas", ""), ("nas", "/"), (r"\\nas", ""), ("smb://nas", "")] {
+        assert_eq!(read(host, folder), Err(t!("remote.say_which_shared_folder").to_string()), "{host} + {folder}");
+    }
+
+    let a = parse_address(r"smb://EMPRESA%5Cana:s3nh%40@nas/Fotos").unwrap();
+    let f = Form::of_address(&a);
+    assert_eq!((f.provider, f.folder.text.as_str(), f.user.text.as_str(), f.password.text.as_str()), (Provider::Smb, "/Fotos", r"EMPRESA\ana", "s3nh@"));
+    let (added, _) = f.server(&s).unwrap();
+    assert!(matches!(reach(std::slice::from_ref(&added), &a), Ok(Location::Server { path, .. }) if path.is_empty()));
+    assert_eq!(parse_address(&format!("{}{}", added.address(), added.root)).unwrap().user, added.user);
+}
+
 #[test]
 fn a_password_is_left_out_of_an_address() {
     assert_eq!(without_password("sftp://ana%40casa:s3nh@@nas:2222/a:b@c"), "sftp://ana%40casa@nas:2222/a:b@c");
@@ -689,17 +715,17 @@ fn unified_catalog_filters_and_configures_presets() {
     let mut f = Form::new();
     assert_eq!(f.step, Step::Pick);
     let services = crate::services::all().len();
-    assert_eq!(f.visible_providers().len(), 14 + services);
-    assert_eq!(f.visible_variants().len(), 27 + services);
+    assert_eq!(f.visible_providers().len(), 15 + services);
+    assert_eq!(f.visible_variants().len(), 28 + services);
     assert_eq!(f.visible_popular().len(), 8);
     // The built-in providers per category; the WebDAV services are checked on their own.
     let built_in = |f: &Form| f.visible_providers().into_iter().filter(|p| !matches!(p, Provider::Service(_))).collect::<Vec<_>>();
     f.category = Category::Personal;
     assert_eq!(built_in(&f), [Provider::GoogleDrive, Provider::OneDrive, Provider::Dropbox, Provider::Box, Provider::Mega, Provider::Telegram, Provider::Seafile, Provider::Nextcloud, Provider::OwnCloud]);
     f.category = Category::Business;
-    assert_eq!(built_in(&f), [Provider::GoogleDrive, Provider::OneDrive, Provider::Dropbox, Provider::Box, Provider::B2, Provider::S3, Provider::Seafile, Provider::Nextcloud, Provider::OwnCloud, Provider::Sftp, Provider::WebDav]);
+    assert_eq!(built_in(&f), [Provider::GoogleDrive, Provider::OneDrive, Provider::Dropbox, Provider::Box, Provider::B2, Provider::S3, Provider::Seafile, Provider::Nextcloud, Provider::OwnCloud, Provider::Sftp, Provider::Smb, Provider::WebDav]);
     f.category = Category::Nas;
-    assert_eq!(f.visible_providers(), [Provider::S3, Provider::Seafile, Provider::Nextcloud, Provider::OwnCloud, Provider::Sftp, Provider::Ftp, Provider::WebDav]);
+    assert_eq!(f.visible_providers(), [Provider::S3, Provider::Seafile, Provider::Nextcloud, Provider::OwnCloud, Provider::Sftp, Provider::Smb, Provider::Ftp, Provider::WebDav]);
     f.category = Category::All;
     f.filter = TextEdit::new("s3");
     assert_eq!(f.visible_providers(), [Provider::B2, Provider::S3]);

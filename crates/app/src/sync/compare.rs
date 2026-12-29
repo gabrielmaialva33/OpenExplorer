@@ -35,8 +35,8 @@ pub(crate) struct ScannedItem {
 pub(crate) type Scanned = BTreeMap<String, ScannedItem>;
 
 /// Whether a side takes two names that differ only in case for one item: the disks of Windows
-/// and macOS, OneDrive, Dropbox and Telegram. Google Drive, MEGA, B2 and the servers tell them
-/// apart, as far as can be known without asking them.
+/// and macOS, OneDrive, Dropbox, Telegram and SMB. Google Drive, MEGA, B2 and the other servers
+/// tell them apart, as far as can be known without asking them.
 pub(super) fn ignores_case(loc: &SyncLocation, servers_list: &[Server]) -> bool {
     use openexplorer_remote::Protocol;
     match loc {
@@ -45,7 +45,7 @@ pub(super) fn ignores_case(loc: &SyncLocation, servers_list: &[Server]) -> bool 
         SyncLocation::Server { server_id, .. } => servers_list
             .iter()
             .find(|sv| sv.id == *server_id)
-            .is_some_and(|sv| matches!(sv.protocol, Protocol::OneDrive | Protocol::Dropbox | Protocol::Box | Protocol::Telegram)),
+            .is_some_and(|sv| matches!(sv.protocol, Protocol::OneDrive | Protocol::Dropbox | Protocol::Box | Protocol::Telegram | Protocol::Smb)),
     }
 }
 

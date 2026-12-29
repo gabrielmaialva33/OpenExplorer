@@ -139,7 +139,8 @@ impl Smb {
         let config = ClientConfig {
             addr: if host.contains(':') { format!("[{host}]:{}", server.port) } else { format!("{host}:{}", server.port) },
             timeout: TIMEOUT,
-            username: user.into(),
+            // Without a name at all, servers let a visitor in but refuse most of what they write.
+            username: if user.is_empty() { "Guest" } else { user }.into(),
             password: secret.into(),
             domain: domain.into(),
             // The pool connects again by itself.

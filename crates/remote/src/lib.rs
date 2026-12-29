@@ -139,6 +139,7 @@ impl Protocol {
             "ftp" => Protocol::Ftp,
             "ftps" | "ftpes" => Protocol::Ftps,
             "sftp" | "ssh" => Protocol::Sftp,
+            "smb" | "cifs" => Protocol::Smb,
             "http" | "dav" | "webdav" => Protocol::Dav,
             "https" | "davs" | "webdavs" => Protocol::Davs,
             _ => return None,

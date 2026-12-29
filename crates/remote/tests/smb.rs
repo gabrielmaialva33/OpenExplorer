@@ -74,13 +74,13 @@ fn serve() -> Served {
     std::fs::create_dir_all(&files).unwrap();
     let user = String::from_utf8(Command::new("id").arg("-un").output().unwrap().stdout).unwrap().trim().to_string();
     let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let mut conf = format!("[global]\nserver role = standalone server\ninterfaces = 127.0.0.1/8\nbind interfaces only = yes\nsmb ports = {port}\nmap to guest = never\ndisable spoolss = yes\nload printers = no\nlog file = {0}/log\npassdb backend = tdbsam:{0}/passdb.tdb\n", dir.display());
+    let mut conf = format!("[global]\nserver role = standalone server\ninterfaces = 127.0.0.1/8\nbind interfaces only = yes\nsmb ports = {port}\nmap to guest = bad user\nguest account = {user}\ndisable spoolss = yes\nload printers = no\nlog file = {0}/log\npassdb backend = tdbsam:{0}/passdb.tdb\n", dir.display());
     for kind in ["private dir", "lock directory", "state directory", "cache directory", "pid directory", "ncalrpc dir"] {
         let at = dir.join(kind.replace(' ', "-"));
         std::fs::create_dir(&at).unwrap();
         conf += &format!("{kind} = {}\n", at.display());
     }
-    conf += &format!("[Fotos]\npath = {}\nread only = no\n", files.display());
+    conf += &format!("[Fotos]\npath = {0}\nread only = no\n[Todos]\npath = {0}\nread only = no\nguest ok = yes\n", files.display());
     let file = dir.join("smb.conf");
     std::fs::write(&file, conf).unwrap();
     let mut add = Command::new("pdbedit").arg("-s").arg(&file).args(["-a", "-t", "-u", &user]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("pdbedit on the PATH");
@@ -166,6 +166,23 @@ fn round_trip() {
     c.rename(&s.at("Novo"), &s.at("Férias/Novo")).unwrap();
     c.remove(&s.at("Férias"), true).unwrap();
     assert!(names(&mut *c, &s.server.root).is_empty());
+}
+
+/// With no user name, a folder open to visitors is read and written; one that isn't, refused.
+#[test]
+#[ignore = "needs Samba"]
+fn a_visitor() {
+    let s = serve();
+    if s.smbd.is_none() {
+        return;
+    }
+    let open = Server { user: String::new(), root: "/Todos".into(), ..s.server.clone() };
+    let mut c = connect(&open, None).unwrap();
+    c.upload("/Todos/a.txt", &mut &b"ola"[..], 3, &mut |_| true).unwrap();
+    assert_eq!(names(&mut *c, "/Todos"), ["a.txt"]);
+    c.remove("/Todos/a.txt", false).unwrap();
+    assert!(names(&mut *c, "/Todos").is_empty());
+    assert!(connect(&Server { user: String::new(), ..s.server.clone() }, None).is_err());
 }
 
 /// Deleting a folder deletes the links in it, never what they point to. Older Sambas show a link

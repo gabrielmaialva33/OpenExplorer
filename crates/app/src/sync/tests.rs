@@ -1518,6 +1518,18 @@ fn names_that_differ_only_in_case_are_one_item_where_a_side_ignores_case() {
     assert_eq!(by_case(SyncMode::Mirror, (true, true), &left, &right), as_right);
 }
 
+/// A NAS or a Windows computer takes `Nota.txt` for `nota.txt`: a mirror onto its shared folder
+/// told otherwise would copy the one and then delete it as the other.
+#[test]
+fn a_shared_folder_ignores_case() {
+    let ignores = |protocol| {
+        let sv = Server { id: "nas".into(), protocol, ..Server::mega("ana") };
+        ignores_case(&SyncLocation::Server { server_id: "nas".into(), server_name: "NAS".into(), path: Vec::new() }, &[sv])
+    };
+    assert!(ignores(openexplorer_remote::Protocol::Smb));
+    assert!(!ignores(openexplorer_remote::Protocol::Sftp));
+}
+
 /// Names pair by case only where the rules can write to or delete from a side that ignores
 /// it. A mirror from a side that ignores case onto one that doesn't is exact, as before: a
 /// name changed only in case on the left (`docs` to `Docs`) reaches the right.
