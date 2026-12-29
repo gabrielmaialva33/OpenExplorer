@@ -316,6 +316,11 @@ impl Account {
         st.dirty = true;
     }
 
+    /// Takes in the change log now, whatever the time since last.
+    pub fn catch_up(&self) -> Result<()> {
+        self.current(true).map(|_| ())
+    }
+
     /// Asks the change log now, whatever the time since last: whether it brought anything (made
     /// elsewhere, or this app's own changes coming back, which change nothing shown).
     /// Once the chats were opened, it also reads more of them, for a moment and never waiting on
@@ -881,6 +886,18 @@ mod tests {
         assert!(a.mkdir("/Nada/x").unwrap_err().contains("não existe"));
         assert!(a.mkdir("/a:b").unwrap_err().contains("não pode ser nome"));
         assert!(a.list("/Fotos/2026/praia.jpg").unwrap_err().contains("não é uma pasta"));
+    }
+
+    #[test]
+    fn catching_up_sees_a_change_made_a_moment_ago() {
+        let (a, fake) = account();
+        put(&a, "/x.txt", b"x");
+        assert!(a.stat("/x.txt").unwrap().is_some());
+        let ids: Vec<i32> = fake.messages().iter().map(|m| m.id).collect();
+        fake.delete_elsewhere(&ids);
+        assert!(a.stat("/x.txt").unwrap().is_some());
+        a.catch_up().unwrap();
+        assert!(a.stat("/x.txt").unwrap().is_none());
     }
 
     #[test]

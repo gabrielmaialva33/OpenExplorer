@@ -42,6 +42,11 @@ impl Conn for Mega {
         Ok(self.account.stat(path).map(item))
     }
 
+    fn stat_now(&mut self, path: &str) -> Result<Option<Item>> {
+        self.account.catch_up()?;
+        self.stat(path)
+    }
+
     fn mkdir(&mut self, path: &str) -> Result<()> {
         self.account.mkdir(path).map(|_| ())
     }

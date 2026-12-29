@@ -510,6 +510,14 @@ impl Conn for Crypt {
         Ok(self.inner.stat(&self.inner_path(path))?.and_then(|i| Crypt::plain(i, name)))
     }
 
+    fn stat_now(&mut self, path: &str) -> Result<Option<Item>> {
+        let name = path.rsplit('/').next().unwrap_or_default().to_string();
+        if !a_name(&name) {
+            return Ok(None);
+        }
+        Ok(self.inner.stat_now(&self.inner_path(path))?.and_then(|i| Crypt::plain(i, name)))
+    }
+
     fn mkdir(&mut self, path: &str) -> Result<()> {
         self.inner.mkdir(&self.inner_path(path))
     }

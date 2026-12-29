@@ -149,6 +149,29 @@ fn an_original_that_changed_meanwhile_is_not_replaced() {
     assert_eq!(find(&copy, &stamp(3, 0)), Found::Edited { original_changed: false });
 }
 
+/// Dropbox answers from a listing it keeps while that's known current.
+#[test]
+fn an_original_changed_since_its_folder_was_listed_is_not_replaced() {
+    let dir = Folder::new("kept");
+    let copy = dir.0.join("notes.txt");
+    downloaded(&copy, "one", 0);
+    write(&copy, "my edit", 30);
+    let fake = openexplorer_dropbox::fake::Fake::start();
+    let email = format!("opened-{}@example.com", std::process::id());
+    let account = std::sync::Arc::new(fake.account());
+    openexplorer_dropbox::account::adopt(&email, account.clone());
+    let mut c = openexplorer_remote::connect(&Server::dropbox(&email), None).unwrap();
+    fake.put_file("/notes.txt", b"one");
+    c.list("/").unwrap();
+    account.catch_up().unwrap();
+    let seen = Stamp::of_item(&c.stat("/notes.txt").unwrap().unwrap());
+
+    fake.put_file("/notes.txt", b"someone else's");
+    let refused = send_back(&mut *c, "/notes.txt", &copy, &seen, &Progress::new(None));
+    assert_eq!(refused, Err(t!("opened.the_original_changed_meanwhile").into()));
+    assert_eq!(fake.content("/notes.txt"), b"someone else's");
+}
+
 #[test]
 fn an_uploaded_copy_becomes_a_new_version_on_drive() {
     let dir = Folder::new("version");

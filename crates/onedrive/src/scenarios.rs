@@ -43,6 +43,24 @@ fn the_top_holds_my_files_and_folders_list_by_name() {
 }
 
 #[test]
+fn stat_now_sees_what_the_kept_tree_doesnt_yet() {
+    let (fake, a, docs, _) = setup(Kind::Personal);
+    names(&a, "/Meus arquivos/Docs");
+    a.poll().unwrap();
+    let size = |i: Option<crate::account::Item>| i.and_then(|i| i.size);
+    let id = fake.with(|st| {
+        let id = st.items.values().find(|i| i.name == "a.txt").unwrap().id.clone();
+        st.touch(&id, |i| i.data = b"alfa e mais".to_vec());
+        id
+    });
+    assert_eq!(size(a.stat("/Meus arquivos/Docs/a.txt").unwrap()), Some(4));
+    assert_eq!(size(a.stat_now("/Meus arquivos/Docs/a.txt").unwrap()), Some(11));
+    fake.with(|st| st.touch(&id, |i| i.deleted = true));
+    assert!(a.stat_now("/Meus arquivos/Docs/a.txt").unwrap().is_none());
+    assert!(a.poll().unwrap().touches(&docs), "the panes are still told");
+}
+
+#[test]
 fn an_unchanged_folder_reopens_with_one_delta_request() {
     let (fake, a, _, _) = setup(Kind::Personal);
     names(&a, "/Meus arquivos/Docs");

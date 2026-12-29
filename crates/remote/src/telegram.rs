@@ -56,6 +56,11 @@ impl Conn for Telegram {
         })
     }
 
+    fn stat_now(&mut self, path: &str) -> Result<Option<Item>> {
+        self.account.catch_up()?;
+        self.stat(path)
+    }
+
     fn mkdir(&mut self, path: &str) -> Result<()> {
         self.account.mkdir(path)
     }

@@ -237,7 +237,7 @@ fn send_version(d: &Drive, id: &str, copy: &Path, p: &Progress) -> Result<(), St
 /// the user chose to replace it.
 fn send_back(c: &mut dyn Conn, path: &str, copy: &Path, seen: &Stamp, p: &Progress) -> Result<(), String> {
     let here = measured(copy, p)?;
-    if c.stat(path)?.is_some_and(|now| !Stamp::of_item(&now).same_version(seen)) {
+    if c.stat_now(path)?.is_some_and(|now| !Stamp::of_item(&now).same_version(seen)) {
         return Err(t!("opened.the_original_changed_meanwhile").into());
     }
     let mut last = 0;

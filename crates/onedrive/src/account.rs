@@ -733,12 +733,16 @@ impl Account {
             }
         }
         // Changes kept arriving while folders were listed: asked by path instead.
+        Ok(self.live(&self.by_path(rest))?.map_or(Place::Missing, Place::Found))
+    }
+
+    /// The address of the item `rest` names from the top of Meus arquivos.
+    fn by_path(&self, rest: &[String]) -> Addr {
         let root = {
             let st = self.st();
             st.tree.root.map(|r| st.tree.get(r).id.to_string()).unwrap_or_default()
         };
-        let addr = Addr { drive: self.meta.id.clone(), id: root, rest: rest.to_vec() };
-        Ok(self.live(&addr)?.map_or(Place::Missing, Place::Found))
+        Addr { drive: self.meta.id.clone(), id: root, rest: rest.to_vec() }
     }
 
     fn found(&self, path: &str) -> Res<Loc> {
@@ -831,6 +835,17 @@ impl Account {
             Place::Found(l) => Some(l.item),
             Place::Missing => None,
         })
+    }
+
+    /// [`Account::stat`] of an item in Meus arquivos, always asked of Graph.
+    pub fn stat_now(&self, path: &str) -> Result<Option<Item>> {
+        let segs = parts(path);
+        match self.locate(path)? {
+            Place::Found(l) if l.own && segs.len() > 1 => {}
+            Place::Missing if segs.len() > 1 => {}
+            _ => return self.stat(path),
+        }
+        Ok(self.live(&self.by_path(&segs[1..]))?.map(|l| l.item))
     }
 
     /// The id of the folder a pane shows at `path`, from what's kept (no request): the delta

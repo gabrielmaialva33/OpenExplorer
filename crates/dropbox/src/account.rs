@@ -385,6 +385,11 @@ impl Account {
         if let Some(found) = self.known(path) {
             return Ok(found);
         }
+        self.stat_now(path)
+    }
+
+    /// The item at `path`, always asked.
+    pub fn stat_now(&self, path: &str) -> Result<Option<Entry>> {
         match self.api.rpc("files/get_metadata", &json!({"path": api_path(path)})) {
             Ok(v) => Ok(entry(&v)),
             Err(f) if f.is("not_found") => Ok(None),
