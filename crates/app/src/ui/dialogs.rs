@@ -180,6 +180,10 @@ pub(crate) fn dialog(s: &State, k: &Kit, window: Option<[f32; 2]>, backdrop: boo
             let note = tr!("ui.everything_the_onedrive_recycle_bin", who);
             confirm_delete(k, "empty-trash", t!("ui.empty_the_onedrive_recycle_bin"), &note, None, t!("common.empty_trash"), actions::empty_trash, false, layer);
         }
+        Dialog::EmptyTrash { email } if email.starts_with("box:") => {
+            let note = tr!("ui.box_empty_trash_note", account = email.trim_start_matches("box:"));
+            confirm_delete(k, "empty-trash", t!("ui.empty_the_box_trash"), &note, None, t!("common.empty_trash"), actions::empty_trash, false, layer);
+        }
         Dialog::EmptyTrash { email } => {
             let note = tr!("ui.everything_in_the_my_drive", email);
             confirm_delete(k, "empty-trash", t!("ui.empty_trash"), &note, None, t!("common.empty_trash"), actions::empty_trash, false, layer);

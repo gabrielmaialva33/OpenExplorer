@@ -293,6 +293,15 @@ fn retries_429_and_503_with_retry_after_and_supports_links_and_events() {
     let ch = a.poll().unwrap();
     assert!(!ch.is_empty());
 
+    // External move into AfterPoll must invalidate the previous cached parent folder ("0").
+    a.list("/All Files").unwrap();
+    assert!(a.kept("/All Files").is_some());
+    let external = fake.account();
+    external.rename("/All Files/shared.txt", "/All Files/AfterPoll/shared.txt").unwrap();
+    let ch_move = a.poll().unwrap();
+    assert!(ch_move.folders.contains("0"), "expected old parent 0 invalidated: {ch_move:?}");
+    assert!(a.kept("/All Files").is_none());
+
     // Quota roundtrip.
     fake.set_quota(512, -1);
     let q = a.quota().unwrap();

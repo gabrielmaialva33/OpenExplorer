@@ -728,19 +728,22 @@ impl Account {
             .get("next_stream_position")
             .and_then(|n| n.as_str().map(str::to_string).or_else(|| n.as_i64().map(|x| x.to_string())));
         let mut changes = Changes::default();
+        let mut seen_sources: Vec<(String, Option<String>)> = Vec::new();
         if let Some(entries) = v.get("entries").and_then(Value::as_array) {
             for ev in entries {
                 let kind = ev.get("event_type").and_then(Value::as_str).unwrap_or("");
                 if matches!(kind, "ITEM_TRASH" | "ITEM_UNDELETE_VIA_TRASH") {
                     changes.trash = true;
                 }
-                if let Some(parent_id) = ev.pointer("/source/parent/id").and_then(Value::as_str) {
-                    changes.folders.insert(parent_id.to_string());
+                let parent_id = ev.pointer("/source/parent/id").and_then(Value::as_str);
+                if let Some(pid) = parent_id {
+                    changes.folders.insert(pid.to_string());
                 }
-                if let Some(src_id) = ev.pointer("/source/id").and_then(Value::as_str)
-                    && ev.pointer("/source/type").and_then(Value::as_str) == Some("folder")
-                {
-                    changes.folders.insert(src_id.to_string());
+                if let Some(src_id) = ev.pointer("/source/id").and_then(Value::as_str) {
+                    if ev.pointer("/source/type").and_then(Value::as_str) == Some("folder") {
+                        changes.folders.insert(src_id.to_string());
+                    }
+                    seen_sources.push((src_id.to_string(), parent_id.map(str::to_string)));
                 }
             }
         }
@@ -748,6 +751,15 @@ impl Account {
         if let Some(np) = next_pos {
             st.stream_position = Some(np);
             st.dirty = true;
+        }
+        // Box's ITEM_MOVE event only reports the new parent, so also invalidate any cached
+        // previous parent still holding the moved item ID.
+        for (src_id, new_parent) in seen_sources {
+            for (fid, items) in &st.folders {
+                if new_parent.as_deref() != Some(fid.as_str()) && items.iter().any(|e| e.id == src_id) {
+                    changes.folders.insert(fid.clone());
+                }
+            }
         }
         for id in &changes.folders {
             st.folders.remove(id);

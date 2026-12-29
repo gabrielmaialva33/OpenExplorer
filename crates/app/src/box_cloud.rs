@@ -224,11 +224,12 @@ pub fn submit(s: &mut State, tx: &mut Tx) {
     f.error = None;
     let Some(cfg) = config_of(f) else { return };
     let had_prev = s.servers.box_login.is_some();
+    let port_busy = tr!("box.login_port_in_use", port = cfg.port);
     let attempt = LOGIN.fetch_add(1, Ordering::SeqCst) + 1;
     let mut begun = box_api::oauth::begin(&cfg);
     if had_prev {
         for _ in 0..10 {
-            if begun.is_ok() {
+            if !matches!(&begun, Err(e) if e == &port_busy) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -238,6 +239,10 @@ pub fn submit(s: &mut State, tx: &mut Tx) {
     let pending = match begun {
         Ok(p) => p,
         Err(e) => {
+            if had_prev {
+                s.servers.box_login = None;
+                s.notify_account();
+            }
             if let Some(f) = &mut s.account_form {
                 f.error = Some(e);
             }
@@ -245,6 +250,10 @@ pub fn submit(s: &mut State, tx: &mut Tx) {
         }
     };
     if let Err(e) = tx.open_url(&pending.url) {
+        if had_prev {
+            s.servers.box_login = None;
+            s.notify_account();
+        }
         if let Some(f) = &mut s.account_form {
             f.error = Some(tr!("common.couldnt_open_the_browser_error", error = format!("{:?}", e)));
         }
