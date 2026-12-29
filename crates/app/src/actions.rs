@@ -246,6 +246,8 @@ pub enum Dialog {
     Options(Box<crate::settings::OptionsView>),
     /// File/folder destination conflict prompt during any transfer.
     Conflict(Box<Prompt>),
+    /// Abrir on a server's or Drive's file whose copy on this computer was edited.
+    Edited(Box<crate::opened::Edited>),
     /// Confirmation prompt before a community plugin moves files between local folders.
     PluginMove(Box<crate::plugins::MovePrompt>),
     /// Compartilhar: who has access to a Drive item.

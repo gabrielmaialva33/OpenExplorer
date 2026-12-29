@@ -27,6 +27,11 @@ impl Changes {
         !self.all && self.folders.is_empty()
     }
 
+    fn add(&mut self, more: Changes) {
+        self.all |= more.all;
+        self.folders.extend(more.folders);
+    }
+
     /// Whether folder `handle`'s listing may differ.
     pub fn touches(&self, handle: &str) -> bool {
         self.all || self.folders.contains(handle)
@@ -58,7 +63,15 @@ impl Account {
         } else {
             self.polled(!changes.is_empty());
         }
+        changes.add(std::mem::take(&mut *self.untold.lock().unwrap_or_else(|e| e.into_inner())));
         Ok(changes)
+    }
+
+    /// Brings the tree up to date now. The next [`Account::poll`] still tells what changed.
+    pub fn catch_up(&self) -> Result<()> {
+        let changes = self.poll()?;
+        self.untold.lock().unwrap_or_else(|e| e.into_inner()).add(changes);
+        Ok(())
     }
 
     /// Reads the change channel from the tree's sequence number on, `rounds` answers at most,

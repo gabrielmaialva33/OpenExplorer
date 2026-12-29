@@ -67,6 +67,7 @@ New UI screens/components must follow [open-explorer-design](../../.agents/skill
 - `dnd.rs` — drag-and-drop planning, hit-testing, feedback, `same_disk`, `dropped_into`
 - `archive.rs` — external and OS-native local archive extraction and `.zip` creation
 - `open_with.rs` — cross-platform "Open with..." helper
+- `opened.rs` — the copy Open makes of a server or Drive file, and the question when it was edited
 - `shell_new.rs` — OS-registered "New" file templates (`ShellNew` / `XDG_TEMPLATES_DIR`)
 - `places.rs` — OS special folders (Desktop, Documents, Downloads, etc.) and WSL distros
 - `mounts.rs` — drive/USB/network mount change detection (`WM_DEVICECHANGE`)
