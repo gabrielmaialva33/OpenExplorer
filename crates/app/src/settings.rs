@@ -782,6 +782,12 @@ pub struct OptionsView {
     pub log_filter: TextEdit,
     pub log_lines: Vec<String>,
     pub log_bytes: u64,
+    /// Styled ANSI log buffer rendered by `rune_kit::LogView` on Options › Logs.
+    pub log_ansi: rune_kit::AnsiLog,
+    pub log_line_numbers: bool,
+    pub log_wrap: bool,
+    pub log_match_idx: usize,
+    pub log_copy: rune_kit::CopyButtonState,
     /// The Cache page: what the caches take, and clearing them.
     pub cache: crate::caches::Page,
     /// The Plugins page: active subtab, catalog search/filter, removal prompt.
@@ -817,6 +823,11 @@ impl OptionsView {
             log_filter: TextEdit::new(""),
             log_lines,
             log_bytes,
+            log_ansi: rune_kit::AnsiLog::new().overwrite_cr(false),
+            log_line_numbers: true,
+            log_wrap: true,
+            log_match_idx: 0,
+            log_copy: rune_kit::CopyButtonState::new(),
             cache: Default::default(),
             plugins: Default::default(),
             uploads: TextEdit::default(),
@@ -830,6 +841,7 @@ impl OptionsView {
             custom_extractor_here_args: TextEdit::default(),
             custom_extractor_folder_args: TextEdit::default(),
         };
+        view.rebuild_log_ansi();
         view.show_counts(settings);
         view
     }
@@ -846,10 +858,87 @@ impl OptionsView {
 
     pub fn refresh_logs(&mut self) {
         let (lines, bytes) = openexplorer_gdrive::read_log(MAX_LOG_LINES);
-        self.log_lines = lines;
-        self.log_bytes = bytes;
+        self.set_logs(lines, bytes);
     }
 
+    /// Replaces the displayed log entries and rebuilds the styled [`rune_kit::AnsiLog`] buffer.
+    pub fn set_logs(&mut self, lines: Vec<String>, bytes: u64) {
+        self.log_lines = lines;
+        self.log_bytes = bytes;
+        self.log_match_idx = 0;
+        self.rebuild_log_ansi();
+    }
+
+    /// Formats `self.log_lines` into `self.log_ansi` with subtle ANSI SGR level/timestamp styling.
+    /// Untrusted log bytes are stripped of control sequences (including `ESC` and bare `\r`) so
+    /// filenames, server messages, and plugin logs cannot erase, hide, swallow, or spoof entries.
+    pub fn rebuild_log_ansi(&mut self) {
+        self.log_ansi.clear();
+        self.log_ansi.set_overwrite_cr(false);
+        for line in &self.log_lines {
+            let (stamp, rest) = match line.split_once(' ') {
+                Some((ts, msg)) if ts.contains(':') => (ts, msg),
+                _ => ("", line.as_str()),
+            };
+            let stamp = strip_log_controls(stamp);
+            let rest = strip_log_controls(rest);
+            if !stamp.is_empty() {
+                self.log_ansi.push("\x1b[2m");
+                self.log_ansi.push(&stamp);
+                self.log_ansi.push("\x1b[0m ");
+            }
+            let lower = rest.to_lowercase();
+            let is_rate_limit = lower.contains("http 429");
+            let is_err = lower.contains("erro")
+                || lower.contains("falha")
+                || lower.contains("pânico")
+                || lower.contains("error")
+                || lower.contains("failed")
+                || lower.contains("panic")
+                || (lower.contains("http 4") && !is_rate_limit)
+                || lower.contains("http 5");
+            let is_warn = is_rate_limit
+                || lower.contains("aviso")
+                || lower.contains("warn")
+                || lower.contains("retry")
+                || lower.contains("tentativa");
+            let is_ok = !lower.contains("desconectad")
+                && !lower.contains("disconnect")
+                && (lower.contains("conectada")
+                    || lower.contains("conectado")
+                    || lower.contains("concluíd")
+                    || lower.contains("enviado")
+                    || lower.contains("salvo")
+                    || lower.contains("limpo")
+                    || has_ascii_word(&lower, "ok"));
+            if is_err {
+                self.log_ansi.push("\x1b[1;31m");
+                self.log_ansi.push(&rest);
+                self.log_ansi.push("\x1b[0m");
+            } else if is_warn {
+                self.log_ansi.push("\x1b[33m");
+                self.log_ansi.push(&rest);
+                self.log_ansi.push("\x1b[0m");
+            } else if is_ok {
+                self.log_ansi.push("\x1b[32m");
+                self.log_ansi.push(&rest);
+                self.log_ansi.push("\x1b[0m");
+            } else if let Some((prefix, tail)) = rest.split_once(": ")
+                && prefix.chars().count() <= 24
+            {
+                self.log_ansi.push("\x1b[36m");
+                self.log_ansi.push(prefix);
+                self.log_ansi.push(":\x1b[0m ");
+                self.log_ansi.push(tail);
+            } else {
+                self.log_ansi.push(&rest);
+            }
+            self.log_ansi.push("\n");
+        }
+        self.log_ansi.finish();
+    }
+
+    #[cfg(test)]
     pub fn filtered_logs(&self) -> Vec<&str> {
         let q = self.log_filter.text.trim().to_lowercase();
         if q.is_empty() {
@@ -865,6 +954,33 @@ impl OptionsView {
             })
             .collect()
     }
+}
+
+fn strip_log_controls(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.bytes().any(|b| b == b'\x1b' || b == b'\x7f' || (b < 0x20 && b != b'\t')) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let out: String = s
+        .chars()
+        .filter(|&c| c == '\t' || (c != '\x1b' && c != '\x7f' && (c as u32) >= 0x20))
+        .collect();
+    std::borrow::Cow::Owned(out)
+}
+
+fn has_ascii_word(haystack: &str, word: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut from = 0;
+    while let Some(rel) = haystack[from..].find(word) {
+        let start = from + rel;
+        let end = start + word.len();
+        let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        from = end;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -967,6 +1083,11 @@ mod tests {
                 "10:02:00.000 upload concluído".into(),
             ],
             log_bytes: 120,
+            log_ansi: rune_kit::AnsiLog::new().overwrite_cr(false),
+            log_line_numbers: true,
+            log_wrap: true,
+            log_match_idx: 0,
+            log_copy: rune_kit::CopyButtonState::new(),
             cache: Default::default(),
             plugins: Default::default(),
             uploads: TextEdit::default(),

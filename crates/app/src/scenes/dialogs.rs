@@ -35,6 +35,7 @@ pub(crate) fn share_scene(s: &mut State) {
         role: openexplorer_gdrive::Role::Writer,
         notify: true,
         menu: None,
+        link_copy: rune_kit::CopyButtonState::new(),
     })));
 }
 

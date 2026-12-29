@@ -1191,3 +1191,159 @@ fn open_folder_dialog_preserves_existing_read_only_lock() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn rules_can_be_reordered_by_dragging_their_grip_handle() {
+    use crate::rules_rename::{Rule, RuleConfig, RuleKind};
+    let mut br = local_br(&["a.txt"], &[]);
+    br.mode = Mode::Rules;
+    br.rules.rules = [RuleKind::Replace, RuleKind::Serialize, RuleKind::Case]
+        .map(|k| Rule::new(RuleConfig::default_for(k)))
+        .to_vec();
+    let id0 = br.rules.rules[0].id;
+    let mut s = crate::init();
+    s.batch_rename = Some(Box::new(br));
+    let mut rt = rune::Runtime::new(s, batch_rename_window_view, (860.0, 620.0), rune::Env::new(false, 1.0));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    // Dragging the row body (not the grip handle) must NOT start a reorder drag.
+    let [rx, ry, rw, rh] = rt.presented("rule-row-0").expect("rule-row-0").0;
+    let body_x = rx + rw * 0.5;
+    let body_y = ry + rh * 0.5;
+    let [_r2x, r2y, _r2w, r2h] = rt.presented("rule-row-2").expect("rule-row-2").0;
+    let target_y = r2y + r2h * 0.8;
+    rt.pointer_move(body_x, body_y);
+    rt.pointer_down(body_x, body_y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(body_x, (body_y + target_y) * 0.5);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(body_x, target_y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(body_x, target_y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.batch_rename.as_ref().unwrap().rules.rules.iter().map(|r| r.config.kind()).collect::<Vec<_>>(),
+        vec![RuleKind::Replace, RuleKind::Serialize, RuleKind::Case],
+        "body drag must not reorder rules"
+    );
+
+    // Dragging the grip handle past row 2 reorders [Replace, Serialize, Case] -> [Serialize, Case, Replace].
+    let grip_key = format!("rule-grip-{id0}");
+    let [gx, gy, gw, gh] = rt.presented(&grip_key).expect("rule-grip-0").0;
+    let from = [gx + gw * 0.5, gy + gh * 0.5];
+    let to = [from[0], r2y + r2h * 0.85];
+    rt.pointer_move(from[0], from[1]);
+    rt.pointer_down(from[0], from[1]);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(from[0], (from[1] + to[1]) * 0.5);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(to[0], to[1]);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(to[0], to[1]);
+    for _ in 0..2 {
+        rt.frame(1.0 / 60.0);
+    }
+    let br = rt.state.batch_rename.as_ref().unwrap();
+    assert_eq!(
+        br.rules.rules.iter().map(|r| r.config.kind()).collect::<Vec<_>>(),
+        vec![RuleKind::Serialize, RuleKind::Case, RuleKind::Replace],
+        "grip drag should reorder rules"
+    );
+    assert_eq!(br.rules.selected, Some(2));
+}
+
+#[test]
+fn escape_cancels_active_rule_drag_without_closing_batch_rename() {
+    use crate::rules_rename::{Rule, RuleConfig, RuleKind};
+    let mut br = local_br(&["a.txt"], &[]);
+    br.mode = Mode::Rules;
+    br.rules.rules = [RuleKind::Replace, RuleKind::Serialize]
+        .map(|k| Rule::new(RuleConfig::default_for(k)))
+        .to_vec();
+    let id0 = br.rules.rules[0].id;
+    let mut s = crate::init();
+    s.batch_rename = Some(Box::new(br));
+    let mut rt = rune::Runtime::new(s, batch_rename_window_view, (860.0, 620.0), rune::Env::new(false, 1.0));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    let grip_key = format!("rule-grip-{id0}");
+    let [gx, gy, gw, gh] = rt.presented(&grip_key).expect("rule-grip-0").0;
+    let from = [gx + gw * 0.5, gy + gh * 0.5];
+    rt.pointer_move(from[0], from[1]);
+    rt.pointer_down(from[0], from[1]);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(from[0], from[1] + 24.0);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        !matches!(rt.state.rules_sortable.phase(), rune_kit::SortablePhase::Idle),
+        "expected active drag before Escape"
+    );
+
+    let esc = rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() };
+    let mut handled = false;
+    rt.update(|s, tx| handled = crate::windows::batch_rename_window_key(s, &esc, tx));
+    assert!(handled, "Escape should cancel the active rule drag");
+    assert!(rt.state.batch_rename.is_some(), "Escape must not close Batch Rename during an active drag");
+    assert!(matches!(rt.state.rules_sortable.phase(), rune_kit::SortablePhase::Idle));
+    assert_eq!(
+        rt.state.batch_rename.as_ref().unwrap().rules.rules.iter().map(|r| r.config.kind()).collect::<Vec<_>>(),
+        vec![RuleKind::Replace, RuleKind::Serialize],
+        "Escape cancel must leave rule order unchanged"
+    );
+}
+
+#[test]
+fn duplicate_and_preset_rules_receive_distinct_ids() {
+    use crate::rules_rename::{Rule, RuleConfig, RuleKind, RulesPopup, RulesState};
+    let mut rs = RulesState::with_presets(vec![]);
+    let orig = Rule::new(RuleConfig::default_for(RuleKind::Insert));
+    rs.rules.push(orig.clone());
+    rs.selected = Some(0);
+    rs.duplicate_selected();
+    assert_eq!(rs.rules.len(), 2);
+    assert_ne!(rs.rules[0].id, rs.rules[1].id, "duplicated rule must get a unique SortableItem id");
+    assert_eq!(rs.rules[0], rs.rules[1], "Rule::eq compares config/enabled/comment, not id");
+    assert_eq!(rs.rules[0], orig);
+
+    // Preset JSON skips `id` and deserialization assigns a fresh unique id.
+    let json = serde_json::to_string(&orig).expect("serialize rule");
+    assert!(!json.contains("\"id\""), "Rule.id must be skipped in preset JSON");
+    let loaded: Rule = serde_json::from_str(&json).expect("deserialize rule");
+    assert_ne!(loaded.id, orig.id, "deserialized preset rule must get a fresh id");
+    assert_eq!(loaded, orig);
+
+    // Loading a preset through the modal assigns fresh distinct IDs.
+    let mut br = local_br(&["a.txt"], &[]);
+    br.mode = Mode::Rules;
+    br.rules.presets = vec![crate::rules_rename::RulePreset {
+        name: "dup".into(),
+        rules: vec![orig.clone(), orig.clone()],
+    }];
+    br.rules.popup = Some(RulesPopup::Presets);
+    let mut s = crate::init();
+    s.batch_rename = Some(Box::new(br));
+    let mut rt = rune::Runtime::new(s, batch_rename_window_view, (860.0, 620.0), rune::Env::new(false, 1.0));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    // Click the saved "dup" preset's Load button (last matching button, after built-in presets).
+    let load_btn = rt
+        .elements()
+        .into_iter()
+        .rfind(|e| e.role == "button" && e.label.as_deref() == Some(openexplorer_i18n::t!("rules_ui.load")))
+        .expect("saved preset Load button");
+    let [lx, ly, lw, lh] = load_btn.rect;
+    rt.pointer_move(lx + lw * 0.5, ly + lh * 0.5);
+    rt.pointer_down(lx + lw * 0.5, ly + lh * 0.5);
+    rt.pointer_up(lx + lw * 0.5, ly + lh * 0.5);
+    rt.frame(1.0 / 60.0);
+    let loaded_rules = &rt.state.batch_rename.as_ref().unwrap().rules.rules;
+    assert_eq!(loaded_rules.len(), 2, "preset load should populate both rules from dup preset");
+    let unique_ids: std::collections::HashSet<u64> = loaded_rules.iter().map(|r| r.id).collect();
+    assert_eq!(unique_ids.len(), 2, "loaded preset rules must have distinct IDs");
+    assert!(!unique_ids.contains(&orig.id));
+}

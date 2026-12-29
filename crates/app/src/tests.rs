@@ -90,7 +90,7 @@ pub(super) fn size_stop_at(rt: &rune::Runtime<State>, i: usize) -> (f32, f32) {
 /// What a screen reader hears from the notice at app clock `now`.
 pub(super) fn heard(s: &mut State, now: f64) -> Vec<(String, LiveRegion)> {
     let mut said = Vec::new();
-    notice(s, now, &mut |text, how| said.push((text, how)));
+    crate::runtime::notice(s, now, &mut |text, how| said.push((text, how)));
     said
 }
 

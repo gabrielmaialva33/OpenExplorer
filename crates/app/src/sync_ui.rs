@@ -1749,7 +1749,7 @@ pub fn picker_window_view(s: &State, cx: &mut rune::Cx<State>) -> El {
         crate::ui::dialog(s, &k, window, false, false, &mut layer);
     }
     let pane = crate::ui::pane(s, &k, layout::PICKER_PANE, false, &mut layer);
-    crate::ui::notice_toast(s, &k, &mut layer);
+    crate::ui::notice_toast(s, &k, crate::runtime::NoticeWindow::Picker, &mut layer);
 
     // The folder chosen, and why it can't be when it can't.
     let chosen = sync::browse_chosen(s);

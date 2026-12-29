@@ -146,7 +146,7 @@ pub(crate) use pane_keys::{key, main_key_capture, reveal};
 pub(crate) use pane_keys::pane_keys_anywhere;
 pub(crate) use runtime::{
     background, bring_into_view, catch_panic, fail, main_focus, main_image_gpu_budget,
-    main_memory_warning, main_network, main_power, notice, poll, poll_wait,
+    main_memory_warning, main_network, main_power, poll, poll_wait,
 };
 #[cfg(test)]
 pub(crate) use scenes::{
@@ -641,9 +641,9 @@ struct State {
     /// What the last action said ("Copiado: 3 itens.", an error...), shown for a few seconds
     /// in a notice at the bottom right.
     status: String,
-    /// The message the notice was last started for, and when it goes (app clock, seconds).
+    /// The message the notice was last started for, and the active stacked toasts.
     status_seen: String,
-    status_until: f64,
+    notices: runtime::Notices,
     /// The error `status` shows, when it shows one: a screen reader says it at once rather
     /// than when it's idle. Kept as the text, so a later message isn't taken for an error.
     status_alert: String,
@@ -711,6 +711,7 @@ struct State {
     account_titled: Option<bool>,
     /// State of the independent "Renomear em massa" window when open.
     batch_rename: Option<Box<batch_rename::BatchRename>>,
+    pub(crate) rules_sortable: rune_kit::SortableState,
     batch_rename_aux: AuxWindow,
     batch_rename_dirty: bool,
     batch_rename_shown: bool,
@@ -927,14 +928,14 @@ fn rune_labels_on(label: rune::Label<'_>, mac: bool) -> Option<String> {
         L::Loading => word(key!("rune.loading")),
         L::Search(None) => word(key!("rune.search")),
         L::Search(Some(what)) => tr!("rune.search_in", what),
+        L::PreviousMatch => word(key!("rune.previous_match")),
+        L::NextMatch => word(key!("rune.next_match")),
+        L::NoMatches => word(key!("rune.no_matches")),
+        L::MatchCount(current, total) => tr!("rune.match_count", current, total),
         L::ZoomIn => word(key!("rune.zoom_in")),
         L::ZoomOut => word(key!("rune.zoom_out")),
         L::ZoomToFit => pick(key!("rune.zoom_to_fit"), key!("rune.zoom_to_fit_mac")),
         L::ContextMenu => pick(key!("rune.context_menu"), key!("rune.context_menu_mac")),
-        L::PreviousMatch => word(key!("rune.previous_match")),
-        L::NextMatch => word(key!("rune.next_match")),
-        L::NoMatches => word(key!("rune.no_matches")),
-        L::MatchCount(at, total) => tr!("rune.match_count", at, total),
         // A dictionary's or a menu's own name, other keycap words, and labels Rune adds later:
         // as Rune has them.
         _ => return None,

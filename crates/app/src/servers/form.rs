@@ -612,6 +612,8 @@ pub struct Form {
     pub trusted_for: Option<(String, u16)>,
     /// A certificate the last check turned down, waiting for the user to trust it or not.
     pub untrusted: Option<Rejected>,
+    /// Brief "Copied" confirmation state for the certificate fingerprint copy button.
+    pub cert_copy: rune_kit::CopyButtonState,
     pub error: Option<String>,
     /// The connection check under way, by number.
     pub checking: Option<u64>,
@@ -668,6 +670,7 @@ impl Form {
             trusted: None,
             trusted_for: None,
             untrusted: None,
+            cert_copy: rune_kit::CopyButtonState::new(),
             error: None,
             checking: None,
             telegram: Default::default(),

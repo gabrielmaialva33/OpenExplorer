@@ -118,6 +118,24 @@ pub(crate) const MAIN: &[Scene] = &[
         // Said at once, as the one frame drawn may come before `poll` reads the inbox.
         s.status = said;
     }),
+    // A 3-toast stack paused at distinct remaining fractions (error, info, undoable rename).
+    ("toasts", |s| {
+        let dir = std::env::temp_dir().join("openexplorer-toasts-scene");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("notas.txt"), "txt");
+        switch(s, 0, Location::Local(dir.clone()));
+        let steps = vec![undo::Step::Move { from: dir.join("notas.txt"), to: dir.join("nota.txt") }];
+        let record = undo::Record { what: "renomear “nota.txt” para “notas.txt”".into(), steps, reload: vec![Location::Local(dir)] };
+        let said = "Renomeado para \"notas.txt\".".to_string();
+        undo::arrived(s, undo::Answer::Did { record: Some(record), reload: Vec::new(), result: Ok(said.clone()) });
+        let now = s.now;
+        s.notices.push_scene_paused("Falha no SFTP: nas.local recusou a conexão.".into(), true, crate::runtime::NOTICE_SECS, 1.6, now);
+        s.notices.push_scene_paused("4 arquivos movidos para Projetos.".into(), false, crate::runtime::NOTICE_SECS, 3.0, now);
+        s.notices.push_scene_paused(said.clone(), false, crate::runtime::NOTICE_SECS, 4.3, now);
+        s.status = said.clone();
+        s.status_seen = said;
+    }),
     // This computer's own shared folders (as the network shows them) and WSL's
     // distributions, read only.
     ("network", |s| {
@@ -371,6 +389,10 @@ pub(crate) const MAIN: &[Scene] = &[
     ("task-schedule-sign-in", |s| tasks_ui::scene_sign_in(s, false)),
     ("task-schedule-sign-in-closed", |s| tasks_ui::scene_sign_in(s, true)),
     ("task-log", |s| tasks_ui::scene_editor(s, "sample-copy", tasks_ui::Section::Log)),
+    ("task-log-tip", |s| {
+        tasks_ui::scene_editor(s, "sample-copy", tasks_ui::Section::Log);
+        s.tasks.tip = Some(crate::tips::Tip::hovered("task-log-date"));
+    }),
     ("task-status", |s| tasks_ui::scene_editor(s, "sample-copy", tasks_ui::Section::Status)),
     // A folder chosen on the left, and where to browse from open on the right.
     ("sync-browse-menu", |s| {
@@ -426,7 +448,12 @@ pub(crate) const MAIN: &[Scene] = &[
     // Opções › Cache with fixed sizes (not the real folders'), as measured, asking to
     // clear, and after a clear that left a file in use.
     ("options-cache", |s| cache_scene(s, |_| {})),
-    ("options-cache-confirm", |s| cache_scene(s, |p| p.confirming = true)),
+    ("options-cache-confirm", |s| {
+        cache_scene(s, |p| p.confirming = true);
+        if let Some(actions::Dialog::Options(v)) = &mut s.dialog {
+            v.at_end = true;
+        }
+    }),
     ("options-cache-error", |s| {
         cache_scene(s, |p| {
             p.usage = Some(caches::Usage { drive: 0, mega: 48_211_968, dropbox: 0, b2: 0, onedrive: 0, box_cloud: 0, telegram: 0, s3: 0, seafile: 0 });
@@ -436,14 +463,17 @@ pub(crate) const MAIN: &[Scene] = &[
     ("options-logs", |s| {
         let mut v = settings::OptionsView::open(settings::OptionsTab::Logs, &s.settings);
         if v.log_lines.is_empty() {
-            v.log_lines = vec![
-                "22:14:03.118 conta Google conectada: voce@gmail.com".into(),
-                "22:14:04.402 list root: 248 ms (42 itens)".into(),
-                "22:15:19.084 servidor salvo: Nextcloud (cloud.exemplo.com) (https://ana@cloud.exemplo.com)".into(),
-                "22:16:40.911 operação: Enviado: 3 itens.".into(),
-                "22:18:02.330 erro: 192.168.0.10 recusou o usuário ou a senha.".into(),
-            ];
-            v.log_bytes = 412;
+            v.set_logs(
+                vec![
+                    "22:14:03.118 conta Google conectada: voce@gmail.com".into(),
+                    "22:14:04.402 list root: 248 ms (42 itens)".into(),
+                    "22:15:19.084 servidor salvo: Nextcloud (cloud.exemplo.com) (https://ana@cloud.exemplo.com)".into(),
+                    "22:16:08.510 aviso: HTTP 429 recebido em files.get; tentativa 2 em 1,5 s".into(),
+                    "22:16:40.911 operação: Enviado: 3 itens (Relatorio_Anual_2026_Final_Revisado_Cliente_Sul_v4.pdf).".into(),
+                    "22:18:02.330 erro: 192.168.0.10 recusou o usuário ou a senha.".into(),
+                ],
+                612,
+            );
         }
         s.dialog = Some(actions::Dialog::Options(Box::new(v)));
     }),

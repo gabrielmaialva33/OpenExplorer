@@ -15,7 +15,7 @@ use crate::model::{Location, MockDrive, Pane};
 use crate::{
     AUTOSTARTED, MainTab, Msg, STARTUP_UPDATE_NOTICE, State, actions, adapt_shown, background,
     batch_rename, bring_into_view, cache, compare, fail, history, in_scene, lasso, layout, layouts,
-    model, mounts, notice, open_panes_on, places, preview, refresh_with_scroll,
+    model, mounts, open_panes_on, places, preview, refresh_with_scroll,
     rule_editor, rules_meta, scenes, servers, settings, shell_new, switch, sync,
     sync_plugin_roots, sync_ui, sysicons, tabs, tasks_os, tasks_ui, telegram, tips, tray_memory,
     tree, tree_bookmarks, ui, updater, work,
@@ -23,6 +23,10 @@ use crate::{
 use crate::pane::ensure_all_quotas;
 #[cfg(windows)]
 use crate::{preview_office, win_preview};
+
+pub(crate) fn new_rules_sortable() -> rune_kit::SortableState {
+    rune_kit::SortableState::new().cancel_outside_bounds_x(48.0)
+}
 
 /// Shared lifecycle and font/wheel sync state for each independent secondary window
 /// (`add-account`, `batch-rename`, `rule-editor`, `sync-picker`).
@@ -297,7 +301,7 @@ impl State {
             power: Default::default(),
             status: String::new(),
             status_seen: String::new(),
-            status_until: 0.0,
+            notices: crate::runtime::Notices::default(),
             status_alert: String::new(),
             now: 0.0,
             temp: PathBuf::new(),
@@ -334,6 +338,7 @@ impl State {
             account_shown: false,
             account_titled: None,
             batch_rename: None,
+            rules_sortable: new_rules_sortable(),
             batch_rename_aux: AuxWindow::default(),
             batch_rename_dirty: false,
             batch_rename_shown: false,
@@ -411,6 +416,7 @@ impl State {
     pub fn open_batch_rename(&mut self, br: batch_rename::BatchRename) {
         // The meta tags read for the batch shown before are of other files.
         rules_meta::forget();
+        self.rules_sortable = new_rules_sortable();
         self.batch_rename = Some(Box::new(br));
         self.batch_rename_aux.open(&mut self.batch_rename_shown, &mut self.batch_rename_dirty, false);
     }
@@ -419,6 +425,7 @@ impl State {
     pub fn close_batch_rename(&mut self) {
         self.close_rule_editor();
         rules_meta::forget();
+        self.rules_sortable = new_rules_sortable();
         self.batch_rename = None;
         self.batch_rename_aux.close(&mut self.batch_rename_shown, &mut self.batch_rename_dirty);
     }
@@ -431,6 +438,7 @@ impl State {
         if self.batch_rename_aux.on_closed(&mut self.batch_rename_shown) {
             self.close_rule_editor();
             rules_meta::forget();
+            self.rules_sortable = new_rules_sortable();
             self.batch_rename = None;
         }
     }
@@ -442,6 +450,7 @@ impl State {
 
     /// Opens the independent Rule Editor window, optionally inserting a new rule at `insert_at`.
     pub fn open_rule_editor_at(&mut self, edit_index: Option<usize>, insert_at: Option<usize>) {
+        self.rules_sortable = new_rules_sortable();
         if let Some(br) = &mut self.batch_rename {
             match edit_index {
                 Some(i) => br.rules.open_edit(i),
@@ -526,6 +535,9 @@ impl State {
     /// account is watched for it, the main window's pane active again, and its size kept.
     fn picker_left(&mut self) {
         let p = PICKER_PANE;
+        if self.notices.clear_window(crate::runtime::NoticeWindow::Picker, self.now) {
+            self.main_dirty = true;
+        }
         self.sync.browse = None;
         self.tasks.browse = None;
         if self.menu.as_ref().is_some_and(|(mp, _)| *mp == p) {
@@ -885,7 +897,7 @@ fn setup_account_window(_: &mut State, waker: Waker) {
     *ACCOUNT_WAKER.lock().unwrap_or_else(|e| e.into_inner()) = Some(waker);
 }
 
-fn poll_account_window(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+pub(crate) fn poll_account_window(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.is_placeholder {
         return false;
     }
@@ -896,8 +908,11 @@ fn poll_account_window(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.account_titled = Some(editing);
         tx.set_title(ui::account_window_title(editing));
     }
-    let tipped = s.account_form.as_mut().is_some_and(|f| tips::poll(&mut f.tip, now, tx));
-    std::mem::take(&mut s.account_dirty) || tipped
+    let form_tick = s
+        .account_form
+        .as_mut()
+        .is_some_and(|f| tips::poll(&mut f.tip, now, tx) | f.cert_copy.poll(now));
+    std::mem::take(&mut s.account_dirty) || form_tick
 }
 
 pub(crate) fn account_window_key(s: &mut State, ev: &KeyEvent, _: &mut Tx) -> bool {
@@ -972,10 +987,15 @@ pub(crate) fn batch_rename_window_key(s: &mut State, ev: &KeyEvent, _: &mut Tx) 
                 return true;
             }
         }
+        if !matches!(s.rules_sortable.phase(), rune_kit::SortablePhase::Idle) {
+            let _ = s.rules_sortable.cancel();
+            return true;
+        }
         s.close_batch_rename();
         return true;
     }
-    if let Some(br) = &mut s.batch_rename
+    if matches!(s.rules_sortable.phase(), rune_kit::SortablePhase::Idle)
+        && let Some(br) = &mut s.batch_rename
         && br.mode == batch_rename::Mode::Rules
         && br.rules.popup.is_none()
         && br.rules.stack_menu.is_none()
@@ -1106,11 +1126,18 @@ pub(crate) fn poll_picker_window(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = std::mem::take(&mut s.picker_dirty);
     changed |= crate::local_watch::poll_picker(s, tx);
     // What its actions say shows here too, and goes when its time is up.
-    changed |= notice(s, now, &mut |text, how| tx.announce(text, how));
-    if !s.status.is_empty() && now < s.status_until {
-        tx.wake_at(s.status_until);
+    let (notice_changed, notice_now) = crate::runtime::notice_picker(s, now, &mut |text, how| tx.announce(text, how));
+    changed |= notice_changed;
+    if notice_changed {
+        s.notify_main();
     }
+    s.notices.schedule_wake(notice_now, tx);
     changed |= bring_into_view(s, PICKER_PANE, tx);
+    if s.dialog_in_picker
+        && let Some(actions::Dialog::Share(sh)) = &mut s.dialog
+    {
+        changed |= sh.link_copy.poll(now);
+    }
     if s.lasso.as_ref().is_some_and(|l| l.pane == PICKER_PANE) {
         changed |= lasso::step(s, now, tx);
     }

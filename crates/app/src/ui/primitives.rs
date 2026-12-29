@@ -4,26 +4,25 @@ use super::*;
 /// runs from top to bottom. It closes as the kit's do (Esc, a press outside), through `close`;
 /// `label` names it for screen readers. Keyed `{key}-dialog`.
 pub(crate) fn bare_modal(k: &Kit, key: &str, label: &str, width: f32, body: El, close: impl Fn(&mut State) + Clone + 'static, layer: &mut Vec<El>) {
-    let panel = col()
-        .key(format!("{key}-dialog"))
-        .role("dialog")
-        .label(label.to_string())
-        .w_full()
-        .max_w(width)
-        .shrink()
-        .min_h(0.0)
-        .radius(k.radius.md)
-        .clip_rounded(k.radius.md)
-        .fill(k.c.layer_01)
-        // A faint edge, so a dark dialog stands clear of the dark window under it.
-        .border(1.0, k.alpha(k.c.text_base, if k.dark { 0.14 } else { 0.06 }))
-        // Inside the edge, so the body's own fill doesn't paint over it.
-        .padding(1.0)
-        .child(body)
-        .token_motion(k.motion.overlay);
-    let panel = k.elevate(panel, &k.elevation.overlay).modal(true, close);
-    layer.push(el().key(format!("{key}-scrim")).absolute(0.0, 0.0).w_full().h_full().fill(k.c.scrim).token_motion(k.motion.overlay).a11y_hidden());
-    layer.push(col().key(format!("{key}-layer")).absolute(0.0, 0.0).w_full().h_full().padding(16.0).center().child(panel));
+    modal_shell(k, key, label, width, false, body, close, layer);
+}
+
+/// Alert variant of [`bare_modal`] (`role="alertdialog"`, outside clicks ignored so urgent
+/// confirmations cannot be dismissed accidentally).
+pub(crate) fn alert_modal(k: &Kit, key: &str, label: &str, width: f32, body: El, close: impl Fn(&mut State) + Clone + 'static, layer: &mut Vec<El>) {
+    modal_shell(k, key, label, width, true, body, close, layer);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn modal_shell(k: &Kit, key: &str, label: &str, width: f32, alert: bool, body: El, close: impl Fn(&mut State) + Clone + 'static, layer: &mut Vec<El>) {
+    let d = if alert { rune_kit::Dialog::alert(key, label) } else { rune_kit::Dialog::new(key, label) };
+    d.open(true)
+        .header(false)
+        .fit()
+        .width(width)
+        .on_close(close)
+        .child(body.radius(k.radius.md).clip_rounded(k.radius.md))
+        .build(k, layer);
 }
 
 /// A dialog's title, in the size Opções' pages use under theirs.
@@ -82,6 +81,14 @@ pub(crate) fn dialog_foot(lead: El, buttons: Vec<El>, k: &Kit) -> El {
 pub(crate) fn page_dialog(k: &Kit, key: &str, label: &str, width: f32, head: El, content: El, foot: El, close: impl Fn(&mut State) + Clone + 'static, layer: &mut Vec<El>) {
     let body = opt_page_fill(k, col().key("content").w_full().min_h(0.0).shrink()).child(head).child(content).child(foot);
     bare_modal(k, key, label, width, body, close, layer);
+}
+
+/// Alert variant of [`page_dialog`] (`role="alertdialog"`, outside clicks ignored) with the
+/// tinted footer band from `opt_nav_fill`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn alert_page_dialog(k: &Kit, key: &str, label: &str, width: f32, head: El, content: El, foot: El, close: impl Fn(&mut State) + Clone + 'static, layer: &mut Vec<El>) {
+    let body = opt_page_fill(k, col().key("content").w_full().min_h(0.0).shrink()).child(head).child(content).child(foot.fill(opt_nav_fill(k)));
+    alert_modal(k, key, label, width, body, close, layer);
 }
 
 /// A red button for what can't be undone: Excluir permanentemente, Esvaziar lixeira.
@@ -304,20 +311,15 @@ pub(crate) fn eye_toggle(
         .child(icon(if revealed { k.glyph.eye_off } else { k.glyph.eye }, 15.0).color(k.c.icon_muted))
 }
 
-/// A warning that must not be missed (a password that, lost, loses the files): the orange
-/// tone's triangle and the words on a strip of its fill, as wide as the cards around it.
+/// A warning that must not be missed (a password that, lost, loses the files): a warning
+/// [`rune_kit::Callout`] with the triangle icon, as wide as the cards around it.
 pub(crate) fn warn_strip(k: &Kit, key: &'static str, words: &str) -> El {
-    let (base, fill, _) = tone(k, Tone::Orange);
-    row()
+    rune_kit::Callout::warning()
+        .icon(&icons::TRIANGLE_ALERT)
+        .description(words)
+        .description_font(k.ty.text_xsmall)
+        .build(k)
         .key(key)
-        .w_full()
-        .px(14.0)
-        .py(11.0)
-        .gap(10.0)
-        .radius(10.0)
-        .fill(fill)
-        .child(row().h(16.0).center_y().child(icon(&icons::TRIANGLE_ALERT, 15.0).color(base)))
-        .child(text(words.to_string()).font(k.ty.text_xsmall).color(k.c.text_base).wrap().grow(1.0).w(0.0).min_w(0.0))
 }
 
 /// A paragraph of an account's form, between its cards.
@@ -378,6 +380,9 @@ pub(crate) fn opt_switch_row(
         head = head.child(rune_kit::Badge::new(b_label).variant(b_var).build(k));
     }
     let words = opt_words(k, head, desc);
+    let sw_key = format!("sw-{key}");
+    let hover_key = sw_key.clone();
+    let hover_slot = hovered_switch_slot();
     row()
         .key(key)
         .w_full()
@@ -387,13 +392,41 @@ pub(crate) fn opt_switch_row(
         .center_y()
         .hover(k.alpha(k.c.text_base, 0.025))
         .cursor(Cursor::Pointer)
+        .on_hover_change_any(move |over, _| {
+            set_hovered_switch(&hover_slot, &hover_key, HOVER_ROW, over);
+        })
         .on_press(toggle.clone())
         .child(words)
-        .child(opt_switch(k, format!("sw-{key}"), title, on, toggle))
+        .child(opt_switch(k, sw_key, title, on, toggle))
+}
+
+const HOVER_ROW: u8 = 0b01;
+const HOVER_SWITCH: u8 = 0b10;
+
+#[derive(Default)]
+struct HoveredSwitches(std::collections::HashMap<String, u8>);
+
+type HoverMap = std::rc::Rc<std::cell::RefCell<HoveredSwitches>>;
+
+fn hovered_switch_slot() -> HoverMap {
+    rune::runtime_slot(Default::default, None)
+}
+
+fn set_hovered_switch(slot: &HoverMap, key: &str, bit: u8, over: bool) {
+    let mut map = slot.borrow_mut();
+    if over {
+        *map.0.entry(key.to_owned()).or_insert(0) |= bit;
+    } else if let Some(mask) = map.0.get_mut(key) {
+        *mask &= !bit;
+        if *mask == 0 {
+            map.0.remove(key);
+        }
+    }
 }
 
 /// The switch of an Opções row, keyed `key`: an accent track with the knob on the right when on,
-/// a grey one with it on the left when off. The rule editor's rows use it too.
+/// a grey one with it on the left when off, with a subtle macOS-like knob stretch on hover and
+/// squash/stretch on press. The rule editor's rows use it too.
 pub(crate) fn opt_switch(k: &Kit, key: String, title: &str, on: bool, toggle: impl Fn(&mut State) + 'static) -> El {
     opt_switch_tx(k, key, title, on, move |s, _| toggle(s))
 }
@@ -404,12 +437,21 @@ pub(crate) fn opt_switch_tx(k: &Kit, key: String, title: &str, on: bool, toggle:
     // both light and dark themes.
     let track_bg = if on { k.c.text_accent } else { k.alpha(k.c.text_base, if k.dark { 0.22 } else { 0.16 }) };
     let track_border = if on { k.c.text_accent } else { k.alpha(k.c.text_base, 0.22) };
+    let slot = hovered_switch_slot();
+    let hovered = slot.borrow().0.contains_key(&key);
+    let knob_w = if hovered { 19.0 } else { 16.0 };
+    // `El::border` is paint-only unless `border_layout()` is set, so position inside the full 36×20 box.
+    let knob_x = if on { 34.0 - knob_w } else { 2.0 };
     let knob = el()
-        .size(16.0, 16.0)
+        .key("thumb")
+        .size(knob_w, 16.0)
+        .absolute(knob_x, 2.0)
         .radius(8.0)
         .fill(k.c.white)
-        .box_shadow(rune::Shadow { y: 1.0, blur: 2.0, color: k.dark_a(0.25), ..Default::default() });
-    let mut sw = row()
+        .box_shadow(rune::Shadow { y: 1.0, blur: 2.0, color: k.dark_a(0.25), ..Default::default() })
+        .token_motion(k.motion.control);
+    let hover_key = key.clone();
+    row()
         .key(key)
         .role("switch")
         .label(title.to_string())
@@ -418,18 +460,17 @@ pub(crate) fn opt_switch_tx(k: &Kit, key: String, title: &str, on: bool, toggle:
         .focus_ring(2.0, 1.0, k.c.border_focus)
         .w(36.0)
         .h(20.0)
-        .px(2.0)
-        .center_y()
         .radius(10.0)
         .fill(track_bg)
         .border(1.0, track_border)
         .cursor(Cursor::Pointer)
+        .press_scale_xy(1.05, 0.95)
         .token_motion(k.motion.control)
-        .on_press(toggle);
-    if on {
-        sw = sw.justify_end();
-    }
-    sw.child(knob)
+        .on_hover_change_any(move |over, _| {
+            set_hovered_switch(&slot, &hover_key, HOVER_SWITCH, over);
+        })
+        .on_press(toggle)
+        .child(knob)
 }
 
 /// The picture leading an Opções row: a 32-point tile holding the icon of what the row sets,
@@ -496,6 +537,9 @@ pub(super) fn opt_icon_switch_row(
         .center_y()
         .child(text(title.to_string()).font(k.ty.text_small).color(k.c.text_base).truncate().shrink().min_w(0.0))
         .child(opt_scope_pill(k, scope));
+    let sw_key = format!("sw-{key}");
+    let hover_key = sw_key.clone();
+    let hover_slot = hovered_switch_slot();
     row()
         .key(key)
         .w_full()
@@ -505,10 +549,13 @@ pub(super) fn opt_icon_switch_row(
         .center_y()
         .hover(k.alpha(k.c.text_base, 0.025))
         .cursor(Cursor::Pointer)
+        .on_hover_change_any(move |over, _| {
+            set_hovered_switch(&hover_slot, &hover_key, HOVER_ROW, over);
+        })
         .on_press(toggle.clone())
         .child(opt_icon_tile(k, glyph, on))
         .child(opt_words(k, head, desc))
-        .child(opt_switch(k, format!("sw-{key}"), title, on, toggle))
+        .child(opt_switch(k, sw_key, title, on, toggle))
 }
 
 /// A group of an Opções page whose label is led by an icon, with `trailing` (a button) at the

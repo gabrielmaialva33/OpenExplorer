@@ -159,6 +159,9 @@ pub fn batch_rename_window_view(s: &State, cx: &mut Cx<State>) -> El {
             .fill(if active { on_fill } else { Color::TRANSPARENT })
             .hover_fill(if active { on_fill } else { k.alpha(k.c.text_base, 0.05) })
             .on_press(move |s: &mut State| {
+                if target != Mode::Rules {
+                    s.rules_sortable = crate::windows::new_rules_sortable();
+                }
                 if let Some(b) = &mut s.batch_rename {
                     b.mode = target;
                 }

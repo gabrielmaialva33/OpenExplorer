@@ -274,7 +274,7 @@ fn close_window(s: &mut State) {
 
 #[allow(clippy::too_many_arguments)]
 pub fn rules_workspace(
-    _s: &State,
+    s: &State,
     k: &rune_kit::Kit,
     br: &BatchRename,
     preview: &Preview,
@@ -332,11 +332,12 @@ pub fn rules_workspace(
             row()
                 .w(cols[0])
                 .h_full()
-                .pl(10.0)
+                .pl(6.0)
                 .pr(8.0)
-                .gap(8.0)
+                .gap(6.0)
                 .center_y()
                 .border_sides([0.0, 1.0, 0.0, 0.0], panel_border)
+                .child(el().w(18.0))
                 .child(instant_checkbox(k, accent_bg, "rules-stack-toggle-all".into(), all_rules_enabled, "", move |s| {
                     if let Some(b) = &mut s.batch_rename {
                         b.rules.set_all_enabled(!all_rules_enabled);
@@ -399,8 +400,8 @@ pub fn rules_workspace(
             })
             .child(text(t!("rules_ui.click_here_to_add_a")).font(k.ty.body_medium).color(k.c.text_muted))
     } else {
-        let mut list = col().key("rules-stack-list").w_full();
-        for (i, rule) in rs.rules.iter().enumerate() {
+        let last = rs.rules.len() - 1;
+        let items = rs.rules.iter().enumerate().map(|(i, rule)| {
             let active = rs.all_selected || rs.selected == Some(i);
             let instr_el: El = if rule.comment.trim().is_empty() {
                 text(rule.summary())
@@ -430,124 +431,199 @@ pub fn rules_workspace(
                             .truncate(),
                     )
             };
-            let mut r = row()
-                .key(format!("rule-row-{i}"))
-                .w_full()
-                .h(30.0)
+            let rule_id = rule.id;
+            let rule_kind = rule.config.kind().label();
+            let item_label = format!("{rule_kind}: {}", rule.summary());
+            let grip_label = tr!("rules_ui.drag_to_reorder_rule", rule = rule_kind);
+            let grip_icon = icon(&icons::M_GRIP, 13.0).color(k.c.icon_muted);
+            let grip_hover = k.alpha(k.c.text_base, 0.08);
+            let row_fill = if active { k.alpha(k.c.text_accent, if k.dark { 0.16 } else { 0.09 }) } else { Color::TRANSPARENT };
+            let row_hover = k.c.hover;
+            let sep_border = (i + 1 < rs.rules.len()).then_some(panel_border);
+            let col0_w = cols[0];
+            let col0_rest = row()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(6.0)
                 .center_y()
-                .cursor(Cursor::Pointer)
-                .fill(if active { k.alpha(k.c.text_accent, if k.dark { 0.16 } else { 0.09 }) } else { Color::TRANSPARENT })
-                .hover_fill(k.c.hover)
-                // A click selects; two open the rule. (A click on the rule already selected opened
-                // it, so the row just added couldn't be clicked without its editor coming up.)
-                .on_press(move |s: &mut State| {
+                .child(instant_checkbox(k, accent_bg, format!("rule-en-{i}"), rule.enabled, "", move |s| {
+                    if let Some(r) = s.batch_rename.as_mut().and_then(|b| b.rules.rules.get_mut(i)) {
+                        r.enabled = !r.enabled;
+                    }
+                }))
+                .child(text(format!("{}", i + 1)).font(k.ty.caption()).color(k.c.text_faint).truncate());
+            let col1 = row()
+                .w(cols[1])
+                .h_full()
+                .px(8.0)
+                .center_y()
+                .border_sides([0.0, 1.0, 0.0, 0.0], panel_border)
+                .child(
+                    text(rule_kind)
+                        .font(k.ty.text_xsmall_medium)
+                        .color(if rule.enabled { k.c.text_base } else { k.c.text_faint })
+                        .w_full()
+                        .min_w(0.0)
+                        .truncate(),
+                );
+            let col2 = row()
+                .w(cols[2])
+                .h_full()
+                .px(8.0)
+                .center_y()
+                .border_sides([0.0, 1.0, 0.0, 0.0], panel_border)
+                .child(instr_el);
+            let shown = active || rs.hovered == Some(i);
+            let step = move |delta: isize| {
+                move |s: &mut State| {
+                    s.rules_sortable = crate::windows::new_rules_sortable();
                     if let Some(b) = &mut s.batch_rename {
                         b.rules.selected = Some(i);
                         b.rules.all_selected = false;
+                        b.rules.move_selected(delta);
                     }
-                })
-                .on_double_press(move |s: &mut State| s.open_rule_editor(Some(i)))
-                // The row under the pointer shows its buttons, as the chosen one does.
-                .on_hover_change(move |s: &mut State, inside, _: &mut Tx| {
-                    if let Some(b) = &mut s.batch_rename {
-                        if inside {
-                            b.rules.hovered = Some(i);
-                        } else if b.rules.hovered == Some(i) {
-                            b.rules.hovered = None;
-                        }
-                    }
-                })
-                .on_secondary_press(move |s: &mut State, at: rune::PointerPress, _: &mut Tx| {
-                    if let Some(b) = &mut s.batch_rename {
-                        b.rules.selected = Some(i);
+                }
+            };
+            let actions = row()
+                .grow(1.0)
+                .min_w(118.0)
+                .pr(10.0)
+                .gap(2.0)
+                .justify_end()
+                .center_y()
+                // Seen on the row under the pointer and on the chosen one.
+                .opacity(if shown { 1.0 } else { 0.0 })
+                .child(icon_btn(k, format!("rule-up-{i}"), &icons::UP, t!("rules_ui.move_up_2"), i > 0, false, step(-1)))
+                .child(icon_btn(k, format!("rule-dn-{i}"), &icons::DOWN, t!("rules_ui.move_down_2"), i < last, false, step(1)))
+                .child(icon_btn(k, format!("rule-edit-{i}"), &icons::M_RENAME, t!("rules_ui.edit"), true, false, move |s: &mut State| {
+                    s.open_rule_editor(Some(i));
+                }))
+                .child(icon_btn(k, format!("rule-del-{i}"), &icons::M_DELETE, t!("common.remove"), true, true, move |s: &mut State| {
+                    s.rules_sortable = crate::windows::new_rules_sortable();
+                    if let Some(b) = &mut s.batch_rename
+                        && i < b.rules.rules.len()
+                    {
+                        b.rules.rules.remove(i);
+                        b.rules.selected = if b.rules.rules.is_empty() { None } else { Some(i.min(b.rules.rules.len() - 1)) };
                         b.rules.all_selected = false;
-                        b.rules.stack_menu = Some((Some(i), at));
+                        b.rules.hovered = None;
                     }
-                })
-                .child(
-                    row()
-                        .w(cols[0])
-                        .h_full()
-                        .pl(10.0)
-                        .pr(8.0)
-                        .gap(8.0)
-                        .center_y()
-                        .border_sides([0.0, 1.0, 0.0, 0.0], panel_border)
-                        .child(instant_checkbox(k, accent_bg, format!("rule-en-{i}"), rule.enabled, "", move |s| {
-                            if let Some(r) = s.batch_rename.as_mut().and_then(|b| b.rules.rules.get_mut(i)) {
-                                r.enabled = !r.enabled;
-                            }
-                        }))
-                        .child(text(format!("{}", i + 1)).font(k.ty.caption()).color(k.c.text_faint).truncate()),
-                )
-                .child(
-                    row()
-                        .w(cols[1])
-                        .h_full()
-                        .px(8.0)
-                        .center_y()
-                        .border_sides([0.0, 1.0, 0.0, 0.0], panel_border)
-                        .child(
-                            text(rule.config.kind().label())
-                                .font(k.ty.text_xsmall_medium)
-                                .color(if rule.enabled { k.c.text_base } else { k.c.text_faint })
-                                .w_full()
-                                .min_w(0.0)
-                                .truncate(),
-                        ),
-                )
-                .child(
-                    row()
-                        .w(cols[2])
-                        .h_full()
-                        .px(8.0)
-                        .center_y()
-                        .border_sides([0.0, 1.0, 0.0, 0.0], panel_border)
-                        .child(instr_el),
-                )
-                .child({
-                    let last = rs.rules.len() - 1;
-                    let shown = active || rs.hovered == Some(i);
-                    let step = move |delta: isize| {
-                        move |s: &mut State| {
-                            if let Some(b) = &mut s.batch_rename {
-                                b.rules.selected = Some(i);
-                                b.rules.all_selected = false;
-                                b.rules.move_selected(delta);
-                            }
+                }));
+
+            rune_kit::SortableItem::with_handle(rule_id.to_string(), item_label, move |handle| {
+                let grip = row()
+                    .key(format!("rule-grip-{rule_id}"))
+                    .label(grip_label)
+                    .size(18.0, 22.0)
+                    .center()
+                    .radius(4.0)
+                    .cursor(Cursor::Grab)
+                    .hover_fill(grip_hover)
+                    .child(grip_icon);
+                let grip = handle.bind(grip);
+                let mut r = row()
+                    .key(format!("rule-row-{i}"))
+                    .w_full()
+                    .h(30.0)
+                    .center_y()
+                    .cursor(Cursor::Pointer)
+                    .fill(row_fill)
+                    .hover_fill(row_hover)
+                    // A click selects; two open the rule. (A click on the rule already selected opened
+                    // it, so the row just added couldn't be clicked without its editor coming up.)
+                    .on_press(move |s: &mut State| {
+                        if let Some(b) = &mut s.batch_rename {
+                            b.rules.selected = Some(i);
+                            b.rules.all_selected = false;
                         }
-                    };
-                    row()
-                        .grow(1.0)
-                        .min_w(118.0)
-                        .pr(10.0)
-                        .gap(2.0)
-                        .justify_end()
-                        .center_y()
-                        // Seen on the row under the pointer and on the chosen one.
-                        .opacity(if shown { 1.0 } else { 0.0 })
-                        .child(icon_btn(k, format!("rule-up-{i}"), &icons::UP, t!("rules_ui.move_up_2"), i > 0, false, step(-1)))
-                        .child(icon_btn(k, format!("rule-dn-{i}"), &icons::DOWN, t!("rules_ui.move_down_2"), i < last, false, step(1)))
-                        .child(icon_btn(k, format!("rule-edit-{i}"), &icons::M_RENAME, t!("rules_ui.edit"), true, false, move |s: &mut State| {
-                            s.open_rule_editor(Some(i));
-                        }))
-                        .child(icon_btn(k, format!("rule-del-{i}"), &icons::M_DELETE, t!("common.remove"), true, true, move |s: &mut State| {
-                            if let Some(b) = &mut s.batch_rename
-                                && i < b.rules.rules.len()
-                            {
-                                b.rules.rules.remove(i);
-                                b.rules.selected = if b.rules.rules.is_empty() { None } else { Some(i.min(b.rules.rules.len() - 1)) };
-                                b.rules.all_selected = false;
+                    })
+                    .on_double_press(move |s: &mut State| s.open_rule_editor(Some(i)))
+                    // The row under the pointer shows its buttons, as the chosen one does.
+                    .on_hover_change(move |s: &mut State, inside, _: &mut Tx| {
+                        if let Some(b) = &mut s.batch_rename {
+                            if inside {
+                                b.rules.hovered = Some(i);
+                            } else if b.rules.hovered == Some(i) {
                                 b.rules.hovered = None;
                             }
-                        }))
-                });
-            if i + 1 < rs.rules.len() {
-                r = r.border_sides([0.0, 0.0, 1.0, 0.0], panel_border);
-            }
-            list = list.child(r);
-        }
-        list
+                        }
+                    })
+                    .on_secondary_press(move |s: &mut State, at: rune::PointerPress, _: &mut Tx| {
+                        if let Some(b) = &mut s.batch_rename {
+                            b.rules.selected = Some(i);
+                            b.rules.all_selected = false;
+                            b.rules.stack_menu = Some((Some(i), at));
+                        }
+                    })
+                    .child(
+                        row()
+                            .w(col0_w)
+                            .h_full()
+                            .pl(6.0)
+                            .pr(8.0)
+                            .gap(6.0)
+                            .center_y()
+                            .border_sides([0.0, 1.0, 0.0, 0.0], panel_border)
+                            .child(grip)
+                            .child(col0_rest),
+                    )
+                    .child(col1)
+                    .child(col2)
+                    .child(actions);
+                if let Some(border) = sep_border {
+                    r = r.border_sides([0.0, 0.0, 1.0, 0.0], border);
+                }
+                r
+            })
+        });
+
+        rune_kit::SortableList::new("rules-stack-list")
+            .label(t!("batch_rename.rules"))
+            .gap(0.0)
+            .scrollable(false)
+            .scroll_viewport_key("rules-stack-scroll")
+            .drag_presentation(rune_kit::SortableDragPresentation::Lift)
+            .clamp_drag_to_viewport(true)
+            .keyboard_mode(rune_kit::SortableKeyboardMode::Standard)
+            .state(&s.rules_sortable, |s: &mut State| &mut s.rules_sortable)
+            .items(items)
+            .on_drag_start(|s: &mut State| {
+                if let Some(b) = &mut s.batch_rename {
+                    b.rules.stack_menu = None;
+                    b.rules.hovered = None;
+                }
+            })
+            .on_move(|s: &mut State, mv: rune_kit::SortableMove| {
+                if let Some(b) = &mut s.batch_rename
+                    && let Some(from) = b.rules.rules.iter().position(|r| r.id.to_string() == mv.item_id)
+                {
+                    b.rules.move_rule(from, mv.to_index);
+                }
+            })
+            .labels(|lbl: rune_kit::SortableLabel<'_>| match lbl {
+                rune_kit::SortableLabel::MoveUp => Some(t!("rules_ui.move_up_2").into()),
+                rune_kit::SortableLabel::MoveDown => Some(t!("rules_ui.move_down_2").into()),
+                rune_kit::SortableLabel::AnnounceLift { item, position, total, .. } => {
+                    Some(tr!("rules_ui.sortable_lift", item, position, total))
+                }
+                rune_kit::SortableLabel::AnnounceMovePreview { item, position, total, .. } => {
+                    Some(tr!("rules_ui.sortable_move_preview", item, position, total))
+                }
+                rune_kit::SortableLabel::AnnounceDrop { item, position, total, .. } => {
+                    Some(tr!("rules_ui.sortable_drop", item, position, total))
+                }
+                rune_kit::SortableLabel::AnnounceKept { item, position, total, .. } => {
+                    Some(tr!("rules_ui.sortable_kept", item, position, total))
+                }
+                rune_kit::SortableLabel::AnnounceDirectMove { item, position, total, .. } => {
+                    Some(tr!("rules_ui.sortable_direct_move", item, position, total))
+                }
+                rune_kit::SortableLabel::AnnounceCancelled { item } => {
+                    Some(tr!("rules_ui.sortable_cancelled", item))
+                }
+                _ => None,
+            })
+            .build(k)
     };
 
     let stack_menu_el = render_stack_context_menu(k, br, layer);
@@ -558,19 +634,22 @@ pub fn rules_workspace(
         .child(header_row)
         .child(stack_rows);
 
-    let stack_viewport = col()
-        .key("rules-stack-scroll")
-        .w_full()
-        .h(140.0)
-        .min_h(0.0)
-        .on_secondary_press(|s: &mut State, at: rune::PointerPress, _: &mut Tx| {
-            if let Some(b) = &mut s.batch_rename {
-                b.rules.stack_menu = Some((None, at));
-            }
-        })
-        .scroll_xy()
-        .child(stack_table)
-        .scroll_bar_styled(ui::bar_style(k).track_offset(header_h, 0.0));
+    let stack_viewport = rune_kit::watch_scroll_viewport(
+        col()
+            .key("rules-stack-scroll")
+            .w_full()
+            .h(140.0)
+            .min_h(0.0)
+            .on_secondary_press(|s: &mut State, at: rune::PointerPress, _: &mut Tx| {
+                if let Some(b) = &mut s.batch_rename {
+                    b.rules.stack_menu = Some((None, at));
+                }
+            })
+            .scroll_xy()
+            .child(stack_table)
+            .scroll_bar_styled(ui::bar_style(k).track_offset(header_h, 0.0)),
+        "rules-stack-list",
+    );
 
     let stack_panel = col()
         .key("rules-stack-panel")
@@ -600,6 +679,7 @@ pub fn rules_workspace(
         t!("rules_ui.clear_rules"),
         !rs.rules.is_empty(),
         |s| {
+            s.rules_sortable = crate::windows::new_rules_sortable();
             if let Some(b) = &mut s.batch_rename {
                 b.rules.clear_all();
             }
@@ -1263,8 +1343,16 @@ fn render_presets_modal(k: &rune_kit::Kit, br: &BatchRename, _panel_border: Colo
     let rs = &br.rules;
     let load = |rules: Vec<rules_rename::Rule>| {
         move |s: &mut State| {
+            s.rules_sortable = crate::windows::new_rules_sortable();
             if let Some(b) = &mut s.batch_rename {
-                b.rules.rules = rules.clone();
+                b.rules.rules = rules
+                    .iter()
+                    .cloned()
+                    .map(|mut r| {
+                        r.id = rules_rename::next_rule_id();
+                        r
+                    })
+                    .collect();
                 b.rules.selected = (!b.rules.rules.is_empty()).then_some(0);
                 b.rules.popup = None;
             }
@@ -1467,12 +1555,14 @@ fn render_stack_context_menu(k: &rune_kit::Kit, br: &BatchRename, layer: &mut Ve
             }
         })))
         .item(act(t!("rules_ui.duplicate_rule"), Some(&icons::M_COPY), "Shift+Ins", target.is_some(), Box::new(move |s| {
+            s.rules_sortable = crate::windows::new_rules_sortable();
             if let Some(b) = &mut s.batch_rename {
                 b.rules.selected = target;
                 b.rules.duplicate_selected();
             }
         })))
         .item(act(t!("rules_ui.remove_rule"), Some(&icons::M_DELETE), "Del", target.is_some(), Box::new(move |s| {
+            s.rules_sortable = crate::windows::new_rules_sortable();
             if let Some(b) = &mut s.batch_rename {
                 if !b.rules.all_selected {
                     b.rules.selected = target;
@@ -1481,18 +1571,21 @@ fn render_stack_context_menu(k: &rune_kit::Kit, br: &BatchRename, layer: &mut Ve
             }
         })))
         .item(act(t!("rules_ui.remove_all_rules"), Some(&icons::M_EMPTY_TRASH), "Shift+Del", has_rules, Box::new(|s| {
+            s.rules_sortable = crate::windows::new_rules_sortable();
             if let Some(b) = &mut s.batch_rename {
                 b.rules.clear_all();
             }
         })))
         .separator()
         .item(act(t!("rules_ui.move_up"), Some(&icons::UP), "Ctrl+Acima", can_up, Box::new(move |s| {
+            s.rules_sortable = crate::windows::new_rules_sortable();
             if let Some(b) = &mut s.batch_rename {
                 b.rules.selected = target;
                 b.rules.move_selected(-1);
             }
         })))
         .item(act(t!("rules_ui.move_down"), Some(&icons::CHEVRON_DOWN), "Ctrl+Abaixo", can_dn, Box::new(move |s| {
+            s.rules_sortable = crate::windows::new_rules_sortable();
             if let Some(b) = &mut s.batch_rename {
                 b.rules.selected = target;
                 b.rules.move_selected(1);
