@@ -1379,8 +1379,8 @@ mod tests {
         assert!(!changed_mid);
         assert_eq!(s.panes[0].version, initial_version);
 
-        // Once the debounce window expires (past any slid mid-poll deadline), one single reload brings in all 40 files.
-        let (changed_due, _) = poll(&mut s, 10.0 + DEBOUNCE_SECS * 1.6 + 0.05, &mut tx);
+        // Advance past MAX_DEBOUNCE_SECS so trailing write/close events cannot slide the deadline past this poll.
+        let (changed_due, _) = poll(&mut s, 10.0 + MAX_DEBOUNCE_SECS + 0.05, &mut tx);
         assert!(changed_due);
         assert_eq!(s.panes[0].version, initial_version + 1);
         assert_eq!(s.panes[0].entries.len(), 40);
@@ -1471,7 +1471,8 @@ mod tests {
         drop(guard);
         let (changed_promote, _) = poll(&mut s, 12.0, &mut tx);
         assert!(!changed_promote, "deferred reload waits for debounce window");
-        let (changed_done, _) = poll(&mut s, 12.0 + DEBOUNCE_SECS + 0.01, &mut tx);
+        // Advance past MAX_DEBOUNCE_SECS so trailing write/close events cannot slide the deadline past this poll.
+        let (changed_done, _) = poll(&mut s, 12.0 + MAX_DEBOUNCE_SECS + 0.05, &mut tx);
         assert!(changed_done);
         assert_eq!(s.panes[0].version, initial_version + 1);
         assert!(s.panes[0].entry("op1.txt").is_some() && s.panes[0].entry("op2.txt").is_some());
