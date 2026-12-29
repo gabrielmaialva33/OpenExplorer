@@ -302,6 +302,8 @@ enum Msg {
     /// Text file number `seq` for the preview, read and ready (see [`preview::arrived_doc`]),
     /// or why not.
     PreviewDoc { seq: u64, result: Result<preview_text::Doc, String> },
+    /// Search results for text, Markdown or PDF preview `seq` under `search_id`.
+    PreviewFind { seq: u64, search_id: u64, result: preview::FindResult },
     /// A background bookmark probe failed: mark bookmark missing and show `message`.
     #[allow(dead_code)]
     BookmarkMissing { id: String, message: String },
@@ -910,6 +912,10 @@ fn rune_labels_on(label: rune::Label<'_>, mac: bool) -> Option<String> {
         L::ZoomOut => word(key!("rune.zoom_out")),
         L::ZoomToFit => pick(key!("rune.zoom_to_fit"), key!("rune.zoom_to_fit_mac")),
         L::ContextMenu => pick(key!("rune.context_menu"), key!("rune.context_menu_mac")),
+        L::PreviousMatch => word(key!("rune.previous_match")),
+        L::NextMatch => word(key!("rune.next_match")),
+        L::NoMatches => word(key!("rune.no_matches")),
+        L::MatchCount(at, total) => tr!("rune.match_count", at, total),
         // A dictionary's or a menu's own name, other keycap words, and labels Rune adds later:
         // as Rune has them.
         _ => return None,
