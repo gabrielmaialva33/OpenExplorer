@@ -13,6 +13,7 @@ pub(crate) enum HubQuota {
 pub(crate) struct HubCard {
     pub key: String,
     pub provider: crate::servers::Provider,
+    pub icon: &'static Icon,
     pub drive_name: String,
     pub user_name: Option<String>,
     pub email_or_addr: String,
@@ -144,6 +145,7 @@ pub(crate) fn hub_cards(s: &State) -> Vec<HubCard> {
         out.push(HubCard {
             key: format!("gdrive:{}", a.email),
             provider: Provider::GoogleDrive,
+            icon: &icons::PROVIDER_GDRIVE,
             drive_name: "GoogleDrive".into(),
             user_name,
             email_or_addr: a.email.clone(),
@@ -221,6 +223,7 @@ pub(crate) fn hub_cards(s: &State) -> Vec<HubCard> {
         out.push(HubCard {
             key: format!("srv:{}", sv.id),
             provider,
+            icon: Provider::server_icon(sv),
             drive_name,
             user_name,
             email_or_addr,
@@ -639,7 +642,7 @@ pub(super) fn accounts_hub(s: &State, k: &Kit) -> El {
                 .py(13.0)
                 .gap(14.0)
                 .center_y()
-                .child(row().size(36.0, 36.0).center().child(icon(c.provider.icon(), 30.0)))
+                .child(row().size(36.0, 36.0).center().child(icon(c.icon, 30.0)))
                 .child(col().grow(1.0).w(0.0).min_w(0.0).gap(5.0).child(head).child(quota_row))
                 .child(actions_bar);
 

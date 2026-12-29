@@ -660,7 +660,7 @@ pub(crate) fn clouds_preview_icons(s: &State) -> Vec<&'static rune::Icon> {
         push_unique(&mut out, &icons::PROVIDER_GDRIVE);
     }
     for sv in s.servers.list.iter().filter(|sv| !crate::servers::is_encrypted(sv)) {
-        push_unique(&mut out, crate::servers::Provider::of_server(sv).icon());
+        push_unique(&mut out, crate::servers::Provider::server_icon(sv));
         if out.len() >= 3 {
             break;
         }

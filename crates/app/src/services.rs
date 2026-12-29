@@ -263,7 +263,7 @@ mod tests {
     fn every_cloud_brand_is_a_service_once() {
         for b in Brand::ALL {
             let n = SERVICES.iter().filter(|s| s.brand == b).count();
-            assert_eq!(n, usize::from(!matches!(b, Brand::Nextcloud | Brand::OwnCloud)), "{b:?}");
+            assert_eq!(n, usize::from(!matches!(b, Brand::Nextcloud | Brand::OwnCloud) && b.s3_preset().is_none()), "{b:?}");
         }
     }
 

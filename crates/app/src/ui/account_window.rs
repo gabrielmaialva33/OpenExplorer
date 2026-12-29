@@ -476,7 +476,7 @@ fn account_configure_body(
     let about = about.map(|words| tips::tip(k, f.tip.as_ref(), account_tip, "about", Body::new(t!("ui.how_it_works")).about(words), layer));
     // The cloud being set up, in a card at the page's top, as the clouds' tiles are drawn.
     let banner = opt_surface(k, row().key("provider-banner").w_full().px(14.0).py(12.0).gap(12.0).center_y())
-        .child(icon(f.provider.icon(), 32.0))
+        .child(icon(f.icon(), 32.0))
         .child(
             col()
                 .grow(1.0)

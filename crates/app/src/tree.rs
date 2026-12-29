@@ -484,7 +484,7 @@ fn remote_node(server: &openexplorer_remote::Server, path: Vec<String>) -> Node 
         Some(name) => (name.clone(), Some(IconKey::Folder), &icons::FOLDER),
         // An encrypted folder's top, where the folder that holds it would be.
         None if crate::servers::is_encrypted(server) => (server.name.clone(), None, &icons::FOLDER_LOCK),
-        None => (server.name.clone(), None, crate::servers::Provider::of_server(server).icon()),
+        None => (server.name.clone(), None, crate::servers::Provider::server_icon(server)),
     };
     let to = crate::servers::folder(server, path.clone());
     // A OneDrive Lixeira's folders don't open.

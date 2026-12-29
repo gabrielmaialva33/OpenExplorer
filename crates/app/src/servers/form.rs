@@ -223,7 +223,16 @@ impl ProviderVariant {
     }
 
     pub fn icon(self) -> &'static Icon {
-        self.provider().icon()
+        match self {
+            ProviderVariant::S3Aws => crate::s3::preset_icon(openexplorer_s3::Preset::Aws),
+            ProviderVariant::S3Wasabi => crate::s3::preset_icon(openexplorer_s3::Preset::Wasabi),
+            ProviderVariant::S3IdriveE2 => crate::s3::preset_icon(openexplorer_s3::Preset::IdriveE2),
+            ProviderVariant::S3CloudflareR2 => crate::s3::preset_icon(openexplorer_s3::Preset::CloudflareR2),
+            ProviderVariant::S3AlibabaOss => crate::s3::preset_icon(openexplorer_s3::Preset::AlibabaOss),
+            ProviderVariant::S3FlexibleEngine => crate::s3::preset_icon(openexplorer_s3::Preset::FlexibleEngine),
+            ProviderVariant::S3Custom => crate::s3::preset_icon(openexplorer_s3::Preset::Custom),
+            _ => self.provider().icon(),
+        }
     }
 
     pub fn in_category(self, category: Category) -> bool {
@@ -482,11 +491,21 @@ impl Provider {
         }
     }
 
+    pub fn server_icon(server: &Server) -> &'static Icon {
+        if server.is_s3() {
+            return crate::s3::preset_icon(server.brand.and_then(Brand::s3_preset).unwrap_or(openexplorer_s3::Preset::Custom));
+        }
+        if server.protocol == Protocol::Crypt {
+            return server.base.as_deref().map_or(&crate::icons::PROVIDER_WEBDAV, Provider::server_icon);
+        }
+        Provider::of_server(server).icon()
+    }
+
     pub fn of_server(server: &Server) -> Provider {
         match (server.brand, server.protocol) {
             (Some(Brand::Nextcloud), _) => Provider::Nextcloud,
             (Some(Brand::OwnCloud), _) => Provider::OwnCloud,
-            (Some(b), Protocol::Dav | Protocol::Davs) => Provider::Service(b),
+            (Some(b), Protocol::Dav | Protocol::Davs) if b.s3_preset().is_none() => Provider::Service(b),
             (_, Protocol::Sftp) => Provider::Sftp,
             (_, Protocol::Ftp | Protocol::Ftps) => Provider::Ftp,
             (_, Protocol::Dav | Protocol::Davs) => Provider::WebDav,
@@ -584,6 +603,14 @@ pub struct Form {
 }
 
 impl Form {
+    pub fn icon(&self) -> &'static Icon {
+        if self.provider == Provider::S3 {
+            crate::s3::preset_icon(self.s3_preset)
+        } else {
+            self.provider.icon()
+        }
+    }
+
     /// Starts on the unified provider catalog (`Step::Pick`), with the search bar ready.
     pub fn new() -> Form {
         let blank = || TextEdit::new("");

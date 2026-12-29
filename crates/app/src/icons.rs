@@ -333,6 +333,36 @@ icon32!(
     r##"<rect x="2" y="2" width="28" height="28" rx="7" fill="#E05A2B"/><ellipse cx="16" cy="10.2" rx="7.6" ry="2.6" fill="#FFFFFF" fill-opacity="0.95"/><path d="M8.4 10.2L10 22.1C10.2 23.6 12.8 24.8 16 24.8C19.2 24.8 21.8 23.6 22 22.1L23.6 10.2C22.4 11.8 19.5 12.8 16 12.8C12.5 12.8 9.6 11.8 8.4 10.2Z" fill="#FFFFFF" fill-opacity="0.88"/><path d="M10.4 16.5C12 17.6 13.9 18.1 16 18.1C18.1 18.1 20 17.6 21.6 16.5" fill="none" stroke="#E05A2B" stroke-width="1.5" stroke-linecap="round"/>"##
 );
 icon32!(
+    PROVIDER_S3_AWS,
+    "provider-s3-aws",
+    r##"<rect x="2" y="2" width="28" height="28" rx="7" fill="#7AA116"/><g transform="translate(6.46 6.06) scale(0.71)" fill="#FFFFFF"><path d="M23.532,15.391 L23.729,13.932 C25.821,15.131 25.864,15.626 25.863,15.64 C25.859,15.643 25.509,15.923 23.532,15.391 Z M22.564,15.103 C19.722,14.206 15.904,12.531 13.723,11.504 C13.723,11.497 13.727,11.491 13.727,11.484 C13.727,10.821 13.187,10.281 12.524,10.281 C11.861,10.281 11.321,10.821 11.321,11.484 C11.321,12.148 11.861,12.687 12.524,12.687 C12.814,12.687 13.07,12.571 13.278,12.4 C14.547,12.994 19.075,15.076 22.428,16.113 L21.249,24.85 C21.249,25.716 17.575,27 12.5,27 C7.425,27 3.751,25.716 3.746,24.784 L1.283,6.563 C3.458,8.155 8.074,9 12.5,9 C16.926,9 21.543,8.155 23.718,6.563 L22.564,15.103 Z M1.003,4.489 C1.032,3.609 5.104,1 12.5,1 C19.895,1 23.97,3.609 24,4.489 L24,4.603 C23.81,6.231 19.137,8 12.5,8 C5.863,8 1.209,6.231 1.018,4.604 L1.003,4.489 Z M25,4.5 C25,2.665 20.131,0 12.5,0 C4.869,0 0,2.665 0,4.5 L0,4.567 L2.751,24.85 C2.751,26.896 7.773,28 12.5,28 C17.226,28 22.249,26.896 22.244,24.917 L23.396,16.39 C24.217,16.604 24.881,16.718 25.392,16.718 C25.985,16.718 26.386,16.574 26.628,16.285 C26.827,16.047 26.903,15.76 26.845,15.454 C26.708,14.716 25.797,13.919 23.89,12.87 L23.869,12.896 L25,4.567 L25,4.5 Z"/></g>"##
+);
+icon32!(
+    PROVIDER_S3_WASABI,
+    "provider-s3-wasabi",
+    r##"<g transform="translate(-5.279 -20.372) scale(0.20619)"><path fill="#4EB84D" d="M151.2,128.4c-12.8-12.8-29.8-19.9-48-19.9s-35.2,7.1-48,19.9c-12.8,12.8-19.9,29.8-19.9,48s7.1,35.2,19.9,48c12.8,12.8,29.8,19.9,48,19.9s35.2-7.1,48-19.9c12.8-12.8,19.9-29.8,19.9-48S164,141.2,151.2,128.4z M158.5,170.2l-29.2-26.5l-29.9,28.2l-15.7,14.8l0-22l23.8-22.6l17.8-16.8C143.2,133.1,156.3,150,158.5,170.2z M158,186.2c-1.1,5.9-3.1,11.5-5.8,16.7l-16.7-15.1v-21.9L158,186.2z M111.7,121.3l-12.6,11.9l-15.5,14.7l0-23.6c6.1-2.3,12.7-3.6,19.6-3.6C106.1,120.7,108.9,120.9,111.7,121.3z M71.5,187.1l-23.1-20.7c1.1-6,3.2-11.7,6.1-16.9l17,15.3L71.5,187.1z M71.5,130.7l0,17.7l-9.9-8.9C64.5,136.1,67.8,133.2,71.5,130.7z M47.8,182.2L77.7,209l30-28.2l15.5-14.7v21.6l-42,39.7C63.1,219.7,50,202.6,47.8,182.2z M94.8,231.4l28.4-26.9v23.8c-6.2,2.4-13,3.7-20.1,3.7C100.3,232,97.5,231.8,94.8,231.4z M135.4,221.7v-17.6l9.7,8.8C142.3,216.2,139,219.1,135.4,221.7z"/></g>"##
+);
+icon32!(
+    PROVIDER_S3_IDRIVE_E2,
+    "provider-s3-idrive-e2",
+    r##"<rect x="2" y="2" width="28" height="28" rx="7" fill="#0072CE"/><g transform="translate(4.53 9.59) scale(0.315)" fill="#FFFFFF"><path d="M38.1,26.4c-1.9,6-7,11.8-18.2,11.8c-13.8,0-18.4-9.7-18.4-18c0-9.4,5.8-18,18.4-18c8.7,0,19.1,3.8,19.1,19.1H6.3c0,7,5,12.8,13.6,12.8c8.1,0,11.6-2.6,13.4-7.8H38.1z M34.1,17.8C32.7,9.4,26.6,6.3,20.2,6.3C14,6.3,7.3,9.4,6.3,17.8H34.1z"/><path d="M71.3,34.1H49.5c1-2.5,3.9-4.3,12.8-9.1c4.9-2.7,8.6-5.3,8.6-11.3c0-5.2-3.3-10.8-12.6-10.8c-8.8,0-13.5,4.4-13.5,12.6v0.4h4.3l0-0.3c0.1-3.8,1.2-8.9,9.1-8.9c5.5,0,8.3,2.4,8.3,7c0,4.4-2.7,6.2-10.3,10.2c-10.5,5.5-11.7,9.9-12.1,13.9l0,0.4h27.2L71.3,34.1z"/></g>"##
+);
+icon32!(
+    PROVIDER_S3_CLOUDFLARE_R2,
+    "provider-s3-cloudflare-r2",
+    r##"<g transform="translate(1.12 9.23) scale(0.451)"><path fill="#FF9910" d="M53.12 13.125c6.997 0 12.668 5.708 12.668 12.75 0 1.255-.18 2.468-.516 3.614a.72.72 0 0 1-.694.511H46.953a.375.375 0 0 1-.348-.51l.337-.882c1.076-2.833 4.146-5.154 6.987-5.29l5.384-.277a.543.543 0 0 0 .514-.544.543.543 0 0 0-.51-.544l-5.056-.299c-2.718-.14-4.046-2.56-3.315-5.081l.842-2.902a.72.72 0 0 1 .646-.527q.34-.02.686-.019"/><path fill="#FF5F08" d="M35.609 0c7.295 0 13.424 5.025 15.157 11.824.073.285.05.586-.054.862l-1.388 3.677c-1.076 2.833-3.842 5.29-6.97 5.29l-24.105.278a.533.533 0 0 0-.525.535c0 .293.234.531.524.535l23.765.316c2.724 0 4.046 2.56 3.316 5.081l-.307 1.061a.75.75 0 0 1-.716.541H.964a.71.71 0 0 1-.718-.646 11 11 0 0 1-.034-.854c0-5.476 4.166-9.973 9.482-10.456a7.2 7.2 0 0 1-.167-1.544c0-3.935 3.17-7.125 7.08-7.125 1.555 0 2.994.506 4.162 1.362C22.849 4.497 28.707 0 35.609 0"/></g>"##
+);
+icon32!(
+    PROVIDER_S3_ALIBABA_OSS,
+    "provider-s3-alibaba-oss",
+    r##"<g transform="translate(1.6 1.6) scale(1.2)" fill="#FF6A00"><path d="M3.996 4.517h5.291L8.01 6.324 4.153 7.506a1.668 1.668 0 0 0-1.165 1.601v5.786a1.668 1.668 0 0 0 1.165 1.6l3.857 1.183 1.277 1.807H3.996A3.996 3.996 0 0 1 0 15.487V8.513a3.996 3.996 0 0 1 3.996-3.996m16.008 0h-5.291l1.277 1.807 3.857 1.182c.715.227 1.17.889 1.165 1.601v5.786a1.668 1.668 0 0 1-1.165 1.6l-3.857 1.183-1.277 1.807h5.291A3.996 3.996 0 0 0 24 15.487V8.513a3.996 3.996 0 0 0-3.996-3.996m-4.007 8.345H8.002v-1.804h7.995Z"/></g>"##
+);
+icon32!(
+    PROVIDER_S3_FLEXIBLE_ENGINE,
+    "provider-s3-flexible-engine",
+    r##"<rect x="2" y="2" width="28" height="28" rx="4" fill="#FF7900"/><rect x="6" y="22" width="20" height="4" fill="#FFFFFF"/>"##
+);
+icon32!(
     PROVIDER_SEAFILE,
     "provider-seafile",
     r##"<rect x="2" y="2" width="28" height="28" rx="7" fill="#EB8205"/><path d="M9.8 22.2C7.4 22.2 5.6 20.5 5.6 18.2C5.6 16.3 6.9 14.7 8.7 14.3C9.4 11.4 12 9.4 15.1 9.4C18.5 9.4 21.3 11.9 21.7 15.1C24.2 15.4 26.2 17.4 26.2 19.7C26.2 21.1 25.1 22.2 23.7 22.2Z" fill="#FFFFFF"/><path d="M12.2 19.3C13.3 18.1 14.7 17.5 16.1 17.5C17.6 17.5 18.9 18.2 20 19.3" fill="none" stroke="#EB8205" stroke-width="1.9" stroke-linecap="round"/><path d="M13.6 16.2C14.4 15.5 15.3 15.2 16.2 15.2C17.2 15.2 18.1 15.5 18.9 16.2" fill="none" stroke="#EB8205" stroke-width="1.7" stroke-linecap="round"/>"##
@@ -483,7 +513,21 @@ mod tests {
     #[test]
     fn brand_logos_draw() {
         let opts = rune::SvgRasterOptions::new(32);
-        for icon in [&super::APP_ICON, &super::PROVIDER_B2, &super::PROVIDER_KOOFR, &super::PROVIDER_MAILRU, &super::PROVIDER_YANDEX, &super::PROVIDER_ONLIME] {
+        for icon in [
+            &super::APP_ICON,
+            &super::PROVIDER_B2,
+            &super::PROVIDER_KOOFR,
+            &super::PROVIDER_MAILRU,
+            &super::PROVIDER_YANDEX,
+            &super::PROVIDER_ONLIME,
+            &super::PROVIDER_S3,
+            &super::PROVIDER_S3_AWS,
+            &super::PROVIDER_S3_WASABI,
+            &super::PROVIDER_S3_IDRIVE_E2,
+            &super::PROVIDER_S3_CLOUDFLARE_R2,
+            &super::PROVIDER_S3_ALIBABA_OSS,
+            &super::PROVIDER_S3_FLEXIBLE_ENGINE,
+        ] {
             let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">{}</svg>"#, icon.body);
             let (w, h, rgba) = rune::svg_rgba_with_options(svg.as_bytes(), &opts).unwrap();
             assert_eq!((w, h), (32, 32), "{}", icon.name);
@@ -499,7 +543,21 @@ mod tests {
     #[test]
     fn brand_logos_paint_in_colour_in_rune() {
         let mut text = rune::text::TextSystem::default();
-        for icon in [&super::APP_ICON, &super::PROVIDER_B2, &super::PROVIDER_KOOFR, &super::PROVIDER_MAILRU, &super::PROVIDER_YANDEX, &super::PROVIDER_ONLIME] {
+        for icon in [
+            &super::APP_ICON,
+            &super::PROVIDER_B2,
+            &super::PROVIDER_KOOFR,
+            &super::PROVIDER_MAILRU,
+            &super::PROVIDER_YANDEX,
+            &super::PROVIDER_ONLIME,
+            &super::PROVIDER_S3,
+            &super::PROVIDER_S3_AWS,
+            &super::PROVIDER_S3_WASABI,
+            &super::PROVIDER_S3_IDRIVE_E2,
+            &super::PROVIDER_S3_CLOUDFLARE_R2,
+            &super::PROVIDER_S3_ALIBABA_OSS,
+            &super::PROVIDER_S3_FLEXIBLE_ENGINE,
+        ] {
             assert_eq!(text.icon_kind(icon), rune::text::IconKind::Color, "{}", icon.name);
             let pixels = text.color_icon(icon, 36, rune::Color::BLACK, false).unwrap_or_else(|| panic!("{}: no image", icon.name));
             let (w, h, rgba) = pixels.to_rgba().unwrap();

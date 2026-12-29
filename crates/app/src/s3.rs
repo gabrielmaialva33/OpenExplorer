@@ -406,7 +406,7 @@ fn connected(s: &mut State, attempt: u64, result: Result<StoredAccount, String>)
     s.close_account_form();
     s.servers.s3_accounts.retain(|a| a.id != stored.id);
     s.servers.s3_accounts.push(stored.clone());
-    let server = Server::s3(&stored.id, &stored.endpoint, &stored.name);
+    let server = Server::s3(&stored.id, &stored.endpoint, &stored.name).with_s3_preset(stored.preset);
     s.servers.list.retain(|sv| sv.id != server.id);
     s.servers.list.push(server.clone());
     s.servers.pool.forget(&server.id);
@@ -456,6 +456,18 @@ pub fn reach_address(servers: &[Server], a: &Address) -> Result<Location, String
 
 // ---------------------------------------------------------------------------------------------
 // Add Account form (Options design language)
+
+pub fn preset_icon(preset: Preset) -> &'static rune::Icon {
+    match preset {
+        Preset::Aws => &crate::icons::PROVIDER_S3_AWS,
+        Preset::Wasabi => &crate::icons::PROVIDER_S3_WASABI,
+        Preset::IdriveE2 => &crate::icons::PROVIDER_S3_IDRIVE_E2,
+        Preset::CloudflareR2 => &crate::icons::PROVIDER_S3_CLOUDFLARE_R2,
+        Preset::AlibabaOss => &crate::icons::PROVIDER_S3_ALIBABA_OSS,
+        Preset::FlexibleEngine => &crate::icons::PROVIDER_S3_FLEXIBLE_ENGINE,
+        Preset::Custom => &crate::icons::PROVIDER_S3,
+    }
+}
 
 pub fn summary(preset: Preset) -> (&'static str, &'static str) {
     let badge = match preset {
@@ -695,5 +707,47 @@ mod tests {
         assert_eq!(f.s3_region.text, "us-east-1");
         assert!(!f.s3_path_style);
         assert!(f.host.text.is_empty());
+    }
+
+    #[test]
+    fn preset_icons_are_distinct_and_propagate_to_form_and_servers() {
+        use crate::servers::{Provider, ProviderVariant};
+
+        let expected = [
+            (ProviderVariant::S3Aws, Preset::Aws, &crate::icons::PROVIDER_S3_AWS),
+            (ProviderVariant::S3Wasabi, Preset::Wasabi, &crate::icons::PROVIDER_S3_WASABI),
+            (ProviderVariant::S3IdriveE2, Preset::IdriveE2, &crate::icons::PROVIDER_S3_IDRIVE_E2),
+            (ProviderVariant::S3CloudflareR2, Preset::CloudflareR2, &crate::icons::PROVIDER_S3_CLOUDFLARE_R2),
+            (ProviderVariant::S3AlibabaOss, Preset::AlibabaOss, &crate::icons::PROVIDER_S3_ALIBABA_OSS),
+            (ProviderVariant::S3FlexibleEngine, Preset::FlexibleEngine, &crate::icons::PROVIDER_S3_FLEXIBLE_ENGINE),
+            (ProviderVariant::S3Custom, Preset::Custom, &crate::icons::PROVIDER_S3),
+        ];
+
+        for (i, &(variant, preset, icon)) in expected.iter().enumerate() {
+            assert!(std::ptr::eq(variant.icon(), icon), "{variant:?}");
+            assert!(std::ptr::eq(preset_icon(preset), icon), "{preset:?}");
+            let f = Form::for_variant(variant);
+            assert!(std::ptr::eq(f.icon(), icon), "{variant:?}");
+            let sv = Server::s3("id", "https://s3.example.com", "Test").with_s3_preset(preset);
+            assert!(std::ptr::eq(Provider::server_icon(&sv), icon), "{preset:?}");
+            for &(_, _, other) in &expected[i + 1..] {
+                assert!(!std::ptr::eq(icon, other), "duplicate icon for {preset:?}");
+            }
+        }
+
+        // Unbranded S3 server falls back to generic S3 icon.
+        let plain = Server::s3("id", "https://s3.example.com", "Plain");
+        assert!(std::ptr::eq(Provider::server_icon(&plain), &crate::icons::PROVIDER_S3));
+
+        // Encrypted folder on a branded S3 server inherits its base server's icon.
+        let base = Server::s3("id", "https://s3.wasabisys.com", "Wasabi").with_s3_preset(Preset::Wasabi);
+        let crypt = Server {
+            id: "crypt-1".into(),
+            protocol: Protocol::Crypt,
+            base_id: base.id.clone(),
+            base: Some(Box::new(base)),
+            ..Server::mega("")
+        };
+        assert!(std::ptr::eq(Provider::server_icon(&crypt), &crate::icons::PROVIDER_S3_WASABI));
     }
 }

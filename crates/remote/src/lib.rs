@@ -179,10 +179,16 @@ pub enum Brand {
     PCloud,
     PCloudEu,
     MailCom,
+    AwsS3,
+    Wasabi,
+    IdriveE2,
+    CloudflareR2,
+    AlibabaOss,
+    FlexibleEngine,
 }
 
 impl Brand {
-    pub const ALL: [Brand; 15] = [
+    pub const ALL: [Brand; 21] = [
         Brand::Nextcloud,
         Brand::OwnCloud,
         Brand::Koofr,
@@ -198,6 +204,12 @@ impl Brand {
         Brand::PCloud,
         Brand::PCloudEu,
         Brand::MailCom,
+        Brand::AwsS3,
+        Brand::Wasabi,
+        Brand::IdriveE2,
+        Brand::CloudflareR2,
+        Brand::AlibabaOss,
+        Brand::FlexibleEngine,
     ];
 
     /// How `servers.json` names it (serde's lowercase name).
@@ -218,6 +230,50 @@ impl Brand {
             Brand::PCloud => "pcloud",
             Brand::PCloudEu => "pcloudeu",
             Brand::MailCom => "mailcom",
+            Brand::AwsS3 => "awss3",
+            Brand::Wasabi => "wasabi",
+            Brand::IdriveE2 => "idrivee2",
+            Brand::CloudflareR2 => "cloudflarer2",
+            Brand::AlibabaOss => "alibabaoss",
+            Brand::FlexibleEngine => "flexibleengine",
+        }
+    }
+
+    pub fn from_s3_preset(preset: openexplorer_s3::Preset) -> Option<Brand> {
+        match preset {
+            openexplorer_s3::Preset::Aws => Some(Brand::AwsS3),
+            openexplorer_s3::Preset::Wasabi => Some(Brand::Wasabi),
+            openexplorer_s3::Preset::IdriveE2 => Some(Brand::IdriveE2),
+            openexplorer_s3::Preset::CloudflareR2 => Some(Brand::CloudflareR2),
+            openexplorer_s3::Preset::AlibabaOss => Some(Brand::AlibabaOss),
+            openexplorer_s3::Preset::FlexibleEngine => Some(Brand::FlexibleEngine),
+            openexplorer_s3::Preset::Custom => None,
+        }
+    }
+
+    pub fn s3_preset(self) -> Option<openexplorer_s3::Preset> {
+        match self {
+            Brand::AwsS3 => Some(openexplorer_s3::Preset::Aws),
+            Brand::Wasabi => Some(openexplorer_s3::Preset::Wasabi),
+            Brand::IdriveE2 => Some(openexplorer_s3::Preset::IdriveE2),
+            Brand::CloudflareR2 => Some(openexplorer_s3::Preset::CloudflareR2),
+            Brand::AlibabaOss => Some(openexplorer_s3::Preset::AlibabaOss),
+            Brand::FlexibleEngine => Some(openexplorer_s3::Preset::FlexibleEngine),
+            Brand::Nextcloud
+            | Brand::OwnCloud
+            | Brand::Koofr
+            | Brand::InfiniCloud
+            | Brand::MagentaCloud
+            | Brand::MailRu
+            | Brand::Yandex
+            | Brand::Stack
+            | Brand::Onlime
+            | Brand::HiDrive
+            | Brand::HiDriveIonos
+            | Brand::KDrive
+            | Brand::PCloud
+            | Brand::PCloudEu
+            | Brand::MailCom => None,
         }
     }
 }
@@ -382,6 +438,11 @@ impl Server {
 
     pub fn is_s3(&self) -> bool {
         self.protocol == Protocol::S3
+    }
+
+    pub fn with_s3_preset(mut self, preset: openexplorer_s3::Preset) -> Server {
+        self.brand = Brand::from_s3_preset(preset);
+        self
     }
 
     /// The server a Seafile account shows as in the panes: `id` is the account key (stored in
@@ -1204,6 +1265,21 @@ mod tests {
         assert_eq!(back.brand, Some(Brand::KDrive));
         let text = serde_json::to_string(&sv).unwrap().replace("\"kdrive\"", "\"some-future-cloud\"");
         assert_eq!(serde_json::from_str::<Server>(&text).unwrap().brand, None);
+    }
+
+    #[test]
+    fn s3_presets_roundtrip_through_brand() {
+        for preset in openexplorer_s3::Preset::ALL {
+            let brand = Brand::from_s3_preset(preset);
+            if preset == openexplorer_s3::Preset::Custom {
+                assert_eq!(brand, None);
+            } else {
+                let b = brand.expect("named S3 preset has a Brand");
+                assert_eq!(b.s3_preset(), Some(preset));
+            }
+            let sv = Server::s3("id", "https://s3.example.com", "Test").with_s3_preset(preset);
+            assert_eq!(sv.brand, brand);
+        }
     }
 
     /// A list saved before servers had certificates, a connection limit or implicit FTPS

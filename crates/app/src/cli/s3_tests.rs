@@ -22,7 +22,7 @@ fn s3_fake_cli_roundtrip_permanent_delete_sync_and_isolation() {
     let mut s = clean_state();
     s.servers.list = vec![
         Server::s3(&key1, &fake1.endpoint, "S3One"),
-        Server::s3(&key2, &fake2.endpoint, "S3Two"),
+        Server::s3(&key2, &fake2.endpoint, "S3Two").with_s3_preset(openexplorer_s3::Preset::CloudflareR2),
     ];
 
     // listremotes names both isolated remotes s3-<name> and tags them as S3.

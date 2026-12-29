@@ -114,7 +114,7 @@ impl Servers {
         list.extend(crate::telegram::servers(&telegram));
         let s3 = crate::s3::store();
         let s3_accounts = s3.accounts();
-        list.extend(s3_accounts.iter().map(|a| Server::s3(&a.id, &a.endpoint, &a.name)));
+        list.extend(s3_accounts.iter().map(|a| Server::s3(&a.id, &a.endpoint, &a.name).with_s3_preset(a.preset)));
         let seafile = crate::seafile::store();
         list.extend(crate::seafile::servers(&seafile));
         let crypts = encrypted_folders(&store, &list);
